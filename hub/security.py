@@ -14,6 +14,7 @@ import contextlib
 import errno
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -46,6 +47,8 @@ try:
     from . import log_utils
 except ImportError:  # pragma: no cover - optional when hub/security.py is isolated
     log_utils = None  # type: ignore[assignment]
+
+from . import http_delivery
 
 
 DEFAULT_CSP = (
@@ -96,6 +99,68 @@ FORBIDDEN_SYSTEM_PREFIXES = (
     "/data/plugin",
 )
 SAFE_SUBFOLDER_NAME_RE = re.compile(r'^[^/\x00-\x1f\x7f\\<>:"|?*]{1,120}$')
+IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
+IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def unwrap_ip_addresses(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Return an IP address along with any IPv4 addresses embedded in IPv6 transition formats."""
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            out.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            out.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            out.append(ip_obj.teredo[0])
+            out.append(ip_obj.teredo[1])
+        ip_int = int(ip_obj)
+        if (ip_int >> 32) == 0xFFFF_0000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+        if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+    return out
+
+
+def is_forbidden_ssrf_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool = False,
+) -> bool:
+    """Return True if an IP address is disallowed for outbound SSRF-protected requests.
+
+    Strict mode (``allow_private=False``) rejects non-global, loopback, private,
+    link-local, unspecified, multicast, reserved, site-local, and reserved
+    compatibility/NAT64 ranges.
+
+    Permissive mode (``allow_private=True``) omits ``is_global``, ``is_private``,
+    ``is_reserved``, and ``is_site_local`` checks so LAN targets remain reachable
+    while loopback, unspecified, link-local, multicast, and reserved compatibility
+    ranges stay blocked.
+    """
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_unspecified
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in IPV4_THIS_NETWORK)
+        or (
+            isinstance(ip_obj, ipaddress.IPv6Address)
+            and (ip_obj in IPV6_COMPAT_NETWORK or ip_obj in IPV6_LOCAL_NAT64_NETWORK)
+        )
+    ):
+        return True
+    if allow_private:
+        return False
+    return bool(
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_reserved
+        or getattr(ip_obj, "is_site_local", False)
+    )
 
 
 def validate_http_header_part(value: str, *, label: str = "header") -> str:
@@ -2399,6 +2464,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
+        self.static_asset_cache = http_delivery.StaticAssetCache()
         self._route_re = re.compile(
             r"^(?P<prefix>/plugin/(?P<user>[^/]+)/" + re.escape(self.ui_key) + r")(?P<subpath>/.*)?$"
         )
@@ -2662,19 +2728,35 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         payload: bytes,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
     ) -> None:
         safe_content_type = validate_http_header_part(content_type, label="Content-Type")
+        body_bytes, effective_extra = http_delivery.negotiate_payload_delivery(
+            int(status),
+            payload,
+            safe_content_type,
+            extra_headers,
+            http_delivery.handler_header_values(self, "Accept-Encoding"),
+            precompressed_gzip=precompressed_gzip,
+        )
         safe_extra = [
             (
                 validate_http_header_part(k, label="header name"),
                 validate_http_header_part(v, label="header value"),
             )
-            for k, v in (extra_headers or {}).items()
+            for k, v in effective_extra.items()
         ]
+        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
+        status_int = int(status)
+        bodyless_status = status_int in (204, 304)
+        is_head = getattr(self, "command", "GET") == "HEAD"
         self.send_response(status)
         self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
+        if not bodyless_status:
+            self.send_header("Content-Length", str(len(body_bytes)))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Content-Security-Policy", self._content_security_policy(safe_content_type))
@@ -2684,7 +2766,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         try:
             self.end_headers()
-            self.wfile.write(payload)
+            if not bodyless_status and not is_head:
+                self.wfile.write(body_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -3158,16 +3241,36 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if not candidate.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        suffix = candidate.suffix.lower()
-        if suffix in (".js", ".mjs"):
-            mime = "application/javascript; charset=utf-8"
-        elif suffix == ".css":
-            mime = "text/css; charset=utf-8"
-        elif suffix == ".svg":
-            mime = "image/svg+xml"
-        else:
-            mime = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), mime)
+        if not http_delivery.send_static_file(self, candidate):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+
+    def do_HEAD(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        if self.zt_server.health_only:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放健康检查路径"},
+            )
+            return
+        base_prefix, sub_path, _ = self.parse_route()
+        if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith("/api/"):
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        self._serve_ui_index_or_static(base_prefix, sub_path)
 
     def do_GET(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):

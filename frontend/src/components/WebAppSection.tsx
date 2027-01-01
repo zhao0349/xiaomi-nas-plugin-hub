@@ -9,6 +9,7 @@ import {
 } from '../lib/webApps';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
+import { SrOnly } from './SrOnly';
 
 export interface WebAppSectionProps {
   apps: WebAppCardItem[];
@@ -151,10 +152,10 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
                 type="button"
                 className="hg-btn hg-btn-primary hg-webapp-primary-btn"
                 disabled={busy}
-                aria-label={`测试反代打开 ${card.name}`}
                 onClick={() => openInNewTab(proxyPreviewUrl)}
               >
                 <span>测试反代</span>
+                <SrOnly>{`：打开 ${card.name}`}</SrOnly>
                 <HyperGlassIcon name="open-external" size={15} />
               </button>
               {lanDirectUrl ? (
@@ -162,10 +163,10 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
                   type="button"
                   className="hg-btn hg-btn-glass hg-webapp-secondary-btn"
                   disabled={busy}
-                  aria-label={`局域网直连打开 ${card.name}`}
                   onClick={() => openInNewTab(lanDirectUrl)}
                 >
                   <span>局域网打开</span>
+                  <SrOnly>{`：${card.name}`}</SrOnly>
                 </button>
               ) : null}
             </>
@@ -174,10 +175,10 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
               type="button"
               className="hg-btn hg-btn-primary hg-webapp-primary-btn"
               disabled={busy}
-              aria-label={`局域网直连打开 ${card.name}`}
               onClick={() => openInNewTab(lanDirectUrl)}
             >
               <span>局域网打开</span>
+              <SrOnly>{`：${card.name}`}</SrOnly>
               <HyperGlassIcon name="open-external" size={15} />
             </button>
           ) : (

@@ -58,11 +58,13 @@ from ..security import (
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
     ensure_private_dir,
+    is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
     resolve_data_owner_ids,
     sigterm_shutdown_context,
+    unwrap_ip_addresses,
 )
 
 try:
@@ -249,9 +251,6 @@ def _safe_finite_float(
 
 
 _ORIG_URLLIB_URLOPEN = urllib.request.urlopen
-_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
-_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
-_IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 def _assert_public_host(
@@ -325,46 +324,10 @@ def _assert_public_host(
             "安全基线禁止添加指向本机回环或局域网内部管理域名的下载链接",
         )
 
-    def _unwrap_ips(
-        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    ) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-        out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
-        if isinstance(ip_obj, ipaddress.IPv6Address):
-            if ip_obj.ipv4_mapped is not None:
-                out.append(ip_obj.ipv4_mapped)
-            if ip_obj.sixtofour is not None:
-                out.append(ip_obj.sixtofour)
-            if ip_obj.teredo is not None:
-                out.append(ip_obj.teredo[0])
-                out.append(ip_obj.teredo[1])
-            ip_int = int(ip_obj)
-            if (ip_int >> 32) == 0xFFFF_0000:
-                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-            if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
-                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-        return out
-
-    def _is_forbidden_dl_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-        return bool(
-            not ip_obj.is_global
-            or ip_obj.is_loopback
-            or ip_obj.is_private
-            or ip_obj.is_link_local
-            or ip_obj.is_unspecified
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or getattr(ip_obj, "is_site_local", False)
-            or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
-            or (
-                isinstance(ip_obj, ipaddress.IPv6Address)
-                and (ip_obj in _IPV6_COMPAT_NETWORK or ip_obj in _IPV6_LOCAL_NAT64_NETWORK)
-            )
-        )
-
     def _check_ip(ip_str: str) -> None:
         clean_ip = ip_str.split("%", 1)[0]
         ip_obj = ipaddress.ip_address(clean_ip)
-        if any(_is_forbidden_dl_ip(candidate) for candidate in _unwrap_ips(ip_obj)):
+        if any(is_forbidden_ssrf_ip(candidate) for candidate in unwrap_ip_addresses(ip_obj)):
             raise SecurityBoundaryError(
                 "SSRF_INTERNAL_ADDRESS_DENIED",
                 "安全基线禁止下载引擎访问回环、内网私有网段或云元数据地址",
