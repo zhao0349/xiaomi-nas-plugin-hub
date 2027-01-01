@@ -678,6 +678,49 @@ test('toast politeness routing, persistence defaults, duration resolution, and l
   assert.doesNotThrow(() => writeKeepToastsOpenPreference(true, throwingStorage));
 });
 
+test('restricted window.localStorage getter throwing degrades gracefully without breaking provider or helpers', () => {
+  const prevWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  let getterCalls = 0;
+  const restrictedWindow = {};
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    configurable: true,
+    get() {
+      getterCalls += 1;
+      throw new Error('SecurityError: storage disabled');
+    },
+  });
+
+  Object.defineProperty(globalThis, 'window', {
+    value: restrictedWindow,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    assert.equal(readKeepToastsOpenPreference(), false);
+    assert.doesNotThrow(() => writeKeepToastsOpenPreference(true));
+    assert.equal(getterCalls, 2);
+
+    const html = renderToStaticMarkup(
+      React.createElement(NotificationCenterProvider, {
+        ownerPluginId: 'hub',
+        ownerLabel: '插件中心',
+        pollSuspended: true,
+        children: React.createElement('div', null, 'restricted-child'),
+      }),
+    );
+    assert.ok(html.includes('restricted-child'));
+    assert.ok(html.includes('data-testid="hg-live-announcer"'));
+    assert.ok(html.includes('data-testid="hg-live-announcer-assertive"'));
+    assert.equal(getterCalls, 3);
+  } finally {
+    if (prevWindowDescriptor) {
+      Object.defineProperty(globalThis, 'window', prevWindowDescriptor);
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+  }
+});
+
 test('ToastAutoDismissController pauses on hover, focus, and visibility change and resumes remaining time', () => {
   let nowMs = 1000;
   let nextTimerId = 1;

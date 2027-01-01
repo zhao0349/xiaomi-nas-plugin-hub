@@ -132,7 +132,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   const [politeAnnouncement, setPoliteAnnouncement] = useState<string>('');
   const [assertiveAnnouncement, setAssertiveAnnouncement] = useState<string>('');
   const [keepToastsOpen, setKeepToastsOpenState] = useState<boolean>(() =>
-    readKeepToastsOpenPreference(typeof window !== 'undefined' ? window.localStorage : null),
+    readKeepToastsOpenPreference(),
   );
   const keepToastsOpenRef = useRef<boolean>(keepToastsOpen);
   const politeAnnouncementRef = useRef<string>('');
@@ -247,10 +247,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   const setKeepToastsOpen = useCallback((next: boolean) => {
     keepToastsOpenRef.current = next;
     setKeepToastsOpenState(next);
-    writeKeepToastsOpenPreference(
-      next,
-      typeof window !== 'undefined' ? window.localStorage : null,
-    );
+    writeKeepToastsOpenPreference(next);
     if (next) {
       toastControllerRef.current?.setPersistent(true);
     }

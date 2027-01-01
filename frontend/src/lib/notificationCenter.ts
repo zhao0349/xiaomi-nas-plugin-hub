@@ -891,11 +891,13 @@ export function resolveToastDurationMs(options?: ToastOptions): number {
 export function readKeepToastsOpenPreference(
   storage?: Pick<Storage, 'getItem'> | null,
 ): boolean {
-  if (!storage) {
-    return false;
-  }
   try {
-    const saved = storage.getItem(TOAST_PERSIST_STORAGE_KEY);
+    const resolvedStorage =
+      storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+    if (!resolvedStorage) {
+      return false;
+    }
+    const saved = resolvedStorage.getItem(TOAST_PERSIST_STORAGE_KEY);
     return saved === '1' || saved === 'true';
   } catch {
     return false;
@@ -906,11 +908,13 @@ export function writeKeepToastsOpenPreference(
   value: boolean,
   storage?: Pick<Storage, 'setItem'> | null,
 ): void {
-  if (!storage) {
-    return;
-  }
   try {
-    storage.setItem(TOAST_PERSIST_STORAGE_KEY, value ? '1' : '0');
+    const resolvedStorage =
+      storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+    if (!resolvedStorage) {
+      return;
+    }
+    resolvedStorage.setItem(TOAST_PERSIST_STORAGE_KEY, value ? '1' : '0');
   } catch {
     // Ignore storage errors in restricted webviews
   }
