@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ToastBanner } from '../components/ToastBanner.tsx';
 import {
   NotificationSyncController,
   bindGlobalToastHandler,
+  formatNotificationRelativeTime,
   formatNotificationTransitionAnnouncement,
   mergeNotificationItem,
   normalizeNotificationItem,
@@ -13,6 +17,7 @@ import {
   type GlobalToastHost,
   type NotificationItem,
   type NotificationSyncClient,
+  type ToastOptions,
 } from './notificationCenter.ts';
 import { NVR_NOTIFICATION_STAGES } from './nvrState.ts';
 
@@ -89,6 +94,106 @@ test('normalizeNotificationItem clamps progress and strips cancel actions when t
   assert.ok(done);
   assert.equal(done.actionKind, null);
   assert.equal(done.actionTarget, null);
+
+  // Terminal recovery action hub_open_update_center is preserved on failed/interrupted only
+  const failedBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b1',
+    ownerPluginId: 'hub',
+    title: '批量更新完成（成功 1，失败 1）',
+    status: 'failed',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b1',
+  });
+  assert.ok(failedBatch);
+  assert.equal(failedBatch.actionKind, 'hub_open_update_center');
+  assert.equal(failedBatch.actionTarget, 'b1');
+
+  const interruptedBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b2',
+    ownerPluginId: 'hub',
+    title: '批量更新已中断',
+    status: 'interrupted',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b2',
+  });
+  assert.ok(interruptedBatch);
+  assert.equal(interruptedBatch.actionKind, 'hub_open_update_center');
+  assert.equal(interruptedBatch.actionTarget, 'b2');
+
+  const succeededBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b3',
+    ownerPluginId: 'hub',
+    title: '批量更新已完成',
+    status: 'succeeded',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b3',
+  });
+  assert.ok(succeededBatch);
+  assert.equal(succeededBatch.actionKind, null);
+  assert.equal(succeededBatch.actionTarget, null);
+
+  const runningBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b4',
+    ownerPluginId: 'hub',
+    title: '批量更新中',
+    status: 'running',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b4',
+  });
+  assert.ok(runningBatch);
+  assert.equal(runningBatch.actionKind, null);
+  assert.equal(runningBatch.actionTarget, null);
+});
+
+test('formatNotificationRelativeTime handles precedence, buckets, and missing timestamps', () => {
+  const baseNow = Date.UTC(2026, 4, 10, 12, 0, 0);
+
+  assert.equal(
+    formatNotificationRelativeTime(
+      { createdAtMs: 0, updatedAtMs: 0, finishedAtMs: null },
+      baseNow,
+    ),
+    null,
+  );
+
+  // finishedAtMs takes precedence over updatedAtMs and createdAtMs
+  const justNow = formatNotificationRelativeTime(
+    {
+      createdAtMs: baseNow - 3_600_000,
+      updatedAtMs: baseNow - 600_000,
+      finishedAtMs: baseNow - 20_000,
+    },
+    baseNow,
+  );
+  assert.ok(justNow);
+  assert.equal(justNow.label, '刚刚');
+  assert.equal(justNow.dateTime, new Date(baseNow - 20_000).toISOString());
+  assert.match(justNow.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+  const minsAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 3_600_000, updatedAtMs: baseNow - 5 * 60_000, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(minsAgo?.label, '5 分钟前');
+
+  const hoursAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 3 * 3_600_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(hoursAgo?.label, '3 小时前');
+
+  const daysAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 2 * 86_400_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(daysAgo?.label, '2 天前');
+
+  const older = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 10 * 86_400_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.ok(older);
+  assert.match(older.label, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 });
 
 test('sortNotifications orders active first then newest updatedAtMs', () => {
@@ -388,6 +493,100 @@ test('bindGlobalToastHandler stacks live callbacks safely and NVR stages stay Ch
     assert.equal(rawEnglish.has(label.toLowerCase()), false, `Unexpected raw English stage: ${label}`);
     assert.match(label, /[\u4e00-\u9fff]/, `Expected Chinese stage label, got: ${label}`);
   }
+});
+
+test('bindGlobalToastHandler forwards optional ToastOptions while preserving single-arg calls', () => {
+  const host: GlobalToastHost = {};
+  const received: Array<{ msg: string; options?: ToastOptions }> = [];
+  const unbind = bindGlobalToastHandler(host, (msg, options) => {
+    received.push({ msg, options });
+  });
+
+  host.__hgShowToast?.('neutral notice');
+  host.__hgShowToast?.('unsigned warning', { tone: 'error' });
+  host.__hgShowToast?.('third-party warning', { tone: 'warn' });
+  unbind();
+
+  assert.deepEqual(received, [
+    { msg: 'neutral notice', options: undefined },
+    { msg: 'unsigned warning', options: { tone: 'error' } },
+    { msg: 'third-party warning', options: { tone: 'warn' } },
+  ]);
+});
+
+test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region roles', () => {
+  // Default tone (info) uses info-circle and role="status" / aria-live="polite"
+  const defaultHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: '已发起更新检查',
+      toastKey: 1,
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(defaultHtml.includes('hg-toast-tone-info'));
+  assert.ok(defaultHtml.includes('data-tone="info"'));
+  assert.ok(defaultHtml.includes('role="status"'));
+  assert.ok(defaultHtml.includes('aria-live="polite"'));
+  assert.ok(defaultHtml.includes('x1="12" y1="11" x2="12" y2="16"')); // info-circle
+  assert.ok(!defaultHtml.includes('M12 3L4.5 6.2')); // must not render shield-check
+
+  // Success uses check-circle and role="status" / aria-live="polite"
+  const successHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: '新密码已保存',
+      toastKey: 2,
+      tone: 'success',
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(successHtml.includes('hg-toast-tone-success'));
+  assert.ok(successHtml.includes('data-tone="success"'));
+  assert.ok(successHtml.includes('role="status"'));
+  assert.ok(successHtml.includes('aria-live="polite"'));
+  assert.ok(successHtml.includes('8.5 12.2 11 14.8 15.8 9.5')); // check-circle
+
+  // Warn uses alert-triangle and role="alert" / aria-live="assertive"
+  const warnHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: '三方签名·来自其他作者',
+      toastKey: 3,
+      tone: 'warn',
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(warnHtml.includes('hg-toast-tone-warn'));
+  assert.ok(warnHtml.includes('data-tone="warn"'));
+  assert.ok(warnHtml.includes('role="alert"'));
+  assert.ok(warnHtml.includes('aria-live="assertive"'));
+  assert.ok(warnHtml.includes('M10.3 4.2L2.8 17.2')); // alert-triangle
+
+  // Error uses alert-triangle and role="alert" / aria-live="assertive"
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: '无签名·无法验证其来源与完整性',
+      toastKey: 4,
+      tone: 'error',
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(errorHtml.includes('hg-toast-tone-error'));
+  assert.ok(errorHtml.includes('data-tone="error"'));
+  assert.ok(errorHtml.includes('role="alert"'));
+  assert.ok(errorHtml.includes('aria-live="assertive"'));
+  assert.ok(errorHtml.includes('M10.3 4.2L2.8 17.2')); // alert-triangle
+
+  // Idle (message: null) does not publish a live-region role or aria-live
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: null,
+      toastKey: 4,
+      tone: 'warn',
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(!idleHtml.includes('role="alert"'));
+  assert.ok(!idleHtml.includes('role="status"'));
+  assert.ok(!idleHtml.includes('aria-live='));
 });
 
 test('formatNotificationTransitionAnnouncement announces terminal transitions without progress chatter', () => {

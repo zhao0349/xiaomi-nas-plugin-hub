@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -34,6 +35,7 @@ import {
   formatDownloadOrphanSummary,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
+  isDownloadEngineHealthy,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
   resolveDownloadDeleteModalModel,
@@ -97,10 +99,20 @@ export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
 }
 
+function formatDownloadLoadError(
+  prefix: string,
+  detail: string | null | undefined,
+  suffix: string,
+): string {
+  const cleaned = typeof detail === 'string' ? detail.trim().replace(/[。.]$/, '') : '';
+  return cleaned ? `${prefix}（${cleaned}），${suffix}` : `${prefix}，${suffix}`;
+}
+
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   providerId,
 }) => {
   const isQb = providerId === 'qbittorrent';
+  const confirmAction = useConfirmAction();
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
@@ -142,6 +154,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     [toast],
   );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
+  const [engineLoadError, setEngineLoadError] = useState<string | null>(null);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
@@ -170,6 +184,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
   }, []);
   const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
+  const engineSnapshotRef = useRef<DownloadManagedEngineSnapshot | null>(null);
+  engineSnapshotRef.current = engineSnapshot;
   const [engineImageInput, setEngineImageInput] = useState<string>(() =>
     isQb
       ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
@@ -177,6 +193,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   );
   const [engineMirrorPrefix, setEngineMirrorPrefix] = useState<string>('');
   const [engineConfigExpanded, setEngineConfigExpanded] = useState<boolean>(false);
+  const [enginePanelExpanded, setEnginePanelExpanded] = useState<boolean>(false);
   const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
   const [natModalError, setNatModalError] = useState<string | null>(null);
@@ -185,8 +202,25 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
+    const providerLabel = isQb ? 'qBittorrent' : 'Motrix';
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
+      setStatusLoadError(
+        formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          '缺少下载后端会话上下文',
+          '请检查后端服务后重试。',
+        ),
+      );
+      if (!engineSnapshotRef.current) {
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            '缺少下载后端会话上下文',
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
       return false;
     }
     statusRequestRef.current?.abort();
@@ -195,6 +229,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     statusRequestRef.current = request;
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     try {
       const applyOperations = (rawOps: unknown) => {
         if (!Array.isArray(rawOps)) {
@@ -208,6 +244,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
         setOperations(nextOps);
       };
+      const isStale = () =>
+        request.signal.aborted || !mountedRef.current || statusRequestRef.current !== request;
       const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
         signal: request.signal,
       });
@@ -215,56 +253,114 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         timeoutMs: 8000,
         signal: request.signal,
       });
-      const res = await statusPromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        request.abort();
-        return false;
-      }
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        request.abort();
-        setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
-        return false;
-      }
-      const payload = res.data;
-      const dirs = Array.isArray(payload.directories)
-        ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-        : [];
-      if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
-        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+      const handleStatus = async (): Promise<boolean> => {
+        const res = await statusPromise;
+        if (isStale()) {
+          return false;
         }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
-        }
-      }
-      setPoolReady(Boolean(payload.poolReady));
-      setNasDirectories(dirs);
-      setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
-      setLiveLoaded(true);
-      if (taskChange === taskChangeRef.current) {
-        applyOperations(payload.operations);
-      }
-      const engRes = await enginePromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        return false;
-      }
-      if (engRes.ok && engRes.data) {
-        if (taskChange === taskChangeRef.current) {
-          applyOperations(engRes.data.operations);
-        }
-        const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
-        if (normalizedEng) {
-          setEngineSnapshot(normalizedEng);
-          setEngineImageInput((prev) =>
-            prev.trim()
-              ? prev
-              : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          const statusErr = formatDownloadLoadError(
+            `读取 ${providerLabel} 任务列表失败`,
+            res.error,
+            '请检查后端服务后重试。',
           );
+          setStatusLoadError(statusErr);
+          setNotice(statusErr);
+          return false;
         }
+        const payload = res.data;
+        const dirs = Array.isArray(payload.directories)
+          ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
+        if (taskChange === taskChangeRef.current) {
+          setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
+            setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+          }
+          if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
+            setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+          }
+        }
+        setPoolReady(Boolean(payload.poolReady));
+        setNasDirectories(dirs);
+        setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+        setLiveLoaded(true);
+        setStatusLoadError(null);
+        if (taskChange === taskChangeRef.current) {
+          applyOperations(payload.operations);
+        }
+        return true;
+      };
+      const handleEngine = async (): Promise<boolean> => {
+        const engRes = await enginePromise;
+        if (isStale()) {
+          return false;
+        }
+        if (engRes.ok && engRes.data) {
+          if (taskChange === taskChangeRef.current) {
+            applyOperations(engRes.data.operations);
+          }
+          const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+          if (normalizedEng) {
+            engineSnapshotRef.current = normalizedEng;
+            setEngineSnapshot(normalizedEng);
+            setEngineLoadError(null);
+            setEngineImageInput((prev) =>
+              prev.trim()
+                ? prev
+                : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+            );
+            return true;
+          }
+          setEngineLoadError(
+            formatDownloadLoadError(
+              '无法探测本地容器与网络环境',
+              '受管引擎状态数据格式异常',
+              '请检查插件服务后重试。',
+            ),
+          );
+          return false;
+        }
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            engRes.error,
+            '请检查插件服务后重试。',
+          ),
+        );
+        return false;
+      };
+      const [statusSettled, engineSettled] = await Promise.allSettled([
+        handleStatus(),
+        handleEngine(),
+      ]);
+      if (isStale()) {
+        return false;
       }
-      return true;
+      if (statusSettled.status === 'rejected') {
+        const errMsg =
+          statusSettled.reason instanceof Error ? statusSettled.reason.message : undefined;
+        const statusErr = formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          errMsg,
+          '请检查后端服务后重试。',
+        );
+        setStatusLoadError(statusErr);
+        setNotice(statusErr);
+      }
+      if (engineSettled.status === 'rejected') {
+        const errMsg =
+          engineSettled.reason instanceof Error ? engineSettled.reason.message : undefined;
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            errMsg,
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
+      return statusSettled.status === 'fulfilled' && statusSettled.value;
     } finally {
       if (statusRequestRef.current === request) {
         statusRequestRef.current = null;
@@ -288,12 +384,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     setPoolReady(false);
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     setDeleteModalTask(null);
     setDeleteWithFilesChecked(true);
     setDeleteTaskError(null);
+    engineSnapshotRef.current = null;
     setEngineSnapshot(null);
     setEngineImageInput(
       isQb
@@ -302,6 +401,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
     setEngineMirrorPrefix('');
     setEngineConfigExpanded(false);
+    setEnginePanelExpanded(false);
     setNatModalAction(null);
     setNatAckChecked(false);
     setNatModalError(null);
@@ -406,6 +506,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           for (const doneOp of finishedOps) {
             if (doneOp.operationStatus === 'succeeded') {
               setEngineConfigExpanded(false);
+              setEnginePanelExpanded(false);
               setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);
             } else {
               setNotice(doneOp.error || '受管下载引擎部署任务未完成');
@@ -474,6 +575,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         setPoolReady(Boolean(payload.poolReady));
         setLiveLoaded(true);
+        setStatusLoadError(null);
         return hasActiveDownloadTasks(nextTasks);
       }
       return true;
@@ -539,7 +641,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       } else if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       scheduleNotificationRefresh();
@@ -572,7 +676,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
@@ -582,12 +688,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   };
 
-  const handleUninstallManagedEngine = async () => {
+  const handleUninstallManagedEngine = async (): Promise<string | null> => {
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatBackendUnavailableMessage(actionLabel));
-      return;
+      const errMsg = formatBackendUnavailableMessage(actionLabel);
+      setNotice(errMsg);
+      return errMsg;
     }
     beginMutation();
     setNotice('正在卸载受管下载引擎容器（已下载文件与配置目录将完整保留）…');
@@ -598,17 +705,21 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
-        setNotice(res.error || '卸载受管下载引擎失败');
-        return;
+        const errMsg = res.error || '卸载受管下载引擎失败';
+        setNotice(errMsg);
+        return errMsg;
       }
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -865,31 +976,37 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
   };
 
-  const handleClearOrphanTasks = async () => {
+  const handleClearOrphanTasks = async (): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice('缺少下载后端会话上下文，无法清除引擎残留任务。');
-      return;
+      const errMsg = '缺少下载后端会话上下文，无法清除引擎残留任务。';
+      setNotice(errMsg);
+      return errMsg;
     }
     beginMutation();
-    const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
-      ctx,
-      '/api/tasks/orphans/clear',
-      { deleteTempFiles: true },
-    );
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? '清除下载引擎残留任务失败。');
-      return;
+    try {
+      const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
+        ctx,
+        '/api/tasks/orphans/clear',
+        { deleteTempFiles: true },
+      );
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        const errMsg = res.error ?? '清除下载引擎残留任务失败。';
+        setNotice(errMsg);
+        return errMsg;
+      }
+      setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
+      setNotice(
+        formatDownloadOrphanClearNotice({
+          clearedCount: res.data.clearedCount,
+          cleanedFilesCount: res.data.cleanedFilesCount,
+          tempCleanupSkipped: res.data.tempCleanupSkipped,
+        }),
+      );
+      return null;
+    } finally {
+      setMutationBusy(false);
     }
-    setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
-    setNotice(
-      formatDownloadOrphanClearNotice({
-        clearedCount: res.data.clearedCount,
-        cleanedFilesCount: res.data.cleanedFilesCount,
-        tempCleanupSkipped: res.data.tempCleanupSkipped,
-      }),
-    );
   };
 
   const handleCopyTaskLink = async (
@@ -1003,188 +1120,296 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         ) : null}
 
         {/* Managed Download Engine Controller & Read-Only Bridge NAT Preflight */}
-        <div
-          className="hg-modal-info-box"
-          style={{ marginBottom: 14 }}
-          data-testid="download-managed-engine-panel"
-        >
-          <div className="hg-wb-toolbar">
-            <div>
-              <h3 className="hg-dm-panel-title">
-                {!engineSnapshot
-                  ? '受管下载引擎 · 正在探测本地容器与网络环境'
-                  : engineSnapshot.managedEngine.status === 'external_conflict'
-                    ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-                    : engineSnapshot.managedEngine.running
-                      ? `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`
-                      : engineSnapshot.managedEngine.exists
-                        ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
-                        : '受管下载引擎 · 尚未部署受管容器'}
-              </h3>
-              {engineSnapshot ? (
-                <div
-                  className="hg-status-strip hg-tabular-nums"
-                  style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
-                >
-                  <span className="hg-status-chip">
-                    /data 可用 {engineSnapshot.diskSpace.freeMiB} MiB（要求 ≥ {engineSnapshot.diskSpace.minRequiredMiB} MiB）
+        {(() => {
+          const downloadEngineHealthy = isDownloadEngineHealthy(
+            engineSnapshot,
+            Boolean(activeEngineOp),
+          );
+          const isEnginePanelOpen = engineSnapshot
+            ? !downloadEngineHealthy || Boolean(engineLoadError) || enginePanelExpanded
+            : Boolean(activeEngineOp) || Boolean(engineLoadError) || enginePanelExpanded;
+          const engineStatusBadge = !engineSnapshot
+            ? engineLoadError
+              ? { label: '探测失败', tone: 'hg-pill-danger' }
+              : loadingStatus
+                ? { label: '探测中', tone: 'hg-pill-neutral' }
+                : { label: '未探测', tone: 'hg-pill-neutral' }
+            : engineSnapshot.managedEngine.status === 'external_conflict'
+              ? { label: '命名冲突', tone: 'hg-pill-danger' }
+              : !engineSnapshot.diskSpace.sufficient
+                ? { label: '空间不足', tone: 'hg-pill-warn' }
+                : engineSnapshot.managedEngine.running
+                  ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+                    ? { label: '待重新部署', tone: 'hg-pill-warn' }
+                    : { label: '● 运行中', tone: 'hg-pill-ok' }
+                  : engineSnapshot.managedEngine.exists
+                    ? { label: '已停止', tone: 'hg-pill-warn' }
+                    : { label: '未部署', tone: 'hg-pill-warn' };
+          const engineBarTitle =
+            !engineSnapshot && engineLoadError
+              ? '受管下载引擎 · 状态探测失败'
+              : '受管下载引擎';
+          const engineBarMeta = !engineSnapshot
+            ? engineLoadError
+              ? ''
+              : loadingStatus
+                ? '正在探测本地容器与网络环境'
+                : '尚未探测本地容器与网络环境'
+            : engineSnapshot.managedEngine.status === 'external_conflict'
+              ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
+              : engineSnapshot.managedEngine.running
+                ? engineSnapshot.managedEngine.loopbackBind
+                : engineSnapshot.managedEngine.exists
+                  ? engineSnapshot.managedEngine.containerName
+                  : '尚未部署受管容器';
+          const deployIsPrimary = Boolean(engineSnapshot && !engineSnapshot.managedEngine.exists);
+
+          return (
+            <div
+              className="hg-modal-info-box hg-engine-bar"
+              style={{ marginBottom: 14 }}
+              data-testid="download-managed-engine-panel"
+            >
+              <div className="hg-engine-bar-head">
+                <div className="hg-engine-bar-summary">
+                  <span
+                    className={`hg-dm-status-pill ${engineStatusBadge.tone}`}
+                    data-testid="download-engine-status-pill"
+                  >
+                    {engineStatusBadge.label}
                   </span>
-                  <span className="hg-status-chip">
-                    {engineSnapshot.bridgeNat.docker0Cidr
-                      ? `docker0：${engineSnapshot.bridgeNat.docker0Cidr}`
-                      : 'docker0 未探测'}
-                  </span>
-                  <span className="hg-status-chip">
-                    {engineSnapshot.bridgeNat.masqueradeRuleActive
-                      ? '出网 NAT：已开启'
-                      : engineSnapshot.bridgeNat.natNeeded
-                        ? '出网 NAT：未开启（需授权）'
-                        : '出网 NAT：未配置'}
-                  </span>
-                  <span className="hg-status-chip" data-testid="download-idle-io-chip">
-                    {isQb
-                      ? engineSnapshot.managedEngine.idleIoHardening.applied
-                        ? '闲置降唤醒：已启用'
-                        : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
-                          ? '闲置降唤醒：待重新部署生效'
-                          : '闲置降唤醒：默认启用'
-                      : engineSnapshot.managedEngine.idleIoHardening.applied
-                        ? '闲置减写盘：已启用'
-                        : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
-                          ? '闲置减写盘：待重新部署生效'
-                          : '闲置减写盘：默认启用'}
-                  </span>
+                  <h3 className="hg-engine-bar-title">{engineBarTitle}</h3>
+                  {engineBarMeta ? (
+                    <span className="hg-engine-bar-meta hg-tabular-nums">{engineBarMeta}</span>
+                  ) : null}
+                </div>
+                {!engineLoadError && (downloadEngineHealthy || !engineSnapshot) ? (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-engine-bar-toggle"
+                    aria-expanded={isEnginePanelOpen}
+                    onClick={() => setEnginePanelExpanded((prev) => !prev)}
+                    data-testid="download-engine-panel-toggle"
+                  >
+                    <span>{isEnginePanelOpen ? '收起管理' : '引擎管理'}</span>
+                    <HyperGlassIcon
+                      name="chevron-down"
+                      size={14}
+                      className={isEnginePanelOpen ? 'hg-chevron-rotated' : ''}
+                    />
+                  </button>
+                ) : null}
+              </div>
+
+              {isEnginePanelOpen ? (
+                <div className="hg-engine-bar-body" data-testid="download-managed-engine-details">
+                  <div className="hg-wb-toolbar">
+                    <div>
+                      {engineSnapshot ? (
+                        <div
+                          className="hg-status-strip hg-tabular-nums"
+                          style={{ marginTop: 0, marginBottom: 0, padding: '6px 10px' }}
+                        >
+                          <span className="hg-status-chip">
+                            /data 可用 {engineSnapshot.diskSpace.freeMiB} MiB（要求 ≥ {engineSnapshot.diskSpace.minRequiredMiB} MiB）
+                          </span>
+                          <span className="hg-status-chip">
+                            {engineSnapshot.bridgeNat.docker0Cidr
+                              ? `docker0：${engineSnapshot.bridgeNat.docker0Cidr}`
+                              : 'docker0 未探测'}
+                          </span>
+                          <span className="hg-status-chip">
+                            {engineSnapshot.bridgeNat.masqueradeRuleActive
+                              ? '出网 NAT：已开启'
+                              : engineSnapshot.bridgeNat.natNeeded
+                                ? '出网 NAT：未开启（需授权）'
+                                : '出网 NAT：未配置'}
+                          </span>
+                          <span className="hg-status-chip" data-testid="download-idle-io-chip">
+                            {isQb
+                              ? engineSnapshot.managedEngine.idleIoHardening.applied
+                                ? '闲置降唤醒：已启用'
+                                : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+                                  ? '闲置降唤醒：待重新部署生效'
+                                  : '闲置降唤醒：默认启用'
+                              : engineSnapshot.managedEngine.idleIoHardening.applied
+                                ? '闲置减写盘：已启用'
+                                : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+                                  ? '闲置减写盘：待重新部署生效'
+                                  : '闲置减写盘：默认启用'}
+                          </span>
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="hg-wb-actions">
+                      <button
+                        type="button"
+                        className={deployIsPrimary ? 'hg-btn hg-btn-primary' : 'hg-btn'}
+                        disabled={
+                          Boolean(activeEngineOp) ||
+                          mutationBusy ||
+                          (engineSnapshot !== null &&
+                            !engineSnapshot.diskSpace.sufficient)
+                        }
+                        onClick={() => void handleDeployManagedEngine()}
+                        data-testid="download-engine-deploy-btn"
+                      >
+                        <span>
+                          {activeEngineOp
+                            ? '正在部署受管引擎…'
+                            : engineSnapshot?.managedEngine.exists
+                              ? '重新部署受管容器'
+                              : '部署受管引擎'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hg-btn"
+                        aria-expanded={engineConfigExpanded}
+                        aria-controls={`download-engine-image-form-${providerId}`}
+                        disabled={Boolean(activeEngineOp) || mutationBusy}
+                        onClick={() => setEngineConfigExpanded((prev) => !prev)}
+                        data-testid="download-engine-config-toggle"
+                      >
+                        <span>{engineConfigExpanded ? '收起镜像选项' : '镜像与加速源'}</span>
+                      </button>
+                      {engineSnapshot?.managedEngine.canStart ? (
+                        <button
+                          type="button"
+                          className="hg-btn"
+                          disabled={Boolean(activeEngineOp) || mutationBusy}
+                          onClick={() => void handleManagedEngineAction('start')}
+                          data-testid="download-engine-start-btn"
+                        >
+                          <span>启动容器</span>
+                        </button>
+                      ) : null}
+                      {engineSnapshot?.managedEngine.canStop ? (
+                        <button
+                          type="button"
+                          className="hg-btn"
+                          disabled={Boolean(activeEngineOp) || mutationBusy}
+                          onClick={() => void handleManagedEngineAction('stop')}
+                          data-testid="download-engine-stop-btn"
+                        >
+                          <span>停止容器</span>
+                        </button>
+                      ) : null}
+                      {engineSnapshot?.managedEngine.canUninstall ? (
+                        <button
+                          id={`download-engine-uninstall-btn-${providerId}`}
+                          type="button"
+                          className="hg-btn hg-btn-danger-subtle"
+                          disabled={Boolean(activeEngineOp) || mutationBusy}
+                          onClick={() => {
+                            const engineLabel = isQb ? 'qBittorrent' : 'Motrix';
+                            confirmAction.requestConfirm({
+                              modalId: `download-confirm-uninstall-engine-modal-${providerId}`,
+                              title: `卸载受管 ${engineLabel} 容器`,
+                              subtitle:
+                                engineSnapshot.managedEngine.containerName ||
+                                `受管 ${engineLabel} 下载引擎`,
+                              warning:
+                                '卸载后将立即停止并移除受管下载引擎容器，正在进行的下载任务会中断；已经下载到小米 NAS 存储池的文件与引擎配置目录会完整保留，不会被删除。',
+                              confirmLabel: '确认卸载容器',
+                              busyLabel: '正在卸载容器…',
+                              triggerElementId: `download-engine-uninstall-btn-${providerId}`,
+                              onConfirm: () => handleUninstallManagedEngine(),
+                            });
+                          }}
+                          data-testid="download-engine-uninstall-btn"
+                        >
+                          <span>卸载受管容器</span>
+                        </button>
+                      ) : null}
+                      <button
+                        id="download-nat-open-modal-btn"
+                        type="button"
+                        className="hg-btn"
+                        disabled={Boolean(activeEngineOp) || mutationBusy}
+                        onClick={() => {
+                          setNatAckChecked(false);
+                          setNatModalAction(
+                            engineSnapshot?.bridgeNat.masqueradeRuleActive ? 'disable' : 'enable',
+                          );
+                        }}
+                        data-testid="download-nat-open-modal-btn"
+                      >
+                        <span>
+                          {engineSnapshot?.bridgeNat.masqueradeRuleActive
+                            ? '撤销 docker0 出网 NAT'
+                            : '配置 docker0 出网 NAT'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                  {engineLoadError ? (
+                    <div
+                      className="hg-modal-danger-box hg-inline-alert-row"
+                      role="alert"
+                      data-testid="download-engine-load-error"
+                    >
+                      <div className="hg-inline-alert-main">
+                        <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                        <span className="hg-inline-alert-text">{engineLoadError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-inline-alert-action"
+                        disabled={loadingStatus || mutationBusy}
+                        onClick={() => void fetchLiveStatus()}
+                        data-testid="download-engine-retry-btn"
+                      >
+                        {loadingStatus ? '探测中…' : '重试探测'}
+                      </button>
+                    </div>
+                  ) : null}
+                  {engineSnapshot?.managedEngine.idleIoHardening.needsRedeploy &&
+                  engineSnapshot.managedEngine.idleIoHardening.summary ? (
+                    <p
+                      className="hg-field-label"
+                      style={{ marginTop: 8, marginBottom: 0, color: 'var(--status-warn-text)' }}
+                      data-testid="download-idle-io-hint"
+                    >
+                      {engineSnapshot.managedEngine.idleIoHardening.summary}
+                    </p>
+                  ) : null}
+                  {engineConfigExpanded ? (
+                    <div id={`download-engine-image-form-${providerId}`} className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
+                      <div>
+                        <label className="hg-field-label" htmlFor={`download-engine-image-${providerId}`}>
+                          容器镜像引用（支持官方推荐 ARM64 镜像或自定义镜像名）
+                        </label>
+                        <input
+                          id={`download-engine-image-${providerId}`}
+                          type="text"
+                          className="hg-input hg-tabular-nums"
+                          value={engineImageInput}
+                          onChange={(e) => setEngineImageInput(e.target.value)}
+                          data-testid="download-engine-image-input"
+                        />
+                      </div>
+                      <div>
+                        <label className="hg-field-label" htmlFor={`download-engine-mirror-${providerId}`}>
+                          镜像加速前缀（可选，例如 docker.m.daocloud.io，不含 https://）
+                        </label>
+                        <input
+                          id={`download-engine-mirror-${providerId}`}
+                          type="text"
+                          className="hg-input hg-tabular-nums"
+                          placeholder="可选：留空则直接拉取上方镜像引用"
+                          value={engineMirrorPrefix}
+                          onChange={(e) => setEngineMirrorPrefix(e.target.value)}
+                          data-testid="download-engine-mirror-input"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
-            <div className="hg-wb-actions">
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={
-                  Boolean(activeEngineOp) ||
-                  mutationBusy ||
-                  (engineSnapshot !== null &&
-                    !engineSnapshot.diskSpace.sufficient)
-                }
-                onClick={() => void handleDeployManagedEngine()}
-                data-testid="download-engine-deploy-btn"
-              >
-                <span>
-                  {activeEngineOp
-                    ? '正在部署受管引擎…'
-                    : engineSnapshot?.managedEngine.exists
-                      ? '重新部署受管容器'
-                      : '部署受管引擎'}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="hg-btn"
-                aria-expanded={engineConfigExpanded}
-                aria-controls={`download-engine-image-form-${providerId}`}
-                disabled={Boolean(activeEngineOp) || mutationBusy}
-                onClick={() => setEngineConfigExpanded((prev) => !prev)}
-                data-testid="download-engine-config-toggle"
-              >
-                <span>{engineConfigExpanded ? '收起镜像选项' : '镜像与加速源'}</span>
-              </button>
-              {engineSnapshot?.managedEngine.canStart ? (
-                <button
-                  type="button"
-                  className="hg-btn"
-                  disabled={Boolean(activeEngineOp) || mutationBusy}
-                  onClick={() => void handleManagedEngineAction('start')}
-                  data-testid="download-engine-start-btn"
-                >
-                  <span>启动容器</span>
-                </button>
-              ) : null}
-              {engineSnapshot?.managedEngine.canStop ? (
-                <button
-                  type="button"
-                  className="hg-btn"
-                  disabled={Boolean(activeEngineOp) || mutationBusy}
-                  onClick={() => void handleManagedEngineAction('stop')}
-                  data-testid="download-engine-stop-btn"
-                >
-                  <span>停止容器</span>
-                </button>
-              ) : null}
-              {engineSnapshot?.managedEngine.canUninstall ? (
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-danger"
-                  disabled={Boolean(activeEngineOp) || mutationBusy}
-                  onClick={() => void handleUninstallManagedEngine()}
-                  data-testid="download-engine-uninstall-btn"
-                >
-                  <span>卸载受管容器</span>
-                </button>
-              ) : null}
-              <button
-                id="download-nat-open-modal-btn"
-                type="button"
-                className="hg-btn"
-                disabled={Boolean(activeEngineOp) || mutationBusy}
-                onClick={() => {
-                  setNatAckChecked(false);
-                  setNatModalAction(
-                    engineSnapshot?.bridgeNat.masqueradeRuleActive ? 'disable' : 'enable',
-                  );
-                }}
-                data-testid="download-nat-open-modal-btn"
-              >
-                <span>
-                  {engineSnapshot?.bridgeNat.masqueradeRuleActive
-                    ? '撤销 docker0 出网 NAT'
-                    : '配置 docker0 出网 NAT'}
-                </span>
-              </button>
-            </div>
-          </div>
-          {engineSnapshot?.managedEngine.idleIoHardening.needsRedeploy &&
-          engineSnapshot.managedEngine.idleIoHardening.summary ? (
-            <p
-              className="hg-field-label"
-              style={{ marginTop: 8, marginBottom: 0, color: 'var(--status-warn-text)' }}
-              data-testid="download-idle-io-hint"
-            >
-              {engineSnapshot.managedEngine.idleIoHardening.summary}
-            </p>
-          ) : null}
-          {engineConfigExpanded ? (
-            <div id={`download-engine-image-form-${providerId}`} className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
-              <div>
-                <label className="hg-field-label" htmlFor={`download-engine-image-${providerId}`}>
-                  容器镜像引用（支持官方推荐 ARM64 镜像或自定义镜像名）
-                </label>
-                <input
-                  id={`download-engine-image-${providerId}`}
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  value={engineImageInput}
-                  onChange={(e) => setEngineImageInput(e.target.value)}
-                  data-testid="download-engine-image-input"
-                />
-              </div>
-              <div>
-                <label className="hg-field-label" htmlFor={`download-engine-mirror-${providerId}`}>
-                  镜像加速前缀（可选，例如 docker.m.daocloud.io，不含 https://）
-                </label>
-                <input
-                  id={`download-engine-mirror-${providerId}`}
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  placeholder="可选：留空则直接拉取上方镜像引用"
-                  value={engineMirrorPrefix}
-                  onChange={(e) => setEngineMirrorPrefix(e.target.value)}
-                  data-testid="download-engine-mirror-input"
-                />
-              </div>
-            </div>
-          ) : null}
-        </div>
+          );
+        })()}
 
         {/* Category I Inline SegmentedControl + Custom Stepper Speed Limits */}
         <div className="hg-wb-toolbar" style={{ marginBottom: 14 }}>
@@ -1280,10 +1505,23 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               {formatDownloadOrphanSummary(orphanTasks)}），可能仍在后台下载或于重启后恢复。
             </div>
             <button
+              id={`download-clear-orphans-btn-${providerId}`}
               type="button"
-              className="hg-btn hg-btn-sm hg-btn-danger"
+              className="hg-btn hg-btn-sm hg-btn-danger-subtle"
               disabled={mutationBusy}
-              onClick={() => void handleClearOrphanTasks()}
+              onClick={() => {
+                confirmAction.requestConfirm({
+                  modalId: `download-confirm-clear-orphans-modal-${providerId}`,
+                  title: '清除残留下载任务',
+                  subtitle: `共 ${orphanTasks.length} 个未登记残留任务`,
+                  warning:
+                    '清除后将从下载引擎移除这些未登记的残留任务，并删除对应的未完成临时文件；已登记的正常下载任务及已完成的文件不受影响。',
+                  confirmLabel: '确认清除残留任务',
+                  busyLabel: '正在清除…',
+                  triggerElementId: `download-clear-orphans-btn-${providerId}`,
+                  onConfirm: () => handleClearOrphanTasks(),
+                });
+              }}
               data-testid="download-clear-orphans-btn"
             >
               {mutationBusy ? '清除中…' : '一键清除残留任务'}
@@ -1293,7 +1531,29 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
-          {visibleTasks.length === 0 ? (
+          {statusLoadError ? (
+            <div
+              className="hg-modal-danger-box hg-inline-alert-row"
+              role="alert"
+              style={{ marginTop: 0 }}
+              data-testid="download-status-load-error"
+            >
+              <div className="hg-inline-alert-main">
+                <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                <span className="hg-inline-alert-text">{statusLoadError}</span>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-inline-alert-action"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="download-status-retry-btn"
+              >
+                {loadingStatus ? '加载中…' : '重新加载'}
+              </button>
+            </div>
+          ) : null}
+          {!statusLoadError && visibleTasks.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="download-live-empty-state">
               {!liveLoaded
                 ? '尚未获取到下载引擎任务列表，请刷新重试。'
@@ -1678,6 +1938,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         ) : null}
       </HyperGlassModal>
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };

@@ -3,6 +3,7 @@ import { triggerBrowserBlobDownload } from '../lib/nasDownload';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
@@ -36,6 +37,7 @@ import {
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
   canSubmitHostPrivilegeRequest,
@@ -50,7 +52,10 @@ import {
   type DockerNetworkItem,
   type DockerRestartPolicy,
   type DockerVolumeItem,
+  filterSelectedContainerIds,
   formatBackendUnavailableMessage,
+  formatComposeStackUpdatedAt,
+  isDockerComposeEngineHealthy,
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
@@ -64,8 +69,10 @@ import {
   parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
   prefersReducedMotion,
+  resolveDockerComposeEnginePresentation,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
+  shouldConfirmComposeStackNameSwitch,
   sortDockerImages,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
@@ -556,6 +563,7 @@ export interface DockerWorkbenchProps {
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   initialLiveSnapshot = null,
 }) => {
+  const confirmAction = useConfirmAction();
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
@@ -682,6 +690,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     customSha256?: string;
   } | null>(null);
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
+  const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
+  const [containerStackFilter, setContainerStackFilter] = useState<string | null>(null);
+  const [pendingStackNameFill, setPendingStackNameFill] = useState<string | null>(null);
   const [composeCustomUrl, setComposeCustomUrl] = useState('');
   const [composeCustomSha256, setComposeCustomSha256] = useState('');
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
@@ -891,6 +902,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setHostPrivBannerHighlighted(false);
     setHostPrivConfirm(null);
     setComposeCustomOpen(false);
+    setComposeEnginePanelExpanded(false);
+    setContainerStackFilter(null);
+    setPendingStackNameFill(null);
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
@@ -2995,11 +3009,55 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const displayedContainers = useMemo(
+    () =>
+      containerStackFilter
+        ? containers.filter((c) => c.composeProject === containerStackFilter)
+        : containers,
+    [containers, containerStackFilter],
+  );
+
+  const visibleSelectedIds = useMemo(
+    () => filterSelectedContainerIds(selectedIds, containers, containerStackFilter),
+    [selectedIds, containers, containerStackFilter],
+  );
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      const next = filterSelectedContainerIds(prev, containers, containerStackFilter);
+      return next.length === prev.length ? prev : next;
+    });
+  }, [containers, containerStackFilter]);
+
+  const applyComposeStackNameFill = useCallback((stackName: string) => {
+    setComposeStackName(stackName);
+    setStatusNotice(`已仅填入编排栈名「${stackName}」（当前 YAML 内容未变动，不会自动读取已有配置）`);
+    if (typeof document !== 'undefined') {
+      const inputEl = document.getElementById('docker-compose-stack-name-input');
+      if (inputEl instanceof HTMLInputElement) {
+        inputEl.focus();
+        inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }, []);
+
+  const handleRequestComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      if (shouldConfirmComposeStackNameSwitch(composeStackName, stackName, composeYaml)) {
+        setPendingStackNameFill(stackName);
+        return;
+      }
+      applyComposeStackNameFill(stackName);
+    },
+    [applyComposeStackNameFill, composeStackName, composeYaml],
+  );
+
   const handleBatchContainerAction = async (action: 'start' | 'stop' | 'restart') => {
-    if (selectedIds.length === 0) {
+    const targetIds = visibleSelectedIds;
+    if (targetIds.length === 0) {
       return;
     }
-    if (containers.some(c => selectedIds.includes(c.id) && c.state === 'paused')) {
+    if (displayedContainers.some((c) => targetIds.includes(c.id) && c.state === 'paused')) {
       setStatusNotice('所选容器已暂停，请在 Docker 中恢复后再操作');
       return;
     }
@@ -3015,15 +3073,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ctx,
         '/api/containers/action',
         {
-          ids: selectedIds,
+          ids: targetIds,
           action,
         },
       );
       if (!res.ok) {
         if (action === 'restart' && res.errorCode === 'PROTECTED_CONTAINER_CONFIRM_REQUIRED') {
-          const protectedItem = containers.find(
+          const protectedItem = displayedContainers.find(
             (c) =>
-              selectedIds.includes(c.id) &&
+              targetIds.includes(c.id) &&
               (Boolean(c.protectedSystem) || isProtectedDockerContainer(c.name)),
           );
           if (protectedItem) {
@@ -3098,12 +3156,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
-  const handleRemoveImage = async (img: DockerImageItem) => {
+  const handleRemoveImage = async (img: DockerImageItem): Promise<string | null> => {
     const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(`删除镜像 ${ref}`));
-      return;
+      const errMsg = formatBackendUnavailableMessage(`删除镜像 ${ref}`);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     try {
@@ -3115,8 +3174,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         image: ref,
       });
       if (!res.ok) {
-        setStatusNotice(res.error || '删除镜像失败');
-        return;
+        const errMsg = res.error || '删除镜像失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextImages = normalizeDockerImagesList(res.data?.images);
       if (nextImages) {
@@ -3126,6 +3186,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveImages({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已删除镜像：${ref}`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -3376,12 +3437,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     });
   };
 
-  const handleUninstallComposeEngine = async () => {
+  const handleUninstallComposeEngine = async (): Promise<string | null> => {
     const actionLabel = '卸载受管 Compose 引擎';
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
-      return;
+      const errMsg = formatBackendUnavailableMessage(actionLabel);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     setStatusNotice('正在卸载受管 Compose 引擎二进制（既有编排栈与 YAML 将完整保留）…');
@@ -3392,8 +3454,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
-        setStatusNotice(res.error || '卸载受管 Compose 引擎失败');
-        return;
+        const errMsg = res.error || '卸载受管 Compose 引擎失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextEng = res.data.composeEngine
         ? normalizeDockerComposeEnginePayload(res.data.composeEngine)
@@ -3405,6 +3468,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveComposeEngine({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -3905,9 +3969,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             idPrefix="docker-workbench"
             ariaLabel="Docker 控制台视图切换"
             value={activeTab}
-            onChange={(nextId) =>
-              setActiveTab(nextId as 'containers' | 'images' | 'compose' | 'volumes')
-            }
+            onChange={(nextId) => {
+              const nextTab = nextId as 'containers' | 'images' | 'compose' | 'volumes';
+              if (nextTab !== 'containers') {
+                setContainerStackFilter(null);
+              }
+              setActiveTab(nextTab);
+            }}
             options={[
               { id: 'containers', label: '容器管理', testId: 'docker-tab-containers' },
               { id: 'images', label: '镜像仓库', testId: 'docker-tab-images' },
@@ -3937,7 +4005,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
             </button>
 
-            {activeTab === 'containers' && selectedIds.length > 0 ? (
+            {activeTab === 'containers' && visibleSelectedIds.length > 0 ? (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
@@ -3945,7 +4013,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   disabled={mutationBusy}
                   onClick={() => void handleBatchContainerAction('start')}
                 >
-                  启动所选 ({selectedIds.length})
+                  启动所选 ({visibleSelectedIds.length})
                 </button>
                 <button
                   type="button"
@@ -3991,7 +4059,43 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         >
           {activeTab === 'containers' ? (
             <>
-            {containers.length === 0 ? (() => {
+            {containerStackFilter ? (
+              <div
+                className="hg-modal-info-box hg-wb-toolbar"
+                data-testid="docker-containers-stack-filter-bar"
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                  <span>已按 Compose 栈筛选：</span>
+                  <span className="hg-dm-status-pill hg-pill-system">{containerStackFilter}</span>
+                  <span className="hg-tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    共 {displayedContainers.length} 个关联容器
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  onClick={() => setContainerStackFilter(null)}
+                  data-testid="docker-containers-clear-stack-filter"
+                >
+                  清除筛选
+                </button>
+              </div>
+            ) : null}
+            {displayedContainers.length === 0 ? (() => {
+              if (containerStackFilter) {
+                return (
+                  <div className="hg-modal-info-box hg-wb-toolbar" data-testid="docker-containers-stack-empty-state">
+                    <span>编排栈「{containerStackFilter}」当前没有关联容器。</span>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      onClick={() => setContainerStackFilter(null)}
+                    >
+                      显示全部容器
+                    </button>
+                  </div>
+                );
+              }
               const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
               return (
                 <div className="hg-modal-info-box" data-testid={emptyPresentation.testId}>
@@ -3999,7 +4103,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               );
             })() : null}
-            {containers.map((container) => {
+            {displayedContainers.map((container) => {
               const isProtected =
                 Boolean(container.protectedSystem) ||
                 isProtectedDockerContainer(container.name);
@@ -4224,9 +4328,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     : '当前暂无本地 Docker 镜像。'}
                 </div>
               ) : null}
-              {sortedImages.map((img) => (
+              {sortedImages.map((img) => {
+                const imageRowKey = `${encodeURIComponent(img.repository)}:${encodeURIComponent(img.tag)}:${encodeURIComponent(img.id)}`;
+                return (
                 <div
-                  key={img.id}
+                  key={imageRowKey}
                   className="hg-dm-docker-row"
                   data-testid={`docker-image-row-${img.repository}`}
                 >
@@ -4257,17 +4363,33 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
                   {!img.inUse ? (
                     <button
+                      id={`docker-image-remove-btn-${imageRowKey}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
-                      onClick={() => void handleRemoveImage(img)}
+                      onClick={() => {
+                        const ref =
+                          img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+                        confirmAction.requestConfirm({
+                          modalId: 'docker-confirm-remove-image-modal',
+                          title: '删除 Docker 镜像',
+                          subtitle: `${ref} · ${img.sizeText}`,
+                          warning:
+                            '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
+                          confirmLabel: '确认删除镜像',
+                          busyLabel: '正在删除镜像…',
+                          triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
+                          onConfirm: () => handleRemoveImage(img),
+                        });
+                      }}
                       data-testid={`docker-image-remove-${img.repository}`}
                     >
                       删除镜像
                     </button>
                   ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
             </>
           ) : null}
@@ -4382,163 +4504,352 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </div>
 
             {/* Compose Engine Status & On-Demand Managed Installer */}
-            <div className="hg-modal-info-box" data-testid="docker-compose-engine-panel">
-              <div className="hg-wb-toolbar">
-                <div>
-                  <h2 className="hg-dm-panel-title">
-                      {!liveSnapshotLoaded || !composeEngine
-                        ? 'Compose 引擎 · 正在探测本地运行环境'
-                        : composeEngine.source === 'native_plugin'
-                          ? `Compose 引擎 · 原生插件已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
-                          : composeEngine.source === 'managed_binary'
-                            ? `Compose 引擎 · 受管引擎已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
-                            : composeEngine.source === 'external_binary'
-                              ? `Compose 引擎 · 外部二进制已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
-                              : composeEngine.managedInstalled &&
-                                  composeEngine.managedTrusted === false
-                                ? 'Compose 引擎 · 受管二进制未通过可信摘要校验（已禁止执行）'
-                                : 'Compose 引擎 · 未安装'}
-                  </h2>
-                  <div className="hg-field-hint">
-                    {composeCustomOpen
-                      ? '本次安装只使用下方指定的 HTTPS 地址。'
-                      : 'NAS 将同时测速 GitHub 官方源和 DaoCloud，自动选择下载源，下载失败时切换。'}
+            {(() => {
+              const composeEngineHealthy = isDockerComposeEngineHealthy(
+                composeEngine,
+                Boolean(activeComposeEngineOp),
+              );
+              const composePresentation = resolveDockerComposeEnginePresentation(
+                composeEngine,
+                liveSnapshotLoaded,
+              );
+              const isComposeEnginePanelOpen =
+                liveSnapshotLoaded && composeEngine
+                  ? !composeEngineHealthy || composeEnginePanelExpanded || composeCustomOpen
+                  : Boolean(activeComposeEngineOp) || composeEnginePanelExpanded;
+              const installOfficialIsPrimary = Boolean(
+                composeEngine && !composePresentation.activeAvailable,
+              );
+              const installCustomIsPrimary = Boolean(
+                composeEngine && !composePresentation.activeAvailable,
+              );
+
+              return (
+                <div
+                  className="hg-modal-info-box hg-engine-bar"
+                  data-testid="docker-compose-engine-panel"
+                >
+                  <div className="hg-engine-bar-head">
+                    <div className="hg-engine-bar-summary">
+                      <span
+                        className={`hg-dm-status-pill ${composePresentation.statusBadge.tone}`}
+                        data-testid="docker-compose-engine-status-pill"
+                      >
+                        {composePresentation.statusBadge.label}
+                      </span>
+                      <span className="hg-engine-bar-title">Compose 引擎</span>
+                      <span className="hg-engine-bar-meta hg-tabular-nums">
+                        {composePresentation.activeEngineLabel}
+                      </span>
+                    </div>
+                    {composeEngineHealthy || !liveSnapshotLoaded || !composeEngine ? (
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-engine-bar-toggle"
+                        aria-expanded={isComposeEnginePanelOpen}
+                        onClick={() => setComposeEnginePanelExpanded((prev) => !prev)}
+                        data-testid="docker-compose-engine-panel-toggle"
+                      >
+                        <span>{isComposeEnginePanelOpen ? '收起管理' : '引擎管理'}</span>
+                        <HyperGlassIcon
+                          name="chevron-down"
+                          size={14}
+                          className={isComposeEnginePanelOpen ? 'hg-chevron-rotated' : ''}
+                        />
+                      </button>
+                    ) : null}
                   </div>
-                  {composeEngine ? (
+
+                  {isComposeEnginePanelOpen ? (
                     <div
-                      className="hg-status-strip"
-                      style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
+                      className="hg-engine-bar-body"
+                      data-testid="docker-compose-engine-details"
                     >
-                      {composeEngine.available ? (
-                        <>
-                          <span className="hg-status-chip hg-tabular-nums">
-                            路径：{composeEngine.binaryPath}
-                          </span>
-                          {composeEngine.managedDigestTrustSource ? (
-                            <span className="hg-status-chip">
-                              摘要来源：{formatDigestTrustLabel(composeEngine.managedDigestTrustSource)}
-                            </span>
+                      <div className="hg-wb-toolbar">
+                        <div>
+                          <div className="hg-field-hint" style={{ marginTop: 0 }}>
+                            {composeCustomOpen
+                              ? '本次安装只使用下方指定的 HTTPS 地址。'
+                              : 'NAS 将同时测速 GitHub 官方源和 DaoCloud，自动选择下载源，下载失败时切换。'}
+                          </div>
+                          {composeEngine ? (
+                            <div
+                              className="hg-status-strip"
+                              style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
+                            >
+                              {composePresentation.activeAvailable ? (
+                                <>
+                                  <span className="hg-status-chip hg-tabular-nums">
+                                    当前引擎：{composePresentation.activeEngineLabel}
+                                  </span>
+                                  {composeEngine.binaryPath ? (
+                                    <span className="hg-status-chip hg-tabular-nums">
+                                      路径：{composeEngine.binaryPath}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className="hg-status-chip"
+                                    style={
+                                      composePresentation.managedCopyUntrusted
+                                        ? { color: 'var(--status-danger-text)' }
+                                        : undefined
+                                    }
+                                    data-testid="docker-compose-managed-copy-chip"
+                                  >
+                                    {composePresentation.managedCopyLabel}
+                                  </span>
+                                  {composeEngine.managedInstalled && composeEngine.managedDigestTrustSource ? (
+                                    <span className="hg-status-chip">
+                                      摘要来源：{formatDigestTrustLabel(composeEngine.managedDigestTrustSource)}
+                                    </span>
+                                  ) : null}
+                                </>
+                              ) : composePresentation.managedCopyUntrusted ? (
+                                <>
+                                  <span className="hg-status-chip">当前引擎：不可用</span>
+                                  <span
+                                    className="hg-status-chip"
+                                    style={{ color: 'var(--status-danger-text)' }}
+                                    data-testid="docker-compose-managed-copy-chip"
+                                  >
+                                    {composeEngine.managedUntrustedReason ||
+                                      '当前受管 Compose 二进制未匹配官方可信 SHA-256，已禁止执行。'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="hg-status-chip">当前引擎：未安装</span>
+                                  <span
+                                    className="hg-status-chip hg-tabular-nums"
+                                    data-testid="docker-compose-managed-copy-chip"
+                                  >
+                                    {composePresentation.managedCopyLabel} · 目标版本 {composeEngine.defaultRelease.version}（ARM64）
+                                  </span>
+                                </>
+                              )}
+                            </div>
                           ) : null}
-                        </>
-                      ) : composeEngine.managedInstalled && composeEngine.managedTrusted === false ? (
-                        <span className="hg-status-chip" style={{ color: 'var(--status-danger-text)' }}>
-                          {composeEngine.managedUntrustedReason ||
-                            '当前受管 Compose 二进制未匹配官方可信 SHA-256，已禁止执行。'}
-                        </span>
-                      ) : (
-                        <span className="hg-status-chip hg-tabular-nums">
-                          目标版本：{composeEngine.defaultRelease.version}（ARM64）
-                        </span>
-                      )}
+                        </div>
+                        <div className="hg-wb-actions">
+                          <button
+                            type="button"
+                            className="hg-btn"
+                            disabled={refreshingComposeEngine || Boolean(activeComposeEngineOp) || mutationBusy}
+                            onClick={() => void fetchLiveComposeEngine({ showSpinner: true, forceRefresh: true })}
+                            data-testid="docker-compose-engine-refresh-btn"
+                          >
+                            <HyperGlassIcon
+                              name="refresh"
+                              size={14}
+                              className={refreshingComposeEngine ? 'hg-spin' : ''}
+                            />
+                            <span>{refreshingComposeEngine ? '探测中…' : '重新探测'}</span>
+                          </button>
+                          {!composeCustomOpen && (
+                            <button
+                              type="button"
+                              className={installOfficialIsPrimary ? 'hg-btn hg-btn-primary' : 'hg-btn'}
+                              disabled={Boolean(activeComposeEngineOp) || mutationBusy}
+                              onClick={() => void handleInstallComposeEngine('official')}
+                              data-testid="docker-compose-engine-install-official"
+                            >
+                              <HyperGlassIcon name="download-install" size={14} />
+                              <span>
+                                {activeComposeEngineOp
+                                  ? '正在安装受管引擎…'
+                                  : composeEngine?.managedInstalled
+                                    ? `自动选源重装 ${composeEngine.defaultRelease.version}`
+                                    : `自动选源安装 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}`}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="hg-btn"
+                            disabled={Boolean(activeComposeEngineOp) || mutationBusy}
+                            onClick={() => setComposeCustomOpen((prev) => !prev)}
+                            data-testid="docker-compose-engine-custom-toggle"
+                          >
+                            <span>{composeCustomOpen ? '切回自动选源' : '指定下载地址'}</span>
+                          </button>
+                          {composeEngine?.canUninstallManaged ? (
+                            <button
+                              id="docker-compose-engine-uninstall-btn"
+                              type="button"
+                              className="hg-btn hg-btn-danger-subtle"
+                              disabled={Boolean(activeComposeEngineOp) || mutationBusy}
+                              onClick={() => {
+                                confirmAction.requestConfirm({
+                                  modalId: 'docker-confirm-uninstall-compose-modal',
+                                  title: '卸载受管 Compose 引擎',
+                                  subtitle: composeEngine.version
+                                    ? `Docker Compose ${composeEngine.version}`
+                                    : '受管 Docker Compose 引擎',
+                                  warning:
+                                    '卸载后将移除插件托管的 Docker Compose 引擎二进制，未安装系统级引擎前将无法执行编排栈部署与重建；既有编排栈配置、YAML 文件与运行中的容器会完整保留。',
+                                  confirmLabel: '确认卸载引擎',
+                                  busyLabel: '正在卸载引擎…',
+                                  triggerElementId: 'docker-compose-engine-uninstall-btn',
+                                  onConfirm: () => handleUninstallComposeEngine(),
+                                });
+                              }}
+                              data-testid="docker-compose-engine-uninstall"
+                            >
+                              <HyperGlassIcon name="close" size={14} />
+                              <span>卸载受管引擎</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                      {composeCustomOpen ? (
+                        <div
+                          className="hg-workbench-stack"
+                          style={{ marginTop: 12 }}
+                          data-testid="docker-compose-engine-custom-form"
+                        >
+                          <div>
+                            <label className="hg-field-label" htmlFor="docker-compose-custom-url">
+                              自定义下载地址（公网 HTTPS）
+                            </label>
+                            <input
+                              id="docker-compose-custom-url"
+                              type="url"
+                              className="hg-input hg-tabular-nums"
+                              placeholder="https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
+                              value={composeCustomUrl}
+                              disabled={Boolean(activeComposeEngineOp) || mutationBusy}
+                              onChange={(e) => setComposeCustomUrl(e.target.value)}
+                              data-testid="docker-compose-custom-url-input"
+                            />
+                          </div>
+                          <div>
+                            <label className="hg-field-label" htmlFor="docker-compose-custom-sha256">
+                              预期 SHA-256 校验摘要（可选；若上游提供摘要建议优先填写）
+                            </label>
+                            <input
+                              id="docker-compose-custom-sha256"
+                              type="text"
+                              className="hg-input hg-tabular-nums"
+                              placeholder="普通模式仅允许官方可信 SHA-256；宿主级模式留空将计算并记录落盘 SHA-256 仅防篡改，不验证发布者真实性"
+                              value={composeCustomSha256}
+                              disabled={Boolean(activeComposeEngineOp) || mutationBusy}
+                              onChange={(e) => setComposeCustomSha256(e.target.value)}
+                              data-testid="docker-compose-custom-sha256-input"
+                            />
+                          </div>
+                          <div className="hg-wb-actions">
+                            <button
+                              type="button"
+                              className={installCustomIsPrimary ? 'hg-btn hg-btn-primary' : 'hg-btn'}
+                              disabled={Boolean(activeComposeEngineOp) || mutationBusy || !composeCustomUrl.trim()}
+                              onClick={() => void handleInstallComposeEngine('custom')}
+                              data-testid="docker-compose-engine-install-custom"
+                            >
+                              <span>{activeComposeEngineOp ? '正在安装受管引擎…' : '从指定地址安装'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
-                <div className="hg-wb-actions">
-                  <button
-                    type="button"
-                    className="hg-btn"
-                    disabled={refreshingComposeEngine || Boolean(activeComposeEngineOp) || mutationBusy}
-                    onClick={() => void fetchLiveComposeEngine({ showSpinner: true, forceRefresh: true })}
-                    data-testid="docker-compose-engine-refresh-btn"
-                  >
-                    <HyperGlassIcon
-                      name="refresh"
-                      size={14}
-                      className={refreshingComposeEngine ? 'hg-spin' : ''}
-                    />
-                    <span>{refreshingComposeEngine ? '探测中…' : '重新探测'}</span>
-                  </button>
-                  {!composeCustomOpen && (
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-primary"
-                      disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                      onClick={() => void handleInstallComposeEngine('official')}
-                      data-testid="docker-compose-engine-install-official"
-                    >
-                      <HyperGlassIcon name="download-install" size={14} />
-                      <span>
-                        {activeComposeEngineOp
-                          ? '正在安装受管引擎…'
-                          : composeEngine?.managedInstalled
-                            ? `自动选源重装 ${composeEngine.defaultRelease.version}`
-                            : `自动选源安装 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}`}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="hg-btn"
-                    disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                    onClick={() => setComposeCustomOpen((prev) => !prev)}
-                    data-testid="docker-compose-engine-custom-toggle"
-                  >
-                    <span>{composeCustomOpen ? '切回自动选源' : '指定下载地址'}</span>
-                  </button>
-                  {composeEngine?.canUninstallManaged ? (
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-danger"
-                      disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                      onClick={() => void handleUninstallComposeEngine()}
-                      data-testid="docker-compose-engine-uninstall"
-                    >
-                      <HyperGlassIcon name="close" size={14} />
-                      <span>卸载受管引擎</span>
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              {composeCustomOpen ? (
+              );
+            })()}
+
+            {/* Deployed Compose Stacks List */}
+            {(() => {
+              const stackRows = buildDockerComposeStackRows(
+                composeStacks,
+                unconfirmedComposeDeployments,
+                containers,
+              );
+              return (
                 <div
-                  className="hg-workbench-stack"
-                  style={{ marginTop: 12 }}
-                  data-testid="docker-compose-engine-custom-form"
+                  className="hg-modal-info-box hg-compose-stacks-card"
+                  data-testid="docker-compose-stacks-card"
                 >
-                  <div>
-                    <label className="hg-field-label" htmlFor="docker-compose-custom-url">
-                      自定义下载地址（公网 HTTPS）
-                    </label>
-                    <input
-                      id="docker-compose-custom-url"
-                      type="url"
-                      className="hg-input hg-tabular-nums"
-                      placeholder="https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
-                      value={composeCustomUrl}
-                      disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                      onChange={(e) => setComposeCustomUrl(e.target.value)}
-                      data-testid="docker-compose-custom-url-input"
-                    />
+                  <div className="hg-wb-toolbar">
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                      <h2 className="hg-dm-panel-title">已部署 Compose 栈</h2>
+                      <span
+                        className="hg-dm-status-pill hg-pill-neutral hg-tabular-nums"
+                        data-testid="docker-compose-stacks-count"
+                      >
+                        {stackRows.length} 个
+                      </span>
+                    </div>
                   </div>
-                  <div>
-                    <label className="hg-field-label" htmlFor="docker-compose-custom-sha256">
-                      预期 SHA-256 校验摘要（可选；若上游提供摘要建议优先填写）
-                    </label>
-                    <input
-                      id="docker-compose-custom-sha256"
-                      type="text"
-                      className="hg-input hg-tabular-nums"
-                      placeholder="普通模式仅允许官方可信 SHA-256；宿主级模式留空将计算并记录落盘 SHA-256 仅防篡改，不验证发布者真实性"
-                      value={composeCustomSha256}
-                      disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                      onChange={(e) => setComposeCustomSha256(e.target.value)}
-                      data-testid="docker-compose-custom-sha256-input"
-                    />
-                  </div>
-                  <div className="hg-wb-actions">
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-primary"
-                      disabled={Boolean(activeComposeEngineOp) || mutationBusy || !composeCustomUrl.trim()}
-                      onClick={() => void handleInstallComposeEngine('custom')}
-                      data-testid="docker-compose-engine-install-custom"
-                    >
-                      <span>{activeComposeEngineOp ? '正在安装受管引擎…' : '从指定地址安装'}</span>
-                    </button>
-                  </div>
+                  {stackRows.length === 0 ? (
+                    <p className="hg-field-hint" style={{ margin: 0 }} data-testid="docker-compose-stacks-empty">
+                      {liveSnapshotLoaded
+                        ? '当前尚未通过本面板部署 Compose 栈，可在下方编辑器粘贴 YAML 进行部署。'
+                        : '尚未获取 Compose 编排栈快照。'}
+                    </p>
+                  ) : (
+                    <div className="hg-compose-stack-list" data-testid="docker-compose-stacks-list">
+                      {stackRows.map((row) => (
+                        <div
+                          key={row.name}
+                          className="hg-compose-stack-row"
+                          data-testid={`docker-compose-stack-row-${row.name}`}
+                        >
+                          <div className="hg-compose-stack-main">
+                            <div className="hg-compose-stack-title-row">
+                              <strong className="hg-compose-stack-name">{row.name}</strong>
+                              <span
+                                className={`hg-dm-status-pill hg-tabular-nums ${
+                                  row.runningContainerCount > 0 ? 'hg-pill-ok' : 'hg-pill-neutral'
+                                }`}
+                                data-testid={`docker-compose-stack-containers-${row.name}`}
+                              >
+                                {row.containerCount > 0
+                                  ? `${row.runningContainerCount}/${row.containerCount} 容器运行`
+                                  : '0 个容器'}
+                              </span>
+                              {row.pendingBadge ? (
+                                <span
+                                  className="hg-dm-status-pill hg-pill-warn"
+                                  data-testid={`docker-compose-stack-pending-${row.name}`}
+                                >
+                                  {row.pendingBadge}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="hg-compose-stack-meta hg-tabular-nums">
+                              最近更新：{formatComposeStackUpdatedAt(row.updatedAt)}
+                            </div>
+                          </div>
+                          <div className="hg-wb-actions hg-compose-stack-actions">
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              onClick={() => handleRequestComposeStackNameFill(row.name)}
+                              data-testid={`docker-compose-stack-edit-${row.name}`}
+                            >
+                              <span>仅填入栈名</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              onClick={() => {
+                                setContainerStackFilter(row.name);
+                                setSelectedIds((prev) =>
+                                  filterSelectedContainerIds(prev, containers, row.name),
+                                );
+                                setActiveTab('containers');
+                              }}
+                              data-testid={`docker-compose-stack-inspect-${row.name}`}
+                            >
+                              <span>查看容器</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              ) : null}
-            </div>
+              );
+            })()}
             <div className="hg-modal-info-box hg-compose-editor-card">
               <div className="hg-wb-toolbar">
                 <div>
@@ -5997,6 +6308,58 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 {upgradeModalError}
               </div>
             ) : null}
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
+
+      {/* Compose Stack Name Switch Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={pendingStackNameFill !== null}
+        modalId="docker-compose-stack-name-switch-modal"
+        title="确认仅切换编排栈名称"
+        subtitle="该操作只会修改栈名输入框，不会读取已有栈的 YAML 配置"
+        backdropTestId="docker-compose-stack-name-switch-modal"
+        dialogTestId="docker-compose-stack-name-switch-dialog"
+        closeAriaLabel="关闭切换编排栈名称确认弹窗"
+        onClose={() => setPendingStackNameFill(null)}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => {
+                if (pendingStackNameFill) {
+                  applyComposeStackNameFill(pendingStackNameFill);
+                }
+                setPendingStackNameFill(null);
+              }}
+              data-testid="docker-compose-stack-name-switch-confirm-btn"
+            >
+              确认仅填入栈名
+            </button>
+          </>
+        )}
+      >
+        {pendingStackNameFill ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box">
+              <div>
+                编辑器中当前存在未提交的 YAML 草稿
+                {composeStackName.trim()
+                  ? `（原目标栈名：「${composeStackName.trim()}」）`
+                  : '（尚未指定目标栈名）'}
+                。
+              </div>
+              <div style={{ marginTop: 6 }}>
+                继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
+                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
+              </div>
+            </div>
           </div>
         ) : null}
       </HyperGlassModal>
