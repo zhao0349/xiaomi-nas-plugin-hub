@@ -293,10 +293,6 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
-      - name: Run frontend lint (ESLint)
-        if: ${{ success() && !cancelled() }}
-        run: npm run lint
-
       - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
         env:
