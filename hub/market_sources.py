@@ -23,10 +23,12 @@ import zlib
 
 from .developer_mode import DeveloperModeStore
 from .installer import HubError
-from .manifest import load_verified_catalog
+from .manifest import MANIFEST_FORMAT_DECLARATIVE, load_verified_catalog
 from .mirror_transport import (
     CNB_RAW_CATALOG,
     CNB_REPOSITORY_URL,
+    COMPAT_CATALOG_BRANCH,
+    DECLARATIVE_CATALOG_BRANCH,
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_RAW_CATALOG,
     GITHUB_REPOSITORY_URL,
@@ -162,10 +164,29 @@ class Source:
             )
         return [(self.name or "软件源", self.asset_url(package))]
 
-    def icon_urls(self, filename: str, *, github_mirrors: Sequence[str] | None = None) -> list[tuple[str, str]]:
+    def icon_urls(
+        self,
+        filename: str,
+        *,
+        github_mirrors: Sequence[str] | None = None,
+        catalog_branch: str = COMPAT_CATALOG_BRANCH,
+    ) -> list[tuple[str, str]]:
         if self.id == OFFICIAL:
+            if catalog_branch == DECLARATIVE_CATALOG_BRANCH:
+                return [
+                    *((f"{label} (v2)", url) for label, url in official_raw_candidates(
+                        DECLARATIVE_CATALOG_BRANCH,
+                        f"icons/{filename}",
+                        github_mirrors=github_mirrors,
+                    )),
+                    *official_raw_candidates(
+                        COMPAT_CATALOG_BRANCH,
+                        f"icons/{filename}",
+                        github_mirrors=github_mirrors,
+                    ),
+                ]
             return official_raw_candidates(
-                "catalog",
+                catalog_branch,
                 f"icons/{filename}",
                 github_mirrors=github_mirrors,
             )
@@ -304,11 +325,16 @@ class MarketSources:
         try:
             if source.id == OFFICIAL:
                 mirrors = self.official_github_mirrors()
-                candidates = official_raw_candidates("catalog", "catalog.json", github_mirrors=mirrors)
+                candidates = [
+                    *((f"{label} (v2)", url) for label, url in official_raw_candidates(
+                        DECLARATIVE_CATALOG_BRANCH, "catalog.json", github_mirrors=mirrors
+                    )),
+                    *official_raw_candidates(COMPAT_CATALOG_BRANCH, "catalog.json", github_mirrors=mirrors),
+                ]
 
-                def fetch_official_mirror(mirror_name: str, target_url: str) -> tuple[bytes, bytes, dict]:
+                def fetch_official_mirror(_mirror_name: str, target_url: str) -> tuple[bytes, bytes, dict]:
                     with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
-                        if mirror_name == "GitHub":
+                        if target_url == source.url:
                             archive = self._github_catalog_files(source.url)
                             payload, signature = self._catalog_and_signature(source.url, archive)
                         else:
@@ -321,7 +347,10 @@ class MarketSources:
                 _, winner, _ = race_verified_metadata(
                     candidates,
                     fetch_official_mirror,
-                    freshness_key=lambda item: int(item[2].get("generatedAt", 0)),
+                    freshness_key=lambda item: (
+                        1 if item[2].get("manifestFormat") == MANIFEST_FORMAT_DECLARATIVE else 0,
+                        int(item[2].get("generatedAt", 0)),
+                    ),
                 )
                 if winner is None:
                     raise ValueError("无法从 CNB、GitHub 加速源或 GitHub 获取并验证官方清单")

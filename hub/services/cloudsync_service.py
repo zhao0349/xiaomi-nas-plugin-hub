@@ -82,7 +82,7 @@ def _cs_log(
     exc_info: Any = False,
     **fields: Any,
 ) -> None:
-    if _cs_log_utils is not None and provider_id in _cs_log_utils.SERVICE_LOG_FILENAMES:
+    if _cs_log_utils is not None and _cs_log_utils.persistent_log_filename(provider_id):
         _cs_log_utils.log_event(
             _cs_log_utils.get_service_logger(provider_id),
             level,

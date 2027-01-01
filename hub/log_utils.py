@@ -52,43 +52,32 @@ MAX_TRACEBACK_CHARS = 1600
 DEDUP_WINDOW_SECONDS = 60.0
 DEDUP_MAX_SUPPRESSED_BEFORE_FLUSH = 50
 
-SERVICE_LOG_FILENAMES: dict[str, str] = {
+HUB_CORE_LOG_FILENAMES: dict[str, str] = {
     "hub": "hub.log",
     "hub-restore": "hub-restore.log",
     "boot-restore": "boot-restore.log",
     "hub-update": "hub-update.log",
     "hub-deploy": "hub-deploy.log",
-    "devicemanager": "devicemanager.log",
-    "dockerctl": "dockerctl.log",
-    "qbittorrent": "qbittorrent.log",
-    "motrix": "motrix.log",
-    "115sync": "115sync.log",
-    "aliyundrivesync": "aliyundrivesync.log",
-    "webdav": "webdav.log",
-    "nvr": "nvr.log",
-    "pcbackup": "pcbackup.log",
-    "songloft": "songloft.log",
-    "micloudbackup": "micloudbackup.log",
 }
+SERVICE_LOG_FILENAMES: dict[str, str] = dict(HUB_CORE_LOG_FILENAMES)
 
 HUB_OWN_LOG_SERVICES: tuple[str, ...] = ("hub", "hub-update", "hub-deploy")
-PLUGIN_LOG_SERVICE_IDS: tuple[str, ...] = (
-    "devicemanager",
-    "dockerctl",
-    "qbittorrent",
-    "motrix",
-    "115sync",
-    "aliyundrivesync",
-    "webdav",
-    "nvr",
-    "pcbackup",
-    "songloft",
-    "micloudbackup",
-)
-ALLOWED_PERSISTENT_LOG_FILENAMES: frozenset[str] = frozenset(SERVICE_LOG_FILENAMES.values())
+ALLOWED_PERSISTENT_LOG_FILENAMES: frozenset[str] = frozenset(HUB_CORE_LOG_FILENAMES.values())
 
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_PERSISTENT_LOG_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\.log$")
 _KEY_CLEAN_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+
+
+def persistent_log_filename(service_id: str) -> str | None:
+    """Return the canonical safe persistent log filename for a Hub core or managed plugin service."""
+    if not isinstance(service_id, str):
+        return None
+    if service_id in HUB_CORE_LOG_FILENAMES:
+        return HUB_CORE_LOG_FILENAMES[service_id]
+    if _SERVICE_ID_RE.fullmatch(service_id):
+        return f"{service_id}.log"
+    return None
 
 _SYSLOG_PREFIX_BY_LEVEL: dict[int, str] = {
     logging.CRITICAL: "<3>",
@@ -526,7 +515,10 @@ class SafePersistentRotatingHandler(logging.Handler):
     ) -> None:
         super().__init__(level=logging.INFO)
         self.service_id = service_id
-        self.filename = SERVICE_LOG_FILENAMES[service_id]
+        resolved_filename = persistent_log_filename(service_id)
+        if not resolved_filename:
+            raise ValueError(f"Invalid service_id for persistent logging: {service_id!r}")
+        self.filename = resolved_filename
         self.backup_filename = f"{self.filename}.1"
         self.log_dir = Path(log_dir)
         self.stop_at = Path(stop_at) if stop_at is not None else _resolve_stop_at(self.log_dir)
@@ -828,7 +820,7 @@ def configure_service_logger(
     logger.addHandler(journal_handler)
 
     resolved_dir = resolve_log_dir(log_dir, default_log_dir=default_log_dir) if enable_persistent else None
-    if enable_persistent and resolved_dir is not None and service_id in SERVICE_LOG_FILENAMES:
+    if enable_persistent and resolved_dir is not None and persistent_log_filename(service_id):
         stop_at = _resolve_stop_at(resolved_dir, root=root)
         persistent_handler = SafePersistentRotatingHandler(
             service_id,
@@ -973,8 +965,8 @@ def cleanup_service_logs(
         return removed
 
     for service_id in service_ids:
-        base_name = SERVICE_LOG_FILENAMES.get(service_id)
-        if not base_name or base_name not in ALLOWED_PERSISTENT_LOG_FILENAMES:
+        base_name = persistent_log_filename(service_id)
+        if not base_name or not _PERSISTENT_LOG_FILENAME_RE.fullmatch(base_name):
             continue
         for fname in (base_name, f"{base_name}.1"):
             candidate = resolved_dir / fname

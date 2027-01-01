@@ -30,9 +30,12 @@ from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
-from .log_utils import (ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES,
+from .log_utils import (HUB_CORE_LOG_FILENAMES,
                         SECRET_FIELD_PATTERN, redact_secret_fields, redact_url_queries)
-from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
+from .manifest import (LEGACY_V16_MANIFEST_FALLBACKS, PLUGIN_ID_RE,
+                       RESERVED_FIRST_PARTY_PROJECTION_KEYS, load_verified_catalog,
+                       resolve_manifest_bridge, resolve_manifest_diagnostics,
+                       resolve_manifest_logging, validate_github_mirrors, validate_manifest)
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
@@ -73,24 +76,19 @@ _LEVEL_TO_PRIORITY: dict[str, str] = {
     "DEBUG": "7",
 }
 
-# Legacy built-ins predate the xmhub-<id>.service naming contract.
-PLUGIN_DIAGNOSTIC_UNITS = {
-    "devicemanager": "xiaomi-device-manager.service",
-    "dockerctl": "xiaomi-dockerctl.service",
-    "pcbackup": "xiaomi-pcbackup.service",
-    "motrix": "motrix-web-proxy.service",
-    "webdav": "xiaomi-webdav.service",
-    "qbittorrent": "xiaomi-qbittorrent.service",
-    "115sync": "xiaomi-115-sync.service",
-    "aliyundrivesync": "xiaomi-aliyundrive-sync.service",
-    "nvr": "xiaomi-nvr.service",
-    "songloft": "xmhub-songloft.service",
-    "micloudbackup": "xmhub-micloudbackup.service",
-}
-ALLOWED_DIAGNOSTIC_UNITS = frozenset({
-    "xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service",
-    "xiaomi-plugin-hub-update.service", *PLUGIN_DIAGNOSTIC_UNITS.values(),
+HUB_CORE_DIAGNOSTIC_UNITS = frozenset({
+    "xiaomi-plugin-hub.service",
+    "xiaomi-plugin-hub-restore.service",
+    "xiaomi-plugin-hub-update.service",
 })
+_LEGACY_FIRST_PARTY_UNITS = frozenset(
+    str(entry["service"]) for entry in LEGACY_V16_MANIFEST_FALLBACKS.values()
+)
+_LEGACY_FIRST_PARTY_LOG_FILENAMES: dict[str, str] = {
+    pid: str(entry["logging"]["filename"])
+    for pid, entry in LEGACY_V16_MANIFEST_FALLBACKS.items()
+    if entry.get("logging", {}).get("persistent") and entry.get("logging", {}).get("filename")
+}
 
 EXTERNAL_SERVICE_UNIT_RE = re.compile(r"^xmhub-[a-z0-9][a-z0-9-]{2,39}\.service$")
 DEPENDENCY_DIAGNOSTIC_UNITS: dict[str, str] = {
@@ -350,21 +348,36 @@ def _safe_disk_usage(path: Path) -> dict[str, int] | None:
         return None
 
 
-def _is_allowed_managed_unit(unit_name: Any, plugin_id: str | None = None) -> bool:
+def _is_allowed_managed_unit(
+    unit_name: Any,
+    plugin_id: str | None = None,
+    *,
+    manifest: dict[str, Any] | None = None,
+    signature_status: str | None = None,
+) -> bool:
     if not isinstance(unit_name, str) or not unit_name:
         return False
-    if unit_name in ALLOWED_DIAGNOSTIC_UNITS:
-        return True
     if plugin_id and PLUGIN_ID_RE.fullmatch(plugin_id):
-        return unit_name == f"xmhub-{plugin_id}.service" and bool(EXTERNAL_SERVICE_UNIT_RE.fullmatch(unit_name))
-    return False
+        expected = resolve_manifest_diagnostics(
+            manifest,
+            plugin_id=plugin_id,
+            signature_status=signature_status,
+        )["unit"]
+        return unit_name == expected
+    return unit_name in HUB_CORE_DIAGNOSTIC_UNITS or unit_name in _LEGACY_FIRST_PARTY_UNITS
 
 
-def _is_allowed_log_target(target: Any) -> bool:
+def _is_allowed_log_target(
+    target: Any,
+    *,
+    extra_allowed_units: set[str] | frozenset[str] = frozenset(),
+) -> bool:
     if not isinstance(target, str) or not target:
         return False
     return (
-        target in ALLOWED_DIAGNOSTIC_UNITS
+        target in HUB_CORE_DIAGNOSTIC_UNITS
+        or target in _LEGACY_FIRST_PARTY_UNITS
+        or target in extra_allowed_units
         or target == BOOT_RESTORE_SYSLOG_TARGET
         or bool(EXTERNAL_SERVICE_UNIT_RE.fullmatch(target))
     )
@@ -480,8 +493,18 @@ def _parse_systemctl_show_output(stdout: str, requested_units: list[str]) -> dic
     return parsed
 
 
-def _batch_inspect_services(units: list[str], execute_system: bool) -> dict[str, dict[str, Any]]:
-    allowed_set = ALLOWED_DIAGNOSTIC_UNITS | set(DEPENDENCY_DIAGNOSTIC_UNITS.values())
+def _batch_inspect_services(
+    units: list[str],
+    execute_system: bool,
+    *,
+    extra_allowed_units: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, dict[str, Any]]:
+    allowed_set = (
+        HUB_CORE_DIAGNOSTIC_UNITS
+        | _LEGACY_FIRST_PARTY_UNITS
+        | set(DEPENDENCY_DIAGNOSTIC_UNITS.values())
+        | set(extra_allowed_units)
+    )
     deduped: list[str] = []
     seen: set[str] = set()
     for u in units:
@@ -729,8 +752,9 @@ def _default_log_runner(
     timeout_sec: float,
     *,
     max_entries: int = MAX_LOG_FETCH_ENTRIES_PER_UNIT,
+    extra_allowed_units: set[str] | frozenset[str] = frozenset(),
 ) -> subprocess.CompletedProcess[str]:
-    if not _is_allowed_log_target(target):
+    if not _is_allowed_log_target(target, extra_allowed_units=extra_allowed_units):
         raise ValueError(f"Disallowed diagnostic log target: {target}")
     bounded_entries = str(max(1, int(max_entries)))
     if target == BOOT_RESTORE_SYSLOG_TARGET:
@@ -1213,6 +1237,35 @@ def _read_tail_regular_file(path: Path, *, max_bytes: int) -> tuple[str, bool]:
     return text, clipped
 
 
+def _resolve_allowed_persistent_log_files(
+    states: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    *,
+    plugin_id: str | None = None,
+) -> dict[str, str]:
+    if plugin_id is not None:
+        if states and plugin_id in states:
+            st_obj, manifest = states[plugin_id]
+            sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+            diag_cfg = resolve_manifest_diagnostics(manifest, plugin_id=plugin_id, signature_status=sig_status)
+            log_cfg = resolve_manifest_logging(manifest, plugin_id=plugin_id, signature_status=sig_status)
+            if diag_cfg["persistentLog"] and log_cfg["persistent"] and log_cfg["filename"]:
+                return {plugin_id: log_cfg["filename"]}
+            return {}
+        if plugin_id in _LEGACY_FIRST_PARTY_LOG_FILENAMES:
+            return {plugin_id: _LEGACY_FIRST_PARTY_LOG_FILENAMES[plugin_id]}
+        return {}
+    allowed: dict[str, str] = dict(HUB_CORE_LOG_FILENAMES)
+    allowed.update(_LEGACY_FIRST_PARTY_LOG_FILENAMES)
+    if states:
+        for pid, (st_obj, manifest) in states.items():
+            sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+            diag_cfg = resolve_manifest_diagnostics(manifest, plugin_id=pid, signature_status=sig_status)
+            log_cfg = resolve_manifest_logging(manifest, plugin_id=pid, signature_status=sig_status)
+            if diag_cfg["persistentLog"] and log_cfg["persistent"] and log_cfg["filename"]:
+                allowed[pid] = log_cfg["filename"]
+    return allowed
+
+
 def _collect_persistent_logs(
     resolved_root: Path,
     hub_base: Path,
@@ -1220,9 +1273,15 @@ def _collect_persistent_logs(
     logs_section: dict[str, Any],
     trunc_reasons: list[str],
     plugin_id: str | None = None,
+    allowed_log_files: dict[str, str] | None = None,
 ) -> bool:
     """Collect and strictly sanitize allowlisted persistent `/data` log entries."""
-    if plugin_id is not None and plugin_id not in PLUGIN_DIAGNOSTIC_UNITS:
+    effective_files = (
+        allowed_log_files
+        if allowed_log_files is not None
+        else _resolve_allowed_persistent_log_files(plugin_id=plugin_id)
+    )
+    if plugin_id is not None and plugin_id not in effective_files:
         return False  # Community services use the journal, not private files.
     logs_dir = hub_base / "logs"
     if logs_dir.is_symlink() or not _has_non_symlink_ancestors(logs_dir, resolved_root):
@@ -1241,8 +1300,8 @@ def _collect_persistent_logs(
 
     degraded = False
     collected: list[dict[str, Any]] = []
-    for service_id, base_name in SERVICE_LOG_FILENAMES.items():
-        if (plugin_id is not None and plugin_id != service_id) or base_name not in ALLOWED_PERSISTENT_LOG_FILENAMES:
+    for service_id, base_name in effective_files.items():
+        if plugin_id is not None and plugin_id != service_id:
             continue
         service_entries: list[dict[str, Any]] = []
         for fname in (f"{base_name}.1", base_name):
@@ -1748,10 +1807,14 @@ def collect_diagnostics(
         state = _read_states_readonly(resolved_root, eff_uid, plugin_id).get(plugin_id)
         if not state:
             raise DiagnosticPluginNotFound("该用户没有可诊断的已安装受管插件")
-        unit = state[1]["service"]
-        unit_allowed = unit == PLUGIN_DIAGNOSTIC_UNITS.get(plugin_id, f"xmhub-{plugin_id}.service")
+        st_obj, manifest = state
+        unit = manifest["service"]
+        sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+        expected_unit = resolve_manifest_diagnostics(manifest, plugin_id=plugin_id, signature_status=sig_status)["unit"]
+        unit_allowed = unit == expected_unit
+        extra_units = {expected_unit} if unit_allowed else frozenset()
         status = ((_normalize_service_inspector_result(unit, svc_fn(unit)) if svc_fn else
-                   _batch_inspect_services([unit], eff_execute)[unit]) if unit_allowed else
+                   _batch_inspect_services([unit], eff_execute, extra_allowed_units=extra_units)[unit]) if unit_allowed else
                   _make_service_status(unit, allowed=False))
         report = {
             "scope": {"pluginId": plugin_id},
@@ -1759,13 +1822,16 @@ def collect_diagnostics(
                             "不会自动上传；分享前请预览并复核内容。",
             "sectionStatus": {"plugins": "ok", "logs": "skipped"},
             "hub": {"version": HUB_VERSION},
-            "plugins": {"packages": [{"id": plugin_id, "installedVersion": state[1]["version"],
+            "plugins": {"packages": [{"id": plugin_id, "installedVersion": manifest["version"],
                                       "service": unit, "serviceStatus": status,
                                       "managed": True, "status": "installed"}]},
         }
+        scoped_log_files = _resolve_allowed_persistent_log_files({plugin_id: state}, plugin_id=plugin_id)
         return _finish_diagnostics(report, resolved_root, generated_at, [unit] if unit_allowed else [], include_logs,
                                    window_minutes, full_logs, eff_execute, log_runner, plugin_id,
-                                   unsupported_unit=None if unit_allowed else unit)
+                                   unsupported_unit=None if unit_allowed else unit,
+                                   extra_allowed_units=extra_units,
+                                   allowed_log_files=scoped_log_files)
 
     section_status: dict[str, str] = {
         "host": "ok",
@@ -1855,7 +1921,7 @@ def collect_diagnostics(
     proj_file = hub_base / "native-projections.json"
     proj_keys: list[str] = []
     proj_status = "absent"
-    allowed_fixed_proj = set(native_entry.MANAGED_APP_PROJECTION_KEYS.values())
+    allowed_fixed_proj = set(RESERVED_FIRST_PARTY_PROJECTION_KEYS.values())
     if hub_base.is_symlink() or proj_file.is_symlink():
         proj_status = "unsafe_symlink"
         section_status["hub"] = "degraded"
@@ -1937,10 +2003,13 @@ def collect_diagnostics(
         *hub_units.values(),
         *DEPENDENCY_DIAGNOSTIC_UNITS.values(),
     ]
-    for pid, (_st_obj, manifest) in sorted(states.items()):
+    extra_allowed_units: set[str] = set()
+    for pid, (st_obj, manifest) in sorted(states.items()):
         unit_name = manifest["service"]
-        if _is_allowed_managed_unit(unit_name, pid):
+        sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+        if _is_allowed_managed_unit(unit_name, pid, manifest=manifest, signature_status=sig_status):
             units_to_inspect.append(unit_name)
+            extra_allowed_units.add(unit_name)
 
     if svc_fn is not None:
         inspected_services = {
@@ -1948,7 +2017,11 @@ def collect_diagnostics(
             for u in dict.fromkeys(units_to_inspect)
         }
     else:
-        inspected_services = _batch_inspect_services(units_to_inspect, eff_execute)
+        inspected_services = _batch_inspect_services(
+            units_to_inspect,
+            eff_execute,
+            extra_allowed_units=extra_allowed_units,
+        )
 
     healthz_deadline = time.monotonic() + TOTAL_HEALTHZ_DEADLINE_SEC
     hub_sock_info, hub_healthz = _probe_socket_healthz(
@@ -2011,7 +2084,12 @@ def collect_diagnostics(
         )
         proj_key = native_entry.plugin_projection_key(pid, manifest) if projected else None
         unit_name = manifest["service"]
-        unit_allowed = _is_allowed_managed_unit(unit_name, pid)
+        unit_allowed = _is_allowed_managed_unit(
+            unit_name,
+            pid,
+            manifest=manifest,
+            signature_status=sig_status,
+        )
         svc_status = (
             inspected_services.get(unit_name, _make_service_status(unit_name))
             if unit_allowed
@@ -2028,7 +2106,8 @@ def collect_diagnostics(
         sock_info: dict[str, Any] | None = None
         healthz_info: dict[str, Any] | None = None
         if bridge_enabled:
-            sock_posix = native_entry.plugin_socket_path(pid)
+            sock_posix = native_entry.plugin_socket_path(pid, manifest)
+            bridge_cfg = resolve_manifest_bridge(manifest, app_id=pid)
             sock_info, healthz_info = _probe_socket_healthz(
                 resolved_root=resolved_root,
                 sock_posix=sock_posix,
@@ -2036,7 +2115,7 @@ def collect_diagnostics(
                 eff_execute=eff_execute,
                 healthz_prober=healthz_prober,
                 deadline_monotonic=healthz_deadline,
-                proxy_user="www-data" if pid in native_entry.MANAGED_APP_BRIDGES else "root",
+                proxy_user="www-data" if bridge_cfg["isLegacyFirstPartyBridge"] else "root",
             )
 
         eff_cat_ver = (
@@ -2175,12 +2254,23 @@ def collect_diagnostics(
 
     targets = ["xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service",
                BOOT_RESTORE_SYSLOG_TARGET, "xiaomi-plugin-hub-update.service"]
-    targets.extend(manifest["service"] for pid, (_, manifest) in sorted(states.items())
-                   if _is_allowed_managed_unit(manifest["service"], pid))
+    targets.extend(
+        manifest["service"]
+        for pid, (st_obj, manifest) in sorted(states.items())
+        if _is_allowed_managed_unit(
+            manifest["service"],
+            pid,
+            manifest=manifest,
+            signature_status=st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None,
+        )
+    )
     report = {"sectionStatus": section_status, "reviewNotice": REVIEW_NOTICE, "host": host_info,
               "preflight": preflight_section, "hub": hub_section, "plugins": plugins_section}
+    allowed_log_files = _resolve_allowed_persistent_log_files(states)
     return _finish_diagnostics(report, resolved_root, generated_at, targets, include_logs,
-                               window_minutes, full_logs, eff_execute, log_runner)
+                               window_minutes, full_logs, eff_execute, log_runner,
+                               extra_allowed_units=extra_allowed_units,
+                               allowed_log_files=allowed_log_files)
 
 
 def _finish_diagnostics(
@@ -2188,6 +2278,8 @@ def _finish_diagnostics(
     include_logs: bool, window_minutes: int, full_logs: bool, eff_execute: bool,
     log_runner: Callable[[str, int, float], Any] | None, plugin_id: str | None = None,
     unsupported_unit: str | None = None,
+    extra_allowed_units: set[str] | frozenset[str] = frozenset(),
+    allowed_log_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     section_status = report["sectionStatus"]
     trunc_reasons: list[str] = []
@@ -2210,7 +2302,12 @@ def _finish_diagnostics(
         "omittedUnits": [],
     }
     if include_logs:
-        target_units = list(dict.fromkeys(target for target in targets if _is_allowed_log_target(target)))
+        target_units = list(
+            dict.fromkeys(
+                target for target in targets
+                if _is_allowed_log_target(target, extra_allowed_units=extra_allowed_units)
+            )
+        )
         if unsupported_unit is not None:
             logs_section["omittedUnits"].append({"unit": unsupported_unit, "reason": "unsupported_service_unit"})
             section_status["logs"] = "degraded"
@@ -2239,6 +2336,7 @@ def _finish_diagnostics(
                             clamped_window,
                             unit_timeout,
                             max_entries=fetch_limit + 1,  # Lookahead distinguishes an exact fit from truncation.
+                            extra_allowed_units=extra_allowed_units,
                         )
                 except (subprocess.TimeoutExpired, TimeoutError):
                     logs_section["omittedUnits"].append({"unit": unit, "reason": "timeout"})
@@ -2305,6 +2403,7 @@ def _finish_diagnostics(
             logs_section=logs_section,
             plugin_id=plugin_id,
             trunc_reasons=trunc_reasons,
+            allowed_log_files=allowed_log_files,
         ):
             section_status["logs"] = "degraded"
 

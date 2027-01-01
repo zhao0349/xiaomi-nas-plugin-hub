@@ -19,9 +19,9 @@ from collections.abc import Callable, Iterable, Iterator
 from urllib.parse import parse_qs, urlencode
 
 from . import diagnostics as legacy
-from .log_utils import SERVICE_LOG_FILENAMES, log_event
+from .log_utils import HUB_CORE_LOG_FILENAMES, log_event
 import logging
-from .manifest import PLUGIN_ID_RE
+from .manifest import PLUGIN_ID_RE, resolve_manifest_diagnostics, resolve_manifest_logging
 
 RAW_LIMIT = 64 * 1024 * 1024
 MESSAGE_LIMIT = 64 * 1024
@@ -192,8 +192,9 @@ def _lines(chunks: Iterable[bytes], budget: RawBudget, *,
 
 
 def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
-                    since: int | None = None, max_entries: int | None = None) -> Iterator[bytes]:
-    if not legacy._is_allowed_log_target(target):
+                    since: int | None = None, max_entries: int | None = None,
+                    extra_allowed_units: set[str] | frozenset[str] = frozenset()) -> Iterator[bytes]:
+    if not legacy._is_allowed_log_target(target, extra_allowed_units=extra_allowed_units):
         raise DiagnosticsError("不受支持的日志来源")
     args = ["journalctl", "--no-pager", "--quiet", "--output=json", "--all",
             "--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP", f"--until=@{captured + 1}"]
@@ -209,13 +210,22 @@ def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
     yield from legacy._journal_output_chunks(args, end)
 
 
-def record_initial_install_failure(logger, plugin_id: str, unit: str, started_at: int) -> None:
+def record_initial_install_failure(
+    logger,
+    plugin_id: str,
+    unit: str,
+    started_at: int,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> None:
     """Best effort: preserve a few sanitized lines before first-install rollback."""
-    if unit != legacy.PLUGIN_DIAGNOSTIC_UNITS.get(plugin_id, f"xmhub-{plugin_id}.service"):
+    expected_unit = resolve_manifest_diagnostics(manifest, plugin_id=plugin_id)["unit"]
+    if unit != expected_unit:
         return
     try:
         with closing(_journal_chunks(unit, 0, int(time.time()), time.monotonic() + 2,
-                                                             since=started_at, max_entries=12)) as chunks:
+                                     since=started_at, max_entries=12,
+                                     extra_allowed_units={expected_unit})) as chunks:
             for raw, overflow, _raw_size in _lines(chunks, RawBudget(256 * 1024)):
                 if overflow:
                     continue
@@ -342,21 +352,24 @@ class SortedRuns:
         yield from (item[3] for item in heapq.merge(*(self._run(p) for p in self.runs)))
 
 
-def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: str) -> tuple[dict[str, str], set[str]]:
+def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: str) -> tuple[dict[str, str], dict[str, str]]:
     targets = dict(CORE_TARGETS) if scope == "all" else {}
-    persistent = set(legacy.SERVICE_LOG_FILENAMES) - set(legacy.PLUGIN_DIAGNOSTIC_UNITS) if scope == "all" else set()
-    for pid, (_, manifest) in selected.items():
+    persistent: dict[str, str] = dict(HUB_CORE_LOG_FILENAMES) if scope == "all" else {}
+    for pid, (st_obj, manifest) in selected.items():
+        sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+        diag_cfg = resolve_manifest_diagnostics(manifest, plugin_id=pid, signature_status=sig_status)
+        log_cfg = resolve_manifest_logging(manifest, plugin_id=pid, signature_status=sig_status)
         unit = manifest["service"]
-        if unit == legacy.PLUGIN_DIAGNOSTIC_UNITS.get(pid, f"xmhub-{pid}.service") and pid not in CORE_TARGETS:
+        if unit == diag_cfg["unit"] and pid not in CORE_TARGETS:
             targets[pid] = unit
-            if pid in legacy.PLUGIN_DIAGNOSTIC_UNITS:
-                persistent.add(pid)
+            if diag_cfg["persistentLog"] and log_cfg["persistent"] and log_cfg["filename"]:
+                persistent[pid] = log_cfg["filename"]
         else:
             report["logs"]["omittedUnits"].append({"unit": unit, "reason": "unsupported_service_unit"})
     return targets, persistent
 
 
-def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: set[str],
+def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: dict[str, str],
                   capture: int, budget: RawBudget, spool: SortedRuns, execute: bool,
                   journal_chunks: Callable[..., Iterable[bytes]], capture_timeout: float) -> None:
     logs = report["logs"]
@@ -364,7 +377,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
     start = datetime.fromtimestamp(capture - window * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if window else ""
     stop = datetime.fromtimestamp(capture + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.monotonic() + capture_timeout
-    logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | persistent)]
+    logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | set(persistent))]
 
     def add(record):
         if record is None:
@@ -410,7 +423,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
     logs_dir = root / "data/plugin/plugin-hub/logs"
     if persistent and legacy._has_non_symlink_ancestors(logs_dir, root):
         for source in sorted(persistent):
-            base = SERVICE_LOG_FILENAMES[source]
+            base = persistent[source]
             for name in (base + ".1", base):
                 path = logs_dir / name
                 if not path.exists() and not path.is_symlink():
