@@ -38,14 +38,6 @@ type LoginTab = XiaomiLoginTab;
 type TwofaChannel = XiaomiTwofaChannel;
 type TwofaChannelOption = XiaomiTwofaChannelOption;
 
-export function getSongloftLoginTabs(_channel?: FrontendHostChannel): Array<{ id: LoginTab; label: string }> {
-  return [...XIAOMI_LOGIN_TABS];
-}
-
-export function getRedirectStatusMessage(qrBusy: boolean, progress: string): string {
-  return qrBusy ? '正在获取授权链接…' : progress;
-}
-
 export const openXiaomiAuthPopup = sharedOpenXiaomiAuthPopup;
 
 interface PasswordStartResp {
