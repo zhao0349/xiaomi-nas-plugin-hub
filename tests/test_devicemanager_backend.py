@@ -1893,9 +1893,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
             lsblk_json = json.dumps({
                 "blockdevices": [
-                    {"name": "sda", "type": "disk", "size": 4000787030016, "model": "HotActive", "serial": "A1", "rota": True},
-                    {"name": "sdb", "type": "disk", "size": 4000787030016, "model": "Sleeping", "serial": "B2", "rota": True},
-                    {"name": "sdc", "type": "disk", "size": 4000787030016, "model": "UnknownState", "serial": "C3", "rota": True},
+                    {"name": "sda", "type": "disk", "size": 4000787030016, "model": "HotActive", "serial": "A1", "rota": True, "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "size": 4000787030016, "model": "Sleeping", "serial": "B2", "rota": True, "tran": "sata"},
+                    {"name": "sdc", "type": "disk", "size": 4000787030016, "model": "UnknownState", "serial": "C3", "rota": True, "tran": "sata"},
                 ]
             })
 
@@ -2150,13 +2150,14 @@ class DeviceManagerBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
-        # 2) Mixed synthetic fleet: unsupported transports (nvme/usb/tran=None),
+        # 2) Mixed synthetic fleet: unsupported transports (nvme/usb/tran=None/missing tran key),
         #    SATA standby, SATA unknown power mode, and SATA active.
         mixed_lsblk = json.dumps({
             "blockdevices": [
                 {"name": "nvme0n1", "type": "disk", "model": "NVMeDisk", "serial": "N1", "tran": "nvme"},
                 {"name": "sde", "type": "disk", "model": "UsbDisk", "serial": "U1", "tran": "usb"},
                 {"name": "sdd", "type": "disk", "model": "UnknownTranDisk", "serial": "X1", "tran": None},
+                {"name": "sdf", "type": "disk", "model": "MissingTranDisk", "serial": "M1"},
                 {"name": "sda", "type": "disk", "model": "ActiveSata", "serial": "A1", "tran": "sata"},
                 {"name": "sdb", "type": "disk", "model": "StandbySata", "serial": "B1", "tran": "sata"},
                 {"name": "sdc", "type": "disk", "model": "UnknownPowerSata", "serial": "C1", "tran": "sata"},
@@ -2206,8 +2207,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 for item in results
             }
 
-            # Unsupported / unknown transport drives: skipped as unknown with 0 smartctl calls
-            for dev in ("/dev/nvme0n1", "/dev/sde", "/dev/sdd"):
+            # Unsupported / unknown transport drives (including omitted tran key on sd*):
+            # skipped as unknown with 0 smartctl calls
+            for dev in ("/dev/nvme0n1", "/dev/sde", "/dev/sdd", "/dev/sdf"):
                 self.assertTrue(by_device[dev]["skipped"])
                 self.assertEqual(by_device[dev]["reason"], "unknown")
                 self.assertEqual(by_device[dev]["powerState"], "unknown")

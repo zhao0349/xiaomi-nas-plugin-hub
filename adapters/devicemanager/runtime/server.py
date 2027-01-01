@@ -1709,11 +1709,12 @@ def _parse_smart_selftest_progress(
 
 def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
     """Return True only when smartctl -n standby,0,2 (STATUS2) can guarantee non-waking
-    exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only."""
-    if "tran" in blk:
-        tran = str(blk.get("tran") or "").strip().lower()
-        return tran in ("sata", "ata")
-    return bool(re.fullmatch(r"sd[a-z]+", disk_name))
+    exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only.
+    Missing or empty transport metadata is treated as unknown (never guessed from device name)."""
+    del disk_name
+    raw_tran = blk.get("tran")
+    tran = raw_tran.strip().lower() if isinstance(raw_tran, str) else ""
+    return tran in ("sata", "ata")
 
 
 class SmartSelfTestManager:
