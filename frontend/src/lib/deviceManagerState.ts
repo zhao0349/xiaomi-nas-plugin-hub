@@ -1,3 +1,5 @@
+import { formatByteSize } from './byteFormat';
+
 export type PollingChannel = 'live' | 'details';
 
 export interface PollingChannelState {
@@ -175,17 +177,12 @@ export function clampPercent(value: number | null | undefined): number {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) {
-    return '不可用';
-  }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  let val = Math.max(0, Number(bytes));
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB', 'TB', 'PB'],
+    invalidFallback: '不可用',
+    negativeHandling: 'clamp',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatRateBps(bps: number | null | undefined): string {

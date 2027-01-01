@@ -1,3 +1,5 @@
+import { formatByteSize } from './byteFormat';
+
 export type PluginLifecycleStatus =
   | 'not_installed'
   | 'installed'
@@ -707,20 +709,11 @@ export function formatHubOperationSuccessToast(
 }
 
 export function formatStorageBytes(bytes: number | null | undefined): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let val = bytes / 1024;
-  let unitIdx = 0;
-  while (val >= 1024 && unitIdx < units.length - 1) {
-    val /= 1024;
-    unitIdx += 1;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[unitIdx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB', 'TB'],
+    invalidFallback: '0 B',
+    decimals: (value) => (value >= 100 ? 0 : 1),
+  });
 }
 
 export function formatInstalledTime(epochSec?: number | null): string {
