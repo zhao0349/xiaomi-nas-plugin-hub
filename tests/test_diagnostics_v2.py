@@ -442,3 +442,241 @@ class DiagnosticsV2Test(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(fixture), "--user-id", "u10001", "--no-system",
                                       "diagnostics", *flags, "--output", str(fixture/filename)]), 0)
             self.assertTrue((fixture/filename).is_file())
+
+    def test_single_pass_merge_zero_json_loads_in_run_and_delimiter_safe_framing(self):
+        records = [
+            {"timestamp": "2023-11-14T22:13:20.300000Z", "source": "two\tapp", "origin": "journal",
+             "priority": "6", "level": "info", "message": "third", "truncated": False},
+            {"timestamp": "2023-11-14T22:13:20.100000Z", "source": "one\napp", "origin": "journal",
+             "priority": "3", "level": "error", "message": "first", "truncated": True},
+            {"timestamp": "2023-11-14T22:13:20.200000Z", "source": "one\napp", "origin": "journal",
+             "priority": "6", "level": "info", "message": "second-a", "truncated": False},
+            {"timestamp": "2023-11-14T22:13:20.200000Z", "source": "one\napp", "origin": "journal",
+             "priority": "6", "level": "info", "message": "second-b", "truncated": False},
+            {"timestamp": "", "source": "two\tapp", "origin": "hub.log",
+             "priority": "", "level": "unknown", "message": "no-time", "truncated": False},
+        ]
+        report = {
+            "schemaVersion": 3,
+            "generatedAt": "2023-11-14T22:13:25Z",
+            "hub": {"version": "1.0.0"},
+            "plugins": {"packages": []},
+            "scope": {"kind": "all", "pluginIds": []},
+            "options": {"windowMinutes": 0, "includeLogs": True},
+            "logs": {"enabled": True, "windowMinutes": 0, "entries": [], "sources": []},
+            "sectionStatus": {"plugins": "ok", "logs": "ok"},
+            "truncated": False,
+            "truncationReasons": [],
+        }
+        work = self.root / "spool-work"
+        work.mkdir()
+        with patch.object(d, "RUN_BYTES", 180):
+            spool = d.SortedRuns(work)
+            for rec in records:
+                spool.add(rec)
+            self.assertGreaterEqual(len(spool.runs), 2)
+
+            in_run = 0
+            run_json_loads = 0
+            total_json_loads = 0
+            entries_calls = 0
+            real_run = d.SortedRuns._run
+            real_loads = d.json.loads
+            real_entries = spool.entries
+
+            def tracked_run(reader):
+                nonlocal in_run
+                it = real_run(reader)
+                while True:
+                    in_run += 1
+                    try:
+                        item = next(it)
+                    except StopIteration:
+                        return
+                    finally:
+                        in_run -= 1
+                    yield item
+
+            def tracked_loads(*args, **kwargs):
+                nonlocal run_json_loads, total_json_loads
+                total_json_loads += 1
+                if in_run:
+                    run_json_loads += 1
+                return real_loads(*args, **kwargs)
+
+            def tracked_entries():
+                nonlocal entries_calls
+                entries_calls += 1
+                return real_entries()
+
+            with patch.object(d.SortedRuns, "_run", staticmethod(tracked_run)), \
+                 patch.object(d.json, "loads", side_effect=tracked_loads), \
+                 patch.object(spool, "entries", side_effect=tracked_entries):
+                with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
+                    parsed = real_loads(archive.read("diagnostics.json"))
+                    txt = archive.read("diagnostics.txt").decode("utf-8")
+
+        self.assertEqual(entries_calls, 1)
+        self.assertEqual(run_json_loads, 0)
+        self.assertEqual(total_json_loads, len(records))
+        self.assertEqual(
+            [row["message"] for row in parsed["logs"]["entries"]],
+            ["no-time", "first", "second-a", "second-b", "third"],
+        )
+        expected_lines = [
+            "时间未知 [unknown] [two\tapp/hub.log] no-time",
+            "2023-11-14T22:13:20.100000Z [error] [one\napp/journal] first [单条已截断]",
+            "2023-11-14T22:13:20.200000Z [info] [one\napp/journal] second-a",
+            "2023-11-14T22:13:20.200000Z [info] [one\napp/journal] second-b",
+            "2023-11-14T22:13:20.300000Z [info] [two\tapp/journal] third",
+        ]
+        expected_txt = json.dumps(report, ensure_ascii=False, indent=2) + "\n\n日志记录（按时间、来源）\n" + "\n".join(expected_lines) + "\n"
+        self.assertEqual(txt, expected_txt)
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_concurrent_preview_succeeds_during_zip_send_and_pool_stage(self):
+        import http.client
+        import re
+        from hub import server as hub_server
+        from tests.test_hub_diagnostics import HubDiagnosticsTest
+
+        HubDiagnosticsTest.setUpClass()
+        self.addCleanup(HubDiagnosticsTest.tearDownClass)
+        fixture = self.root / "concurrent-api"
+        fixture.mkdir()
+        HubDiagnosticsTest()._prepare_nas_with_secrets(fixture, plant_corrupt_lan_auth=False)
+        hub = fixture / "data/plugin/plugin-hub"
+        api_installer = HubInstaller(hub / "catalog", hub / "trusted-repository-public.pem",
+                                     root=fixture, user_id="u10001", execute_system=False)
+
+        # 1) Block inside _send_bytes during LAN ZIP download and verify concurrent preview returns 200.
+        lan_srv = HubWebServer(("127.0.0.1", 0), installer=api_installer, trusted_proxy=False)
+        start_test_server(lan_srv)
+        self.addCleanup(lan_srv.server_close)
+        self.addCleanup(lan_srv.shutdown)
+        lan_base = f"http://127.0.0.1:{lan_srv.server_address[1]}"
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
+        status, auth, _ = json_request(opener, lan_base + "/api/auth/login",
+                                       {"userId": "u10001", "password": "test-password-for-diag-api"})
+        self.assertEqual(status, 200)
+        lan_headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+
+        send_entered = threading.Event()
+        send_release = threading.Event()
+        real_send_bytes = hub_server.HubRequestHandler._send_bytes
+
+        def blocking_send_bytes(handler, status_code, payload, content_type, *args, **kwargs):
+            if content_type == "application/zip":
+                send_entered.set()
+                self.assertTrue(send_release.wait(5), "timed out waiting to release _send_bytes")
+            return real_send_bytes(handler, status_code, payload, content_type, *args, **kwargs)
+
+        dl_result = {}
+
+        def run_download():
+            try:
+                req = urllib.request.Request(
+                    lan_base + "/api/diagnostics/download?scope=plugins&pluginIds=dockerctl",
+                    headers=lan_headers,
+                )
+                with opener(req, timeout=10) as resp:
+                    dl_result["status"] = resp.status
+                    dl_result["body"] = resp.read()
+            except Exception as exc:  # pragma: no cover - surfaced by assertion below
+                dl_result["error"] = exc
+
+        with patch.object(hub_server.HubRequestHandler, "_send_bytes", blocking_send_bytes):
+            worker = threading.Thread(target=run_download)
+            worker.start()
+            try:
+                self.assertTrue(send_entered.wait(5), "_send_bytes was not entered")
+                preview_status, preview_body, _ = json_request(
+                    opener, lan_base + "/api/diagnostics?scope=plugins&pluginIds=dockerctl", headers=lan_headers
+                )
+                self.assertEqual(preview_status, 200, preview_body)
+                self.assertEqual(preview_body["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
+            finally:
+                send_release.set()
+                worker.join(timeout=10)
+        self.assertNotIn("error", dl_result)
+        self.assertEqual(dl_result.get("status"), 200)
+        with zipfile.ZipFile(io.BytesIO(dl_result["body"])) as archive:
+            self.assertEqual(json.loads(archive.read("diagnostics.json"))["scope"]["pluginIds"], ["dockerctl"])
+
+        # 2) Block inside stage_export_file during proxy prepare-download and verify concurrent preview returns 200.
+        proxy_pool_mount = self.root / "concurrent-proxy-pool0"
+        (proxy_pool_mount / "u10001/data").mkdir(parents=True)
+        proxy_srv = HubWebServer(
+            ("127.0.0.1", 0),
+            installer=api_installer,
+            trusted_proxy=True,
+            cgi_proxy_token="proxy-secret-token-concurrent",
+            pool_mount=proxy_pool_mount,
+        )
+        start_test_server(proxy_srv)
+        self.addCleanup(proxy_srv.server_close)
+        self.addCleanup(proxy_srv.shutdown)
+        proxy_addr = proxy_srv.server_address
+        proxy_hdrs = {
+            "X-Xiaomi-Proxy-Token": "proxy-secret-token-concurrent",
+            "X-Xiaomi-Authenticated-User": "u10001",
+        }
+        conn = http.client.HTTPConnection(*proxy_addr, timeout=5)
+        try:
+            conn.request("GET", "/", headers=proxy_hdrs)
+            html = conn.getresponse().read()
+        finally:
+            conn.close()
+        sess_tok = re.search(rb'name="session-token" content="([^"]+)', html)[1].decode()
+        csrf_tok = re.search(rb'name="csrf-token" content="([^"]+)', html)[1].decode()
+        authed = {**proxy_hdrs, "X-Hub-Session": sess_tok, "X-CSRF-Token": csrf_tok}
+
+        stage_entered = threading.Event()
+        stage_release = threading.Event()
+        real_stage_export_file = hub_server.stage_export_file
+
+        def blocking_stage_export_file(*args, **kwargs):
+            stage_entered.set()
+            self.assertTrue(stage_release.wait(5), "timed out waiting to release stage_export_file")
+            return real_stage_export_file(*args, **kwargs)
+
+        stage_result = {}
+
+        def run_prepare():
+            c = http.client.HTTPConnection(*proxy_addr, timeout=10)
+            try:
+                body = json.dumps({"scope": "plugins", "pluginIds": ["dockerctl"]}).encode("utf-8")
+                c.request(
+                    "POST",
+                    "/api/diagnostics/prepare-download",
+                    body=body,
+                    headers={**authed, "Content-Type": "application/json", "Content-Length": str(len(body))},
+                )
+                resp = c.getresponse()
+                stage_result["status"] = resp.status
+                stage_result["body"] = json.loads(resp.read())
+            except Exception as exc:  # pragma: no cover - surfaced by assertion below
+                stage_result["error"] = exc
+            finally:
+                c.close()
+
+        with patch.object(hub_server, "stage_export_file", blocking_stage_export_file):
+            worker = threading.Thread(target=run_prepare)
+            worker.start()
+            try:
+                self.assertTrue(stage_entered.wait(5), "stage_export_file was not entered")
+                c2 = http.client.HTTPConnection(*proxy_addr, timeout=5)
+                try:
+                    c2.request("GET", "/api/diagnostics?scope=plugins&pluginIds=dockerctl", headers=authed)
+                    resp2 = c2.getresponse()
+                    preview_body2 = json.loads(resp2.read())
+                    self.assertEqual(resp2.status, 200, preview_body2)
+                    self.assertEqual(preview_body2["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
+                finally:
+                    c2.close()
+            finally:
+                stage_release.set()
+                worker.join(timeout=10)
+        self.assertNotIn("error", stage_result)
+        self.assertEqual(stage_result.get("status"), 200, stage_result.get("body"))
+        self.assertTrue(stage_result["body"]["ok"])
