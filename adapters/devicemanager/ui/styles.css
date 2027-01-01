@@ -1576,6 +1576,13 @@ main.hg-main:focus:not(:focus-visible) {
   text-overflow: ellipsis;
 }
 
+.hg-status-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .hg-status-label {
   font-size: 12px;
   font-weight: 600;
@@ -1797,6 +1804,27 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-info-code {
   font-size: 12px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.hg-plugin-service-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.hg-plugin-service-controls .hg-btn {
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.hg-plugin-service-error {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--status-danger-text);
+  line-height: 1.45;
 }
 
 .hg-storage-accordion {
