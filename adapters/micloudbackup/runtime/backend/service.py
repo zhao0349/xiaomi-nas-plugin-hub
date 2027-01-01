@@ -2141,6 +2141,7 @@ class MiCloudBackupService:
                 else:
                     private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
 
+            reset_cursors = False
             if is_new:
                 task_id = f"task_{uuid.uuid4().hex[:10]}"
             elif target_changed:
@@ -2152,11 +2153,8 @@ class MiCloudBackupService:
                 except Exception:
                     pass
             elif task_type == "gallery" and filter_expands:
-                try:
-                    self._get_ledger(account_id).reset_task_cursors(task_id)
-                    cursor_reset = True
-                except Exception:
-                    pass
+                reset_cursors = True
+                cursor_reset = True
             reset_private = (
                 task_type == "gallery"
                 and not is_new
@@ -2221,6 +2219,7 @@ class MiCloudBackupService:
                 next_task,
                 reset_target=not is_new and target_changed,
                 reset_private=reset_private,
+                reset_cursors=reset_cursors,
                 start_rebuild=_start_rebuild,
             )
 
@@ -2317,6 +2316,7 @@ class MiCloudBackupService:
         *,
         reset_target: bool,
         reset_private: bool = False,
+        reset_cursors: bool = False,
         start_rebuild: bool = False,
     ) -> None:
         """Publish a task; roll back its ledger changes if config cannot be saved."""
@@ -2346,7 +2346,16 @@ class MiCloudBackupService:
                 # Hold the SQLite transaction open until the atomic JSON config
                 # write succeeds. A config write error rolls the ledger back.
                 self._get_ledger(str(next_task["accountId"])).reset_task_album_state(
-                    task_id, PRIVATE_ALBUM_ID, before_commit=publish_config,
+                    task_id,
+                    PRIVATE_ALBUM_ID,
+                    reset_all_cursors=reset_cursors,
+                    before_commit=publish_config,
+                )
+            elif reset_cursors:
+                # Hold the SQLite transaction open until the atomic JSON config
+                # write succeeds. A config write error rolls the ledger back.
+                self._get_ledger(str(next_task["accountId"])).reset_task_cursors(
+                    task_id, before_commit=publish_config,
                 )
             else:
                 publish_config()

@@ -3920,7 +3920,29 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "/nas/pool0/u10001/data/PrivateRoot/VaultB",
                 )
 
-                # 6. Simultaneous filter_expands ("photo" -> "all") and priv_changed resets both cursors & private ledger.
+                # 6a. Atomic rollback if config save fails during simultaneous filter_expands ("image" -> "all") and priv_changed.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_both_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultCRollback",
+                            "privateHideDot": False,
+                            "mediaFilter": "all",
+                        })
+                self.assertEqual(ctx_both_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                view_after_fail = svc._public_task_view(tid)
+                self.assertEqual(
+                    view_after_fail["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+                self.assertEqual(view_after_fail["mediaFilter"], "image")
+
+                # 6b. Simultaneous filter_expands ("image" -> "all") and priv_changed resets both cursors & private ledger.
                 res_both = svc.save_task({
                     **base_payload,
                     "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",

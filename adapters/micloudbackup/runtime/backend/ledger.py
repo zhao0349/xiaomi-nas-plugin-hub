@@ -411,10 +411,16 @@ class AccountLedger:
             (task_id, str(album_id), str(sync_tag), int(time.time())),
         )
 
-    def reset_task_cursors(self, task_id: str) -> None:
-        with self._lock:
+    def reset_task_cursors(
+        self,
+        task_id: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if before_commit is not None:
+                before_commit()
 
     def _mark_drive_local_reconcile_locked(self, task_id: str) -> str:
         row = self._conn.execute(
@@ -1254,14 +1260,21 @@ class AccountLedger:
         task_id: str,
         album_id: str,
         *,
+        reset_all_cursors: bool = False,
         before_commit: Callable[[], None] | None = None,
     ) -> None:
         aid = str(album_id)
         with self._lock, self._conn:
-            self._conn.execute(
-                "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
-                (task_id, aid),
-            )
+            if reset_all_cursors:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ?",
+                    (task_id,),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                    (task_id, aid),
+                )
             self._conn.execute(
                 "DELETE FROM synced_items WHERE task_id = ? AND album_id = ?",
                 (task_id, aid),
