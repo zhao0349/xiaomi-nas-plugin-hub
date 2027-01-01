@@ -2286,6 +2286,7 @@ from {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   padding: 4px 10px;
   border-radius: 8px;
   font-size: 12px;
@@ -4669,6 +4670,14 @@ html {
 
   .hg-toast-host {
     bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .hg-app-shell:has(.hg-modal-backdrop) .hg-toast-host,
+  .hg-app-shell:has(.hg-modal-overlay) .hg-toast-host,
+  body:has(.hg-modal-backdrop) .hg-toast-host,
+  body:has(.hg-modal-overlay) .hg-toast-host {
+    top: calc(16px + env(safe-area-inset-top, 0px));
+    bottom: auto;
   }
 
   .hg-toast-banner,
