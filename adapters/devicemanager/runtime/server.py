@@ -904,7 +904,8 @@ class UpsMonitor:
             now_bt = self.clock()
             with self._lock:
                 if (
-                    self._watch_waiters == 0
+                    not self._policy_enabled
+                    and self._watch_waiters == 0
                     and self._uci_cache_value is not None
                     and self._uci_cache_sig == sig
                     and self._last_state == "ADAPTER"
@@ -1176,7 +1177,8 @@ class UpsMonitor:
     def poll_interval_sec(self) -> float:
         with self._lock:
             if (
-                self._last_state == "UPS"
+                self._policy_enabled
+                or self._last_state == "UPS"
                 or self._has_active_shutdown_countdown_locked()
                 or self._watch_waiters > 0
             ):
