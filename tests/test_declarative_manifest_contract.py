@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
@@ -38,7 +40,7 @@ from hub.manifest import (
 from hub.market_sources import MarketSources, OFFICIAL
 from hub.mirror_transport import GITHUB_RAW_CATALOG, GITHUB_RAW_CATALOG_V2
 from hub.signing import SignatureError, sign_detached
-from scripts import build_catalog, prepare_catalog_branch, verify_release
+from scripts import actions_release, build_catalog, prepare_catalog_branch, verify_release
 from tests._helpers import REPO_ROOT, build_sample_catalog
 
 FIRST_PARTY_IDS = tuple(LEGACY_V16_MANIFEST_FALLBACKS.keys())
@@ -619,6 +621,204 @@ class DeclarativeManifestContractTest(unittest.TestCase):
             doc_v2, err_v2 = sources_v2.snapshot(official, force=True)
             self.assertIsNone(err_v2)
             self.assertEqual(doc_v2.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+
+    def test_declarative_catalog_v2_requires_full_bootstrap_before_single_plugin_release(self) -> None:
+        """Regression: compat catalog (11 plugins) + initial catalog-v2 single-plugin release.
+        - Before refs/heads/catalog-v2 exists, single-plugin declarative release (e.g. webdav) must be rejected
+          with guidance to run plugins-changed first so MarketSources.snapshot() never drops 10 plugins.
+        - Initial plugins-changed selects all 11 plugins; once catalog-v2 is initialized with all 11 plugins,
+          MarketSources.snapshot() returns all 11 packages and subsequent single-plugin releases work normally.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "signing.pem"
+            compat_dir = root / "catalog-compat"
+            decl_dir = root / "catalog-declarative"
+
+            compat_info = build_catalog.build_catalog(
+                compat_dir,
+                key,
+                create_key=True,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_COMPAT,
+            )
+            pub_key = compat_dir / "repository-public.pem"
+            self.assertEqual(len(compat_info["catalog"]["packages"]), 11)
+
+            # 1. Before catalog-v2 exists (current_catalog=None), single-plugin declarative release is blocked.
+            with self.assertRaisesRegex(ValueError, r"catalog-v2.*plugins-changed"):
+                actions_release.select_plugin_ids(
+                    "webdav", None, source=REPO_ROOT, manifest_format=MANIFEST_FORMAT_DECLARATIVE
+                )
+            with self.assertRaisesRegex(ValueError, r"catalog-v2.*plugins-changed"):
+                actions_release.required_go_version(
+                    "nvr", None, source=REPO_ROOT, manifest_format=MANIFEST_FORMAT_DECLARATIVE
+                )
+
+            # assemble() also fails fast before building/staging a partial catalog-v2.
+            assemble_out = root / "assemble-webdav-v2"
+            ns = argparse.Namespace(
+                target="webdav",
+                output=assemble_out,
+                signing_key=key,
+                rehearsal=True,
+                companion_zip=None,
+                rclone_bin=None,
+                mibee_nvr_bin=None,
+                attest_checksums=None,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            with (
+                patch.object(actions_release, "OFFICIAL", pub_key),
+                patch.object(actions_release.publication, "branch_head", return_value=None),
+                self.assertRaisesRegex(ValueError, r"catalog-v2.*plugins-changed"),
+            ):
+                actions_release.assemble(ns, "a" * 40, root / "assemble-work")
+
+            # 2. Defense in depth: _publish_plugins() rejects a manually staged single-plugin initial catalog-v2.
+            decl_info = build_catalog.build_catalog(
+                decl_dir,
+                key,
+                create_key=False,
+                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            decl_catalog = decl_info["catalog"]
+            self.assertEqual(len(decl_catalog["packages"]), 11)
+            webdav_pkg = next(p for p in decl_catalog["packages"] if p["id"] == "webdav")
+            webdav_asset = decl_dir / "bundles" / webdav_pkg["assetName"]
+            webdav_entry, _ = prepare_catalog_branch.entry_from_asset(
+                webdav_asset,
+                build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                pub_key,
+                webdav_pkg["channel"],
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            staged_partial = root / "staged-partial-v2"
+            (staged_partial / "assets").mkdir(parents=True)
+            (staged_partial / "assets" / webdav_asset.name).write_bytes(webdav_asset.read_bytes())
+            prepare_catalog_branch.make_batch_candidate(
+                current=None,
+                items=[(webdav_entry, staged_partial / "assets" / webdav_asset.name)],
+                tag={"webdav": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG},
+                public_key=pub_key,
+                signing_key=key,
+                output=staged_partial / "catalog",
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            partial_plan = {
+                "tag": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                "catalogRef": actions_release.publication.DECLARATIVE_CATALOG_REF,
+                "manifestFormat": MANIFEST_FORMAT_DECLARATIVE,
+                "baseCatalog": "",
+                "commit": "a" * 40,
+                "plugins": [{
+                    "id": "webdav",
+                    "name": webdav_entry["name"],
+                    "version": webdav_entry["version"],
+                    "assetName": webdav_asset.name,
+                    "channel": webdav_entry["channel"],
+                    "releaseTag": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                    "policyOnly": False,
+                }],
+            }
+            (staged_partial / "plan.json").write_text(json.dumps(partial_plan), encoding="utf-8")
+            with (
+                patch.object(actions_release, "OFFICIAL", pub_key),
+                patch.object(actions_release.publication, "branch_head", return_value=None),
+                self.assertRaisesRegex(ValueError, r"Initial refs/heads/catalog-v2.*plugins-changed"),
+            ):
+                actions_release._publish_plugins(
+                    "a" * 40,
+                    staged_partial,
+                    root / "publish-work",
+                    manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                )
+
+            # 3. Initial bootstrap with plugins-changed selects all 11 plugins and produces a complete catalog-v2.
+            bootstrap_ids = actions_release.select_plugin_ids(
+                actions_release.PLUGINS_TARGET,
+                None,
+                source=REPO_ROOT,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            self.assertEqual(bootstrap_ids, list(build_catalog.ALL_PLUGIN_IDS))
+            self.assertEqual(len(bootstrap_ids), 11)
+
+            # Feed both 11-plugin compat catalog and 11-plugin catalog-v2 to MarketSources.snapshot().
+            installer = HubInstaller(compat_dir, pub_key, "u10001", root / "nas-root", execute_system=False)
+
+            def _snapshot_with(v2_dir: Path) -> tuple[dict | None, str | None]:
+                url_map = {
+                    f"{GITHUB_RAW_CATALOG}/catalog.json": (compat_dir / "catalog.json").read_bytes(),
+                    f"{GITHUB_RAW_CATALOG}/catalog.json.sig": (compat_dir / "catalog.json.sig").read_bytes(),
+                    f"{GITHUB_RAW_CATALOG_V2}/catalog.json": (v2_dir / "catalog.json").read_bytes(),
+                    f"{GITHUB_RAW_CATALOG_V2}/catalog.json.sig": (v2_dir / "catalog.json.sig").read_bytes(),
+                }
+
+                def _read(url: str, _limit: int, **_kwargs) -> bytes:
+                    if url not in url_map:
+                        raise OSError(f"404 {url}")
+                    return url_map[url]
+
+                sources = MarketSources(installer, _read, lambda *_a, **_k: b"")
+                official = next(s for s in sources.list() if s.id == OFFICIAL)
+                return sources.snapshot(official, force=True)
+
+            doc_v2, err_v2 = _snapshot_with(decl_dir)
+            self.assertIsNone(err_v2)
+            self.assertEqual(doc_v2.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+            self.assertEqual(
+                sorted(p["id"] for p in doc_v2["packages"]),
+                sorted(build_catalog.ALL_PLUGIN_IDS),
+            )
+
+            # 4. Once catalog-v2 is initialized, single-plugin release (webdav) is allowed and preserves all 11 plugins.
+            self.assertEqual(
+                actions_release.select_plugin_ids(
+                    "webdav", decl_catalog, source=REPO_ROOT, manifest_format=MANIFEST_FORMAT_DECLARATIVE
+                ),
+                ["webdav"],
+            )
+            decl_branch_base = root / "catalog-v2-branch-base"
+            (decl_branch_base / "icons").mkdir(parents=True)
+            for name in ("catalog.json", "catalog.json.sig"):
+                (decl_branch_base / name).write_bytes((decl_dir / name).read_bytes())
+            for icon in (decl_dir / "icons").iterdir():
+                (decl_branch_base / "icons" / icon.name).write_bytes(icon.read_bytes())
+
+            updated_webdav = {**webdav_entry, "autoUpdate": False}
+            updated_v2_dir = root / "catalog-v2-after-webdav"
+            prepare_catalog_branch.make_batch_candidate(
+                current=decl_branch_base,
+                items=[(updated_webdav, staged_partial / "assets" / webdav_asset.name)],
+                tag={"webdav": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG},
+                public_key=pub_key,
+                signing_key=key,
+                output=updated_v2_dir,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            prepare_catalog_branch.verify_batch_candidate(
+                current=decl_branch_base,
+                candidate=updated_v2_dir,
+                assets=[staged_partial / "assets" / webdav_asset.name],
+                tag={"webdav": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG},
+                public_key=pub_key,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            doc_after, err_after = _snapshot_with(updated_v2_dir)
+            self.assertIsNone(err_after)
+            self.assertEqual(
+                sorted(p["id"] for p in doc_after["packages"]),
+                sorted(build_catalog.ALL_PLUGIN_IDS),
+            )
+            webdav_after = next(p for p in doc_after["packages"] if p["id"] == "webdav")
+            self.assertIs(webdav_after.get("autoUpdate"), False)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       manifest_format:
-        description: Plugin catalog manifest format (compat for legacy Hub <=1.6.1 + new Hub; declarative for new Hub catalog-v2)
+        description: Plugin catalog manifest format (compat for legacy Hub <=1.6.1 + new Hub; declarative for new Hub catalog-v2, bootstrap with plugins-changed first)
         type: choice
         required: false
         default: compat

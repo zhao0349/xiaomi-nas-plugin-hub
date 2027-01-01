@@ -266,10 +266,11 @@ def required_go_version(
     *,
     source: Path = ROOT,
     rehearsal: bool = False,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> str:
     if target not in {PLUGINS_TARGET, "nvr", "songloft"}:
         return ""
-    selected = select_plugin_ids(target, current_catalog, source=source)
+    selected = select_plugin_ids(target, current_catalog, source=source, manifest_format=manifest_format)
     current_by_id = {pkg["id"]: pkg for pkg in (current_catalog or {}).get("packages", [])}
 
     def _needs_build(pid: str) -> bool:
@@ -314,10 +315,24 @@ def _prepare_hub_stable_files(
         shutil.move(stable_work / name, stable_out / name)
 
 
-def select_plugin_ids(target: str, current_catalog: dict | None, *, source: Path = ROOT) -> list[str]:
+def select_plugin_ids(
+    target: str,
+    current_catalog: dict | None,
+    *,
+    source: Path = ROOT,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
+) -> list[str]:
+    if manifest_format not in MANIFEST_FORMATS:
+        raise ValueError(f"Unsupported catalog manifest format: {manifest_format!r}")
     if target != PLUGINS_TARGET:
         if target not in ALL_PLUGIN_IDS:
             raise ValueError(f"Unknown plugin target: {target!r}")
+        if manifest_format == MANIFEST_FORMAT_DECLARATIVE and not (current_catalog or {}).get("packages"):
+            raise ValueError(
+                f"Cannot publish single plugin {target!r} before {publication.DECLARATIVE_CATALOG_REF} "
+                f"is initialized; run target {PLUGINS_TARGET!r} with manifest_format={MANIFEST_FORMAT_DECLARATIVE!r} "
+                "first so catalog-v2 contains all first-party plugins."
+            )
         return [target]
     current_by_id = {pkg["id"]: pkg for pkg in (current_catalog or {}).get("packages", [])}
     selected: list[str] = []
@@ -483,7 +498,7 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
     head = publication.branch_head(catalog_ref, cwd=ROOT)
     current = publication.export_index(head, work / "raw", cwd=ROOT) if head else None
     current_doc = _read_index(current, OFFICIAL, manifest_format=manifest_format) if current else None
-    selected_ids = select_plugin_ids(args.target, current_doc, source=ROOT)
+    selected_ids = select_plugin_ids(args.target, current_doc, source=ROOT, manifest_format=manifest_format)
     if not selected_ids:
         plan = {
             "tag": plugins_tag,
@@ -739,6 +754,15 @@ def _publish_plugins(
     current_dir = publication.export_index(current_head, work / "catalog-current", cwd=ROOT) if current_head else None
     candidate_dir = staged / "catalog"
     proposed_doc = _read_index(candidate_dir, OFFICIAL, manifest_format=resolved_format)
+    if resolved_format == MANIFEST_FORMAT_DECLARATIVE and current_head is None:
+        proposed_ids = {pkg["id"] for pkg in proposed_doc.get("packages", [])}
+        missing_ids = [pid for pid in ALL_PLUGIN_IDS if pid not in proposed_ids]
+        if missing_ids:
+            raise ValueError(
+                f"Initial {catalog_ref} publication must include all first-party plugins "
+                f"(missing: {', '.join(missing_ids)}); run target {PLUGINS_TARGET!r} "
+                f"with manifest_format={MANIFEST_FORMAT_DECLARATIVE!r} first."
+            )
     planned_entries = {item["id"]: next(p for p in proposed_doc["packages"] if p["id"] == item["id"]) for item in planned}
 
     already_published = False
@@ -952,7 +976,15 @@ def main() -> None:
                 if head
                 else None
             )
-            print(required_go_version(args.target, current_doc, source=ROOT, rehearsal=args.rehearsal))
+            print(
+                required_go_version(
+                    args.target,
+                    current_doc,
+                    source=ROOT,
+                    rehearsal=args.rehearsal,
+                    manifest_format=args.manifest_format,
+                )
+            )
         elif args.command == "assemble":
             assemble(args, commit, Path(tmp))
         else:
