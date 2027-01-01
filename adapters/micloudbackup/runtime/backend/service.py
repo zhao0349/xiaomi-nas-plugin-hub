@@ -4447,9 +4447,64 @@ class MiCloudBackupService:
         force_target: Path | None = None
         repair_mode: str | None = None
         before_commit_hook: Callable[[Path], None] | None = None
+        before_replace_hook: Callable[[Path], None] | None = None
+        pending_archive: dict[str, Path | None] = {"path": None, "live_path": None}
         post_commit_prev_host: Path | None = None
         post_commit_prev_rel = ""
         post_commit_prev_accepted: set[str] = set()
+
+        def _same_regular_file_bytes(
+            path_a: Path,
+            path_b: Path,
+            *,
+            check_cancel: threading.Event | None = None,
+        ) -> bool:
+            if (
+                path_a.is_symlink()
+                or path_b.is_symlink()
+                or not path_a.is_file()
+                or not path_b.is_file()
+            ):
+                return False
+            try:
+                if path_a.stat().st_size != path_b.stat().st_size:
+                    return False
+                return (
+                    _file_sha1_cancellable(path_a, check_cancel)
+                    == _file_sha1_cancellable(path_b, check_cancel)
+                )
+            except TaskCancelledError:
+                raise
+            except OSError:
+                return False
+
+        def _rollback_uncommitted_archive() -> None:
+            archived_path = pending_archive["path"]
+            live_path = pending_archive["live_path"]
+            if archived_path is None or live_path is None:
+                return
+            if not _same_regular_file_bytes(live_path, archived_path, check_cancel=None):
+                return
+            try:
+                archived_path.unlink(missing_ok=True)
+            except OSError:
+                return
+            pending_archive["path"] = None
+            pending_archive["live_path"] = None
+            try:
+                _, hist_root_host = self.sandbox.normalize_logical_and_host_path(
+                    f"{task_target_dir.rstrip('/')}/{DRIVE_HISTORY_DIR_NAME}"
+                )
+                cur = archived_path.parent
+                while cur != cur.parent:
+                    if cur.is_symlink() or not cur.is_dir():
+                        break
+                    cur.rmdir()
+                    if cur == hist_root_host:
+                        break
+                    cur = cur.parent
+            except (SecurityBoundaryError, OSError):
+                pass
         if is_content_update and prev_row is not None:
             prev_rel = str(prev_row.get("relPath") or "").strip()
             prev_sha1 = str(prev_row.get("sha1") or "").strip().lower()
@@ -4485,17 +4540,53 @@ class MiCloudBackupService:
                     ) -> None:
                         # Archive only AFTER the new cloud version is downloaded and SHA-1 verified.
                         if final_path.exists() and not final_path.is_symlink() and final_path.is_file():
-                            archive_drive_file_to_history(
+                            prev_archived = pending_archive["path"]
+                            if (
+                                prev_archived is not None
+                                and pending_archive["live_path"] == final_path
+                                and _same_regular_file_bytes(
+                                    final_path, prev_archived, check_cancel=cancel_event
+                                )
+                            ):
+                                return
+                            archived = archive_drive_file_to_history(
                                 self.sandbox,
                                 task_target_dir,
                                 final_path,
                                 _in_place_rel,
                                 cancel_event=cancel_event,
+                                keep_source=True,
+                            )
+                            pending_archive["path"] = archived
+                            pending_archive["live_path"] = final_path
+
+                    def _verify_live_matches_archive(final_path: Path) -> None:
+                        archived_path = pending_archive["path"]
+                        live_path = pending_archive["live_path"]
+                        if archived_path is None:
+                            if final_path.exists() or final_path.is_symlink():
+                                raise MiCloudError(
+                                    "REPAIR_TARGET_EXISTS",
+                                    "同步期间本地文件已变更，已保留当前本地文件，请稍后重试",
+                                    409,
+                                )
+                            return
+                        if (
+                            live_path != final_path
+                            or not _same_regular_file_bytes(
+                                final_path, archived_path, check_cancel=cancel_event
+                            )
+                        ):
+                            raise MiCloudError(
+                                "REPAIR_TARGET_EXISTS",
+                                "同步期间本地文件已变更，已保留当前本地文件与历史归档，请稍后重试",
+                                409,
                             )
 
                     before_commit_hook = _archive_before_commit
+                    before_replace_hook = _verify_live_matches_archive
                     force_target = in_place_path
-                    repair_mode = "redownload"
+                    repair_mode = "overwrite"
                 else:
                     force_target = in_place_path
                     repair_mode = "overwrite"
@@ -4536,115 +4627,122 @@ class MiCloudBackupService:
             _emit_drive_progress(file_bytes=cur_fb, bytes_val=base_bytes + cur_fb)
 
         last_exc: Exception | None = None
-        for attempt in range(1, MAX_ITEM_ATTEMPTS + 1):
-            if cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            file_bytes_acc = 0
-            last_emit = 0.0
-            _emit_drive_progress(bytes_val=stats["bytes"])
-            try:
-                res = download_drive_file(
-                    client,
-                    file_id=file_id,
-                    expected_sha1=sha1,
-                    expected_size=size,
-                    modify_time_ms=modify_time_ms,
-                    micloud_keys=micloud_keys,
-                    sandbox=self.sandbox,
-                    dest_dir=dest_dir,
-                    final_filename=file_name,
-                    ensure_dest_dir=_ensure_dir,
-                    speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
-                    cancel_event=cancel_event,
-                    on_bytes=_on_chunk_bytes,
-                    known_disk_sha1s=set() if is_content_update else known_disk_sha1s,
-                    force_target_path=force_target,
-                    repair_mode=repair_mode,
-                    before_commit_hook=before_commit_hook,
-                    path_allowed=_allowed,
-                )
-                actual_name = str(res.get("fileName") or file_name)
-                if actual_name != file_name and "/" in rel_path_display:
-                    actual_rel_path = f"{rel_path_display.rsplit('/', 1)[0]}/{actual_name}"
-                else:
-                    actual_rel_path = actual_name if actual_name != file_name else rel_path_display
-                actual_host_path = Path(res["path"])
-                if (
-                    post_commit_prev_host is not None
-                    and not prev_shared
-                    and post_commit_prev_host != actual_host_path
-                    and _regular_sha1_matches(post_commit_prev_host, post_commit_prev_accepted)
-                ):
-                    if sync_mode == "smart":
-                        try:
-                            archive_drive_file_to_history(
-                                self.sandbox,
-                                task_target_dir,
-                                post_commit_prev_host,
-                                post_commit_prev_rel,
-                                cancel_event=cancel_event,
-                            )
-                        except (MiCloudError, SecurityBoundaryError, FileNotFoundError, OSError) as exc:
-                            self._log(
-                                logging.WARNING,
-                                "drive_prev_archive_failed",
-                                task_id=task_id,
-                                file_id=file_id,
-                                exc_type=type(exc).__name__,
-                            )
-                    elif sync_mode == "strict":
-                        try:
-                            post_commit_prev_host.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                _record(
-                    task_id=task_id,
-                    item_id=file_id,
-                    album_id=top_folder_id or DRIVE_ROOT_FOLDER_ID,
-                    is_shared=False,
-                    file_name=actual_name,
-                    rel_path=actual_rel_path,
-                    size_bytes=int(res.get("fileSize", res["bytes"])),
-                    sha1=str(res["sha1"]),
-                    disk_sha1=str(res.get("diskSha1") or res["sha1"]),
-                    media_type="file",
-                    mime_type="",
-                    date_taken_ms=modify_time_ms,
-                )
-                if res["status"] == "downloaded":
-                    stats["downloaded"] += 1
-                    stats["bytes"] += int(res["bytes"])
-                else:
-                    stats["skipped"] += 1
+        committed = False
+        try:
+            for attempt in range(1, MAX_ITEM_ATTEMPTS + 1):
+                if cancel_event.is_set():
+                    raise TaskCancelledError("任务已停止")
+                file_bytes_acc = 0
+                last_emit = 0.0
                 _emit_drive_progress(bytes_val=stats["bytes"])
-                return
-            except ItemDeletedOnCloudError:
-                if not self._staging_cleanup_touches_pending_root(task, parent_logical):
-                    purge_staging_parts(dest_dir, item_ids={file_id})
-                ledger.remove_failed_item(task_id, file_id)
-                stats["skipped"] += 1
-                _emit_drive_progress()
-                return
-            except (TaskCancelledError, E2eeError) as exc:
-                if isinstance(exc, E2eeError) and exc.code == "E2EE_UNLOCK_REQUIRED":
-                    raise
-                if isinstance(exc, TaskCancelledError):
-                    raise
-                last_exc = exc
-                break
-            except MiCloudError as exc:
-                if exc.code in ("AUTH_EXPIRED", "DRIVE_PRIVACY_WITHDRAWN"):
-                    raise
-                last_exc = exc
-                if exc.code in ("STAGING_DIR_UNSAFE", "REPAIR_TARGET_EXISTS", "DRIVE_TARGET_UNSAFE", "REBUILD_COPY_CHANGED"):
+                try:
+                    res = download_drive_file(
+                        client,
+                        file_id=file_id,
+                        expected_sha1=sha1,
+                        expected_size=size,
+                        modify_time_ms=modify_time_ms,
+                        micloud_keys=micloud_keys,
+                        sandbox=self.sandbox,
+                        dest_dir=dest_dir,
+                        final_filename=file_name,
+                        ensure_dest_dir=_ensure_dir,
+                        speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                        cancel_event=cancel_event,
+                        on_bytes=_on_chunk_bytes,
+                        known_disk_sha1s=set() if is_content_update else known_disk_sha1s,
+                        force_target_path=force_target,
+                        repair_mode=repair_mode,
+                        before_commit_hook=before_commit_hook,
+                        before_replace_hook=before_replace_hook,
+                        path_allowed=_allowed,
+                    )
+                    committed = True
+                    actual_name = str(res.get("fileName") or file_name)
+                    if actual_name != file_name and "/" in rel_path_display:
+                        actual_rel_path = f"{rel_path_display.rsplit('/', 1)[0]}/{actual_name}"
+                    else:
+                        actual_rel_path = actual_name if actual_name != file_name else rel_path_display
+                    actual_host_path = Path(res["path"])
+                    if (
+                        post_commit_prev_host is not None
+                        and not prev_shared
+                        and post_commit_prev_host != actual_host_path
+                        and _regular_sha1_matches(post_commit_prev_host, post_commit_prev_accepted)
+                    ):
+                        if sync_mode == "smart":
+                            try:
+                                archive_drive_file_to_history(
+                                    self.sandbox,
+                                    task_target_dir,
+                                    post_commit_prev_host,
+                                    post_commit_prev_rel,
+                                    cancel_event=cancel_event,
+                                )
+                            except (MiCloudError, SecurityBoundaryError, FileNotFoundError, OSError) as exc:
+                                self._log(
+                                    logging.WARNING,
+                                    "drive_prev_archive_failed",
+                                    task_id=task_id,
+                                    file_id=file_id,
+                                    exc_type=type(exc).__name__,
+                                )
+                        elif sync_mode == "strict":
+                            try:
+                                post_commit_prev_host.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    _record(
+                        task_id=task_id,
+                        item_id=file_id,
+                        album_id=top_folder_id or DRIVE_ROOT_FOLDER_ID,
+                        is_shared=False,
+                        file_name=actual_name,
+                        rel_path=actual_rel_path,
+                        size_bytes=int(res.get("fileSize", res["bytes"])),
+                        sha1=str(res["sha1"]),
+                        disk_sha1=str(res.get("diskSha1") or res["sha1"]),
+                        media_type="file",
+                        mime_type="",
+                        date_taken_ms=modify_time_ms,
+                    )
+                    if res["status"] == "downloaded":
+                        stats["downloaded"] += 1
+                        stats["bytes"] += int(res["bytes"])
+                    else:
+                        stats["skipped"] += 1
+                    _emit_drive_progress(bytes_val=stats["bytes"])
+                    return
+                except ItemDeletedOnCloudError:
+                    if not self._staging_cleanup_touches_pending_root(task, parent_logical):
+                        purge_staging_parts(dest_dir, item_ids={file_id})
+                    ledger.remove_failed_item(task_id, file_id)
+                    stats["skipped"] += 1
+                    _emit_drive_progress()
+                    return
+                except (TaskCancelledError, E2eeError) as exc:
+                    if isinstance(exc, E2eeError) and exc.code == "E2EE_UNLOCK_REQUIRED":
+                        raise
+                    if isinstance(exc, TaskCancelledError):
+                        raise
+                    last_exc = exc
                     break
-            except SecurityBoundaryError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-            _emit_drive_progress(bytes_val=stats["bytes"])
-            if attempt < MAX_ITEM_ATTEMPTS and self._retry_backoff_sec > 0:
-                cancel_event.wait(self._retry_backoff_sec * attempt)
+                except MiCloudError as exc:
+                    if exc.code in ("AUTH_EXPIRED", "DRIVE_PRIVACY_WITHDRAWN"):
+                        raise
+                    last_exc = exc
+                    if exc.code in ("STAGING_DIR_UNSAFE", "REPAIR_TARGET_EXISTS", "DRIVE_TARGET_UNSAFE", "REBUILD_COPY_CHANGED"):
+                        break
+                except SecurityBoundaryError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                _emit_drive_progress(bytes_val=stats["bytes"])
+                if attempt < MAX_ITEM_ATTEMPTS and self._retry_backoff_sec > 0:
+                    cancel_event.wait(self._retry_backoff_sec * attempt)
+        finally:
+            if not committed:
+                _rollback_uncommitted_archive()
 
         stats["failed"] += 1
         _emit_drive_progress()
