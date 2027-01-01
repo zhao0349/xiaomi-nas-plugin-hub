@@ -234,44 +234,64 @@ export function applyProbeToDraft(
   return next;
 }
 
-export function validateWebAppDraft(
+export type WebAppValidationField = 'name' | 'summary' | 'port' | 'entryPath' | 'scheme' | 'openMode';
+
+export interface WebAppDraftValidationIssue {
+  field: WebAppValidationField;
+  message: string;
+}
+
+export function validateWebAppDraftDetails(
   draft: WebAppFormDraft,
   reservedPorts: readonly number[] = [],
-): string | null {
+): WebAppDraftValidationIssue | null {
   const trimmedName = draft.name.trim();
   if (!trimmedName || trimmedName.length > 40 || CONTROL_CHAR_REGEX.test(trimmedName)) {
-    return '应用名称须为 1–40 个非控制字符。';
+    return { field: 'name', message: '应用名称须为 1–40 个非控制字符。' };
   }
   const trimmedSummary = draft.summary.trim();
   if (trimmedSummary.length > 120 || CONTROL_CHAR_REGEX.test(trimmedSummary)) {
-    return '简介说明不能超过 120 个字符，且不能包含控制字符。';
+    return { field: 'summary', message: '简介说明不能超过 120 个字符，且不能包含控制字符。' };
   }
   if (draft.scheme !== 'http' && draft.scheme !== 'https') {
-    return '目标协议仅支持 HTTP 或 HTTPS。';
+    return { field: 'scheme', message: '目标协议仅支持 HTTP 或 HTTPS。' };
   }
   const portText = draft.port.trim();
   if (!/^\d+$/.test(portText)) {
-    return '请输入 1024–65535 之间的本地端口。';
+    return { field: 'port', message: '请输入 1024–65535 之间的本地端口。' };
   }
   const portNum = Number(portText);
   if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
-    return '目标端口必须是 1024 到 65535 之间的整数。';
+    return { field: 'port', message: '目标端口必须是 1024 到 65535 之间的整数。' };
   }
   if (reservedPorts.includes(portNum)) {
-    return `端口 ${portNum} 已被系统或托管插件保留占用，请更换其它端口。`;
+    return {
+      field: 'port',
+      message: `端口 ${portNum} 已被系统或托管插件保留占用，请更换其它端口。`,
+    };
   }
   const normalizedPath = normalizeEntryPathInput(draft.entryPath);
   if (!normalizedPath) {
-    return '入口路径无效（须以 / 开头、不含 .. 与控制字符，且不超过 128 字符）。';
+    return {
+      field: 'entryPath',
+      message: '入口路径无效（须以 / 开头、不含 .. 与控制字符，且不超过 128 字符）。',
+    };
   }
   if (
     draft.openMode !== 'proxy_direct' &&
     draft.openMode !== 'proxy_rewrite_base' &&
     draft.openMode !== 'redirect'
   ) {
-    return '接入模式无效。';
+    return { field: 'openMode', message: '接入模式无效。' };
   }
   return null;
+}
+
+export function validateWebAppDraft(
+  draft: WebAppFormDraft,
+  reservedPorts: readonly number[] = [],
+): string | null {
+  return validateWebAppDraftDetails(draft, reservedPorts)?.message ?? null;
 }
 
 export function buildWebAppMutationPayload(
@@ -355,6 +375,78 @@ export function isProxyOpenMode(mode: WebAppOpenMode): boolean {
   return mode === 'proxy_direct' || mode === 'proxy_rewrite_base';
 }
 
+export function filterWebAppCards(
+  apps: ReadonlyArray<WebAppCardItem>,
+  searchQuery: string,
+): WebAppCardItem[] {
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  if (!normalizedQuery) {
+    return [...apps];
+  }
+  return apps.filter((app) => {
+    if (app.name.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (app.key.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if ((app.summary || '').toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (app.container?.name && app.container.name.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (String(app.target.port).includes(normalizedQuery)) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export type MarketEmptyDisplayState = 'none' | 'loading' | 'empty';
+
+export function resolveMarketEmptyDisplayState(params: {
+  catalogLoading: boolean;
+  webAppsLoading: boolean;
+  filteredPluginCount: number;
+  filteredWebAppCount: number;
+  hasActiveSearch: boolean;
+}): MarketEmptyDisplayState {
+  if (params.filteredPluginCount > 0) {
+    return 'none';
+  }
+  if (params.hasActiveSearch && params.filteredWebAppCount > 0) {
+    return 'none';
+  }
+  if (params.hasActiveSearch && (params.catalogLoading || params.webAppsLoading)) {
+    return 'loading';
+  }
+  return 'empty';
+}
+
+export function formatWebAppSectionSubCopy(params: {
+  hasActiveSearch: boolean;
+  matchedCount: number;
+  totalCount?: number;
+  loading: boolean;
+}): string {
+  if (params.hasActiveSearch) {
+    if (params.matchedCount > 0) {
+      return typeof params.totalCount === 'number' && params.totalCount > params.matchedCount
+        ? `已匹配 ${params.matchedCount} / ${params.totalCount} 个自定义 Web 应用`
+        : `已匹配 ${params.matchedCount} 个自定义 Web 应用`;
+    }
+    return params.loading
+      ? '正在读取已保存的自定义 Web 应用卡片…'
+      : '当前搜索下暂无匹配的自定义 Web 应用';
+  }
+  if (params.matchedCount > 0) {
+    return `已配置 ${params.matchedCount} 个入口，可按需固定到小米原生桌面`;
+  }
+  return params.loading
+    ? '正在读取已保存的自定义 Web 应用卡片…'
+    : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面';
+}
 function estimateBase64DecodedLength(b64: string): number {
   const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
   return Math.floor((b64.length * 3) / 4) - padding;

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { SegmentedControl } from '../../components/SegmentedControl';
+import { SrOnly } from '../../components/SrOnly';
 import { selectVisibleNvrPageItems } from '../../lib/nvrState';
 
 const pageSizes = [20, 50, 100].map(n => ({ id: String(n), label: String(n) }));
@@ -29,10 +30,10 @@ export function RecordingPages({ page, totalPages, total, pageSize, onPage, onSi
         {compact ? (
           <span
             className="nvr-page-compact hg-tabular-nums"
-            aria-label={`第 ${page} 页，共 ${last} 页`}
             aria-current="page"
           >
-            {page} / {last}
+            <SrOnly>第 {page} 页，共 {last} 页</SrOnly>
+            <span aria-hidden="true">{page} / {last}</span>
           </span>
         ) : (
           numbers.map(n => typeof n === 'number'

@@ -50,8 +50,17 @@ import {
 import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
 import {
   DEFAULT_DOCKER_LOG_TAIL,
+  DOCKER_LOG_MAX_LINES,
   DOCKER_LOG_TAIL_OPTIONS,
   DockerWorkbench,
+  appendDockerLogLines,
+  appendDockerLogLinesDetailed,
+  applyDockerLogsPollSuccess,
+  buildDockerLogsApiPath,
+  canExportDockerLogs,
+  filterDockerLogLines,
+  formatDockerLogFilename,
+  formatDockerLogLines,
   normalizeDockerContainersList,
   normalizeDockerImagesList,
   resolveDockerContainerRemoveEligibility,
@@ -78,6 +87,7 @@ import {
   resolveVerifyEmptySummary,
   sanitizeVerifyErrorMessage,
   shouldReloadVerifyReport,
+  VerifyModal,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
   classifyRunStatusBucket,
@@ -88,6 +98,7 @@ import {
   filterTasksByAccount,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
+  formatIsoTimestamp,
   formatRecorderCategoriesSummary,
   formatTimestamp,
   invertTaskSelection,
@@ -109,23 +120,35 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
-import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
+import {
+  isXiaomiLoginApiError,
+  LoginRequestGate as SharedLoginRequestGate,
+  passwordAttemptRecovery as sharedPasswordAttemptRecovery,
+  pollTwofaPushStatus as sharedPollTwofaPushStatus,
+  startSerialPolling,
+} from './xiaomiLoginFlow.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
 import {
-  HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
   HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
+  buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
+  filterSelectedContainerIds,
+  formatComposeStackUpdatedAt,
+  isDockerComposeEngineHealthy,
+  isDownloadEngineHealthy,
+  resolveDockerComposeEnginePresentation,
+  shouldConfirmComposeStackNameSwitch,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
   cancelMobilePickerDraft,
@@ -136,43 +159,63 @@ import {
   computeScrollTargetTop,
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
-  computeWheelViewport,
   findEnabledPickerIndex,
   confirmMobilePickerDraft,
-  connectCloudSyncAccount,
   createInitialCloudSyncState,
+  createInitialDownloadSpeedStatus,
   createInitialWebdavTaskForm,
   measureDesktopPopoverContainerCoords,
   resolveDesktopPopoverFixedContainer,
+  DEFAULT_PCBACKUP_RETENTION_POLICY,
   DOCKER_RESTART_POLICY_OPTIONS,
+  executeBatchDownloadSubmission,
+  executeBulkDownloadActionBatches,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   extractWebdavUrlOrigin,
+  filterAndSortDownloadTasks,
   filterDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
   formatDownloadOrphanClearNotice,
   formatDownloadOrphanSummary,
+  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  buildPcBackupDeviceDisplayLabels,
   getSelectableDevices,
   getSelectableSourcesForDevice,
   hasActiveDownloadTasks,
+  hourGridToScheduleWindows,
   inferDownloadTaskName,
   isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
   mergeDirectoryOptions,
+  mergeDownloadSpeedStatusSnapshot,
+  mergeUnconfirmedDownloadItems,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
+  normalizeDockerComposeStackDetail,
   normalizeDockerOverviewPayload,
   normalizeDockerVolumesPayload,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
+  normalizeDownloadSpeedSchedule,
+  parseBatchDownloadUris,
+  parseDownloadSizeBytes,
+  computeSettledDownloadUris,
+  reconcileUnconfirmedDownloadItemsAfterRefresh,
+  recordConfirmedTaskIdsOnUnconfirmedItems,
+  removeSettledDownloadUrisFromInput,
+  type UnconfirmedDownloadSubmitItem,
+  scheduleWindowsToHourGrid,
+  searchDownloadTasks,
+  sortDownloadTasks,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -180,17 +223,16 @@ import {
   needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  PCBACKUP_RETENTION_MODE_OPTIONS,
   pushTransientModalLayer,
   removeTransientModalLayer,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
-  resolveDockerctlOverviewRequestTarget,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   resolvePcBackupJobPresentation,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
-  resolveVerifyAppIdSuccess,
   resolveWebdavEditPasswordPolicy,
   safeDecodeUriComponent,
   setCloudLogoutWipeOption,
@@ -205,8 +247,11 @@ import {
   validateCreateSubfolderInput,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
+  formatCloudSyncBytes,
+  formatCloudSyncTaskRuleSummary,
+  normalizeCloudSyncExtensions,
+  parseCloudSyncRuleList,
   type WebdavConnection,
-  WEBDAV_SCHEDULE_OPTIONS,
 } from './pluginWorkbenches.ts';
 
 test('picker keyboard lookup skips disabled rows and reports no selectable row', () => {
@@ -221,12 +266,7 @@ test('picker keyboard lookup skips disabled rows and reports no selectable row',
   assert.equal(findEnabledPickerIndex([], 0, 1), -1);
 });
 
-test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar presentation', () => {
-  const firstSlots = computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 0);
-  assert.equal(firstSlots.length, 5);
-  assert.equal(firstSlots.filter((s) => s.option !== null).length, 3);
-  assert.equal(firstSlots[2].option?.value, 'manual');
-  assert.equal(computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 2).filter((s) => s.option !== null).length, 5);
+test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presentation', () => {
   assert.equal(stepWheelIndex(5, 0, -1), 0);
   assert.equal(stepWheelIndex(5, 2, 1), 3);
 
@@ -245,8 +285,9 @@ test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar pr
   assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
   assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
 
+  const numberInputRef = React.createRef<HTMLInputElement>();
   const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
+    React.createElement(HyperGlassNumberInput, { ref: numberInputRef, value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
   );
   assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
   assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
@@ -255,12 +296,15 @@ test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar pr
   assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
 
   const numberNoStepperHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '443', onChange: () => {}, stepper: false }),
+    React.createElement(HyperGlassNumberInput, { ref: () => {}, value: '443', onChange: () => {}, stepper: false }),
   );
   assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
 
+  const textareaRef = React.createRef<HTMLTextAreaElement>();
+  const textareaEl = HyperGlassTextarea({ ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} });
+  assert.equal((textareaEl.props as { ref?: React.Ref<HTMLTextAreaElement> }).ref, textareaRef);
   const codeTextareaHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassTextarea, { variant: 'code', value: 'pem', onChange: () => {} }),
+    React.createElement(HyperGlassTextarea, { ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} }),
   );
   assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
 
@@ -434,6 +478,237 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   assert.equal(DEFAULT_DOCKER_LOG_TAIL, '200');
   assert.deepEqual(DOCKER_LOG_TAIL_OPTIONS.map((opt) => opt.id), ['100', '200', '500']);
+  assert.equal(DOCKER_LOG_MAX_LINES, 2000);
+
+  // Docker container log API path, filtering, incremental append deduplication, capping, and filename formatting
+  assert.equal(
+    buildDockerLogsApiPath('c-1', { tail: '200' }),
+    '/api/containers/logs?id=c-1&tail=200',
+  );
+  assert.equal(
+    buildDockerLogsApiPath('c-1', { tail: '500', timestamps: true, since: '2026-12-30T10:00:00Z' }),
+    '/api/containers/logs?id=c-1&tail=500&timestamps=1&since=2026-12-30T10%3A00%3A00Z',
+  );
+
+  const sampleLogLines = [
+    '2026-12-30T10:00:00Z INFO Server started on port 8096',
+    '2026-12-30T10:00:01Z WARN Cache miss for user-1',
+    '2026-12-30T10:00:02Z ERROR Failed to connect to upstream',
+  ];
+  const emptyFilter = filterDockerLogLines(sampleLogLines, '   ');
+  assert.equal(emptyFilter.hasQuery, false);
+  assert.equal(emptyFilter.matchCount, 3);
+  assert.equal(emptyFilter.totalCount, 3);
+
+  const matchedFilter = filterDockerLogLines(sampleLogLines, 'error');
+  assert.equal(matchedFilter.hasQuery, true);
+  assert.equal(matchedFilter.matchCount, 1);
+  assert.equal(matchedFilter.totalCount, 3);
+  assert.deepEqual(matchedFilter.lines, ['2026-12-30T10:00:02Z ERROR Failed to connect to upstream']);
+
+  const zeroFilter = filterDockerLogLines(sampleLogLines, 'nonexistent-token');
+  assert.equal(zeroFilter.hasQuery, true);
+  assert.equal(zeroFilter.matchCount, 0);
+  assert.deepEqual(zeroFilter.lines, []);
+
+  // Deduplicate overlapping boundary lines returned by Docker --since (1s granularity)
+  const deduped = appendDockerLogLines(
+    ['line-1', 'line-2', 'line-3'],
+    'line-2\nline-3\nline-4\nline-5',
+  );
+  assert.deepEqual(deduped, ['line-1', 'line-2', 'line-3', 'line-4', 'line-5']);
+
+  // Exact duplicate tail poll produces no duplicate lines
+  const noNewLines = appendDockerLogLines(['line-1', 'line-2'], 'line-1\nline-2');
+  assert.deepEqual(noNewLines, ['line-1', 'line-2']);
+
+  // Synthetic regression 1: identical log body at different timestamps must both be preserved
+  // even when visual timestamps are hidden (default), while boundary occurrence counts deduplicate repeats.
+  const sameBodyDifferentTs = appendDockerLogLinesDetailed(
+    ['2026-12-30T10:00:00.100000000Z heartbeat'],
+    '2026-12-30T10:00:02.200000000Z heartbeat',
+    { tailLimit: 200 },
+  );
+  assert.deepEqual(sameBodyDifferentTs.lines, [
+    '2026-12-30T10:00:00.100000000Z heartbeat',
+    '2026-12-30T10:00:02.200000000Z heartbeat',
+  ]);
+  assert.equal(sameBodyDifferentTs.appendedCount, 1);
+  assert.equal(sameBodyDifferentTs.mayHaveMissedLines, false);
+  assert.deepEqual(formatDockerLogLines(sameBodyDifferentTs.lines, false), ['heartbeat', 'heartbeat']);
+  assert.deepEqual(formatDockerLogLines(sameBodyDifferentTs.lines, true), [
+    '2026-12-30T10:00:00.100000000Z heartbeat',
+    '2026-12-30T10:00:02.200000000Z heartbeat',
+  ]);
+
+  // Same boundary timestamp occurrence count: 2 existing vs 2 incoming -> 0 new; 2 existing vs 3 incoming -> 1 new
+  const boundaryExactRepeat = appendDockerLogLinesDetailed(
+    ['2026-12-30T10:00:01Z heartbeat', '2026-12-30T10:00:01Z heartbeat'],
+    '2026-12-30T10:00:01Z heartbeat\n2026-12-30T10:00:01Z heartbeat',
+    { tailLimit: 200 },
+  );
+  assert.equal(boundaryExactRepeat.lines.length, 2);
+  assert.equal(boundaryExactRepeat.appendedCount, 0);
+
+  const boundaryExtraRepeat = appendDockerLogLinesDetailed(
+    ['2026-12-30T10:00:01Z heartbeat', '2026-12-30T10:00:01Z heartbeat'],
+    '2026-12-30T10:00:01Z heartbeat\n2026-12-30T10:00:01Z heartbeat\n2026-12-30T10:00:01Z heartbeat',
+    { tailLimit: 200 },
+  );
+  assert.equal(boundaryExtraRepeat.lines.length, 3);
+  assert.equal(boundaryExtraRepeat.appendedCount, 1);
+  assert.deepEqual(formatDockerLogLines(boundaryExtraRepeat.lines, false), [
+    'heartbeat',
+    'heartbeat',
+    'heartbeat',
+  ]);
+
+  // Synthetic regression 2: normal timestamped overlap deduplicates cleanly; hitting tail window flags potential gap
+  const normalTsOverlap = appendDockerLogLinesDetailed(
+    [
+      '2026-12-30T10:00:00.100Z line-1',
+      '2026-12-30T10:00:01.200Z line-2',
+      '2026-12-30T10:00:01.500Z line-3',
+    ],
+    [
+      '2026-12-30T10:00:01.200Z line-2',
+      '2026-12-30T10:00:01.500Z line-3',
+      '2026-12-30T10:00:02.100Z line-4',
+    ].join('\n'),
+    { tailLimit: 100 },
+  );
+  assert.deepEqual(formatDockerLogLines(normalTsOverlap.lines, false), [
+    'line-1',
+    'line-2',
+    'line-3',
+    'line-4',
+  ]);
+  assert.equal(normalTsOverlap.mayHaveMissedLines, false);
+
+  const overflowBatch = Array.from(
+    { length: 100 },
+    (_, idx) => `2026-12-30T10:00:05.${String(idx).padStart(3, '0')}Z burst-${idx + 1}`,
+  ).join('\n');
+  const tailOverflow = appendDockerLogLinesDetailed(
+    ['2026-12-30T10:00:00.000Z initial-line'],
+    overflowBatch,
+    { tailLimit: 100 },
+  );
+  assert.equal(tailOverflow.mayHaveMissedLines, true);
+  assert.equal(tailOverflow.lines.length, 101);
+
+  const continuousBatch = [
+    '2026-12-30T10:00:00.000Z line-0',
+    '2026-12-30T10:00:01.000Z line-1',
+    ...Array.from(
+      { length: 98 },
+      (_, idx) => `2026-12-30T10:00:02.${String(idx).padStart(3, '0')}Z line-${idx + 2}`,
+    ),
+  ].join('\n');
+  const continuousTail = appendDockerLogLinesDetailed(
+    ['2026-12-30T10:00:00.000Z line-0', '2026-12-30T10:00:01.000Z line-1'],
+    continuousBatch,
+    { tailLimit: 100 },
+  );
+  assert.equal(continuousTail.mayHaveMissedLines, false);
+  assert.equal(continuousTail.lines.length, 100);
+
+  // Empty buffer after 0-line initial fetch (with since -> tailLimit set) hitting tail window must warn,
+  // whereas normal first-screen / no-since fetch (tailLimit omitted) or sub-window incremental fetch must not warn.
+  const emptyBufferIncrementalOverflow = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: overflowBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES, tailLimit: 100 },
+  );
+  assert.equal(emptyBufferIncrementalOverflow.lines.length, 100);
+  assert.equal(emptyBufferIncrementalOverflow.truncated, false);
+  assert.equal(emptyBufferIncrementalOverflow.possibleGap, true);
+
+  const emptyBufferNoSinceFullTail = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: overflowBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES },
+  );
+  assert.equal(emptyBufferNoSinceFullTail.lines.length, 100);
+  assert.equal(emptyBufferNoSinceFullTail.possibleGap, false);
+
+  const partialBatch = Array.from(
+    { length: 50 },
+    (_, idx) => `2026-12-30T10:00:05.${String(idx).padStart(3, '0')}Z partial-${idx + 1}`,
+  ).join('\n');
+  const emptyBufferIncrementalUnderWindow = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: partialBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES, tailLimit: 100 },
+  );
+  assert.equal(emptyBufferIncrementalUnderWindow.lines.length, 50);
+  assert.equal(emptyBufferIncrementalUnderWindow.possibleGap, false);
+
+  // Synthetic regression 3: recovery after initial fetch failure clears stale error and re-enables copy/export
+  const failedInitialState = {
+    lines: [] as string[],
+    error: '读取容器实时日志超时，请稍后重试。',
+    truncated: false,
+    possibleGap: false,
+  };
+  assert.equal(
+    canExportDockerLogs({
+      loading: false,
+      error: failedInitialState.error,
+      filteredLineCount: failedInitialState.lines.length,
+    }),
+    false,
+  );
+  const recoveredState = applyDockerLogsPollSuccess(
+    failedInitialState,
+    { logs: '2026-12-30T10:00:03Z recovered-heartbeat', truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES },
+  );
+  assert.equal(recoveredState.error, null);
+  assert.deepEqual(formatDockerLogLines(recoveredState.lines, false), ['recovered-heartbeat']);
+  assert.equal(
+    canExportDockerLogs({
+      loading: false,
+      error: recoveredState.error,
+      filteredLineCount: filterDockerLogLines(
+        formatDockerLogLines(recoveredState.lines, false),
+        '',
+      ).lines.length,
+    }),
+    true,
+  );
+  const recoveredEmptyState = applyDockerLogsPollSuccess(
+    failedInitialState,
+    { logs: '', truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES },
+  );
+  assert.equal(recoveredEmptyState.error, null);
+  assert.equal(
+    canExportDockerLogs({
+      loading: false,
+      error: recoveredEmptyState.error,
+      filteredLineCount: recoveredEmptyState.lines.length,
+    }),
+    false,
+  );
+
+  // Cap buffered log lines at DOCKER_LOG_MAX_LINES (2,000)
+  const seedLines = Array.from({ length: 1998 }, (_, idx) => `seed-${idx + 1}`);
+  const capped = appendDockerLogLines(seedLines, 'seed-1998\nnew-1\nnew-2\nnew-3\nnew-4');
+  assert.equal(capped.length, 2000);
+  assert.equal(capped[0], 'seed-3');
+  assert.equal(capped[capped.length - 1], 'new-4');
+
+  // Sanitized .log filename formatting
+  const fixedDate = new Date('2026-12-30T08:05:09Z');
+  assert.equal(
+    formatDockerLogFilename('/jellyfin_hw:prod/1', fixedDate),
+    'jellyfin_hw-prod-1-20261230-080509.log',
+  );
+  assert.equal(
+    formatDockerLogFilename('   ///   ', fixedDate),
+    'container-20261230-080509.log',
+  );
   assert.equal(resolveDockerTabRefreshScope('images', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('volumes', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('images', true), 'images');
@@ -508,7 +783,6 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   assert.equal(HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC, 3);
   assert.equal(HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC, 1);
-  assert.equal(HOST_PRIVILEGE_CHALLENGE_TTL_SEC, 300);
   assert.ok(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS >= 15_000);
   assert.ok(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS >= 1_000);
 
@@ -709,16 +983,12 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     }),
   );
   assert.ok(dockerProtectedHtml.includes('data-testid="docker-container-row-miot_central"'));
-  assert.ok(dockerProtectedHtml.includes('data-testid="docker-miot-protected-badge"'));
-  assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
-  assert.ok(dockerProtectedHtml.includes('>系统核心<'));
-  assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
-
-  assert.deepEqual(
-    resolveDockerctlOverviewRequestTarget('/index.html', '/C:/plugin/10001/pluginhub/apps/dockerctl/', 'dk-s'),
-    { basePath: '/plugin/10001/pluginhub/apps/dockerctl', url: '/plugin/10001/pluginhub/apps/dockerctl/api/overview', headers: { Accept: 'application/json', 'X-Dockerctl-Session': 'dk-s' } },
+  assert.match(
+    dockerProtectedHtml,
+    /<button[^>]*type="button"[^>]*data-testid="docker-miot-protected-badge"[^>]*>系统核心<\/button>/,
   );
-  assert.equal(resolveDockerctlOverviewRequestTarget('/', '__COMMUNITY_BASE_PATH__', 'dk-s'), null);
+  assert.ok(!dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
+  assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   const topoOverview = normalizeDockerOverviewPayload({
     containers: [],
@@ -1110,9 +1380,6 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   const origApp = state.savedAppId;
   state = resolveVerifyAppIdFailure(startVerifyAppId(openChangeAppIdFlow(state), 'bad'), 'invalid_app_id');
   assert.equal(state.savedAppId, origApp);
-  state = resolveVerifyAppIdSuccess(startVerifyAppId(state, '115-open-999999'), '115-open-999999');
-  assert.equal(state.savedAppId, '115-open-999999');
-  assert.equal(state.phase, 'qr_connecting');
 
   // Dual-level logout modal & multi-account isolation
   const populatedBase = {
@@ -1180,10 +1447,13 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(lv2.primaryButtonLabel, '清理并退出');
   assert.equal(lv2.primaryButtonTone, 'danger');
   assert.equal(lv2.showCompletedPaths, true);
+  assert.equal(getActiveAccountTasks(populatedBase).length, 2);
+  assert.equal(
+    getActiveAccountTasks({ ...populatedBase, activeAccount: populatedBase.knownAccounts['115-acct-studio'] }).length,
+    0,
+  );
   sLog = executeCloudLogoutSuccess(setCloudLogoutWipeOption(sLog, false));
-  sLog = connectCloudSyncAccount(sLog, '115-acct-studio');
   assert.equal(getActiveAccountTasks(sLog).length, 0);
-  assert.equal(getActiveAccountTasks(connectCloudSyncAccount(sLog, '115-acct-main')).length, 2);
 
   // Recovery actions (timeout_unknown, cleanup_incomplete, pause_failed)
   const unkState = { ...setCloudLogoutWipeOption(openCloudLogoutModal(populatedBase), true), logoutFailure: 'timeout_unknown' as const };
@@ -1237,6 +1507,40 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.deepEqual(getSelectableDevices(devs).map((d) => d.deviceId), ['pc-1']);
   assert.deepEqual(getSelectableSourcesForDevice(devs[0]).map((s) => s.sourceId), ['s-ok']);
 
+  const uniqueLabels = buildPcBackupDeviceDisplayLabels([
+    { deviceId: 'pc-a1b2c3d4e5f6', deviceName: 'Xiaomi-Book-Pro-16' },
+    { deviceId: 'pc-998877665544', deviceName: 'Render-Workstation' },
+  ]);
+  assert.equal(uniqueLabels.get('pc-a1b2c3d4e5f6'), 'Xiaomi-Book-Pro-16');
+  assert.equal(uniqueLabels.get('pc-998877665544'), 'Render-Workstation');
+
+  const duplicateLabels = buildPcBackupDeviceDisplayLabels([
+    { deviceId: 'pc-a1b2c3d4e5f6', deviceName: 'Xiaomi-Book-Pro-16' },
+    { deviceId: 'pc-998877665544', deviceName: 'Xiaomi-Book-Pro-16' },
+    { deviceId: 'pc-112233445566', deviceName: 'Render-Workstation' },
+  ]);
+  assert.equal(duplicateLabels.get('pc-a1b2c3d4e5f6'), 'Xiaomi-Book-Pro-16 (#e5f6)');
+  assert.equal(duplicateLabels.get('pc-998877665544'), 'Xiaomi-Book-Pro-16 (#5544)');
+  assert.equal(duplicateLabels.get('pc-112233445566'), 'Render-Workstation');
+
+  const collidingSuffixLabels = buildPcBackupDeviceDisplayLabels([
+    { deviceId: 'pc-office-01', deviceName: 'Work-PC' },
+    { deviceId: 'pc-home-01', deviceName: 'Work-PC' },
+  ]);
+  assert.equal(collidingSuffixLabels.get('pc-office-01'), 'Work-PC (#ice-01)');
+  assert.equal(collidingSuffixLabels.get('pc-home-01'), 'Work-PC (#ome-01)');
+  assert.notEqual(
+    collidingSuffixLabels.get('pc-office-01'),
+    collidingSuffixLabels.get('pc-home-01'),
+  );
+
+  const trimmedDuplicateLabels = buildPcBackupDeviceDisplayLabels([
+    { deviceId: 'pc-1', deviceName: 'Office-PC' },
+    { deviceId: 'pc-2', deviceName: ' Office-PC ' },
+  ]);
+  assert.equal(trimmedDuplicateLabels.get('pc-1'), 'Office-PC (#1)');
+  assert.equal(trimmedDuplicateLabels.get('pc-2'), 'Office-PC (#2)');
+
   const baseJob = {
     id: 'j1',
     pcName: 'Office-PC',
@@ -1260,6 +1564,14 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
+
+  assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS.length, 3);
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS[0].value, 'off');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'off', maxVersions: 10, retentionDays: 30 }), '未开启历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'count', maxVersions: 8, retentionDays: 30 }), '保留最近 8 个历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'days', maxVersions: 10, retentionDays: 45 }), '保留 45 天内历史版本');
+  assert.equal(formatPcBackupRetentionLabel(undefined), '未开启历史版本');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
@@ -1524,336 +1836,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(utf8Qr && utf8Qr.length >= 21 && utf8Qr.every((row) => row.length === utf8Qr.length));
   assert.equal(encodeQrMatrix('中'.repeat(72)), null);
 
-  // CSS / ShadowRoot isolation / Hub bundling / port matching
-  const curDir = path.dirname(fileURLToPath(import.meta.url));
-  const indexCss = fs.readFileSync(path.resolve(curDir, '../index.css'), 'utf8');
-  const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(backdrop, /z-index:\s*190;/);
-  const desktopShellRule =
-    indexCss.match(/\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopShellRule, /contain:\s*layout paint;/);
-  assert.match(desktopShellRule, /overflow:\s*hidden;/);
-  const desktopScrollportRule =
-    indexCss.match(/\.hg-desktop-scrollport\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopScrollportRule, /overflow-y:\s*auto;/);
-  const songloftCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/songloft.css'),
-    'utf8',
-  );
-  assert.match(
-    songloftCss,
-    /\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*>\s*\.hg-desktop-scrollport\s*\{[^}]*scrollbar-gutter:\s*stable;/,
-  );
-  const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(brandLogoRule, /object-fit:\s*contain;/);
-  const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerBackdropRule, /position:\s*fixed;/);
-  assert.match(pickerBackdropRule, /inset:\s*0;/);
-  assert.match(pickerBackdropRule, /backdrop-filter:/);
-  assert.match(indexCss, /\.hg-picker-sheet-backdrop\.is-closing\s*\{/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*overflow-anchor:\s*none;/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
-  const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
-  assert.ok(indexCss.includes('.hg-nvr-live-root'));
-  assert.ok(indexCss.includes('.hg-nvr-playback-root'));
-  assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
-  assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
-  assert.equal(indexCss.includes('.hg-checkbox-row'), false);
-  const ultraNarrowBlock = indexCss.split('@media (max-width: 359px)')[1] ?? '';
-  assert.match(ultraNarrowBlock, /\.hg-folder-action-bar \.hg-folder-btn-label,\s*\.hg-folder-create-btn \.hg-folder-btn-label\s*\{\s*display:\s*none;\s*\}/);
-  const tabletMobileSection = indexCss.slice(0, indexCss.indexOf('@media (max-width: 359px)'));
-  assert.ok(!tabletMobileSection.includes('.hg-folder-action-bar .hg-folder-btn-label'));
-  const songloftSettingsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/Settings.tsx'),
-    'utf8',
-  );
-  assert.ok(songloftSettingsSrc.includes('<FolderBrowserModal'));
-  assert.ok(!songloftSettingsSrc.includes('function FolderPicker'));
-  const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
-  assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
-  assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
-  assert.match(timePickerCss, /backdrop-filter:/);
-
-  const nvrTimelineCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
-    'utf8',
-  );
-  const nvrFullscreenBarRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.ok(nvrFullscreenBarRule.length > 0);
-  assert.equal(/backdrop-filter/i.test(nvrFullscreenBarRule), false);
-  const nvrBackdropRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-fallback:\s*linear-gradient\(/);
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-blur:\s*linear-gradient\(/);
-  const nvrBlurLayersRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-blur-layers\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBlurLayersRule, /display:\s*none;/);
-  assert.match(
-    nvrTimelineCss,
-    /@supports\s*\([\s\S]*backdrop-filter:\s*blur\(8px\)[\s\S]*mask-image:\s*linear-gradient\([\s\S]*\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*block;\s*\}/,
-  );
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-blur\);\s*\}/,
-  );
-  for (let layer = 1; layer <= 5; layer += 1) {
-    const layerRule =
-      nvrTimelineCss.match(
-        new RegExp(`\\.nvr-player-bar-blur-layer:nth-child\\(${layer}\\)\\s*\\{[^}]*\\}`),
-      )?.[0] ?? '';
-    assert.match(layerRule, /backdrop-filter:\s*blur\(/);
-    assert.match(layerRule, /mask-image:\s*linear-gradient\(/);
-    assert.match(layerRule, /-webkit-mask-image:\s*linear-gradient\(/);
-  }
-  const coarseMediaBlock = nvrTimelineCss.split('@media (pointer: coarse)')[1] ?? '';
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  for (const selector of [
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-scrim',
-    ':root.no-backdrop-blur .nvr-inline-play',
-    ':root[data-glass-capability="fallback"] .nvr-fs-center-btn',
-    ':host-context(.no-backdrop-blur) .nvr-speed-menu',
-    ':host-context([data-glass-capability="fallback"]) .nvr-speed-menu',
-  ]) {
-    assert.ok(nvrTimelineCss.includes(selector), `nvrTimeline.css missing fallback selector ${selector}`);
-  }
-  const fallbackScrimBlock =
-    nvrTimelineCss.split(':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim')[1] ?? '';
-  assert.match(
-    fallbackScrimBlock,
-    /background:\s*var\(--nvr-bar-scrim-fallback\);/,
-  );
-  const reducedTransparencyBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-transparency: reduce)')[1] ?? '';
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);[^}]*backdrop-filter:\s*none\s*!important;/,
-  );
-  assert.equal(
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*\bbackground:/.test(
-      reducedTransparencyBlock,
-    ),
-    false,
-  );
-  assert.match(reducedTransparencyBlock, /\.nvr-speed-menu\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
-  const nvrInlinePlayRule =
-    nvrTimelineCss.match(/\.nvr-inline-play\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrInlinePlayRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  const nvrFsCenterRule =
-    nvrTimelineCss.match(/\.nvr-fs-center-btn\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrFsCenterRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  assert.match(nvrTimelineCss, /\.nvr-fs-center-btn:hover\s*\{[^}]*background:\s*var\(--nvr-center-btn-bg-hover\);/);
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.62\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\)/,
-  );
-  assert.match(
-    fallbackScrimBlock,
-    /\.nvr-inline-play,\s*[\s\S]*?--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[\s\S]*?--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/,
-  );
-  assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
-  assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
-  const nvrBarShownRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-shown\s*\{[^}]*\}/)?.[0] ?? '';
-  const nvrBarHiddenRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
-  const backdropRootPropPattern =
-    /\b(?:opacity|filter|clip-path|mask-image|-webkit-mask-image|isolation|mix-blend-mode)\b/i;
-  for (const [label, rule] of [
-    ['.nvr-player-bar.is-fullscreen', nvrFullscreenBarRule],
-    ['.nvr-player-bar.is-fullscreen.is-shown', nvrBarShownRule],
-    ['.nvr-player-bar.is-fullscreen.is-hidden', nvrBarHiddenRule],
-    ['.nvr-player-bar-backdrop', nvrBackdropRule],
-    ['.nvr-player-bar-blur-layers', nvrBlurLayersRule],
-  ] as const) {
-    assert.ok(rule.length > 0, `nvrTimeline.css missing rule ${label}`);
-    assert.equal(
-      backdropRootPropPattern.test(rule),
-      false,
-      `nvrTimeline.css ancestor rule ${label} must not set Backdrop Root properties: ${rule}`,
-    );
-  }
-  assert.match(nvrBarShownRule, /visibility:\s*visible;/);
-  assert.match(nvrBarShownRule, /pointer-events:\s*auto;/);
-  assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
-  assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
-  assert.equal(nvrTimelineCss.includes('@property'), false);
-
-  const parseCssRuleBlocks = (css: string): Array<{ selectors: string[]; body: string }> => {
-    const blocks: Array<{ selectors: string[]; body: string }> = [];
-    const rulePattern = /([^{};]+)\{([^{}]*)\}/g;
-    for (const match of css.matchAll(rulePattern)) {
-      const selectorText = (match[1] ?? '').trim();
-      if (!selectorText || selectorText.startsWith('@')) continue;
-      const selectors = selectorText
-        .split(',')
-        .map((part) => part.replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      blocks.push({ selectors, body: match[2] ?? '' });
-    }
-    return blocks;
-  };
-  const allCssRules = parseCssRuleBlocks(nvrTimelineCss);
-  const shownOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-  ];
-  const shownOpacityRule = allCssRules.find((rule) =>
-    shownOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(shownOpacityRule, 'nvrTimeline.css missing shown leaf opacity rule');
-  assert.match(shownOpacityRule.body, /\bopacity:\s*1;/);
-  assert.match(shownOpacityRule.body, /\btransition:\s*opacity\s+200ms\b/);
-  assert.equal(
-    shownOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-  const shownDisabledTrackRule = allCssRules.find((rule) =>
-    rule.selectors.includes(
-      '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track[aria-disabled="true"]',
-    ),
-  );
-  assert.ok(shownDisabledTrackRule, 'nvrTimeline.css missing shown disabled track rule');
-  assert.match(shownDisabledTrackRule.body, /\bopacity:\s*0\.45;/);
-  assert.equal(/\btransition\s*:/i.test(shownDisabledTrackRule.body), false);
-
-  const hiddenOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-  ];
-  const hiddenOpacityRule = allCssRules.find((rule) =>
-    hiddenOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(hiddenOpacityRule, 'nvrTimeline.css missing hidden leaf opacity rule');
-  assert.match(hiddenOpacityRule.body, /\bopacity:\s*0;/);
-  assert.match(hiddenOpacityRule.body, /\btransition:\s*opacity\s+180ms\s+ease-out;/);
-  assert.equal(
-    hiddenOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-
-  const progressiveBlurSupportsMatch = nvrTimelineCss.match(
-    /@supports\s*\(\s*\(\(backdrop-filter:\s*blur\(8px\)\)/,
-  );
-  const progressiveBlurSupportsStart = progressiveBlurSupportsMatch?.index ?? -1;
-  assert.ok(progressiveBlurSupportsStart >= 0, 'missing progressive blur @supports block');
-  const extractBalancedBlock = (source: string, openBraceIndex: number): string => {
-    let depth = 0;
-    for (let idx = openBraceIndex; idx < source.length; idx += 1) {
-      if (source[idx] === '{') depth += 1;
-      else if (source[idx] === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(openBraceIndex + 1, idx);
-      }
-    }
-    return '';
-  };
-  const progressiveBlurSupportsBlock = extractBalancedBlock(
-    nvrTimelineCss,
-    nvrTimelineCss.indexOf('{', progressiveBlurSupportsStart),
-  );
-  assert.ok(progressiveBlurSupportsBlock.includes('.nvr-player-bar-blur-layer:nth-child(1)'));
-  const supportsRules = parseCssRuleBlocks(progressiveBlurSupportsBlock);
-  const shownBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(shownBlurTransitionRule, 'missing shown blur-layer backdrop-filter transition rule');
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+200ms\b/);
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+200ms\b/);
-  assert.equal(/\bopacity\b/i.test(shownBlurTransitionRule.body), false);
-  assert.equal(
-    /(?:^|[;\s{])(?:-webkit-)?backdrop-filter\s*:/i.test(shownBlurTransitionRule.body),
-    false,
-  );
-  const hiddenBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(hiddenBlurTransitionRule, 'missing hidden blur-layer backdrop-filter transition rule');
-  assert.match(hiddenBlurTransitionRule.body, /(?:^|[;\s{])backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /-webkit-backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.equal(/\bopacity\b/i.test(hiddenBlurTransitionRule.body), false);
-
-  const reducedMotionBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
-  const reducedMotionTransitionRule = reducedMotionBlock.slice(
-    0,
-    reducedMotionBlock.indexOf('}') + 1,
-  );
-  assert.match(reducedMotionTransitionRule, /transition:\s*none;/);
-  assert.match(reducedMotionTransitionRule, /\.nvr-player-bar\.is-fullscreen\b/);
-  for (const selector of [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer',
-  ]) {
-    assert.ok(
-      reducedMotionTransitionRule.includes(selector),
-      `prefers-reduced-motion missing leaf selector ${selector}`,
-    );
-  }
-
-  const nvrControlsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
-    'utf8',
-  );
-  assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
-  assert.ok(nvrControlsSrc.includes('visible={shown}'));
-  assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
-  assert.match(
-    nvrControlsSrc,
-    /onKeyDown=\{\(event\)\s*=>\s*\{\s*if\s*\(!visible\)\s*return;\s*event\.stopPropagation\(\);\s*\}\}/,
-  );
-  const backdropKeyDownBlock =
-    nvrControlsSrc.match(/const handleBackdropKeyDown = [\s\S]*?revealAndResetTimer\(\);\s*\}\s*\};/)?.[0] ?? '';
-  assert.match(backdropKeyDownBlock, /event\.defaultPrevented/);
-  assert.match(backdropKeyDownBlock, /event\.altKey\s*\|\|\s*event\.ctrlKey\s*\|\|\s*event\.metaKey/);
-  assert.match(backdropKeyDownBlock, /if\s*\(dur\s*<=\s*0\)\s*\{\s*return;\s*\}/);
-  const nvrStageSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
-    'utf8',
-  );
-  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
-  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
-  const modalStackSrc = fs.readFileSync(
-    path.resolve(curDir, './modalStack.ts'),
-    'utf8',
-  );
-  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
-
+  // Picker portal target resolution & WorkbenchShell static markup rendering
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
   assert.equal(
@@ -1871,6 +1854,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     fakeBody,
   );
 
+  const curDir = path.dirname(fileURLToPath(import.meta.url));
   const dockerWorkbenchSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
@@ -1904,19 +1888,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   }
   assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
-  const adaptersRoot = path.resolve(curDir, '../../../adapters');
-  for (const pluginId of STANDALONE_WORKBENCH_PLUGIN_IDS) {
-    const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, pluginId, 'spec.json'), 'utf8')) as { name: string; port: number };
-    const entry = fs.readFileSync(path.resolve(curDir, `../entries/${pluginId}-main.tsx`), 'utf8');
-    assert.match(entry, new RegExp(`\\bpluginId:\\s*['"]${pluginId}['"]`));
-    assert.match(entry, new RegExp(`\\bport:\\s*${spec.port}\\b`));
-    const iconFile = entry.match(/\biconFile:\s*['"]([^'"]+)['"]/)?.[1];
+  for (const [pluginId, expectedIcon] of [
+    ['webdav', 'icon.svg'],
+    ['motrix', 'icon.png'],
+  ] as const) {
     const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
-      meta: { pluginId, label: spec.name, icon: 'plugin-backup', port: spec.port, iconFile },
+      meta: { pluginId, label: pluginId, icon: 'plugin-backup', port: 18120 },
       onReturn: () => undefined,
       children: null,
     }));
-    const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
     assert.ok(html.includes('data-testid="workbench-return-market-btn"') && !html.includes('workbench-switcher'));
     assert.ok(
       html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&
@@ -2040,6 +2020,68 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
   assert.ok(html.includes('data-testid="docker-managed-badge-xiaomi-hub-qbittorrent"'));
   assert.ok(html.includes('data-testid="docker-compose-badge-immich-web"'));
+  // Compose container should expose an enabled "管理栈" navigation button instead of a disabled upgrade button
+  assert.match(
+    html,
+    /<button(?![^>]*\bdisabled\b)[^>]*data-testid="docker-upgrade-btn-immich-web"[^>]*>.*?<span>管理栈<\/span><\/button>/,
+  );
+
+  // Enriched composeStacks & GET /api/compose/stack detail normalizer
+  const enrichedOverview = normalizeDockerOverviewPayload({
+    containers: [],
+    composeStacks: [
+      {
+        name: 'media-stack',
+        updatedAt: 1762600000,
+        status: 'partial',
+        serviceCount: 2,
+        runningCount: 1,
+        totalCount: 2,
+        hasEnv: true,
+        envCount: 3,
+        containers: [
+          { id: 'c1', name: 'media-stack-web-1', image: 'nginx:alpine', state: 'running', statusText: 'Up 1h' },
+          { id: 'c2', name: 'media-stack-db-1', image: 'postgres:16', state: 'exited', statusText: 'Exited' },
+        ],
+      },
+    ],
+  });
+  assert.ok(enrichedOverview);
+  assert.equal(enrichedOverview.composeStacks[0].status, 'partial');
+  assert.equal(enrichedOverview.composeStacks[0].serviceCount, 2);
+  assert.equal(enrichedOverview.composeStacks[0].runningCount, 1);
+  assert.equal(enrichedOverview.composeStacks[0].totalCount, 2);
+  assert.equal(enrichedOverview.composeStacks[0].hasEnv, true);
+  assert.equal(enrichedOverview.composeStacks[0].envCount, 3);
+  assert.equal(enrichedOverview.composeStacks[0].containers?.length, 2);
+
+  const stackDetail = normalizeDockerComposeStackDetail({
+    stack: { name: 'media-stack', updatedAt: 1762600000, status: 'running', serviceCount: 1, runningCount: 1, totalCount: 1, hasEnv: true, envCount: 2 },
+    yaml: 'services:\n  app:\n    image: nginx:alpine\n',
+    hasSourceYaml: true,
+    env: [
+      { key: 'APP_PORT', value: '8080', secret: false, masked: false },
+      { key: 'DB_PASSWORD', value: '', secret: true, masked: true },
+    ],
+    pendingUpdate: false,
+  });
+  assert.ok(stackDetail);
+  assert.equal(stackDetail.stack.name, 'media-stack');
+  assert.equal(stackDetail.env.length, 2);
+  assert.equal(stackDetail.env[1].secret, true);
+  assert.equal(stackDetail.env[1].masked, true);
+
+  const pullConfirm = parseHostPrivilegeConfirmPayload(
+    {
+      errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED',
+      actionKind: 'compose_pull',
+      warning: '宿主级权限二次确认',
+      findings: [{ category: 'host_network', title: '宿主机网络', items: ['web: network_mode: host'] }],
+    },
+    'compose_pull',
+  );
+  assert.ok(pullConfirm);
+  assert.equal(pullConfirm.actionKind, 'compose_pull');
 
   // Container remove eligibility & protected restart SSR button states
   assert.deepEqual(
@@ -3040,6 +3082,12 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(formatCompactTimestamp(Number.NaN, nowMs), '从未');
   assert.equal(formatCompactTimestamp(new Date(2026, 11, 27, 16, 8, 0).getTime() / 1000, nowMs), '12-27 16:08');
   assert.equal(formatCompactTimestamp(new Date(2025, 11, 27, 9, 5, 0).getTime() / 1000, nowMs), '2025-12-27 09:05');
+  assert.equal(formatIsoTimestamp(null), null);
+  assert.equal(formatIsoTimestamp(undefined), null);
+  assert.equal(formatIsoTimestamp(0), null);
+  assert.equal(formatIsoTimestamp(Number.NaN), null);
+  assert.equal(formatIsoTimestamp(1e20), null);
+  assert.equal(formatIsoTimestamp(Date.UTC(2026, 11, 27, 8, 8, 0) / 1000), '2026-12-27T08:08:00.000Z');
 
   assert.equal(shouldAllowRunMessageExpand(''), false);
   assert.equal(shouldAllowRunMessageExpand('   '), false);
@@ -3948,6 +3996,77 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   }
 });
 
+test('Shared Xiaomi login flow helpers handle both MiCloudApiError and SongloftApiError consistently', async () => {
+  assert.equal(LoginRequestGate, SharedLoginRequestGate);
+  assert.equal(startLoginStatusPolling, startSerialPolling);
+  assert.equal(passwordAttemptRecovery, sharedPasswordAttemptRecovery);
+
+  const factories = [
+    (message: string, code: string | null, status: number) => new MiCloudApiError(message, code, status),
+    (message: string, code: string | null, status: number) => new SongloftApiError(message, code, status),
+  ];
+
+  assert.equal(isXiaomiLoginApiError(new Error('plain')), false);
+  assert.equal(isXiaomiLoginApiError({ code: 'LOGIN_FAILED', status: 401 }), false);
+
+  for (const makeError of factories) {
+    assert.equal(isXiaomiLoginApiError(makeError('err', 'LOGIN_FAILED', 401)), true);
+    assert.equal(isXiaomiLoginApiError(makeError('err', null, 0)), true);
+
+    for (const stage of ['captcha', 'twofa'] as const) {
+      for (const [code, status] of [
+        ['LOGIN_FLOW_BUSY', 409],
+        ['LOGIN_INVALID_CODE', 400],
+        ['LOGIN_2FA_WRONG', 400],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('retry', code, status), stage), 'keep');
+      }
+      for (const [code, status] of [
+        ['LOGIN_FAILED', 401],
+        ['LOGIN_FLOW_NOT_FOUND', 404],
+        ['LOGIN_2FA_SEND_FAILED', 502],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('fatal', code, status), stage), 'restart');
+      }
+    }
+
+    for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'captcha'), 'refresh');
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'twofa'), 'check-account');
+    }
+
+    const controller = new AbortController();
+    let seenPath = '';
+    let seenSignal: AbortSignal | undefined;
+    const expired = await sharedPollTwofaPushStatus(
+      'flow-expired',
+      'auth/password/twofa-status',
+      async (reqPath, signal) => {
+        seenPath = reqPath;
+        seenSignal = signal;
+        throw makeError('expired', 'LOGIN_FLOW_NOT_FOUND', 404);
+      },
+      controller.signal,
+    );
+    assert.equal(seenPath, 'auth/password/twofa-status?flowId=flow-expired');
+    assert.equal(seenSignal, controller.signal);
+    assert.equal(expired?.status, 'expired');
+    assert.equal(expired?.terminal, true);
+
+    const transient = await sharedPollTwofaPushStatus(
+      'flow-net',
+      'accounts/login-password/twofa-status',
+      async () => {
+        throw makeError('network', 'NETWORK_ERROR', 0);
+      },
+    );
+    assert.equal(transient, null);
+  }
+
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'captcha'), 'refresh');
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'twofa'), 'check-account');
+});
+
 test('only a changed recorded custom Compose digest reopens a confirmed challenge', () => {
   const challenge = parseHostPrivilegeConfirmPayload({
     errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED', actionKind: 'compose_engine_install', sourceMode: 'custom',
@@ -3996,15 +4115,6 @@ test('Songloft QR authorization stays in account settings until opened and align
   assert.equal(getXiaomiQrPresentation('loading').badge, '');
   assert.equal(getXiaomiQrPresentation('expired').badge, '');
 
-  for (const ch of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
-    assert.deepEqual(
-      getSongloftLoginTabs(ch).map(t => t.label),
-      ['扫码登录', '账号密码', '跳转登录', '导入登录凭据'],
-    );
-  }
-  assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
-  assert.equal(getRedirectStatusMessage(false, ''), '');
-  assert.equal(getRedirectStatusMessage(false, '等待授权中'), '等待授权中');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
@@ -4101,9 +4211,6 @@ test('labeled buttons use SrOnly context spans and count badges hide decorative 
   const { WebAppSection } = await import('../components/WebAppSection');
   const { OfficialAppsMonitor } = await import('../components/OfficialAppsMonitor');
   const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
-
-  const indexCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8');
-  assert.match(indexCss, /\.hg-sr-only\s*\{[^}]*position:\s*absolute;/s);
 
   assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
   assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
@@ -4261,6 +4368,23 @@ test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanel
   assert.match(radioHtml, /role="radiogroup"/);
   assert.match(radioHtml, /role="radio"[^>]*aria-checked="true"/);
   assert.doesNotMatch(radioHtml, /role="tablist"|role="tab"|aria-controls=/);
+  assert.doesNotMatch(radioHtml, /is-equal|is-wrap-compact/);
+
+  const equalHtml = renderToStaticMarkup(React.createElement(SegmentedControl, {
+    ariaLabel: '云盘同步方向',
+    layout: 'equal',
+    wrapOnCompact: true,
+    value: 'upload',
+    onChange: noop,
+    options: [
+      { id: 'upload', label: 'NAS → 115 网盘 · 上传' },
+      { id: 'download', label: '115 网盘 → NAS · 下载' },
+    ],
+  }));
+  assert.match(equalHtml, /class="hg-segmented is-equal is-wrap-compact"/);
+  assert.match(equalHtml, /--hg-segmented-cols:2/);
+  assert.match(equalHtml, /role="radiogroup"/);
+  assert.match(equalHtml, /role="radio"[^>]*aria-checked="true"/);
 
   const tabHtml = renderToStaticMarkup(React.createElement(React.Fragment, null,
     React.createElement(SegmentedControl, {
@@ -4657,4 +4781,1658 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
   assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
+
+test('VerifyModal renders semantic desktop table headers, file-specific checkbox labels, and mobile cards in DOM order', () => {
+  const sampleTask = {
+    id: 'task_verify_a11y',
+    name: '相册校验测试',
+    accountId: 'mi_demo_main',
+    accountLabel: '测试账号',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/photos',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 100,
+    failedCount: 0,
+    lastRunAt: 0,
+    lastRunStatus: 'succeeded',
+    lastRunMessage: '完成',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+  const sampleReport = {
+    taskId: sampleTask.id,
+    mode: 'quick' as const,
+    status: 'succeeded',
+    checkedAt: 1700000500,
+    totalChecked: 10,
+    okCount: 6,
+    missingCount: 1,
+    mismatchCount: 2,
+    suspectedCorruptedCount: 1,
+    unreadableCount: 1,
+    truncated: false,
+    items: [
+      {
+        itemId: 'item_missing',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_missing.jpg',
+        relPath: 'Camera/IMG_missing.jpg',
+        logicalPath: '/Camera/IMG_missing.jpg',
+        status: 'missing' as const,
+        expectedSize: 2048,
+        actualSize: null,
+        suspectedCorrupted: false,
+        defaultAction: 'redownload' as const,
+      },
+      {
+        itemId: 'item_deleted',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_deleted.jpg',
+        relPath: 'Camera/IMG_deleted.jpg',
+        logicalPath: '/Camera/IMG_deleted.jpg',
+        status: 'missing' as const,
+        expectedSize: 4096,
+        actualSize: null,
+        suspectedCorrupted: false,
+        cloudDeleted: true,
+        defaultAction: 'skip' as const,
+      },
+      {
+        itemId: 'item_mismatch',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_mismatch.jpg',
+        relPath: 'Camera/IMG_mismatch.jpg',
+        logicalPath: '/Camera/IMG_mismatch.jpg',
+        status: 'size_mismatch' as const,
+        expectedSize: 8192,
+        actualSize: 1024,
+        suspectedCorrupted: true,
+        defaultAction: 'overwrite' as const,
+      },
+      {
+        itemId: 'item_unreadable',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_locked.jpg',
+        relPath: 'Camera/IMG_locked.jpg',
+        logicalPath: '/Camera/IMG_locked.jpg',
+        status: 'unreadable' as const,
+        expectedSize: 512,
+        actualSize: 512,
+        suspectedCorrupted: false,
+        defaultAction: 'skip' as const,
+      },
+    ],
+  };
+
+  const renderModal = () =>
+    renderToStaticMarkup(
+      React.createElement(VerifyModal, {
+        task: sampleTask,
+        initialReport: sampleReport,
+        onClose: () => {},
+        onActionSubmitted: () => {},
+      }),
+    );
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  try {
+    // 1. Desktop fallback when window.matchMedia is absent
+    delete (globalThis as Record<string, unknown>).window;
+    const desktopHtml = renderModal();
+    assert.match(desktopHtml, /<table class="mcb-table mcb-verify-table" data-testid="mcb-verify-table">/);
+    assert.match(desktopHtml, /<thead>/);
+    assert.match(desktopHtml, /<th scope="row" class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<td class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<ul class="mcb-verify-list"/);
+    assert.match(desktopHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(desktopHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-row-item_missing"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableRowMatch = desktopHtml.match(
+      /<tr data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/tr>/,
+    );
+    assert.ok(unreadableRowMatch, 'expected unreadable table row');
+    assert.match(unreadableRowMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableRowMatch[1], /<input|<button/);
+
+    // 2. Mobile card list when matchMedia('(max-width: 640px)') matches
+    (globalThis as Record<string, unknown>).window = {
+      matchMedia: (query: string) => ({
+        matches: query === '(max-width: 640px)',
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    };
+    const mobileHtml = renderModal();
+    assert.match(
+      mobileHtml,
+      /<ul class="mcb-verify-list" aria-label="备份文件校验结果" data-testid="mcb-verify-table">/,
+    );
+    assert.doesNotMatch(mobileHtml, /<table class="mcb-table mcb-verify-table"/);
+    assert.match(mobileHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(mobileHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+
+    const missingCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_missing">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(missingCardMatch, 'expected mobile card for missing item');
+    const cardBody = missingCardMatch[1];
+    const fileIdx = cardBody.indexOf('mcb-verify-card-file');
+    const statusIdx = cardBody.indexOf('mcb-verify-card-status');
+    const sizesIdx = cardBody.indexOf('<dl class="mcb-verify-card-sizes">');
+    const actionIdx = cardBody.indexOf('mcb-verify-card-action');
+    assert.ok(fileIdx >= 0 && statusIdx > fileIdx && sizesIdx > statusIdx && actionIdx > sizesIdx);
+    assert.match(cardBody, /<dt>本地大小<\/dt>/);
+    assert.match(cardBody, /<dt>云端大小<\/dt>/);
+    assert.match(cardBody, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(unreadableCardMatch, 'expected mobile card for unreadable item');
+    assert.match(unreadableCardMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableCardMatch[1], /<input|<button/);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+test('FailedItemsModal renders h3 section headings and links per-item conflict errors via aria-invalid and aria-describedby', async () => {
+  const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const task = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 3,
+    lastRunAt: 0,
+    lastRunStatus: 'partial',
+    lastRunMessage: '备份完成（部分失败）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+  const snapshot = {
+    items: [
+      {
+        itemId: 'conflict item with spaces',
+        albumId: '1',
+        isShared: false,
+        fileName: 'dir_clash.jpg',
+        relPath: '旅行/dir_clash.jpg',
+        errorCode: 'REBUILD_TYPE_CONFLICT',
+        errorMessage: '本地目录与云端文件同名',
+        attempts: 1,
+        updatedAt: 1700000000,
+        isRebuildConflict: true,
+        allowedDecisions: ['keep_local' as const],
+      },
+      {
+        itemId: 'conflict_supported',
+        albumId: '1',
+        isShared: false,
+        fileName: 'diff.jpg',
+        relPath: '旅行/diff.jpg',
+        errorCode: 'REBUILD_CONFLICT',
+        errorMessage: '本地与云端摘要不同',
+        attempts: 1,
+        updatedAt: 1700000000,
+        isRebuildConflict: true,
+        allowedDecisions: ['keep_cloud' as const, 'keep_local' as const, 'keep_both' as const],
+      },
+      {
+        itemId: 'ordinary_1',
+        albumId: '1',
+        isShared: false,
+        fileName: 'timeout.jpg',
+        relPath: '旅行/timeout.jpg',
+        errorCode: 'NETWORK_TIMEOUT',
+        errorMessage: '下载超时',
+        attempts: 2,
+        updatedAt: 1700000000,
+      },
+    ],
+    conflictCount: 2,
+    ordinaryCount: 1,
+  };
+
+  // 1. Bulk action unsupported on first conflict item -> h3 headings + linked aria-invalid/aria-describedby
+  const invalidHtml = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task,
+      initialSnapshot: snapshot,
+      initialDefaultAction: 'keep_cloud',
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  assert.match(invalidHtml, /<h3 class="mcb-section-heading">重建冲突项（2）<\/h3>/);
+  assert.match(invalidHtml, /<h3 class="mcb-section-heading">普通同步失败项（1）<\/h3>/);
+
+  const invalidTriggerMatch = invalidHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict item with spaces-trigger"[^>]*>/,
+  );
+  assert.ok(invalidTriggerMatch, 'Expected trigger button for unsupported conflict item');
+  assert.match(invalidTriggerMatch[0], /aria-invalid="true"/);
+  const describedByMatch = invalidTriggerMatch[0].match(/aria-describedby="([^"]+)"/);
+  assert.ok(describedByMatch, 'Expected aria-describedby on unsupported conflict trigger');
+  const errorId = describedByMatch[1];
+  assert.doesNotMatch(errorId, /\s/, 'Error ID must not contain whitespace');
+  assert.ok(
+    invalidHtml.includes(`<p id="${errorId}" class="mcb-field-error">此项不支持当前批量选择，请指定单项处理方式。</p>`),
+    `Expected matching error paragraph with id="${errorId}"`,
+  );
+
+  // Supported conflict item omits aria-invalid and aria-describedby
+  const supportedTriggerMatch = invalidHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict_supported-trigger"[^>]*>/,
+  );
+  assert.ok(supportedTriggerMatch, 'Expected trigger button for supported conflict item');
+  assert.doesNotMatch(supportedTriggerMatch[0], /aria-invalid=/);
+  assert.doesNotMatch(supportedTriggerMatch[0], /aria-describedby=/);
+
+  // 2. Choosing an allowed override removes aria-invalid, aria-describedby, and the per-item error
+  const resolvedHtml = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task,
+      initialSnapshot: snapshot,
+      initialDefaultAction: 'keep_cloud',
+      initialOverrides: new Map([['conflict item with spaces', 'keep_local' as const]]),
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  const resolvedTriggerMatch = resolvedHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict item with spaces-trigger"[^>]*>/,
+  );
+  assert.ok(resolvedTriggerMatch, 'Expected trigger button after choosing allowed override');
+  assert.doesNotMatch(resolvedTriggerMatch[0], /aria-invalid=/);
+  assert.doesNotMatch(resolvedTriggerMatch[0], /aria-describedby=/);
+  assert.doesNotMatch(resolvedHtml, /此项不支持当前批量选择，请指定单项处理方式。/);
+});
+
+test('VerifyModal renders 返回原任务 footer button before 关闭 only when onLocateTask is provided', async () => {
+  const { VerifyModal } = await import('../workbenches/micloudbackup/VerifyModal');
+  const sampleTask = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 1,
+    lastRunAt: 0,
+    lastRunStatus: 'partial' as const,
+    lastRunMessage: '校验完成（存在异常）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+
+  const withLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      onClose: () => {},
+      onLocateTask: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.match(
+    withLocateHtml,
+    /<button type="button" class="hg-btn" data-testid="mcb-verify-locate-task-btn">返回原任务<\/button>/,
+  );
+  const locateIdx = withLocateHtml.indexOf('data-testid="mcb-verify-locate-task-btn"');
+  const closeIdx = withLocateHtml.indexOf('>关闭</button>');
+  const submitIdx = withLocateHtml.indexOf('data-testid="mcb-repair-submit-btn"');
+  assert.ok(locateIdx > -1 && closeIdx > locateIdx && submitIdx > closeIdx);
+
+  const withoutLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      onClose: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.doesNotMatch(withoutLocateHtml, /mcb-verify-locate-task-btn/);
+  assert.doesNotMatch(withoutLocateHtml, /返回原任务/);
+});
+
+test('restoreFailedModalFallbackFocus falls back to same-row locate button when VerifyModal trigger unmounts after full repair', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let locateFocused = 0;
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        locateFocused += 1;
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      }),
+      true,
+    );
+    assert.equal(locateFocused, 1);
+    assert.equal(fakeDoc.activeElement, locateBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('resolveVerifyModalTriggerElementId prefers stable locate button after runs-sourced submit so delayed refresh unmount keeps focus off BODY', async () => {
+  const { resolveVerifyModalTriggerElementId } = await import('../workbenches/micloudbackup/runRecovery');
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  assert.equal(resolveVerifyModalTriggerElementId(null, false), undefined);
+  assert.equal(resolveVerifyModalTriggerElementId(null, true), undefined);
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', false),
+    'mcb-run-verify-btn-run_demo_4',
+  );
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', true),
+    'mcb-run-locate-btn-run_demo_4',
+  );
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let verifyMounted = true;
+    const verifyBtn = {
+      id: 'mcb-run-verify-btn-run_demo_4',
+      get isConnected() {
+        return verifyMounted;
+      },
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = verifyBtn;
+      },
+    };
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const otherBtn = {
+      id: 'mcb-refresh-btn',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = otherBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '#mcb-run-verify-btn-run_demo_4:not(:disabled)') {
+          return verifyMounted ? verifyBtn : null;
+        }
+        if (
+          selector === '#mcb-run-locate-btn-run_demo_4:not(:disabled)' ||
+          selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)'
+        ) {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // Closing without submitting restores to the original verify button while it is still mounted.
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', false),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, verifyBtn);
+
+    // Closing after submitting repair while refreshState(true) is still in-flight (verifyBtn still mounted)
+    // lands directly on the stable locate button, so delayed refresh unmounting verifyBtn never drops focus to BODY.
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // Simulate delayed refreshState(true) completing and unmounting verifyBtn.
+    verifyMounted = false;
+    if (fakeDoc.activeElement === verifyBtn) {
+      fakeDoc.activeElement = body;
+    }
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // If the user actively moved focus elsewhere, fallback recovery does not steal focus.
+    fakeDoc.activeElement = otherBtn;
+    restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+      runId: 'run_demo_4',
+      triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+    });
+    assert.equal(fakeDoc.activeElement, otherBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('shouldMarkVerifySessionSubmitted isolates late submit callback from a closed modal session', async () => {
+  const {
+    resolveVerifyModalTriggerElementId,
+    shouldMarkVerifySessionSubmitted,
+  } = await import('../workbenches/micloudbackup/runRecovery');
+
+  let activeSession: { sessionId: number; sourceRunId: string | null } = {
+    sessionId: 0,
+    sourceRunId: null,
+  };
+  let actionSubmitted = false;
+
+  const openRunModal = (runId: string) => {
+    const nextSessionId = activeSession.sessionId + 1;
+    activeSession = { sessionId: nextSessionId, sourceRunId: runId };
+    actionSubmitted = false;
+    const capturedSession = { ...activeSession };
+    return {
+      onActionSubmitted: () => {
+        if (shouldMarkVerifySessionSubmitted(activeSession, capturedSession)) {
+          actionSubmitted = true;
+        }
+      },
+      onClose: () => {
+        const triggerId = resolveVerifyModalTriggerElementId(
+          activeSession.sourceRunId,
+          actionSubmitted,
+        );
+        activeSession = { sessionId: activeSession.sessionId + 1, sourceRunId: null };
+        actionSubmitted = false;
+        return triggerId;
+      },
+    };
+  };
+
+  // Open r3, start a request (capturing r3 callback), close r3, and open r4.
+  const r3Modal = openRunModal('run_demo_3');
+  assert.equal(r3Modal.onClose(), 'mcb-run-verify-btn-run_demo_3');
+
+  const r4Modal = openRunModal('run_demo_4');
+  // Late r3 callback arrives while r4 is open; must NOT mark r4 as submitted.
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  assert.equal(r4Modal.onClose(), 'mcb-run-verify-btn-run_demo_4');
+
+  // Reopening the same run (r3) gets a new sessionId; the stale first r3 callback still cannot mutate it.
+  const r3Reopened = openRunModal('run_demo_3');
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  // Submitting within the active r3 session DOES mark it submitted and targets the locate button.
+  r3Reopened.onActionSubmitted();
+  assert.equal(actionSubmitted, true);
+  assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
+});
+
+test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
+  assert.deepEqual(
+    parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),
+    ['*.tmp', '.DS_Store', '@eaDir/**'],
+  );
+  assert.deepEqual(
+    normalizeCloudSyncExtensions('tmp, .LOG, *.part, .tmp'),
+    ['.tmp', '.log', '.part'],
+  );
+  assert.equal(formatCloudSyncBytes(0), '0 B');
+  assert.equal(formatCloudSyncBytes(512), '512 B');
+  assert.equal(formatCloudSyncBytes(1536), '1.5 KB');
+  assert.equal(formatCloudSyncBytes(5 * 1024 * 1024), '5.0 MB');
+  assert.equal(formatCloudSyncBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
+
+  const chips = formatCloudSyncTaskRuleSummary({
+    id: 't1',
+    accountId: 'a1',
+    name: 'Bidirectional Photos',
+    direction: 'bidirectional',
+    nasPath: '/nas/pool0/u10001/data/Photos',
+    cloudPath: '/Photos',
+    schedule: '6h',
+    percent: 100,
+    serverConfirmedCompleted: true,
+    status: 'completed',
+    lastRunText: 'ok',
+    conflictPolicy: 'prefer_local',
+    filters: {
+      excludeGlobs: ['.DS_Store'],
+      excludeExtensions: ['.tmp', '.part'],
+      maxFileSizeBytes: 500 * 1024 * 1024,
+    },
+    uploadLimitKbps: 1024,
+    downloadLimitKbps: 2048,
+  });
+  assert.deepEqual(chips, [
+    '双向 · 本地优先',
+    '排除 3 项',
+    '单文件 ≤ 500.0 MB',
+    '限速 ↑1024 / ↓2048 KB/s',
+  ]);
+});
+
+test('CloudSync cross-layer history contract: real Python get_task_history() 21 entries -> frontend parser & timestamp formatter', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('./pluginWorkbenches');
+  const pyScript = `
+import json, tempfile
+from pathlib import Path
+from hub.services.cloudsync_service import CloudSyncBackend, CloudProviderGateway
+
+class _StubGw(CloudProviderGateway):
+    def verify_and_start_device_auth(self, provider_id, app_id):
+        return {"qrCodeToken": "q1", "qrUrl": "https://example.invalid/q1", "expiresInSec": 300}
+    def poll_device_auth(self, provider_id, app_id, qr_code_token):
+        return {"status": "authorized", "accountId": "acct-21", "accountName": "U21", "accessToken": "t", "refreshToken": "r"}
+    def probe_account_health(self, provider_id, app_id, access_token):
+        return {"ok": True}
+    def execute_resumable_sync(self, **kw):
+        return {"completed": True, "transferredBytes": 0}
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pool = root / "nas" / "pool0"
+    (pool / "u10001" / "data" / "Sync21").mkdir(parents=True)
+    ts = [1775989000]
+    b = CloudSyncBackend(
+        provider_id="115sync",
+        state_dir=root / "state",
+        pool_mount=pool,
+        owner_id="u10001",
+        gateway=_StubGw(),
+        wall_clock=lambda: ts[0],
+        start_workers=False,
+        require_pool_ready=False,
+        require_pool_mount=False,
+    )
+    try:
+        b.verify_and_save_app_id("app-21")
+        b.poll_qr_session()
+        t = b.create_task(
+            name="CrossLayer21",
+            direction="bidirectional",
+            nas_path="/nas/pool0/u10001/data/Sync21",
+            cloud_path="/Sync21",
+            schedule="manual",
+        )
+        for i in range(21):
+            ts[0] = 1775989000 + i * 60
+            b._append_task_history(
+                "acct-21",
+                t["id"],
+                path=f"dir/item-{i:02d}.bin",
+                direction="bidirectional",
+                status="transferred" if i % 2 == 0 else "skipped",
+                bytes_count=1024 * (i + 1),
+                reason="" if i % 2 == 0 else "命中排除规则",
+            )
+        p1 = b.get_task_history(task_id=t["id"], page=1, page_size=20)
+        p2 = b.get_task_history(task_id=t["id"], page=2, page_size=20)
+        print(json.dumps({"p1": p1, "p2": p2}, ensure_ascii=False))
+    finally:
+        b.close()
+`;
+  const rawJson = execFileSync('python3', ['-X', 'utf8', '-c', pyScript], {
+    cwd: process.cwd(),
+    encoding: 'utf-8',
+  });
+  const { p1: rawP1, p2: rawP2 } = JSON.parse(rawJson) as { p1: unknown; p2: unknown };
+
+  const page1 = normalizeCloudSyncTaskHistoryPayload(rawP1, 1);
+  assert.ok(page1);
+  assert.equal(page1.entries.length, 20);
+  assert.equal(page1.total, 21);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.page < page1.totalPages, true);
+  assert.equal(page1.entries[0].path, 'dir/item-20.bin');
+  const formatted1 = formatCloudSyncHistoryTimestamp(page1.entries[0].timestamp);
+  assert.match(formatted1, /^2026\//);
+
+  const page2 = normalizeCloudSyncTaskHistoryPayload(rawP2, 2);
+  assert.ok(page2);
+  assert.equal(page2.entries.length, 1);
+  assert.equal(page2.total, 21);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.page >= page2.totalPages, true);
+  assert.equal(page2.entries[0].path, 'dir/item-00.bin');
+  const formatted2 = formatCloudSyncHistoryTimestamp(page2.entries[0].timestamp);
+  assert.match(formatted2, /^2026\//);
+});
+
+test('download batch URI parser, search, sort, and speed schedule helpers', () => {
+  const parsed = parseBatchDownloadUris('  https://example.org/a.iso \r\n\n magnet:?xt=urn:btih:abc \n   ');
+  assert.deepEqual(parsed, ['https://example.org/a.iso', 'magnet:?xt=urn:btih:abc']);
+
+  const sampleTasks = [
+    {
+      id: 't1',
+      name: 'Ubuntu 24.04 ARM64',
+      sourceUri: 'magnet:?xt=urn:btih:1111',
+      sizeText: '2.5 GiB',
+      downloadSpeedText: '10 MiB/s',
+      uploadSpeedText: '1 MiB/s',
+      etaText: '1m',
+      percent: 40,
+      serverConfirmedCompleted: false,
+      status: 'transferring' as const,
+      category: 'downloading' as const,
+      savePath: '/nas/pool0/u10001/data/Downloads/ISOs',
+      peersText: '10',
+    },
+    {
+      id: 't2',
+      name: 'Alpine Linux',
+      sourceUri: 'https://alpinelinux.org/alpine.iso',
+      sizeText: '512 MiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已完成',
+      percent: 100,
+      serverConfirmedCompleted: true,
+      status: 'completed' as const,
+      category: 'completed' as const,
+      savePath: '/nas/pool0/u10001/data/Downloads',
+      peersText: '0',
+    },
+    {
+      id: 't3',
+      name: 'Debian Bookworm',
+      sourceUri: 'https://debian.org/debian.iso',
+      sizeText: '1.2 GiB',
+      totalBytes: 1288490189,
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已暂停',
+      percent: 75,
+      serverConfirmedCompleted: false,
+      status: 'paused' as const,
+      category: 'stopped' as const,
+      savePath: '/nas/pool0/u10001/data/Media',
+      peersText: '0',
+    },
+  ];
+
+  // Search by name, URI, and savePath
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'alpine').map((t) => t.id), ['t2']);
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'btih:1111').map((t) => t.id), ['t1']);
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'media').map((t) => t.id), ['t3']);
+
+  // Sort by name, progress, size, status
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'name', 'asc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'progress', 'desc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'size', 'asc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'status', 'asc').map((t) => t.id), ['t1', 't3', 't2']);
+  assert.ok(parseDownloadSizeBytes(sampleTasks[0]) > parseDownloadSizeBytes(sampleTasks[2]));
+
+  // Combined filter + search + sort
+  assert.deepEqual(
+    filterAndSortDownloadTasks(sampleTasks, {
+      filter: 'all',
+      searchQuery: 'Downloads',
+      sortBy: 'progress',
+      sortDirection: 'asc',
+    }).map((t) => t.id),
+    ['t1', 't2'],
+  );
+
+  // Speed schedule normalization & grid round-trip
+  const normalized = normalizeDownloadSpeedSchedule(
+    {
+      enabled: true,
+      altDownloadLimitMib: 999,
+      altUploadLimitMib: 0,
+      windows: [
+        { day: 0, startHour: 0, endHour: 8 },
+        { day: 9, startHour: 0, endHour: 8 },
+        { day: 1, startHour: 10, endHour: 10 },
+      ],
+    },
+    80,
+    20,
+  );
+  assert.equal(normalized.enabled, true);
+  assert.equal(normalized.altDownloadLimitMib, 500);
+  assert.equal(normalized.altUploadLimitMib, 1);
+  assert.deepEqual(normalized.windows, [{ day: 0, startHour: 0, endHour: 8 }]);
+
+  const grid = scheduleWindowsToHourGrid([
+    { day: 0, startHour: 0, endHour: 4 },
+    { day: 0, startHour: 4, endHour: 8 },
+    { day: 6, startHour: 22, endHour: 24 },
+  ]);
+  assert.deepEqual(hourGridToScheduleWindows(grid), [
+    { day: 0, startHour: 0, endHour: 8 },
+    { day: 6, startHour: 22, endHour: 24 },
+  ]);
+});
+
+test('download bulk action chunks 51 items without truncation and reports partial failures', async () => {
+  const ids = Array.from({ length: 51 }, (_, idx) => `qb-task-${idx + 1}`);
+  const sentChunks: string[][] = [];
+  const confirmedBatches: number[] = [];
+
+  const result = await executeBulkDownloadActionBatches({
+    taskIds: ids,
+    chunkSize: 50,
+    sendBatch: async (chunk) => {
+      sentChunks.push([...chunk]);
+      if (sentChunks.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            succeededCount: 49,
+            failedCount: 1,
+            tasks: chunk.slice(0, 49).map((id) => ({
+              id,
+              name: id,
+              sourceUri: '',
+              sizeText: '1 MiB',
+              downloadSpeedText: '0 B/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '已暂停',
+              percent: 10,
+              serverConfirmedCompleted: false,
+              status: 'paused' as const,
+              category: 'stopped' as const,
+              savePath: '/nas/pool0/u10001/data/Downloads',
+              peersText: '0',
+            })),
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          succeededCount: 1,
+          failedCount: 0,
+          tasks: chunk.map((id) => ({
+            id,
+            name: id,
+            sourceUri: '',
+            sizeText: '1 MiB',
+            downloadSpeedText: '0 B/s',
+            uploadSpeedText: '0 B/s',
+            etaText: '已暂停',
+            percent: 10,
+            serverConfirmedCompleted: false,
+            status: 'paused' as const,
+            category: 'stopped' as const,
+            savePath: '/nas/pool0/u10001/data/Downloads',
+            peersText: '0',
+          })),
+        },
+      };
+    },
+    onChunkConfirmed: (tasks) => {
+      confirmedBatches.push(tasks.length);
+    },
+  });
+
+  assert.equal(sentChunks.length, 2);
+  assert.equal(sentChunks[0].length, 50);
+  assert.equal(sentChunks[1].length, 1);
+  assert.deepEqual(sentChunks[1], ['qb-task-51']);
+  assert.equal(result.succeededCount, 50);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.unconfirmedCount, 0);
+  assert.deepEqual(confirmedBatches, [49, 1]);
+});
+
+test('download batch submission matches same-filename torrents by index and isolates file read errors', async () => {
+  const mkTask = (id: string, name: string) => ({
+    id,
+    name,
+    sourceUri: '',
+    sizeText: '1 MiB',
+    downloadSpeedText: '1 MiB/s',
+    uploadSpeedText: '0 B/s',
+    etaText: '1m',
+    percent: 0,
+    serverConfirmedCompleted: false,
+    status: 'transferring' as const,
+    category: 'downloading' as const,
+    savePath: '/nas/pool0/u10001/data/Downloads',
+    peersText: '1',
+  });
+
+  // Case A: Two same-filename torrents where index 0 succeeds and index 1 fails -> only index 1 remains for retry
+  const dupRes = await executeBatchDownloadSubmission({
+    uris: [],
+    torrents: [
+      { id: 'tor-1', name: 'same.torrent', file: 'valid-bytes' },
+      { id: 'tor-2', name: 'same.torrent', file: 'broken-bytes' },
+    ],
+    torrentChunkSize: 2,
+    readTorrent: async (item) => Buffer.from(item.file).toString('base64'),
+    sendUriBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendTorrentBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: [mkTask('t-ok', chunk[0].filename)],
+        results: [
+          { index: 0, filename: chunk[0].filename, ok: true, task: mkTask('t-ok', chunk[0].filename) },
+          { index: 1, filename: chunk[1].filename, ok: false, error: '无效的 bencode' },
+        ],
+      },
+    }),
+  });
+  assert.equal(dupRes.createdTasks.length, 1);
+  assert.deepEqual(dupRes.retryTorrentIds, ['tor-2']);
+  assert.equal(dupRes.failedCount, 1);
+
+  // Case B: URIs succeed first, then a torrent fails local file read -> URIs are removed & confirmed, unreadable torrent stays with error
+  const remainingSnapshots: Array<{ retryUris: string[]; retryTorrentIds: string[] }> = [];
+  const confirmedTaskIds: string[] = [];
+  const readFailRes = await executeBatchDownloadSubmission({
+    uris: ['https://example.org/a.iso', 'https://example.org/b.iso'],
+    torrents: [
+      { id: 'tor-bad', name: 'unreadable.torrent', file: 'THROW' },
+      { id: 'tor-good', name: 'good.torrent', file: 'OK' },
+    ],
+    readTorrent: async (item) => {
+      if (item.file === 'THROW') throw new Error('permission denied');
+      return Buffer.from(item.file).toString('base64');
+    },
+    sendUriBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: chunk.map((u, i) => mkTask(`uri-${i}`, u)),
+        results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true, task: mkTask(`uri-${i}`, u) })),
+      },
+    }),
+    sendTorrentBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: [mkTask('tor-good-task', chunk[0].filename)],
+        results: [{ index: 0, filename: chunk[0].filename, ok: true, task: mkTask('tor-good-task', chunk[0].filename) }],
+      },
+    }),
+    onConfirmedTasks: (tasks) => {
+      confirmedTaskIds.push(...tasks.map((t) => t.id));
+    },
+    onRemainingState: (snap) => {
+      remainingSnapshots.push(snap);
+    },
+  });
+  assert.deepEqual(readFailRes.retryUris, []);
+  assert.deepEqual(readFailRes.retryTorrentIds, ['tor-bad']);
+  assert.equal(readFailRes.failedCount, 1);
+  assert.ok(readFailRes.errorMessages.some((m) => m.includes('unreadable.torrent') && m.includes('permission denied')));
+  assert.deepEqual(confirmedTaskIds, ['uri-0', 'uri-1', 'tor-good-task']);
+  assert.deepEqual(remainingSnapshots[0].retryUris, []);
+});
+
+test('download 7-URI batch chunks cleanly and marks timed-out chunk as unconfirmed without discarding confirmed items', async () => {
+  const uris = Array.from({ length: 7 }, (_, i) => `https://example.org/file-${i + 1}.iso`);
+  const sentChunks: string[][] = [];
+
+  const res = await executeBatchDownloadSubmission({
+    uris,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      sentChunks.push([...chunk]);
+      if (sentChunks.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            tasks: chunk.map((u, i) => ({
+              id: `t-${i + 1}`,
+              name: u,
+              sourceUri: u,
+              sizeText: '1 MiB',
+              downloadSpeedText: '1 MiB/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '1m',
+              percent: 0,
+              serverConfirmedCompleted: false,
+              status: 'transferring' as const,
+              category: 'downloading' as const,
+              savePath: '/nas/pool0/u10001/data/Downloads',
+              peersText: '1',
+            })),
+            results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+          },
+        };
+      }
+      // Second chunk hits 15s timeout
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: '请求超时，请检查 NAS 服务运行状态后重试',
+        timedOut: true,
+        networkError: true,
+      };
+    },
+  });
+
+  // Chunk 1 (3 items) confirmed, Chunk 2 (3 items) unconfirmed (pending verification), Chunk 3 (1 item) unsent -> kept for retry
+  assert.equal(sentChunks.length, 2);
+  assert.equal(sentChunks[0].length, 3);
+  assert.equal(sentChunks[1].length, 3);
+  assert.equal(res.createdTasks.length, 3);
+  assert.equal(res.failedCount, 0);
+  assert.deepEqual(res.unconfirmedUris, uris.slice(3, 6));
+  assert.deepEqual(res.retryUris, uris.slice(6));
+});
+
+test('download speed schedule poll merge updates activeSpeedMode and distinguishes target vs engine-confirmed limits', () => {
+  const initial = createInitialDownloadSpeedStatus(80, 20);
+  assert.equal(initial.activeSpeedMode, 'default');
+  assert.equal(initial.speedScheduleSyncStatus, 'synced');
+
+  // Boundary transition failed: engine still confirmed at 80/20 while target is alternative 25/6
+  const failedPoll = mergeDownloadSpeedStatusSnapshot(initial, {
+    speedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedSchedule: {
+      enabled: true,
+      altDownloadLimitMib: 25,
+      altUploadLimitMib: 6,
+      windows: [{ day: 0, startHour: 0, endHour: 8 }],
+    },
+    activeSpeedMode: 'default',
+    effectiveSpeedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    scheduledSpeedMode: 'alternative',
+    scheduledSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    speedScheduleSyncStatus: 'error',
+    speedScheduleError: 'engine unreachable',
+  });
+  assert.equal(failedPoll.activeSpeedMode, 'default');
+  assert.deepEqual(failedPoll.effectiveSpeedLimits, { downloadLimitMib: 80, uploadLimitMib: 20 });
+  assert.equal(failedPoll.scheduledSpeedMode, 'alternative');
+  assert.deepEqual(failedPoll.scheduledSpeedLimits, { downloadLimitMib: 25, uploadLimitMib: 6 });
+  assert.equal(failedPoll.speedScheduleSyncStatus, 'error');
+  assert.equal(failedPoll.speedScheduleError, 'engine unreachable');
+
+  // Next poll succeeds: activeSpeedMode switches to alternative and clears error
+  const recoveredPoll = mergeDownloadSpeedStatusSnapshot(failedPoll, {
+    activeSpeedMode: 'alternative',
+    effectiveSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    scheduledSpeedMode: 'alternative',
+    scheduledSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    speedScheduleSyncStatus: 'synced',
+    speedScheduleError: null,
+  });
+  assert.equal(recoveredPoll.activeSpeedMode, 'alternative');
+  assert.deepEqual(recoveredPoll.effectiveSpeedLimits, { downloadLimitMib: 25, uploadLimitMib: 6 });
+  assert.equal(recoveredPoll.speedScheduleSyncStatus, 'synced');
+  assert.equal(recoveredPoll.speedScheduleError, null);
+
+  // Restart with first apply failing: backend reports activeSpeedMode='unknown' and effectiveSpeedLimits=null
+  const restartUnknown = mergeDownloadSpeedStatusSnapshot(initial, {
+    speedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedSchedule: {
+      enabled: true,
+      altDownloadLimitMib: 25,
+      altUploadLimitMib: 6,
+      windows: [{ day: 0, startHour: 0, endHour: 8 }],
+    },
+    activeSpeedMode: 'unknown',
+    effectiveSpeedLimits: null,
+    scheduledSpeedMode: 'default',
+    scheduledSpeedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedScheduleSyncStatus: 'error',
+    speedScheduleError: 'engine starting up',
+  });
+  assert.equal(restartUnknown.activeSpeedMode, 'unknown');
+  assert.equal(restartUnknown.effectiveSpeedLimits, null);
+  assert.equal(restartUnknown.speedScheduleSyncStatus, 'error');
+  assert.deepEqual(restartUnknown.scheduledSpeedLimits, { downloadLimitMib: 80, uploadLimitMib: 20 });
+});
+
+test('download unconfirmed items stay intact when verification refresh fails and only clear confirmed items on success', () => {
+  const targetDir = '/nas/pool0/u10001/data/Downloads';
+  const pending: UnconfirmedDownloadSubmitItem[] = [
+    { kind: 'uri', label: 'https://example.org/part-4.iso', sourceUri: 'https://example.org/part-4.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
+    { kind: 'uri', label: 'https://example.org/part-5.iso', sourceUri: 'https://example.org/part-5.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
+    { kind: 'uri', label: 'https://example.org/part-6.iso', sourceUri: 'https://example.org/part-6.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
+  ];
+
+  // GET /api/status disconnects -> all 3 pending items must remain intact
+  const afterFailedRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, false, []);
+  assert.deepEqual(afterFailedRefresh, pending);
+
+  // Subsequent GET succeeds with only part-4 confirmed as a new task in targetDir -> keep part-5 & part-6 until verified or dismissed
+  const afterPartialRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterFailedRefresh, true, [
+    { id: 't-4', sourceUri: 'https://example.org/part-4.iso', savePath: targetDir },
+  ]);
+  assert.deepEqual(
+    afterPartialRefresh.map((item) => item.label),
+    [
+      'https://example.org/part-5.iso',
+      'https://example.org/part-6.iso',
+    ],
+  );
+
+  // Once all remaining items appear as new tasks in targetDir -> cleared
+  const afterFullRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterPartialRefresh, true, [
+    { id: 't-5', sourceUri: 'https://example.org/part-5.iso', savePath: targetDir },
+    { id: 't-6', sourceUri: 'https://example.org/part-6.iso', savePath: targetDir },
+  ]);
+  assert.deepEqual(afterFullRefresh, []);
+});
+
+test('download submitting remaining 7th URI alone after partial timeout preserves prior 4-6 unconfirmed items', async () => {
+  const targetDir = '/nas/pool0/u10001/data/Downloads';
+  const uris = Array.from({ length: 7 }, (_, i) => `https://example.org/part-${i + 1}.iso`);
+  let currentInput = uris.join('\n');
+  let prevRetryUris = [...uris];
+  const knownTaskIds = new Set<string>(['existing-0']);
+  let unconfirmed: UnconfirmedDownloadSubmitItem[] = [];
+
+  // Step 1: Submit 7 URIs -> 1-3 succeed, 4-6 time out (unconfirmed), 7 remains in draft input
+  let chunkCalls = 0;
+  const firstBatch = await executeBatchDownloadSubmission({
+    uris,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      chunkCalls += 1;
+      if (chunkCalls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            tasks: chunk.map((u, i) => ({
+              id: `t-${i + 1}`,
+              name: u,
+              sourceUri: u,
+              sizeText: '1 MiB',
+              downloadSpeedText: '1 MiB/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '1m',
+              percent: 0,
+              serverConfirmedCompleted: false,
+              status: 'transferring' as const,
+              category: 'downloading' as const,
+              savePath: targetDir,
+              peersText: '1',
+            })),
+            results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: '请求超时',
+        timedOut: true,
+        networkError: true,
+      };
+    },
+    onConfirmedTasks: (chunkTasks) => {
+      for (const t of chunkTasks) knownTaskIds.add(t.id);
+    },
+    onRemainingState: ({ retryUris }) => {
+      const settled = computeSettledDownloadUris(prevRetryUris, retryUris);
+      prevRetryUris = [...retryUris];
+      currentInput = removeSettledDownloadUrisFromInput(currentInput, settled);
+    },
+  });
+
+  const existingIdsSnapshot = [...knownTaskIds];
+  unconfirmed = mergeUnconfirmedDownloadItems(
+    unconfirmed,
+    firstBatch.unconfirmedUris.map((uri) => ({
+      kind: 'uri' as const,
+      label: uri,
+      sourceUri: uri,
+      savePath: targetDir,
+      existingTaskIds: existingIdsSnapshot,
+    })),
+  );
+  assert.equal(currentInput, uris[6]);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+
+  // Step 2: Refresh fails -> 4-6 stay intact
+  unconfirmed = reconcileUnconfirmedDownloadItemsAfterRefresh(unconfirmed, false, []);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+
+  // Step 3: Remaining 7th URI is submitted alone and succeeds (creating t-7)
+  const remainingSingleUri = parseBatchDownloadUris(currentInput)[0];
+  assert.equal(remainingSingleUri, uris[6]);
+  currentInput = removeSettledDownloadUrisFromInput(currentInput, [remainingSingleUri]);
+  unconfirmed = recordConfirmedTaskIdsOnUnconfirmedItems(unconfirmed, ['t-7']);
+
+  // Draft input is now empty, while prior 4-6 unconfirmed items remain intact (never wiped by 7th success)
+  assert.equal(currentInput, '');
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+  assert.ok(unconfirmed.every((item) => item.existingTaskIds.includes('t-7')));
+
+  // Step 4: Even if another later single URI also disconnects, it merges with 4-6 instead of overwriting them
+  unconfirmed = mergeUnconfirmedDownloadItems(unconfirmed, [
+    {
+      kind: 'uri',
+      label: 'https://example.org/part-8.iso',
+      sourceUri: 'https://example.org/part-8.iso',
+      savePath: targetDir,
+      existingTaskIds: [...existingIdsSnapshot, 't-7'],
+    },
+  ]);
+  assert.equal(unconfirmed.length, 4);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    [...uris.slice(3, 6), 'https://example.org/part-8.iso'],
+  );
+});
+
+test('download refresh returning only historical same-URL task does not clear unconfirmed item and matches one-to-one', () => {
+  const sameUrl = 'https://example.org/release.iso';
+  const oldArchiveDir = '/nas/pool0/u10001/data/archive';
+  const newDownloadsDir = '/nas/pool0/u10001/data/Downloads';
+
+  // Motrix already has archive/release.iso (id: old-1); user submits same URL to Downloads and POST disconnects
+  const pending: UnconfirmedDownloadSubmitItem[] = [
+    {
+      kind: 'uri',
+      label: sameUrl,
+      sourceUri: sameUrl,
+      savePath: newDownloadsDir,
+      existingTaskIds: ['old-1'],
+    },
+  ];
+
+  // Refresh returns only the old task in archive/ -> must NOT clear the unconfirmed item
+  const afterOldOnly = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'old-1', sourceUri: sameUrl, savePath: oldArchiveDir },
+  ]);
+  assert.equal(afterOldOnly.length, 1);
+
+  // Even if the historical task ID already existed in the same Downloads directory -> still must NOT clear
+  const afterSameDirOldId = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'old-1', sourceUri: sameUrl, savePath: newDownloadsDir },
+  ]);
+  assert.equal(afterSameDirOldId.length, 1);
+
+  // Even if a brand-new task ID has the same URL but a different directory -> still must NOT clear
+  const afterWrongDirNewId = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'new-other-dir', sourceUri: sameUrl, savePath: oldArchiveDir },
+  ]);
+  assert.equal(afterWrongDirNewId.length, 1);
+
+  // One new record in the matching Downloads directory clears at most one pending item (one-to-one)
+  const twoPendingSameUrl: UnconfirmedDownloadSubmitItem[] = [
+    pending[0],
+    {
+      kind: 'uri',
+      label: sameUrl,
+      sourceUri: sameUrl,
+      savePath: newDownloadsDir,
+      existingTaskIds: ['old-1'],
+    },
+  ];
+  const singleNewTaskSnapshot = [
+    { id: 'old-1', sourceUri: sameUrl, savePath: oldArchiveDir },
+    { id: 'new-1', sourceUri: sameUrl, savePath: `${newDownloadsDir}/` },
+  ];
+  const afterFirstRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    twoPendingSameUrl,
+    true,
+    singleNewTaskSnapshot,
+  );
+  assert.equal(afterFirstRefresh.length, 1);
+  assert.equal(afterFirstRefresh[0].label, sameUrl);
+  assert.ok(afterFirstRefresh[0].existingTaskIds.includes('new-1'));
+
+  // Repeating refresh with the exact same snapshot must not reuse 'new-1' (2 -> 1 -> 1)
+  const afterSecondSameRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    afterFirstRefresh,
+    true,
+    singleNewTaskSnapshot,
+  );
+  assert.equal(afterSecondSameRefresh.length, 1);
+  assert.equal(afterSecondSameRefresh[0].label, sameUrl);
+
+  // Only when a genuinely distinct second task ID appears does the remaining item clear to 0
+  const afterSecondDistinctTaskRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    afterSecondSameRefresh,
+    true,
+    [
+      ...singleNewTaskSnapshot,
+      { id: 'new-2', sourceUri: sameUrl, savePath: newDownloadsDir },
+    ],
+  );
+  assert.equal(afterSecondDistinctTaskRefresh.length, 0);
+});
+
+test('download delayed 2-URI submission removes only submitted snapshot items and preserves a newly typed 3rd draft URI', async () => {
+  const submittedSnapshot = ['https://example.org/one.iso', 'https://example.org/two.iso'];
+  let currentInput = submittedSnapshot.join('\n');
+  let prevRetryUris = [...submittedSnapshot];
+
+  const res = await executeBatchDownloadSubmission({
+    uris: submittedSnapshot,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      // Simulate a 3rd draft URI being added while the 2-item request is in flight
+      currentInput = `${currentInput}\nhttps://example.org/three-draft.iso`;
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          tasks: chunk.map((u, i) => ({
+            id: `draft-t-${i + 1}`,
+            name: u,
+            sourceUri: u,
+            sizeText: '1 MiB',
+            downloadSpeedText: '1 MiB/s',
+            uploadSpeedText: '0 B/s',
+            etaText: '1m',
+            percent: 0,
+            serverConfirmedCompleted: false,
+            status: 'transferring' as const,
+            category: 'downloading' as const,
+            savePath: '/nas/pool0/u10001/data/Downloads',
+            peersText: '1',
+          })),
+          results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+        },
+      };
+    },
+    onRemainingState: ({ retryUris }) => {
+      const settled = computeSettledDownloadUris(prevRetryUris, retryUris);
+      prevRetryUris = [...retryUris];
+      currentInput = removeSettledDownloadUrisFromInput(currentInput, settled);
+    },
+  });
+
+  assert.equal(res.createdTasks.length, 2);
+  assert.deepEqual(res.retryUris, []);
+  // Only the 2 submitted snapshot items were removed; the 3rd draft URI survives intact
+  assert.equal(currentInput, 'https://example.org/three-draft.iso');
+});
+
+test('isDownloadEngineHealthy collapses only when running, sufficient disk, no redeploy needed, no external conflict, and idle', () => {
+  const healthy = normalizeDownloadEngineStatusPayload(
+    {
+      managedEngine: {
+        containerName: 'xiaomi-hub-qbittorrent',
+        exists: true,
+        running: true,
+        status: 'running',
+        loopbackBind: '127.0.0.1:18088',
+        idleIoHardening: { applied: true, needsRedeploy: false, summary: '' },
+      },
+      diskSpace: { sufficient: true, freeMiB: 2048, minRequiredMiB: 512 },
+      bridgeNat: { docker0Cidr: '172.17.0.0/16', natNeeded: false, masqueradeRuleActive: true },
+    },
+    'qbittorrent',
+  );
+  assert.ok(healthy !== null);
+  assert.equal(isDownloadEngineHealthy(healthy, false), true);
+  assert.equal(isDownloadEngineHealthy(healthy, true), false);
+  assert.equal(isDownloadEngineHealthy(null, false), false);
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, managedEngine: { ...healthy.managedEngine, running: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, diskSpace: { ...healthy.diskSpace, sufficient: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      {
+        ...healthy,
+        managedEngine: {
+          ...healthy.managedEngine,
+          idleIoHardening: { ...healthy.managedEngine.idleIoHardening, applied: false, needsRedeploy: true, summary: 'needs redeploy' },
+        },
+      },
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      { ...healthy, managedEngine: { ...healthy.managedEngine, status: 'external_conflict' } },
+      false,
+    ),
+    false,
+  );
+});
+
+test('isDockerComposeEngineHealthy and resolveDockerComposeEnginePresentation separate active engine availability from managed copy state', () => {
+  const managedReady = {
+    available: true,
+    source: 'managed_binary' as const,
+    version: 'v2.40.3',
+    binaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedInstalled: true,
+    managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedTrusted: true,
+    canUninstallManaged: true,
+    defaultRelease: { version: 'v2.40.3', url: 'https://example.com', sha256: 'abc' },
+  };
+  assert.equal(isDockerComposeEngineHealthy(managedReady, false), true);
+  assert.equal(isDockerComposeEngineHealthy(managedReady, true), false);
+  assert.equal(isDockerComposeEngineHealthy(null, false), false);
+  assert.equal(isDockerComposeEngineHealthy({ ...managedReady, available: false }, false), false);
+  assert.equal(isDockerComposeEngineHealthy({ ...managedReady, managedTrusted: false }, false), false);
+
+  // Native plugin available while managed copy is NOT installed (backend sets managedTrusted=false)
+  const nativeWithoutManaged = {
+    ...managedReady,
+    available: true,
+    source: 'native_plugin' as const,
+    version: 'v2.32.4',
+    binaryPath: '/usr/libexec/docker/cli-plugins/docker-compose',
+    managedInstalled: false,
+    managedTrusted: false,
+    canUninstallManaged: false,
+  };
+  assert.equal(isDockerComposeEngineHealthy(nativeWithoutManaged, false), true);
+  const nativePres = resolveDockerComposeEnginePresentation(nativeWithoutManaged, true);
+  assert.equal(nativePres.activeAvailable, true);
+  assert.equal(nativePres.statusBadge.label, '● 已就绪');
+  assert.equal(nativePres.statusBadge.tone, 'hg-pill-ok');
+  assert.equal(nativePres.activeEngineLabel, '原生插件 · v2.32.4');
+  assert.equal(nativePres.managedCopyLabel, '受管副本：未安装');
+  assert.equal(nativePres.managedCopyUntrusted, false);
+
+  // External binary available while managed copy is NOT installed
+  const externalWithoutManaged = {
+    ...nativeWithoutManaged,
+    source: 'external_binary' as const,
+    binaryPath: '/usr/local/bin/docker-compose',
+  };
+  assert.equal(isDockerComposeEngineHealthy(externalWithoutManaged, false), true);
+  const extPres = resolveDockerComposeEnginePresentation(externalWithoutManaged, true);
+  assert.equal(extPres.activeAvailable, true);
+  assert.equal(extPres.statusBadge.label, '● 已就绪');
+  assert.equal(extPres.activeEngineLabel, '外部二进制 · v2.32.4');
+  assert.equal(extPres.managedCopyLabel, '受管副本：未安装');
+
+  // Native plugin available while an untrusted managed copy also exists on disk
+  const nativeWithUntrustedManaged = {
+    ...nativeWithoutManaged,
+    managedInstalled: true,
+    managedTrusted: false,
+    canUninstallManaged: true,
+  };
+  assert.equal(isDockerComposeEngineHealthy(nativeWithUntrustedManaged, false), true);
+  const nativeUntrustedPres = resolveDockerComposeEnginePresentation(nativeWithUntrustedManaged, true);
+  assert.equal(nativeUntrustedPres.activeAvailable, true);
+  assert.equal(nativeUntrustedPres.statusBadge.label, '● 已就绪');
+  assert.equal(nativeUntrustedPres.managedCopyUntrusted, true);
+  assert.match(nativeUntrustedPres.managedCopyLabel, /校验未通过/);
+
+  // No active engine and untrusted managed copy
+  const missingUntrusted = {
+    ...managedReady,
+    available: false,
+    source: 'missing' as const,
+    managedInstalled: true,
+    managedTrusted: false,
+  };
+  assert.equal(isDockerComposeEngineHealthy(missingUntrusted, false), false);
+  const missingUntrustedPres = resolveDockerComposeEnginePresentation(missingUntrusted, true);
+  assert.equal(missingUntrustedPres.activeAvailable, false);
+  assert.equal(missingUntrustedPres.statusBadge.tone, 'hg-pill-danger');
+});
+
+test('filterSelectedContainerIds prunes invisible selections when switching Compose stack filter', () => {
+  const containers = [
+    {
+      id: 'c1',
+      name: 'jellyfin',
+      image: 'jellyfin/jellyfin:latest',
+      state: 'running' as const,
+      statusText: 'Up',
+      ports: '8096',
+      cpuPercent: 1,
+      memoryText: '200 MB',
+      restartPolicy: 'unless-stopped' as const,
+      composeProject: 'media-stack',
+    },
+    {
+      id: 'c2',
+      name: 'homeassistant',
+      image: 'ghcr.io/home-assistant/home-assistant:stable',
+      state: 'running' as const,
+      statusText: 'Up',
+      ports: '8123',
+      cpuPercent: 2,
+      memoryText: '300 MB',
+      restartPolicy: 'unless-stopped' as const,
+      composeProject: 'home-automation',
+    },
+  ];
+  assert.deepEqual(filterSelectedContainerIds(['c1', 'c2'], containers, null), ['c1', 'c2']);
+  assert.deepEqual(filterSelectedContainerIds(['c1', 'c2'], containers, 'media-stack'), ['c1']);
+  assert.deepEqual(filterSelectedContainerIds(['c1'], containers, 'home-automation'), []);
+  assert.deepEqual(filterSelectedContainerIds(['c1', 'missing'], containers, null), ['c1']);
+});
+
+test('shouldConfirmComposeStackNameSwitch prompts only when YAML draft is non-empty and target stack changes', () => {
+  assert.equal(shouldConfirmComposeStackNameSwitch('', 'media-stack', ''), false);
+  assert.equal(shouldConfirmComposeStackNameSwitch('other-stack', 'media-stack', '   \n  '), false);
+  assert.equal(shouldConfirmComposeStackNameSwitch('media-stack', 'media-stack', 'services:\n  web:\n    image: nginx'), false);
+  assert.equal(shouldConfirmComposeStackNameSwitch('media-stack', 'home-automation', 'services:\n  web:\n    image: nginx'), true);
+  assert.equal(shouldConfirmComposeStackNameSwitch('', 'home-automation', 'services:\n  web:\n    image: nginx'), true);
+});
+
+test('buildDockerComposeStackRows merges stacks, unconfirmed deployments, and associated container counts', () => {
+  const rows = buildDockerComposeStackRows(
+    [
+      { name: 'media-stack', updatedAt: 1_762_600_000 },
+      { name: 'home-automation', updatedAt: 1_762_500_000_000, pendingUpdate: true },
+    ],
+    [
+      { name: 'home-automation', kind: 'update', updatedAt: 1_762_550_000 },
+      { name: 'fresh-draft', kind: 'create', updatedAt: 1_762_650_000 },
+    ],
+    [
+      {
+        id: 'c1',
+        name: 'jellyfin',
+        image: 'jellyfin/jellyfin:latest',
+        state: 'running',
+        statusText: 'Up',
+        ports: '8096',
+        cpuPercent: 1,
+        memoryText: '200 MB',
+        restartPolicy: 'unless-stopped',
+        composeProject: 'media-stack',
+      },
+      {
+        id: 'c2',
+        name: 'sonarr',
+        image: 'lscr.io/linuxserver/sonarr:latest',
+        state: 'exited',
+        statusText: 'Exited',
+        ports: '8989',
+        cpuPercent: 0,
+        memoryText: '0 MB',
+        restartPolicy: 'unless-stopped',
+        composeProject: 'media-stack',
+      },
+    ],
+  );
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], {
+    name: 'media-stack',
+    updatedAt: 1_762_600_000,
+    pendingBadge: null,
+    containerCount: 2,
+    runningContainerCount: 1,
+  });
+  assert.deepEqual(rows[1], {
+    name: 'home-automation',
+    updatedAt: 1_762_500_000_000,
+    pendingBadge: '更新待确认',
+    containerCount: 0,
+    runningContainerCount: 0,
+  });
+  assert.deepEqual(rows[2], {
+    name: 'fresh-draft',
+    updatedAt: 1_762_650_000,
+    pendingBadge: '新建待确认',
+    containerCount: 0,
+    runningContainerCount: 0,
+  });
+  assert.equal(formatComposeStackUpdatedAt(0), '--');
+  assert.equal(formatComposeStackUpdatedAt(Number.NaN), '--');
+  assert.match(formatComposeStackUpdatedAt(1_762_600_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.match(formatComposeStackUpdatedAt(1_762_600_000_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 });

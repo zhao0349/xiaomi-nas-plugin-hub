@@ -10,7 +10,9 @@ import {
   type HistoryMetricKey,
   type HistoryPoint,
 } from '../lib/deviceManagerState';
+import { formatChartSliderValueText } from '../lib/statusPillState';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import { StatusPill } from './StatusPill';
 
 export interface InteractiveChartProps {
   points: ReadonlyArray<HistoryPoint>;
@@ -23,6 +25,7 @@ export interface InteractiveChartProps {
 const DEFAULT_CHART_WIDTH = 760;
 const DESKTOP_CHART_HEIGHT = 230;
 const MOBILE_CHART_HEIGHT = 195;
+const DEFAULT_MAX_GAP_MS = 180_000;
 
 const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
   points,
@@ -105,9 +108,14 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
     };
   }, []);
 
+  const maxGapMs =
+    Number.isFinite(intervalSec) && intervalSec > 0
+      ? Math.max(DEFAULT_MAX_GAP_MS, intervalSec * 1000 * 2.5)
+      : DEFAULT_MAX_GAP_MS;
+
   const geometry = useMemo(
-    () => deriveChartGeometry(points, activeMetric, chartWidth, chartHeight),
-    [points, activeMetric, chartWidth, chartHeight],
+    () => deriveChartGeometry(points, activeMetric, chartWidth, chartHeight, maxGapMs),
+    [points, activeMetric, chartWidth, chartHeight, maxGapMs],
   );
 
   const activePoint = useMemo(
@@ -431,7 +439,14 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
     : 0;
   const sliderPosition = geometry.plottedPoints.length > 0 ? sliderIndex + 1 : 0;
   const sliderValueText = sliderPoint
-    ? `第 ${sliderPosition} / ${geometry.plottedPoints.length} 点，${sliderPoint.timeLabel}，${geometry.metric.label} ${sliderPoint.formattedValue}`
+    ? formatChartSliderValueText({
+        position: sliderPosition,
+        total: geometry.plottedPoints.length,
+        timeLabel: sliderPoint.timeLabel,
+        metricLabel: geometry.metric.label,
+        formattedValue: sliderPoint.formattedValue,
+        pinned: pinnedAt !== null,
+      })
     : undefined;
 
   return (
@@ -567,6 +582,18 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
                   strokeWidth="1.25"
                   strokeDasharray="3 3"
                 />
+                {pinnedAt !== null ? (
+                  <circle
+                    cx={activePoint.x}
+                    cy={activePoint.y}
+                    r="9"
+                    fill="none"
+                    stroke="var(--accent-telemetry)"
+                    strokeWidth="1.5"
+                    strokeDasharray="3 2"
+                    data-testid="chart-locked-ring"
+                  />
+                ) : null}
                 <circle
                   cx={activePoint.x}
                   cy={activePoint.y}
@@ -575,6 +602,14 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
                   stroke={pinnedAt !== null ? 'var(--accent-telemetry)' : 'var(--accent-primary)'}
                   strokeWidth="2.5"
                 />
+                {pinnedAt !== null ? (
+                  <circle
+                    cx={activePoint.x}
+                    cy={activePoint.y}
+                    r="2"
+                    fill="var(--accent-telemetry)"
+                  />
+                ) : null}
               </g>
             )}
 
@@ -617,7 +652,14 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
               <div className="hg-chart-popover-head">
                 <span className="hg-chart-popover-metric">{geometry.metric.label}</span>
                 {pinnedAt !== null ? (
-                  <span className="hg-chart-popover-lock-dot" title="已锁定采样点" />
+                  <StatusPill
+                    mode="static"
+                    className="hg-chart-popover-lock-badge"
+                    testId="chart-popover-lock-badge"
+                  >
+                    <span className="hg-chart-popover-lock-dot" aria-hidden="true" />
+                    <span>已锁定</span>
+                  </StatusPill>
                 ) : null}
               </div>
               <div className="hg-chart-popover-val">{activePoint.formattedValue}</div>

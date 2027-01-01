@@ -39,7 +39,10 @@
     "hub/operations.py",
     "hub/nvr_transport.py",
     "hub/services/nvr_sqlite.py",
+    "hub/services/nvr_alerts.py",
+    "hub/services/nvr_quota.py",
     "hub/services/nvr_engine.py",
+    "hub/services/nvr_onvif.py",
     "hub/services/nvr_recording_rules.py",
     "hub/services/nvr_renditions.py",
     "hub/services/nvr_media.py",
@@ -57,6 +60,100 @@
   "nginx": "xiaomi-nvr.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-nvr/http.sock",
+    "sessionHeader": "X-Nvr-Session",
+    "sessionCookie": "xiaomi_nvr_session",
+    "projectionKey": "xmhubnvr",
+    "projectionId": 11109,
+    "routeMaxBodyBytes": {
+      "/api/snapshots/prepare-download": 8388608
+    },
+    "routeTimeouts": {
+      "/api/recordings/prepare-download": 1815
+    },
+    "extraQueryKeys": [
+      "limit",
+      "cursor",
+      "hour",
+      "minute",
+      "page",
+      "pageSize",
+      "at",
+      "filename"
+    ],
+    "injectEntryHeaders": {
+      "entry": "X-Xiaomi-Nvr-Entry",
+      "prefix": "X-Xiaomi-Nvr-Prefix"
+    },
+    "partitionedSecureCookies": true
+  },
+  "lanRouting": {
+    "mediaRelay": {
+      "pathPrefix": "/media/",
+      "queryKeys": [
+        "quality",
+        "audio",
+        "audio_only",
+        "mode",
+        "download",
+        "recordingId",
+        "date",
+        "from",
+        "to"
+      ],
+      "revokeNativeMediaOnLogout": true,
+      "allowHeadUnderPrefix": true
+    }
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/nvr/state"
+      ],
+      "all": []
+    },
+    "uninstallStateSuffixes": [
+      ".media-epoch"
+    ],
+    "projectionEpochKey": "nvrProjectionEpoch",
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-nvr.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "nvr-secrets.json",
+      "mibee-nvr.yaml",
+      "nvr.db"
+    ],
+    "pinnedBinaries": [
+      {
+        "specKey": "mibeeNvrBinary",
+        "optionalFlag": "allow_missing_mibee_nvr",
+        "capabilitiesRecord": {
+          "filename": "mibee-nvr.capabilities.json",
+          "requiredFlags": {
+            "humanArchive": 1,
+            "wallClockSegments": 1,
+            "sqlBridge": 1
+          }
+        },
+        "sourcePatchDir": "licenses/source",
+        "requiredRuntimeFilesWhenPresent": [
+          "_vendor/hub/services/nvr_preparations.py",
+          "_vendor/hub/services/nvr_sqlite.py"
+        ],
+        "missingLabel": "MiBee NVR"
+      }
+    ]
+  },
   "registry": {
     "icon": "/icon/nvr.icon?v=0.1.6",
     "frontend": {

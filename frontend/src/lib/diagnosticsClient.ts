@@ -1,3 +1,4 @@
+import { formatByteSize } from './byteFormat';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 
 export const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
@@ -418,59 +419,18 @@ function diagnosticsQuery(includeLogs: boolean, windowMinutes: number, pluginId?
   return query.toString();
 }
 
-export function buildDiagnosticsEndpoint(
-  includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
-): string {
-  return `api/diagnostics?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
-}
-
 export function buildDiagnosticsDownloadEndpoint(
   includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
 ): string {
   return `api/diagnostics/download?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
 }
 
-export function serializeDiagnosticsSnapshot(
-  report: DiagnosticsReport | PluginDiagnosticsReport,
-  filename?: string,
-  downloadBridge?: NasDownloadBridgeCapabilities,
-  expectedPluginId?: string,
-): DiagnosticsSnapshot {
-  if (report.scope?.pluginId !== expectedPluginId) {
-    throw new Error('诊断报告的范围与请求不一致，未展示或导出。请刷新 Hub 后重试。');
-  }
-  const text = `${JSON.stringify(report, null, 2)}\n`;
-  const bytes = new TextEncoder().encode(text).length;
-  const resolvedFilename =
-    filename && filename.trim()
-      ? filename.trim()
-      : 'xiaomi-nas-plugin-hub-diagnostics-snapshot.json';
-  return {
-    filename: resolvedFilename,
-    ...(downloadBridge ? { downloadBridge } : {}),
-    report,
-    text,
-    bytes,
-  };
-}
-
 export function formatDiagnosticsBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) {
-    return '0 B';
-  }
-  if (bytes === 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KiB`;
-  }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB'],
+    invalidFallback: '0 B',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatUptimeDuration(seconds?: number | null): string | null {

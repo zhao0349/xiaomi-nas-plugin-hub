@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
+import { SrOnly } from '../components/SrOnly';
+import {
+  WorkbenchErrorState,
+  resolveWorkbenchViewState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
 import {
   SegmentedControl,
   SegmentedTabPanel,
@@ -20,14 +26,21 @@ import {
   computeLocateTaskFilterUpdates,
   hasUnmatchedRunTaskIds,
   resolveRunRowActionState,
+  resolveVerifyModalTriggerElementId,
+  shouldMarkVerifySessionSubmitted,
+  type VerifyModalSessionIdentity,
 } from './micloudbackup/runRecovery';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
   MICLOUD_RUN_HISTORY_LIMITS,
+  applyMiCloudReadFailure,
+  applyMiCloudReadSuccess,
   classifyRunStatusBucket,
+  createEmptyMiCloudReadErrors,
   deriveAccountFilterState,
+  deriveMiCloudToolbarState,
   dirPresetLabel,
   driveSyncModeLabel,
   filterRunsByAccount,
@@ -36,18 +49,23 @@ import {
   formatBytes,
   formatCompactTimestamp,
   formatDriveScopeSummary,
+  formatIsoTimestamp,
   formatRecorderCategoriesSummary,
   formatTimestamp,
+  getActiveMiCloudReadError,
   isRealtimeSupportedTaskType,
   mediaFilterLabel,
   normalizeRunHistoryLimit,
   realtimeStatusMeta,
+  resolveMiCloudRetryScope,
   runStatusMeta,
   scheduleLabel,
   shouldAllowRunMessageExpand,
   taskTypeLabel,
   triggerLabel,
   type MiCloudAccountSummary,
+  type MiCloudReadErrorScope,
+  type MiCloudReadErrorState,
   type MiCloudRunHistoryLimit,
   type MiCloudRunRecord,
   type MiCloudRunStatusFilter,
@@ -104,18 +122,45 @@ function BatchManageIcon() {
   );
 }
 
+function LoadErrorAlertIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="24"
+      height="24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="10" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
+    </svg>
+  );
+}
+
 export function MiCloudBackupWorkbench() {
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<MainTab>('tasks');
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>('loading');
+  const [stateRefreshing, setStateRefreshing] = useState(false);
+  const [readErrors, setReadErrors] = useState<MiCloudReadErrorState>(createEmptyMiCloudReadErrors);
+  const activeReadError = useMemo(() => getActiveMiCloudReadError(readErrors), [readErrors]);
+  const error = activeReadError?.message ?? '';
   const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
   const [taskTypeFilter, setTaskTypeFilter] = useState<'all' | MiCloudTaskType>('all');
   const [runStatusFilter, setRunStatusFilter] = useState<MiCloudRunStatusFilter>('all');
   const [runLimitSaving, setRunLimitSaving] = useState(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, 'run' | 'stop'>>({});
+  const [busyAccountIds, setBusyAccountIds] = useState<Record<string, boolean>>({});
+  const busyTaskIdsRef = useRef<Set<string>>(new Set());
+  const busyAccountIdsRef = useRef<Set<string>>(new Set());
 
   const { renderRebuildReport, reportModal } = useRebuildReport(tab === 'runs');
   const [compactRuns, setCompactRuns] = useState(() =>
@@ -126,19 +171,8 @@ export function MiCloudBackupWorkbench() {
     const mq = window.matchMedia('(max-width: 768px)');
     const update = () => setCompactRuns(mq.matches);
     update();
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', update);
-      return () => {
-        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', update);
-      };
-    }
-    if (typeof mq.addListener === 'function') {
-      mq.addListener(update);
-      return () => {
-        if (typeof mq.removeListener === 'function') mq.removeListener(update);
-      };
-    }
-    return undefined;
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
   }, []);
 
   const toggleRunExpanded = useCallback((runId: string) => {
@@ -151,8 +185,7 @@ export function MiCloudBackupWorkbench() {
   const [e2eeAccount, setE2eeAccount] = useState<MiCloudAccountSummary | null>(null);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<MiCloudTaskSummary | null>(null);
-  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<MiCloudAccountSummary | null>(null);
-  const [confirmDeleteTask, setConfirmDeleteTask] = useState<MiCloudTaskSummary | null>(null);
+  const confirmAction = useConfirmAction();
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [tabRefreshing, setTabRefreshing] = useState(false);
 
@@ -163,23 +196,23 @@ export function MiCloudBackupWorkbench() {
   const [failedModalRunId, setFailedModalRunId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [verifySourceRunId, setVerifySourceRunId] = useState<string | null>(null);
+  const [verifySessionId, setVerifySessionId] = useState(0);
+  const verifySessionRef = useRef<VerifyModalSessionIdentity>({
+    sessionId: 0,
+    sourceRunId: null,
+  });
+  const [verifyActionSubmitted, setVerifyActionSubmitted] = useState(false);
+  const verifyActionSubmittedRef = useRef(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [locateSeq, setLocateSeq] = useState(0);
   const [tasksSnapshotStale, setTasksSnapshotStale] = useState(false);
   const tasksRef = useRef<MiCloudTaskSummary[]>([]);
   const pendingScrollTaskIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const [modalBusy, setModalBusy] = useState(false);
-  const [modalError, setModalError] = useState('');
-  const [modalErrorSeq, setModalErrorSeq] = useState(0);
-
-  const showModalError = useCallback((msg: string) => {
-    setModalError(msg);
-    setModalErrorSeq((s) => s + 1);
-  }, []);
 
   // Full and partial reads publish to the same state; a later request owns it.
   const abortRef = useRef<AbortController | null>(null);
+  const stateRefreshCtrlRef = useRef<AbortController | null>(null);
   const tabRefreshAbortRef = useRef<AbortController | null>(null);
 
   const beginRefresh = useCallback(() => {
@@ -195,22 +228,31 @@ export function MiCloudBackupWorkbench() {
 
   const refreshState = useCallback(async (quiet = false): Promise<MiCloudStateResponse | null> => {
     const ctrl = beginRefresh();
-    if (!quiet) setError('');
+    if (!quiet) {
+      stateRefreshCtrlRef.current = ctrl;
+      setStateRefreshing(true);
+    }
     try {
       const resp = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
       if (!ctrl.signal.aborted) {
         setState(resp);
         setTasksSnapshotStale(false);
-        setLoading(false);
+        setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
+        setLoadStatus('ready');
         return resp;
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        setError(e instanceof Error ? e.message : '无法读取小米云备份状态');
-        setLoading(false);
+        const msg = e instanceof Error ? e.message : '无法读取小米云备份状态';
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, 'state', msg));
+        setLoadStatus('error');
       }
     } finally {
       finishRefresh(ctrl);
+      if (stateRefreshCtrlRef.current === ctrl) {
+        stateRefreshCtrlRef.current = null;
+        setStateRefreshing(false);
+      }
     }
     return null;
   }, [beginRefresh, finishRefresh]);
@@ -236,25 +278,34 @@ export function MiCloudBackupWorkbench() {
 
   const handleRefreshCurrentTab = useCallback(async () => {
     if (!state) {
+      if (stateRefreshing || tabRefreshing) return;
       await refreshState(false);
       return;
     }
     const ctrl = beginRefresh();
     tabRefreshAbortRef.current = ctrl;
     setTabRefreshing(true);
+    const readScope: MiCloudReadErrorScope =
+      tab === 'tasks' ? 'tasks' : tab === 'accounts' ? 'accounts' : 'state';
     try {
       if (tab === 'tasks') {
         await refreshTasksOnly(ctrl.signal);
+        if (!ctrl.signal.aborted) {
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'tasks'));
+        }
       } else if (tab === 'accounts') {
         const resp = await mcbGet<{ accounts: MiCloudAccountSummary[] }>('accounts', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState((prev) => (prev ? { ...prev, accounts: resp.accounts } : prev));
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'accounts'));
         }
       } else {
         const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState(next);
           setTasksSnapshotStale(false);
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
+          setLoadStatus('ready');
         }
       }
     } catch (e) {
@@ -265,7 +316,10 @@ export function MiCloudBackupWorkbench() {
             : tab === 'accounts'
               ? '刷新小米账号失败'
               : '刷新运行记录失败';
-        toast(e instanceof Error ? e.message : fallback);
+        const errMsg = e instanceof Error ? e.message : fallback;
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, readScope, errMsg));
+        setLoadStatus('error');
+        toast(errMsg);
       }
     } finally {
       finishRefresh(ctrl);
@@ -274,7 +328,17 @@ export function MiCloudBackupWorkbench() {
         setTabRefreshing(false);
       }
     }
-  }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, tab, toast]);
+  }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, stateRefreshing, tab, tabRefreshing, toast]);
+
+  const handleRetryReadError = useCallback(async () => {
+    const retryScope = resolveMiCloudRetryScope(activeReadError, tab, state !== null);
+    if (retryScope === 'state') {
+      if (stateRefreshing || tabRefreshing) return;
+      await refreshState(false);
+      return;
+    }
+    await handleRefreshCurrentTab();
+  }, [activeReadError, handleRefreshCurrentTab, refreshState, state, stateRefreshing, tab, tabRefreshing]);
 
   useLayoutEffect(() => {
     // Changing pages cancels that page's explicit read, not a global poll.
@@ -416,6 +480,8 @@ export function MiCloudBackupWorkbench() {
           if (!ctrl.signal.aborted) {
             setState(next);
             setTasksSnapshotStale(false);
+            setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
+            setLoadStatus('ready');
           }
         } catch {
           // Keep the updated runs/limit already applied above; if unmatched task IDs
@@ -483,6 +549,9 @@ export function MiCloudBackupWorkbench() {
     ) : null;
 
   const handleRefreshAccount = async (acct: MiCloudAccountSummary) => {
+    if (busyAccountIdsRef.current.has(acct.accountId)) return;
+    busyAccountIdsRef.current.add(acct.accountId);
+    setBusyAccountIds((prev) => ({ ...prev, [acct.accountId]: true }));
     try {
       await mcbPost('accounts/refresh', { accountId: acct.accountId });
       toast(`已刷新账号「${acct.nickname}」状态`);
@@ -490,6 +559,13 @@ export function MiCloudBackupWorkbench() {
     } catch (e) {
       toast(e instanceof Error ? e.message : '刷新账号失败');
       await refreshState(true);
+    } finally {
+      busyAccountIdsRef.current.delete(acct.accountId);
+      setBusyAccountIds((prev) => {
+        const next = { ...prev };
+        delete next[acct.accountId];
+        return next;
+      });
     }
   };
 
@@ -599,7 +675,12 @@ export function MiCloudBackupWorkbench() {
             className="hg-btn hg-btn-sm hg-btn-primary"
             disabled={verifyDisabled}
             onClick={() => {
+              const nextSessionId = verifySessionRef.current.sessionId + 1;
+              verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: run.runId };
+              setVerifySessionId(nextSessionId);
               setVerifySourceRunId(run.runId);
+              verifyActionSubmittedRef.current = false;
+              setVerifyActionSubmitted(false);
               setVerifyTaskId(run.taskId);
             }}
             data-testid={verifyBtnId}
@@ -651,15 +732,29 @@ export function MiCloudBackupWorkbench() {
     );
   };
 
-  const handleTaskAction = async (path: string, task: MiCloudTaskSummary, successMsg: string) => {
+  const handleTaskAction = async (path: 'tasks/run' | 'tasks/stop', task: MiCloudTaskSummary, successMsg: string) => {
+    if (busyTaskIdsRef.current.has(task.id)) return;
+    const action: 'run' | 'stop' = path === 'tasks/stop' ? 'stop' : 'run';
+    busyTaskIdsRef.current.add(task.id);
+    setBusyTaskIds((prev) => ({ ...prev, [task.id]: action }));
     try {
       await mcbPost(path, { taskId: task.id });
       toast(successMsg);
       await refreshState(true);
     } catch (e) {
       toast(e instanceof Error ? e.message : '任务操作失败');
+    } finally {
+      busyTaskIdsRef.current.delete(task.id);
+      setBusyTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
     }
   };
+
+  const toolbarState = useMemo(() => deriveMiCloudToolbarState(state), [state]);
+  const isRefreshing = stateRefreshing || tabRefreshing;
 
   return (
     <div ref={workbenchRef} className="mcb-workbench" data-testid="mcb-workbench">
@@ -668,9 +763,9 @@ export function MiCloudBackupWorkbench() {
           role="tablist"
           idPrefix="mcb-main"
           options={[
-            { id: 'tasks', label: '备份任务', count: tasks.length },
-            { id: 'accounts', label: '小米账号', count: accounts.length },
-            { id: 'runs', label: '运行记录', count: recentRuns.length },
+            { id: 'tasks', label: '备份任务', ...(toolbarState.showTabCounts ? { count: tasks.length } : {}) },
+            { id: 'accounts', label: '小米账号', ...(toolbarState.showTabCounts ? { count: accounts.length } : {}) },
+            { id: 'runs', label: '运行记录', ...(toolbarState.showTabCounts ? { count: recentRuns.length } : {}) },
           ]}
           value={tab}
           onChange={(next) => setTab(next as MainTab)}
@@ -680,7 +775,7 @@ export function MiCloudBackupWorkbench() {
           <button
             type="button"
             className="hg-btn mcb-toolbar-btn"
-            disabled={tabRefreshing}
+            disabled={isRefreshing}
             aria-label={
               tab === 'tasks'
                 ? '刷新备份任务'
@@ -701,7 +796,7 @@ export function MiCloudBackupWorkbench() {
             <HyperGlassIcon
               name="refresh"
               size={16}
-              className={`mcb-toolbar-btn-icon${tabRefreshing ? ' is-spinning' : ''}`}
+              className={`mcb-toolbar-btn-icon${isRefreshing ? ' is-spinning' : ''}`}
             />
             <span className="mcb-toolbar-btn-label">刷新</span>
           </button>
@@ -710,10 +805,18 @@ export function MiCloudBackupWorkbench() {
               <button
                 type="button"
                 className="hg-btn mcb-toolbar-btn"
-                disabled={tasks.length === 0}
+                disabled={!toolbarState.canManageTasks}
                 aria-label="批量管理"
-                title={tasks.length === 0 ? '暂无备份任务可管理' : '批量管理'}
-                onClick={() => setBatchModalOpen(true)}
+                title={
+                  !state
+                    ? '状态未加载，暂不可管理'
+                    : tasks.length === 0
+                      ? '暂无备份任务可管理'
+                      : '批量管理'
+                }
+                onClick={() => {
+                  if (toolbarState.canManageTasks) setBatchModalOpen(true);
+                }}
                 data-testid="mcb-batch-manage-btn"
               >
                 <BatchManageIcon />
@@ -722,10 +825,16 @@ export function MiCloudBackupWorkbench() {
               <button
                 type="button"
                 className="hg-btn hg-btn-primary mcb-toolbar-btn"
-                aria-label={accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
-                title={accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
+                disabled={!toolbarState.canCreateTask}
+                aria-label={toolbarState.taskPrimaryCtaLabel}
+                title={
+                  toolbarState.canCreateTask
+                    ? toolbarState.taskPrimaryCtaLabel
+                    : '状态未加载，暂不可新建任务'
+                }
                 onClick={() => {
-                  if (accounts.length === 0) {
+                  if (!toolbarState.canCreateTask) return;
+                  if (toolbarState.taskPrimaryCtaMode === 'add_account_first') {
                     setTab('accounts');
                     setReloginAccount(null);
                     setLoginModalOpen(true);
@@ -738,7 +847,7 @@ export function MiCloudBackupWorkbench() {
               >
                 <HyperGlassIcon name="plus" size={16} className="mcb-toolbar-btn-icon" />
                 <span className="mcb-toolbar-btn-label">
-                  {accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
+                  {toolbarState.taskPrimaryCtaLabel}
                 </span>
               </button>
             </>
@@ -746,9 +855,11 @@ export function MiCloudBackupWorkbench() {
             <button
               type="button"
               className="hg-btn hg-btn-primary mcb-toolbar-btn"
+              disabled={!toolbarState.canAddAccount}
               aria-label="添加小米账号"
-              title="添加小米账号"
+              title={toolbarState.canAddAccount ? '添加小米账号' : '状态未加载，暂不可添加账号'}
               onClick={() => {
+                if (!toolbarState.canAddAccount) return;
                 setReloginAccount(null);
                 setLoginModalOpen(true);
               }}
@@ -761,27 +872,90 @@ export function MiCloudBackupWorkbench() {
         </div>
       </div>
 
-      {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
-
-      {loading && !state ? (
-        <>
-          <section
-            className="mcb-card mcb-empty"
-            aria-busy="true"
-            role="tabpanel"
-            id={segmentedPanelId('mcb-main', tab)}
-            aria-labelledby={segmentedTabId('mcb-main', tab)}
-          >
-            <p>正在读取小米云备份状态…</p>
-          </section>
-          {(['tasks', 'accounts', 'runs'] as const)
-            .filter((id) => id !== tab)
-            .map((id) => (
-              <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
-            ))}
-        </>
-      ) : (
-        <>
+      {(() => {
+        const effectiveLoadStatus: WorkbenchLoadStatus = state
+          ? activeReadError
+            ? 'error'
+            : 'ready'
+          : loadStatus;
+        const viewState = resolveWorkbenchViewState(
+          effectiveLoadStatus,
+          Boolean(state),
+          error,
+          '后端接口暂时不可用，请稍后重试。',
+        );
+        if (viewState.kind === 'loading') {
+          return (
+            <>
+              <section
+                className="mcb-card mcb-empty"
+                aria-busy="true"
+                role="tabpanel"
+                id={segmentedPanelId('mcb-main', tab)}
+                aria-labelledby={segmentedTabId('mcb-main', tab)}
+              >
+                <p>正在读取小米云备份状态…</p>
+              </section>
+              {(['tasks', 'accounts', 'runs'] as const)
+                .filter((id) => id !== tab)
+                .map((id) => (
+                  <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
+                ))}
+            </>
+          );
+        }
+        if (viewState.kind === 'error-panel') {
+          return (
+            <>
+              <div
+                role="tabpanel"
+                id={segmentedPanelId('mcb-main', tab)}
+                aria-labelledby={segmentedTabId('mcb-main', tab)}
+              >
+                <WorkbenchErrorState
+                  variant="panel"
+                  className="mcb-card mcb-empty mcb-load-error"
+                  icon={<LoadErrorAlertIcon />}
+                  title="无法读取小米云备份状态"
+                  description="未能连接到备份服务，现有账号与任务配置未受影响。请检查服务状态后重试。"
+                  message={viewState.message}
+                  onRetry={() => void handleRetryReadError()}
+                  retrying={isRefreshing}
+                  retryLabel="重新读取"
+                  retryingLabel="正在读取…"
+                  retryClassName="mcb-load-error-retry"
+                  retryIcon={
+                    <HyperGlassIcon
+                      name="refresh"
+                      size={16}
+                      className={`mcb-toolbar-btn-icon${isRefreshing ? ' is-spinning' : ''}`}
+                    />
+                  }
+                  testId="mcb-error-state"
+                  messageTestId="mcb-load-error-message"
+                  retryTestId="mcb-error-retry-btn"
+                />
+              </div>
+              {(['tasks', 'accounts', 'runs'] as const)
+                .filter((id) => id !== tab)
+                .map((id) => (
+                  <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
+                ))}
+            </>
+          );
+        }
+        return (
+          <>
+            {viewState.inlineError ? (
+              <WorkbenchErrorState
+                variant="inline"
+                message={viewState.inlineError}
+                onRetry={() => void handleRetryReadError()}
+                retrying={isRefreshing}
+                testId="mcb-error-banner"
+                retryTestId="mcb-error-retry-btn"
+              />
+            ) : null}
         <section
           className="mcb-section"
           role="tabpanel"
@@ -904,6 +1078,9 @@ export function MiCloudBackupWorkbench() {
                           : isCalllog
                             ? 'mcb-badge-calllog'
                             : 'mcb-badge-primary';
+                const busyAction = busyTaskIds[task.id];
+                const isTaskBusy = Boolean(busyAction);
+                const busyLabel = busyAction === 'stop' ? '停止中…' : '提交中…';
                 return (
                   <article
                     key={task.id}
@@ -992,21 +1169,24 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-primary"
-                            disabled={legacyRebuild}
+                            disabled={legacyRebuild || isTaskBusy}
+                            aria-busy={isTaskBusy || undefined}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
                             id={`mcb-run-task-${task.id}`}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
-                            {task.rebuildPending ? '继续重建' : '立即备份'}
+                            {isTaskBusy ? busyLabel : task.rebuildPending ? '继续重建' : '立即备份'}
                           </button>
                         ) : (
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
+                            disabled={isTaskBusy}
+                            aria-busy={isTaskBusy || undefined}
                             id={`mcb-run-task-${task.id}`}
                             onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
                           >
-                            停止
+                            {isTaskBusy ? busyLabel : '停止'}
                           </button>
                         )}
                         <button
@@ -1014,7 +1194,12 @@ export function MiCloudBackupWorkbench() {
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => {
+                            const nextSessionId = verifySessionRef.current.sessionId + 1;
+                            verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+                            setVerifySessionId(nextSessionId);
                             setVerifySourceRunId(null);
+                            verifyActionSubmittedRef.current = false;
+                            setVerifyActionSubmitted(false);
                             setVerifyTaskId(task.id);
                           }}
                           id={`mcb-verify-btn-${task.id}`}
@@ -1035,11 +1220,33 @@ export function MiCloudBackupWorkbench() {
                         </button>
                         <button
                           type="button"
+                          id={`mcb-delete-task-${task.id}`}
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           data-testid={`mcb-delete-task-${task.id}`}
                           onClick={() => {
-                            setModalError('');
-                            setConfirmDeleteTask(task);
+                            confirmAction.requestConfirm({
+                              modalId: 'mcb-delete-task-modal',
+                              title: `删除任务：${task.name}`,
+                              info: (
+                                <>
+                                  删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的本地文件。
+                                </>
+                              ),
+                              confirmLabel: '确认删除',
+                              busyLabel: '正在删除…',
+                              triggerElementId: `mcb-delete-task-${task.id}`,
+                              confirmTestId: 'mcb-confirm-delete-task-btn',
+                              errorTestId: 'mcb-delete-task-error',
+                              onConfirm: async () => {
+                                try {
+                                  await mcbPost('tasks/delete', { taskId: task.id });
+                                  toast('已删除备份任务（NAS 已备份文件保持不变）');
+                                  void refreshState(true);
+                                } catch (e) {
+                                  return { ok: false, error: e instanceof Error ? e.message : '删除任务失败' };
+                                }
+                              },
+                            });
                           }}
                         >
                           删除
@@ -1227,6 +1434,7 @@ export function MiCloudBackupWorkbench() {
                 const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
                 const needUnlock = acct.e2eeStatus === 'open' && !acct.e2eeUnlocked;
                 const rtMeta = realtimeStatusMeta(acct.realtimeStatus);
+                const isAccountBusy = Boolean(busyAccountIds[acct.accountId]);
                 return (
                   <article key={acct.accountId} className="mcb-card" data-testid={`mcb-account-card-${acct.accountId}`}>
                     <div className="mcb-card-header">
@@ -1279,9 +1487,12 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
+                          disabled={isAccountBusy}
+                          aria-busy={isAccountBusy || undefined}
+                          data-testid={`mcb-refresh-account-${acct.accountId}`}
                           onClick={() => void handleRefreshAccount(acct)}
                         >
-                          刷新状态
+                          {isAccountBusy ? '刷新中…' : '刷新状态'}
                         </button>
                         <button
                           type="button"
@@ -1295,11 +1506,36 @@ export function MiCloudBackupWorkbench() {
                         </button>
                         <button
                           type="button"
+                          id={`mcb-delete-account-${acct.accountId}`}
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           data-testid={`mcb-delete-account-${acct.accountId}`}
                           onClick={() => {
-                            setModalError('');
-                            setConfirmDeleteAccount(acct);
+                            confirmAction.requestConfirm({
+                              modalId: 'mcb-delete-account-modal',
+                              title: `移除账号：${acct.nickname}`,
+                              warning: (
+                                <>
+                                  移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的本地文件。
+                                </>
+                              ),
+                              confirmLabel: '确认移除',
+                              busyLabel: '正在移除…',
+                              triggerElementId: `mcb-delete-account-${acct.accountId}`,
+                              confirmTestId: 'mcb-confirm-delete-account-btn',
+                              errorTestId: 'mcb-delete-account-error',
+                              onConfirm: async () => {
+                                try {
+                                  await mcbPost('accounts/delete', {
+                                    accountId: acct.accountId,
+                                    deleteTasks: true,
+                                  });
+                                  toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
+                                  void refreshState(true);
+                                } catch (e) {
+                                  return { ok: false, error: e instanceof Error ? e.message : '移除账号失败' };
+                                }
+                              },
+                            });
                           }}
                         >
                           移除账号
@@ -1466,6 +1702,8 @@ export function MiCloudBackupWorkbench() {
                       accounts.length > 1 && accountFilterState.effectiveAccountId === 'all';
                     const accountName = showAccountChip ? (accountById.get(run.accountId)?.nickname || '') : '';
                     const fullTime = formatTimestamp(run.startedAt);
+                    const startedAtIso = formatIsoTimestamp(run.startedAt);
+                    const compactTime = formatCompactTimestamp(run.startedAt);
                     const runTask = taskById.get(run.taskId);
                     return (
                       <article
@@ -1492,13 +1730,24 @@ export function MiCloudBackupWorkbench() {
                             )}
                             <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.label}</span>
                           </div>
-                          <time
-                            className="mcb-run-item-time hg-tabular-nums"
-                            title={fullTime}
-                            aria-label={`开始时间 ${fullTime}`}
-                          >
-                            {formatCompactTimestamp(run.startedAt)}
-                          </time>
+                          {startedAtIso ? (
+                            <time
+                              className="mcb-run-item-time hg-tabular-nums"
+                              dateTime={startedAtIso}
+                              title={fullTime}
+                            >
+                              <SrOnly>开始时间 {fullTime}</SrOnly>
+                              <span aria-hidden="true">{compactTime}</span>
+                            </time>
+                          ) : (
+                            <span
+                              className="mcb-run-item-time hg-tabular-nums"
+                              title={fullTime}
+                            >
+                              <SrOnly>开始时间 {fullTime}</SrOnly>
+                              <span aria-hidden="true">{compactTime}</span>
+                            </span>
+                          )}
                         </div>
 
                         <div className="mcb-run-item-metrics">
@@ -1552,7 +1801,8 @@ export function MiCloudBackupWorkbench() {
           ) : null}
         </section>
         </>
-      )}
+        );
+      })()}
 
       <AccountLoginModal
         isOpen={loginModalOpen}
@@ -1602,27 +1852,74 @@ export function MiCloudBackupWorkbench() {
       <VerifyModal
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
-        triggerElementId={verifySourceRunId ? `mcb-run-verify-btn-${verifySourceRunId}` : undefined}
-        onClose={() => {
+        triggerElementId={resolveVerifyModalTriggerElementId(verifySourceRunId, verifyActionSubmitted)}
+        onLocateTask={verifyTask && verifySourceRunId ? () => {
+          const targetId = verifyTask.id;
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          locateTask(targetId);
+        } : undefined}
+        onClose={() => {
+          const closedTaskId = verifyTask?.id ?? verifyTaskId ?? '';
+          const closedRunId = verifySourceRunId;
+          const closedTriggerId = resolveVerifyModalTriggerElementId(
+            closedRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
+          setVerifyTaskId(null);
+          setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          if (closedRunId && typeof window !== 'undefined' && typeof document !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, closedTaskId, {
+                runId: closedRunId,
+                triggerElementId: closedTriggerId,
+              });
+            });
+          }
         }}
         onOpenFailedItems={(targetTask) => {
           const sourceRunId = tab === 'runs' ? verifySourceRunId : null;
+          const handoffTriggerId = resolveVerifyModalTriggerElementId(
+            sourceRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
           openFailedModal(
             targetTask.id,
             tab === 'runs' ? 'runs' : 'tasks',
-            sourceRunId
-              ? `mcb-run-verify-btn-${sourceRunId}`
-              : tab === 'runs'
+            handoffTriggerId
+              ?? (tab === 'runs'
                 ? undefined
-                : `mcb-failed-btn-${targetTask.id}`,
+                : `mcb-failed-btn-${targetTask.id}`),
             sourceRunId,
           );
         }}
         onActionSubmitted={(msg) => {
+          if (
+            shouldMarkVerifySessionSubmitted(verifySessionRef.current, {
+              sessionId: verifySessionId,
+              sourceRunId: verifySourceRunId,
+            })
+          ) {
+            verifyActionSubmittedRef.current = true;
+            setVerifyActionSubmitted(true);
+          }
           toast(msg);
           void refreshState(true);
         }}
@@ -1672,140 +1969,7 @@ export function MiCloudBackupWorkbench() {
           });
         }} />}
 
-      <HyperGlassModal
-        isOpen={Boolean(confirmDeleteAccount)}
-        modalId="mcb-delete-account-modal"
-        closeDisabled={modalBusy}
-        title={`移除账号：${confirmDeleteAccount?.nickname || ''}`}
-        onClose={() => {
-          setModalError('');
-          setConfirmDeleteAccount(null);
-        }}
-        footer={
-          <div className="mcb-modal-footer-stack">
-            {modalError ? (
-              <div
-                key={modalErrorSeq}
-                role="alert"
-                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-                data-testid="mcb-delete-account-error"
-              >
-                <p className="mcb-footer-alert-text">{modalError}</p>
-              </div>
-            ) : null}
-            <div className="mcb-modal-footer-actions">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={modalBusy}
-                onClick={() => {
-                  setModalError('');
-                  setConfirmDeleteAccount(null);
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger"
-                disabled={modalBusy}
-                data-testid="mcb-confirm-delete-account-btn"
-                onClick={async () => {
-                  if (!confirmDeleteAccount || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('accounts/delete', {
-                      accountId: confirmDeleteAccount.accountId,
-                      deleteTasks: true,
-                    });
-                    setConfirmDeleteAccount(null);
-                    setModalError('');
-                    toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '移除账号失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-              >
-                确认移除
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <p className="hg-modal-warn-box">
-          移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的本地文件。
-        </p>
-      </HyperGlassModal>
-
-      <HyperGlassModal
-        isOpen={Boolean(confirmDeleteTask)}
-        modalId="mcb-delete-task-modal"
-        closeDisabled={modalBusy}
-        title={`删除任务：${confirmDeleteTask?.name || ''}`}
-        onClose={() => {
-          setModalError('');
-          setConfirmDeleteTask(null);
-        }}
-        footer={
-          <div className="mcb-modal-footer-stack">
-            {modalError ? (
-              <div
-                key={modalErrorSeq}
-                role="alert"
-                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-                data-testid="mcb-delete-task-error"
-              >
-                <p className="mcb-footer-alert-text">{modalError}</p>
-              </div>
-            ) : null}
-            <div className="mcb-modal-footer-actions">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={modalBusy}
-                onClick={() => {
-                  setModalError('');
-                  setConfirmDeleteTask(null);
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger"
-                disabled={modalBusy}
-                data-testid="mcb-confirm-delete-task-btn"
-                onClick={async () => {
-                  if (!confirmDeleteTask || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('tasks/delete', { taskId: confirmDeleteTask.id });
-                    setConfirmDeleteTask(null);
-                    setModalError('');
-                    toast('已删除备份任务（NAS 已备份文件保持不变）');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '删除任务失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-              >
-                确认删除
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <p className="hg-modal-info-box">
-          删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的本地文件。
-        </p>
-      </HyperGlassModal>
+      <ConfirmActionModal {...confirmAction.modalProps} />
 
       <BatchManageTasksModal
         isOpen={batchModalOpen}

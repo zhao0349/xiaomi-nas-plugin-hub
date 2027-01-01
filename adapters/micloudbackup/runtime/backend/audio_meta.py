@@ -17,7 +17,8 @@ import os
 import struct
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 _TEMP_STAGING_DIR_NAME = ".xmhub-micloud-tmp"
 _COPY_CHUNK_SIZE = 256 * 1024

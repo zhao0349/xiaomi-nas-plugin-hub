@@ -3,6 +3,7 @@ import type { KeyboardEvent, ReactNode, Ref } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { HyperGlassTextarea } from './HyperGlassTextarea';
 import { useToast } from './NotificationCenterProvider';
+import { ScrollableRegion } from './ScrollableRegion';
 import {
   SegmentedControl,
   SegmentedTabPanel,
@@ -339,7 +340,9 @@ export function XiaomiAccountLoginModal({
               className="hg-modal-danger-box xiaomi-login-alert is-attention-highlight"
               data-testid={errorTestId}
             >
-              <p className="xiaomi-login-alert-text">{error}</p>
+              <ScrollableRegion as="p" label="错误详情" className="xiaomi-login-alert-text">
+                {error}
+              </ScrollableRegion>
             </div>
           ) : null}
           <div className="xiaomi-login-actions">
@@ -526,13 +529,15 @@ export function XiaomiLoginRedirectPanel({
                 </p>
               )}
               <div className="hg-modal-info-box xiaomi-login-url-box">
-                <code
+                <ScrollableRegion
+                  as="code"
                   ref={codeRef}
+                  label="授权链接"
                   className="xiaomi-login-url-code"
                   data-testid={`${testIdPrefix}-auth-link-code`}
                 >
                   {validUrl}
-                </code>
+                </ScrollableRegion>
               </div>
               <div className="xiaomi-login-fallback-actions">
                 <a

@@ -1,23 +1,39 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HyperGlassIcon } from './HyperGlassIcon';
+import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+import type { ToastTone } from '../lib/notificationCenter';
+
+export type { ToastTone };
 
 export interface ToastBannerProps {
   id?: string;
   message: string | null;
   toastKey: number;
+  tone?: ToastTone;
   onDismiss: () => void;
+  onHoverChange?: (hovered: boolean) => void;
+  onFocusChange?: (focused: boolean) => void;
 }
 
 const EXIT_DURATION_MS = 200;
+
+const TONE_ICON_MAP: Record<ToastTone, HyperGlassIconName> = {
+  info: 'info-circle',
+  success: 'check-circle',
+  warn: 'alert-triangle',
+  error: 'alert-triangle',
+};
 
 export const ToastBanner: React.FC<ToastBannerProps> = ({
   id,
   message,
   toastKey,
+  tone = 'info',
   onDismiss,
+  onHoverChange,
+  onFocusChange,
 }) => {
-  const [exitingText, setExitingText] = useState<string | null>(null);
-  const lastMessageRef = useRef<string | null>(null);
+  const [exiting, setExiting] = useState<{ text: string; tone: ToastTone } | null>(null);
+  const lastToastRef = useRef<{ text: string; tone: ToastTone } | null>(null);
   const exitTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -27,15 +43,15 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
     }
 
     if (message) {
-      lastMessageRef.current = message;
-      setExitingText(null);
+      lastToastRef.current = { text: message, tone };
+      setExiting(null);
       return;
     }
 
-    const departing = lastMessageRef.current;
-    lastMessageRef.current = null;
+    const departing = lastToastRef.current;
+    lastToastRef.current = null;
     if (!departing) {
-      setExitingText(null);
+      setExiting(null);
       return;
     }
 
@@ -44,29 +60,32 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduceMotion || typeof window === 'undefined') {
-      setExitingText(null);
+      setExiting(null);
       return;
     }
 
-    setExitingText(departing);
+    setExiting(departing);
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
-      setExitingText(null);
+      setExiting(null);
     }, EXIT_DURATION_MS);
-  }, [message, toastKey]);
+  }, [message, toastKey, tone]);
 
   useEffect(
     () => () => {
       if (exitTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(exitTimerRef.current);
       }
+      onHoverChange?.(false);
+      onFocusChange?.(false);
     },
-    [],
+    [onFocusChange, onHoverChange],
   );
 
   const isEntering = Boolean(message);
-  const activeText = message || exitingText;
-  const isExiting = !isEntering && Boolean(exitingText);
+  const activeText = message || exiting?.text || null;
+  const activeTone: ToastTone = isEntering ? tone : exiting?.tone ?? tone;
+  const isExiting = !isEntering && Boolean(exiting);
   const isHidden = !activeText;
 
   return (
@@ -74,18 +93,45 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       <div
         key={isEntering ? toastKey : isExiting ? `exit-${toastKey}` : 'idle'}
         id={id}
-        className={`hg-toast-banner toast-banner${
+        className={`hg-toast-banner toast-banner hg-toast-tone-${activeTone}${
           isEntering ? ' visible is-entering' : isExiting ? ' visible is-exiting' : ''
         }`}
         hidden={isHidden}
+        aria-hidden={isExiting ? true : undefined}
+        data-tone={activeTone}
         data-testid="hg-toast-banner"
+        onMouseEnter={() => {
+          if (isEntering) {
+            onHoverChange?.(true);
+          }
+        }}
+        onMouseLeave={() => {
+          onHoverChange?.(false);
+        }}
+        onFocus={() => {
+          if (isEntering) {
+            onFocusChange?.(true);
+          }
+        }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            onFocusChange?.(false);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (isEntering && event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            onDismiss();
+          }
+        }}
         onClick={() => {
           if (isEntering) {
             onDismiss();
           }
         }}
       >
-        <HyperGlassIcon name="shield-check" size={18} />
+        <HyperGlassIcon name={TONE_ICON_MAP[activeTone]} size={18} className="hg-toast-icon" />
         <span className="hg-toast-text">{activeText ?? ''}</span>
         <button
           type="button"

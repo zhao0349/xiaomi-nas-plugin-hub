@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -397,6 +398,163 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             self.assertEqual(book.get_run_local_only_report("new", "task"), path_value)
             self.assertIsNone(book.get_run_local_only_report("new", "other"))
             self.assertEqual(book.list_runs()[0]["localOnlyReportPath"], path_value)
+
+    def test_bulk_rebuild_decisions_and_batch_write_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
+            self.addCleanup(book.close)
+            self.assertEqual(book.journal_mode(), "delete")
+
+            # Batch conflict recording with in-batch duplicate and refresh.
+            c1 = dict(
+                item_id="c1", album_id="album", is_shared=False, file_name="c1.jpg",
+                rel_path="c1.jpg", error_code="REBUILD_CONFLICT", error_message="diff",
+                item_json='{"itemId":"c1"}', cloud_sha1=sha(b"c1"),
+            )
+            c2 = dict(
+                item_id="c2", album_id="album", is_shared=False, file_name="c2.jpg",
+                rel_path="c2.jpg", error_code="REBUILD_CONFLICT", error_message="diff",
+                item_json='{"itemId":"c2"}', cloud_sha1=sha(b"c2"),
+            )
+            self.assertEqual(book.record_rebuild_conflicts_batch("t", [c1, c2, c1]), [True, True, True])
+            self.assertEqual(len(book.list_rebuild_conflicts("t")), 2)
+
+            # Batch verified write must roll back completely if any item has a pending conflict.
+            with self.assertRaisesRegex(ValueError, "unresolved rebuild conflict"):
+                book.record_rebuild_verified_batch(
+                    "t",
+                    drive_segments=[("root", "n1", "ok.jpg", "ok.jpg")],
+                    synced_items=[
+                        dict(item_id="ok", album_id="album", is_shared=False, file_name="ok.jpg",
+                             rel_path="ok.jpg", size_bytes=2, sha1=sha(b"ok"), disk_sha1=sha(b"ok"),
+                             media_type="image", mime_type="image/jpeg", date_taken_ms=0),
+                        dict(item_id="c1", album_id="album", is_shared=False, file_name="c1.jpg",
+                             rel_path="c1.jpg", size_bytes=2, sha1=sha(b"c1"), disk_sha1=sha(b"c1"),
+                             media_type="image", mime_type="image/jpeg", date_taken_ms=0),
+                    ],
+                    sidecars=[dict(item_id="sidecar:ok", rel_path="ok.jpg.xmp", disk_sha1=sha(b"xmp"))],
+                )
+            self.assertEqual(book.count_synced("t"), 0)
+            self.assertEqual(book.list_drive_path_segments("t"), [])
+            self.assertIsNone(book.get_rebuild_decision("t", "sidecar:ok"))
+
+            # Valid verified batch commits Drive segments, synced items, and retry sidecar atomically.
+            book.record_failed_item(
+                task_id="t", item_id="retry1", album_id="album", is_shared=False,
+                file_name="retry1.jpg", error_code="REBUILD_SOURCE_METADATA_INCOMPLETE",
+                error_message="incomplete", attempts=1, item_json='{"id":"retry1"}',
+            )
+            book.record_rebuild_verified_batch(
+                "t",
+                drive_segments=[("root", "ok", "ok.jpg", "ok.jpg")],
+                synced_items=[
+                    dict(item_id="ok", album_id="album", is_shared=False, file_name="ok.jpg",
+                         rel_path="ok.jpg", size_bytes=2, sha1=sha(b"ok"), disk_sha1=sha(b"ok"),
+                         media_type="image", mime_type="image/jpeg", date_taken_ms=0),
+                    dict(item_id="retry1", album_id="album", is_shared=False, file_name="retry1.jpg",
+                         rel_path="retry1.jpg", size_bytes=2, sha1=sha(b"r1"), disk_sha1=sha(b"r1"),
+                         media_type="image", mime_type="image/jpeg", date_taken_ms=0,
+                         pending_sidecar="retry1.jpg.xmp"),
+                ],
+                sidecars=[
+                    dict(item_id="sidecar:ok", rel_path="ok.jpg.xmp", disk_sha1=sha(b"xmp")),
+                    dict(item_id="sidecar:retry1", rel_path="retry1.jpg.xmp", disk_sha1=sha(b"rxmp"),
+                         finish_retry=True),
+                ],
+            )
+            self.assertEqual(book.count_synced("t"), 2)
+            self.assertEqual(book.list_drive_path_segments("t"), [("root", "ok", "ok.jpg", "ok.jpg")])
+            self.assertFalse(book.has_failed_item("t", "retry1", "REBUILD_SIDECAR_PENDING"))
+
+            # Batch local-only skips existing path owners and in-batch collisions.
+            book.record_rebuild_local_only_batch("t", [
+                ("local:1", "local", "c1.jpg"),  # collides with pending_conflict c1
+                ("local:2", "local", "extra.jpg"),
+                ("local:3", "local", "EXTRA.JPG"),  # case-insensitive collision within batch
+            ])
+            decisions = book.list_rebuild_decisions("t")
+            self.assertEqual(decisions["c1"]["action"], "pending_conflict")
+            self.assertEqual(decisions["sidecar:ok"]["action"], "track_sidecar")
+            self.assertEqual(decisions["local:2"]["action"], "keep_local")
+            self.assertNotIn("local:1", decisions)
+            self.assertNotIn("local:3", decisions)
+
+            # list_synced_item_paths(exclude_pending_conflicts=True) omits synced rows that
+            # also have a pending_conflict row, without loading unrelated keep_local decisions.
+            book.record_synced_item(
+                task_id="t", item_id="stale_pending", album_id="a", is_shared=False,
+                file_name="stale.jpg", rel_path="stale.jpg", size_bytes=1,
+                sha1=sha(b"stale"), disk_sha1=sha(b"stale"), date_taken_ms=0,
+            )
+            book._conn.execute(
+                "INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                ("t", "stale_pending", "pending_conflict", "stale.jpg",
+                 book._choice_path_key("stale.jpg"), "", "", sha(b"stale")),
+            )
+            book._conn.commit()
+            all_paths = dict(book.list_synced_item_paths("t"))
+            self.assertIn("ok", all_paths)
+            self.assertIn("stale_pending", all_paths)
+            non_pending_paths = dict(book.list_synced_item_paths("t", exclude_pending_conflicts=True))
+            self.assertIn("ok", non_pending_paths)
+            self.assertNotIn("stale_pending", non_pending_paths)
+
+    def test_batch_rebuild_writes_benchmark_under_delete_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "bench.sqlite3")
+            self.addCleanup(book.close)
+            self.assertEqual(book.journal_mode(), "delete")
+
+            count = 1000
+            chunk_size = 250
+            digest_hex = sha(b"benchmark-payload")
+            synced_rows = [
+                dict(
+                    item_id=f"item:{i}", album_id="album", is_shared=False,
+                    file_name=f"img_{i:04d}.jpg", rel_path=f"img_{i:04d}.jpg",
+                    size_bytes=1234, sha1=digest_hex, disk_sha1=digest_hex,
+                    media_type="image", mime_type="image/jpeg", date_taken_ms=1700000000000 + i,
+                )
+                for i in range(count)
+            ]
+            sidecar_rows = [
+                dict(item_id=f"sidecar:item:{i}", rel_path=f"img_{i:04d}.jpg.xmp", disk_sha1=digest_hex)
+                for i in range(count)
+            ]
+            local_only_rows = [
+                (f"local:{i:04d}", "local", f"local_{i:04d}.jpg")
+                for i in range(count)
+            ]
+
+            commits = 0
+            def trace(sql: str) -> None:
+                nonlocal commits
+                if sql.strip().upper().startswith("COMMIT"):
+                    commits += 1
+
+            book._conn.set_trace_callback(trace)
+            started = time.perf_counter()
+            try:
+                for start in range(0, count, chunk_size):
+                    book.record_rebuild_verified_batch(
+                        "bench",
+                        synced_items=synced_rows[start : start + chunk_size],
+                        sidecars=sidecar_rows[start : start + chunk_size],
+                    )
+                for start in range(0, count, chunk_size):
+                    book.record_rebuild_local_only_batch(
+                        "bench",
+                        local_only_rows[start : start + chunk_size],
+                    )
+            finally:
+                book._conn.set_trace_callback(None)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+            self.assertEqual(book.count_synced("bench"), count)
+            self.assertEqual(len(book.list_rebuild_decisions("bench")), count * 2)
+            # 4 verified chunks + 4 local-only chunks = 8 commits (not 3,000).
+            self.assertEqual(commits, (count // chunk_size) * 2)
+            self.assertLess(elapsed_ms, 500.0, f"batched DELETE-journal benchmark took {elapsed_ms:.1f}ms")
 
 
 if __name__ == "__main__":
