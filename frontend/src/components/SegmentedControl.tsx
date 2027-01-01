@@ -3,6 +3,8 @@ import { useSlidingThumb } from '../lib/useSlidingThumb';
 import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassIcon } from './HyperGlassIcon';
 
+const COMPACT_STACK_QUERY = '(max-width: 480px)';
+
 export interface SegmentedOption {
   id: string;
   label: string;
@@ -23,6 +25,8 @@ interface SegmentedControlBaseProps {
   value: string;
   onChange: (nextId: string) => void;
   ariaLabel: string;
+  layout?: 'auto' | 'equal';
+  wrapOnCompact?: boolean;
   className?: string;
   dataTestId?: string;
   /**
@@ -117,6 +121,8 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   ariaLabel,
   role = 'radiogroup',
   idPrefix,
+  layout = 'auto',
+  wrapOnCompact = false,
   className,
   dataTestId,
   mobileCollapseThreshold = 5,
@@ -134,15 +140,41 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   const [canScrollRight, setCanScrollRight] = useState(false);
 
   const activeIndex = options.findIndex((opt) => opt.id === value);
+  const canCompactStack = layout === 'equal' && wrapOnCompact;
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() => {
+    if (!canCompactStack || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(COMPACT_STACK_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (!canCompactStack || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      setIsCompactViewport(false);
+      return undefined;
+    }
+    const mql = window.matchMedia(COMPACT_STACK_QUERY);
+    const sync = () => setIsCompactViewport(mql.matches);
+    sync();
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', sync);
+      return () => mql.removeEventListener('change', sync);
+    }
+    mql.addListener(sync);
+    return () => mql.removeListener(sync);
+  }, [canCompactStack]);
+
+  const isStacked = canCompactStack && isCompactViewport;
+  const disableHorizontalScroll = collapseToPicker || layout === 'equal';
   const { containerRef, thumbRef, setItemRef, thumbReady } = useSlidingThumb({
     activeIndex,
     itemCount: options.length,
-    enabled: !collapseToPicker,
+    enabled: !isStacked && !collapseToPicker,
   });
 
   const syncScrollOverflow = useCallback(() => {
     const el = containerRef.current;
-    if (!el || collapseToPicker) {
+    if (!el || disableHorizontalScroll) {
       setCanScrollLeft(false);
       setCanScrollRight(false);
       return;
@@ -152,10 +184,10 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
     const nextRight = maxScrollLeft > SCROLL_EPSILON_PX && el.scrollLeft < maxScrollLeft - SCROLL_EPSILON_PX;
     setCanScrollLeft((prev) => (prev === nextLeft ? prev : nextLeft));
     setCanScrollRight((prev) => (prev === nextRight ? prev : nextRight));
-  }, [collapseToPicker, containerRef]);
+  }, [containerRef, disableHorizontalScroll]);
 
   useLayoutEffect(() => {
-    if (collapseToPicker) {
+    if (disableHorizontalScroll) {
       setCanScrollLeft(false);
       setCanScrollRight(false);
       return undefined;
@@ -183,10 +215,10 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
       el.removeEventListener('scroll', syncScrollOverflow);
       ro?.disconnect();
     };
-  }, [collapseToPicker, containerRef, options, syncScrollOverflow]);
+  }, [containerRef, disableHorizontalScroll, options, syncScrollOverflow]);
 
   useEffect(() => {
-    if (collapseToPicker) {
+    if (disableHorizontalScroll) {
       hasMountedValueRef.current = false;
       return;
     }
@@ -221,7 +253,7 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
       });
     }
     hasMountedValueRef.current = true;
-  }, [activeIndex, collapseToPicker, containerRef, value]);
+  }, [activeIndex, containerRef, disableHorizontalScroll, value]);
 
   const pickerOptions = useMemo(
     () =>
@@ -300,6 +332,9 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
 
   const isRadio = role === 'radiogroup';
   const wrapClasses = ['hg-segmented-wrap'];
+  if (layout === 'equal') {
+    wrapClasses.push('is-equal');
+  }
   if (canScrollLeft) {
     wrapClasses.push('can-scroll-left');
   }
@@ -311,9 +346,18 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   }
 
   const containerClasses = ['hg-segmented'];
+  if (layout === 'equal') {
+    containerClasses.push('is-equal');
+    if (wrapOnCompact) {
+      containerClasses.push('is-wrap-compact');
+    }
+  }
   if (thumbReady) {
     containerClasses.push('has-sliding-thumb');
   }
+  const containerStyle = layout === 'equal'
+    ? ({ '--hg-segmented-cols': Math.max(1, options.length) } as React.CSSProperties)
+    : undefined;
 
   return (
     <div
@@ -324,6 +368,7 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
       <div
         ref={containerRef}
         className={containerClasses.join(' ')}
+        style={containerStyle}
         role={role}
         aria-label={ariaLabel}
         data-testid={dataTestId}
