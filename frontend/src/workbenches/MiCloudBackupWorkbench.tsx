@@ -126,19 +126,8 @@ export function MiCloudBackupWorkbench() {
     const mq = window.matchMedia('(max-width: 768px)');
     const update = () => setCompactRuns(mq.matches);
     update();
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', update);
-      return () => {
-        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', update);
-      };
-    }
-    if (typeof mq.addListener === 'function') {
-      mq.addListener(update);
-      return () => {
-        if (typeof mq.removeListener === 'function') mq.removeListener(update);
-      };
-    }
-    return undefined;
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
   }, []);
 
   const toggleRunExpanded = useCallback((runId: string) => {
