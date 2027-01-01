@@ -96,6 +96,7 @@ import {
   filterRunsByAccount,
   filterRunsByStatus,
   filterTasksByAccount,
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
   formatIsoTimestamp,
@@ -3526,6 +3527,49 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(resolveBatchToolbarMode(326, narrowToolbarMetrics), 'collapse-both');
   assert.equal(resolveBatchToolbarMode(325, narrowToolbarMetrics), 'stack-compact');
   assert.equal(resolveBatchToolbarMode(278, narrowToolbarMetrics), 'stack-compact');
+
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'retry_failed' }),
+    { outcome: 'queued' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({
+      queued: false,
+      skipped: true,
+      rebuildPending: true,
+      reason: 'rebuild_pending',
+      mode: 'retry_failed',
+    }),
+    { outcome: 'skipped_rebuild_pending' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyRunning: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyQueued: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'rebuild_sync' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ mode: 'retry_failed' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({}).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: false }).outcome,
+    'failed',
+  );
 });
 
 test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {

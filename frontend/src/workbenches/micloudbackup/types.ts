@@ -731,6 +731,46 @@ export function shouldAllowRunMessageExpand(message: string | null | undefined):
 
 export type MiCloudBatchTaskAction = 'run' | 'retry_failed' | 'verify_quick' | 'verify_deep' | 'delete';
 
+export interface MiCloudRetryFailedResponse {
+  queued?: boolean;
+  alreadyRunning?: boolean;
+  alreadyQueued?: boolean;
+  rebuildPending?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  mode?: string;
+}
+
+export type MiCloudBatchRetryFailedOutcome =
+  | { outcome: 'queued' }
+  | { outcome: 'skipped_rebuild_pending' }
+  | { outcome: 'skipped_active' }
+  | { outcome: 'failed'; message: string };
+
+export function classifyBatchRetryFailedResponse(
+  resp: MiCloudRetryFailedResponse | null | undefined,
+): MiCloudBatchRetryFailedOutcome {
+  if (resp?.queued === true && resp.mode === 'retry_failed') {
+    return { outcome: 'queued' };
+  }
+  if (resp?.queued === false && (resp.rebuildPending || resp.reason === 'rebuild_pending')) {
+    return { outcome: 'skipped_rebuild_pending' };
+  }
+  if (resp?.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
+    return { outcome: 'skipped_active' };
+  }
+  if (resp?.queued === true) {
+    return {
+      outcome: 'failed',
+      message: '后端未按普通失败项重试入队，请刷新任务状态后检查是否已转为待重建',
+    };
+  }
+  return {
+    outcome: 'failed',
+    message: '未能加入失败项重试队列',
+  };
+}
+
 export function resolveBatchTaskStatusMeta(
   task: Pick<MiCloudTaskSummary, 'runtimeState' | 'lastRunStatus' | 'failedCount'>,
 ): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } {
@@ -848,4 +888,128 @@ export function resolveBatchToolbarMode(
     return 'stack-compact';
   }
   return 'collapse-both';
+}
+
+export type MiCloudTaskPrimaryCtaMode = 'create_task' | 'add_account_first';
+
+export interface MiCloudToolbarState {
+  showTabCounts: boolean;
+  canManageTasks: boolean;
+  canCreateTask: boolean;
+  canAddAccount: boolean;
+  taskPrimaryCtaMode: MiCloudTaskPrimaryCtaMode;
+  taskPrimaryCtaLabel: '新建备份任务' | '先添加小米账号';
+}
+
+export function deriveMiCloudToolbarState(
+  state: Pick<MiCloudStateResponse, 'accounts' | 'tasks' | 'recentRuns'> | null,
+): MiCloudToolbarState {
+  if (!state) {
+    return {
+      showTabCounts: false,
+      canManageTasks: false,
+      canCreateTask: false,
+      canAddAccount: false,
+      taskPrimaryCtaMode: 'create_task',
+      taskPrimaryCtaLabel: '新建备份任务',
+    };
+  }
+
+  const needsAccountFirst = state.accounts.length === 0;
+  return {
+    showTabCounts: true,
+    canManageTasks: state.tasks.length > 0,
+    canCreateTask: true,
+    canAddAccount: true,
+    taskPrimaryCtaMode: needsAccountFirst ? 'add_account_first' : 'create_task',
+    taskPrimaryCtaLabel: needsAccountFirst ? '先添加小米账号' : '新建备份任务',
+  };
+}
+
+export type MiCloudReadErrorScope = 'state' | 'tasks' | 'accounts';
+
+export interface MiCloudReadErrorState {
+  state: string;
+  tasks: string;
+  accounts: string;
+  lastScope: MiCloudReadErrorScope | null;
+}
+
+export interface MiCloudActiveReadError {
+  scope: MiCloudReadErrorScope;
+  message: string;
+}
+
+export function createEmptyMiCloudReadErrors(): MiCloudReadErrorState {
+  return {
+    state: '',
+    tasks: '',
+    accounts: '',
+    lastScope: null,
+  };
+}
+
+export function applyMiCloudReadFailure(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+  message: string,
+): MiCloudReadErrorState {
+  const normalized = message.trim() || '无法读取小米云备份状态';
+  return {
+    ...prev,
+    [scope]: normalized,
+    lastScope: scope,
+  };
+}
+
+export function applyMiCloudReadSuccess(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+): MiCloudReadErrorState {
+  if (scope === 'state') {
+    return createEmptyMiCloudReadErrors();
+  }
+  const next: MiCloudReadErrorState = {
+    ...prev,
+    [scope]: '',
+  };
+  if (next.lastScope === scope) {
+    next.lastScope = next.state
+      ? 'state'
+      : next.tasks
+        ? 'tasks'
+        : next.accounts
+          ? 'accounts'
+          : null;
+  }
+  return next;
+}
+
+export function getActiveMiCloudReadError(
+  errors: MiCloudReadErrorState,
+): MiCloudActiveReadError | null {
+  if (errors.lastScope) {
+    const lastMsg = errors[errors.lastScope].trim();
+    if (lastMsg.length > 0) {
+      return { scope: errors.lastScope, message: lastMsg };
+    }
+  }
+  for (const scope of ['state', 'tasks', 'accounts'] as const) {
+    const msg = errors[scope].trim();
+    if (msg.length > 0) {
+      return { scope, message: msg };
+    }
+  }
+  return null;
+}
+
+export function resolveMiCloudRetryScope(
+  activeError: MiCloudActiveReadError | null,
+  currentTab: 'tasks' | 'accounts' | 'runs',
+  hasState: boolean,
+): MiCloudReadErrorScope {
+  if (!hasState || !activeError) return 'state';
+  if (activeError.scope === 'state') return 'state';
+  if (activeError.scope === currentTab) return activeError.scope;
+  return 'state';
 }

@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { mcbPost } from './client';
 import {
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   invertTaskSelection,
   pruneTaskSelection,
@@ -15,6 +16,7 @@ import {
   type MiCloudBatchTaskAction,
   type MiCloudBatchToolbarMetrics,
   type MiCloudBatchToolbarMode,
+  type MiCloudRetryFailedResponse,
   type MiCloudTaskSummary,
 } from './types';
 
@@ -447,33 +449,23 @@ export function BatchManageTasksModal({
             succeeded += 1;
           }
         } else if (action === 'retry_failed') {
-          const resp = await mcbPost<{
-            queued?: boolean;
-            alreadyRunning?: boolean;
-            alreadyQueued?: boolean;
-            rebuildPending?: boolean;
-            skipped?: boolean;
-            reason?: string;
-            mode?: string;
-          }>('tasks/retry-failed', { taskId: task.id, retryFailedOnly: true });
-          if (resp.queued === false && (resp.rebuildPending || resp.reason === 'rebuild_pending')) {
-            skippedRebuildPending += 1;
-          } else if (resp.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
-            skippedActive += 1;
-          } else if (resp.queued === false) {
-            failures.push({
-              taskId: task.id,
-              taskName: task.name,
-              message: '未能加入失败项重试队列',
-            });
-          } else if (resp.mode && resp.mode !== 'retry_failed') {
-            failures.push({
-              taskId: task.id,
-              taskName: task.name,
-              message: '后端未按普通失败项重试入队，请刷新任务状态后检查是否已转为待重建',
-            });
-          } else {
+          const resp = await mcbPost<MiCloudRetryFailedResponse>('tasks/retry-failed', {
+            taskId: task.id,
+            retryFailedOnly: true,
+          });
+          const outcome = classifyBatchRetryFailedResponse(resp);
+          if (outcome.outcome === 'queued') {
             succeeded += 1;
+          } else if (outcome.outcome === 'skipped_rebuild_pending') {
+            skippedRebuildPending += 1;
+          } else if (outcome.outcome === 'skipped_active') {
+            skippedActive += 1;
+          } else {
+            failures.push({
+              taskId: task.id,
+              taskName: task.name,
+              message: outcome.message,
+            });
           }
         } else {
           const mode = action === 'verify_deep' ? 'deep' : 'quick';

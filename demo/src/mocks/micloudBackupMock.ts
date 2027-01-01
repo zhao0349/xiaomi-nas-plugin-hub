@@ -1841,7 +1841,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (this.runs.length > this.runHistoryLimit) {
         this.runs.length = this.runHistoryLimit;
       }
-      return jsonResponse({ ok: true, queued: true, taskId: task.id });
+      return jsonResponse({
+        ok: true,
+        queued: true,
+        taskId: task.id,
+        mode: p === '/api/tasks/retry-failed' ? 'retry_failed' : 'sync',
+      });
     }
 
     if (m === 'POST' && p === '/api/tasks/stop') {
