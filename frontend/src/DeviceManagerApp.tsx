@@ -1964,7 +1964,7 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
 
           {schedulerOpen && (
-            <div id="smartSchedulerPanel" className="hg-dm-subpanel" aria-label="SMART 定时自检计划">
+            <div id="smartSchedulerPanel" className="hg-dm-subpanel" role="region" aria-label="SMART 定时自检计划">
               <div className="hg-dm-subpanel-head">
                 <strong>SMART 定时自检计划</strong>
                 <HyperGlassCheckbox
