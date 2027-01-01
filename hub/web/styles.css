@@ -2294,6 +2294,35 @@ main.hg-main:focus:not(:focus-visible) {
   background: var(--surface-recessed);
 }
 
+.hg-modal-footer.has-footer-error {
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.hg-modal-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.hg-modal-footer-error {
+  margin-top: 0;
+  width: 100%;
+}
+
+.hg-modal-footer-error-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
+}
+
 .hg-modal-info-box {
   --picker-trigger-surface: var(--surface-glass-3-fallback);
   --picker-control-border: var(--btn-glass-border);
@@ -2409,6 +2438,15 @@ main.hg-main:focus:not(:focus-visible) {
   outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: var(--focus-outline-offset, 2px);
   border-radius: 6px;
+}
+
+.hg-confirm-action-error-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
 }
 
 .hg-inline-alert-row {
@@ -2952,6 +2990,7 @@ main.hg-main:focus:not(:focus-visible) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   padding: 4px 10px;
   border-radius: 8px;
   font-size: 12px;
@@ -4415,12 +4454,21 @@ main.hg-main:focus:not(:focus-visible) {
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
-  .hg-modal-footer > .hg-btn {
+  .hg-modal-footer > .hg-btn,
+  .hg-modal-footer-actions > .hg-btn {
     max-width: 100%;
   }
 
   .hg-toast-host {
     bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .hg-app-shell:has(.hg-modal-backdrop) .hg-toast-host,
+  .hg-app-shell:has(.hg-modal-overlay) .hg-toast-host,
+  body:has(.hg-modal-backdrop) .hg-toast-host,
+  body:has(.hg-modal-overlay) .hg-toast-host {
+    top: calc(16px + env(safe-area-inset-top, 0px));
+    bottom: auto;
   }
 
   .hg-toast-banner,
@@ -6510,6 +6558,11 @@ html {
   font-weight: 600;
 }
 
+.hg-field-hint.is-error {
+  color: var(--status-danger-text);
+  font-weight: 600;
+}
+
 .hg-dl-error-reason {
   color: var(--status-danger-text);
   font-weight: 600;
@@ -6803,6 +6856,11 @@ html {
 }
 
 .hg-nvr-tile-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: auto;
   padding: 3px 8px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.78);
@@ -6816,6 +6874,38 @@ html {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.hg-nvr-grid-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hg-nvr-grid-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-nvr-grid-pagination-summary {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.hg-nvr-grid-pagination-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .hg-nvr-codec-text {

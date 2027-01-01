@@ -1,6 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -11,9 +15,18 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
+import { WorkbenchListState } from '../components/WorkbenchListState';
 import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { validateDownloadUri } from '../utils/formValidators';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -140,8 +153,221 @@ interface LiveDownloadActionPayload {
   error?: string;
 }
 
+export function resolveDownloadEngineHeaderText(
+  engineSnapshot: DownloadManagedEngineSnapshot | null,
+  engineError: string | null,
+): string {
+  const hasEngineError = Boolean(engineError?.trim());
+  if (!engineSnapshot) {
+    return hasEngineError
+      ? '受管下载引擎 · 探测失败'
+      : '受管下载引擎 · 正在探测本地容器与网络环境';
+  }
+  let statusSummary: string;
+  if (engineSnapshot.managedEngine.status === 'external_conflict') {
+    statusSummary = `检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`;
+  } else if (engineSnapshot.managedEngine.running) {
+    statusSummary = `运行中（${engineSnapshot.managedEngine.loopbackBind}）`;
+  } else if (engineSnapshot.managedEngine.exists) {
+    statusSummary = `已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
+  } else {
+    statusSummary = '尚未部署受管容器';
+  }
+  if (hasEngineError) {
+    return `受管下载引擎 · 本次探测失败；上次状态：${statusSummary}`;
+  }
+  return `受管下载引擎 · ${statusSummary}`;
+}
+
+export interface DownloadEngineBarPresentation {
+  badge: {
+    label: string;
+    tone: 'hg-pill-ok' | 'hg-pill-warn' | 'hg-pill-danger' | 'hg-pill-neutral';
+  };
+  title: string;
+  meta: string;
+}
+
+export function resolveDownloadEngineBarPresentation(
+  engineSnapshot: DownloadManagedEngineSnapshot | null,
+  engineError: string | null,
+  loadingStatus: boolean,
+): DownloadEngineBarPresentation {
+  const hasEngineError = Boolean(engineError?.trim());
+  if (!engineSnapshot) {
+    if (hasEngineError) {
+      return {
+        badge: { label: '探测失败', tone: 'hg-pill-danger' },
+        title: '受管下载引擎 · 状态探测失败',
+        meta: '',
+      };
+    }
+    return loadingStatus
+      ? {
+          badge: { label: '探测中', tone: 'hg-pill-neutral' },
+          title: '受管下载引擎',
+          meta: '正在探测本地容器与网络环境',
+        }
+      : {
+          badge: { label: '未探测', tone: 'hg-pill-neutral' },
+          title: '受管下载引擎',
+          meta: '尚未探测本地容器与网络环境',
+        };
+  }
+
+  const baseBadge: DownloadEngineBarPresentation['badge'] =
+    engineSnapshot.managedEngine.status === 'external_conflict'
+      ? { label: '命名冲突', tone: 'hg-pill-danger' }
+      : !engineSnapshot.diskSpace.sufficient
+        ? { label: '空间不足', tone: 'hg-pill-warn' }
+        : engineSnapshot.managedEngine.running
+          ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+            ? { label: '待重新部署', tone: 'hg-pill-warn' }
+            : { label: '● 运行中', tone: 'hg-pill-ok' }
+          : engineSnapshot.managedEngine.exists
+            ? { label: '已停止', tone: 'hg-pill-warn' }
+            : { label: '未部署', tone: 'hg-pill-warn' };
+
+  const baseMeta =
+    engineSnapshot.managedEngine.status === 'external_conflict'
+      ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
+      : engineSnapshot.managedEngine.running
+        ? engineSnapshot.managedEngine.loopbackBind
+        : engineSnapshot.managedEngine.exists
+          ? engineSnapshot.managedEngine.containerName
+          : '尚未部署受管容器';
+
+  if (hasEngineError) {
+    const cleanLabel = baseBadge.label.replace(/^●\s*/, '');
+    return {
+      badge: {
+        label: `上次：${cleanLabel}`,
+        tone: baseBadge.tone === 'hg-pill-danger' ? 'hg-pill-danger' : 'hg-pill-warn',
+      },
+      title: '受管下载引擎 · 本次探测失败',
+      meta: baseMeta ? `上次状态：${baseMeta}` : '',
+    };
+  }
+
+  return {
+    badge: baseBadge,
+    title: '受管下载引擎',
+    meta: baseMeta,
+  };
+}
+
+export function resolveDownloadSummaryError(
+  loadError: string | null,
+  engineError: string | null,
+): string | null {
+  const taskErr = loadError?.trim() || null;
+  const engErr = engineError?.trim() || null;
+  if (taskErr && engErr) {
+    return taskErr === engErr ? taskErr : `${taskErr}；${engErr}`;
+  }
+  return taskErr ?? engErr;
+}
+
 export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
+}
+
+export interface DownloadLiveStatusFetchSummary {
+  statusOk: boolean;
+  engineOk: boolean;
+}
+
+export interface DownloadLiveStatusFetchHandlers<TStatus, TEngine> {
+  request: AbortController;
+  isCurrentRequest: () => boolean;
+  isMounted: () => boolean;
+  fetchStatus: (signal: AbortSignal) => Promise<TStatus>;
+  fetchEngine: (signal: AbortSignal) => Promise<TEngine>;
+  onStatusResolved: (res: TStatus) => boolean;
+  onStatusRejected?: (reason: unknown) => void;
+  onTaskListSettled: () => void;
+  onEngineResolved: (res: TEngine) => boolean | void;
+  onEngineRejected?: (reason: unknown) => void;
+  onSummary?: (summary: DownloadLiveStatusFetchSummary) => void;
+  onAllSettled: () => void;
+}
+
+export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
+  handlers: DownloadLiveStatusFetchHandlers<TStatus, TEngine>,
+): Promise<boolean> {
+  const {
+    request,
+    isCurrentRequest,
+    isMounted,
+    fetchStatus,
+    fetchEngine,
+    onStatusResolved,
+    onStatusRejected,
+    onTaskListSettled,
+    onEngineResolved,
+    onEngineRejected,
+    onSummary,
+    onAllSettled,
+  } = handlers;
+
+  const isStale = () =>
+    request.signal.aborted || !isMounted() || !isCurrentRequest();
+
+  try {
+    const statusPromise = fetchStatus(request.signal);
+    const enginePromise = fetchEngine(request.signal);
+
+    const handleStatus = async (): Promise<boolean> => {
+      try {
+        const statusRes = await statusPromise;
+        if (isStale()) {
+          return false;
+        }
+        return onStatusResolved(statusRes);
+      } catch (err) {
+        if (!isStale()) {
+          onStatusRejected?.(err);
+        }
+        return false;
+      } finally {
+        if (!isStale()) {
+          onTaskListSettled();
+        }
+      }
+    };
+
+    const handleEngine = async (): Promise<boolean> => {
+      try {
+        const engineRes = await enginePromise;
+        if (isStale()) {
+          return false;
+        }
+        const resolved = onEngineResolved(engineRes);
+        return resolved === undefined ? true : resolved;
+      } catch (err) {
+        if (!isStale()) {
+          onEngineRejected?.(err);
+        }
+        return false;
+      }
+    };
+
+    const [statusSettled, engineSettled] = await Promise.allSettled([
+      handleStatus(),
+      handleEngine(),
+    ]);
+    if (isStale()) {
+      return false;
+    }
+    const statusOk = statusSettled.status === 'fulfilled' && statusSettled.value;
+    const engineOk = engineSettled.status === 'fulfilled' && engineSettled.value;
+    onSummary?.({ statusOk, engineOk });
+    return statusOk;
+  } finally {
+    if (isCurrentRequest()) {
+      onAllSettled();
+    }
+  }
 }
 
 function formatDownloadLoadError(
@@ -187,14 +413,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   );
   const [scheduleModalError, setScheduleModalError] = useState<string | null>(null);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
-  const [newTaskError, setNewTaskError] = useState<string | null>(null);
-  const [downloadUrlInvalid, setDownloadUrlInvalid] = useState<boolean>(false);
+  const newTaskFormRef = useRef<HTMLDivElement | null>(null);
+  const newTaskErrorId = useId();
+  const newTaskValidation = useFormValidation<'url' | 'savePath'>();
+  const { reset: resetNewTaskValidation } = newTaskValidation;
   const [unconfirmedSubmitItems, setUnconfirmedSubmitItems] = useState<UnconfirmedDownloadSubmitItem[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [selectedTorrents, setSelectedTorrents] = useState<DownloadTorrentSubmissionItem<File>[]>([]);
   const torrentSeqRef = useRef<number>(0);
   const torrentFileInputRef = useRef<HTMLInputElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [savePath, setSavePath] = useState<string>('');
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
@@ -227,11 +456,30 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     [toast],
   );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>('loading');
   const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
   const [engineLoadError, setEngineLoadError] = useState<string | null>(null);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
-  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
+  );
+  const [loadingTaskList, setLoadingTaskList] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
+  );
+  const [trackedProviderId, setTrackedProviderId] = useState(providerId);
+  if (trackedProviderId !== providerId) {
+    setTrackedProviderId(providerId);
+    setTasks([]);
+    setLiveLoaded(false);
+    setLoadStatus('loading');
+    setStatusLoadError(null);
+    setEngineLoadError(null);
+    const hasRuntimeCtx =
+      typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null;
+    setLoadingStatus(hasRuntimeCtx);
+    setLoadingTaskList(hasRuntimeCtx);
+  }
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
@@ -280,6 +528,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const providerLabel = isQb ? 'qBittorrent' : 'Motrix';
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
+      statusRequestRef.current?.abort();
+      statusRequestRef.current = null;
+      taskPollRef.current?.abort();
+      taskPollRef.current = null;
+      setLoadingStatus(false);
+      setLoadingTaskList(false);
       setStatusLoadError(
         formatDownloadLoadError(
           `读取 ${providerLabel} 任务列表失败`,
@@ -287,15 +541,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           '请检查后端服务后重试。',
         ),
       );
-      if (!engineSnapshotRef.current) {
-        setEngineLoadError(
-          formatDownloadLoadError(
-            '无法探测本地容器与网络环境',
-            '缺少下载后端会话上下文',
-            '请检查插件服务后重试。',
-          ),
-        );
-      }
+      setEngineLoadError(
+        formatDownloadLoadError(
+          '无法探测本地容器与网络环境',
+          '缺少下载后端会话上下文',
+          '请检查插件服务后重试。',
+        ),
+      );
+      setLoadStatus('error');
       return false;
     }
     statusRequestRef.current?.abort();
@@ -304,35 +557,33 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     statusRequestRef.current = request;
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
-    setStatusLoadError(null);
-    setEngineLoadError(null);
-    try {
-      const applyOperations = (rawOps: unknown) => {
-        if (!Array.isArray(rawOps)) {
-          return;
+    setLoadingTaskList(true);
+    const applyOperations = (rawOps: unknown) => {
+      if (!Array.isArray(rawOps)) {
+        return;
+      }
+      const nextOps = normalizeOperationList(rawOps);
+      for (const op of nextOps) {
+        if (isOperationActive(op)) {
+          sessionOpIdsRef.current.add(op.operationId);
         }
-        const nextOps = normalizeOperationList(rawOps);
-        for (const op of nextOps) {
-          if (isOperationActive(op)) {
-            sessionOpIdsRef.current.add(op.operationId);
-          }
-        }
-        setOperations(nextOps);
-      };
-      const isStale = () =>
-        request.signal.aborted || !mountedRef.current || statusRequestRef.current !== request;
-      const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
-        signal: request.signal,
-      });
-      const enginePromise = workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
-        timeoutMs: 8000,
-        signal: request.signal,
-      });
-      const handleStatus = async (): Promise<boolean> => {
-        const res = await statusPromise;
-        if (isStale()) {
-          return false;
-        }
+      }
+      setOperations(nextOps);
+    };
+    return runDownloadLiveStatusFetch({
+      request,
+      isCurrentRequest: () => statusRequestRef.current === request,
+      isMounted: () => mountedRef.current,
+      fetchStatus: (signal) =>
+        workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
+          signal,
+        }),
+      fetchEngine: (signal) =>
+        workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
+          timeoutMs: 8000,
+          signal,
+        }),
+      onStatusResolved: (res) => {
         if (!res.ok || !res.data || res.data.ok !== true) {
           const statusErr = formatDownloadLoadError(
             `读取 ${providerLabel} 任务列表失败`,
@@ -363,12 +614,21 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           applyOperations(payload.operations);
         }
         return true;
-      };
-      const handleEngine = async (): Promise<boolean> => {
-        const engRes = await enginePromise;
-        if (isStale()) {
-          return false;
-        }
+      },
+      onStatusRejected: (reason) => {
+        const errMsg = reason instanceof Error ? reason.message : undefined;
+        const statusErr = formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          errMsg,
+          '请检查后端服务后重试。',
+        );
+        setStatusLoadError(statusErr);
+        setNotice(statusErr);
+      },
+      onTaskListSettled: () => {
+        setLoadingTaskList(false);
+      },
+      onEngineResolved: (engRes) => {
         if (engRes.ok && engRes.data) {
           if (taskChange === taskChangeRef.current) {
             applyOperations(engRes.data.operations);
@@ -402,28 +662,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           ),
         );
         return false;
-      };
-      const [statusSettled, engineSettled] = await Promise.allSettled([
-        handleStatus(),
-        handleEngine(),
-      ]);
-      if (isStale()) {
-        return false;
-      }
-      if (statusSettled.status === 'rejected') {
-        const errMsg =
-          statusSettled.reason instanceof Error ? statusSettled.reason.message : undefined;
-        const statusErr = formatDownloadLoadError(
-          `读取 ${providerLabel} 任务列表失败`,
-          errMsg,
-          '请检查后端服务后重试。',
-        );
-        setStatusLoadError(statusErr);
-        setNotice(statusErr);
-      }
-      if (engineSettled.status === 'rejected') {
-        const errMsg =
-          engineSettled.reason instanceof Error ? engineSettled.reason.message : undefined;
+      },
+      onEngineRejected: (reason) => {
+        const errMsg = reason instanceof Error ? reason.message : undefined;
         setEngineLoadError(
           formatDownloadLoadError(
             '无法探测本地容器与网络环境',
@@ -431,16 +672,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             '请检查插件服务后重试。',
           ),
         );
-      }
-      return statusSettled.status === 'fulfilled' && statusSettled.value;
-    } finally {
-      if (statusRequestRef.current === request) {
+      },
+      onSummary: ({ statusOk, engineOk }) => {
+        setLoadStatus(statusOk && engineOk ? 'ready' : 'error');
+      },
+      onAllSettled: () => {
         statusRequestRef.current = null;
         if (mountedRef.current) {
           setLoadingStatus(false);
         }
-      }
-    }
+      },
+    });
   }, [isQb, providerId, setNotice]);
 
   useEffect(() => {
@@ -454,7 +696,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setScheduleModalOpen(false);
     setScheduleModalError(null);
     setNewTaskModalOpen(false);
-    setNewTaskError(null);
+    resetNewTaskValidation();
     setUnconfirmedSubmitItems([]);
     setFolderModalOpen(false);
     setMagnetOrUrl('');
@@ -462,6 +704,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
+    setLoadStatus('loading');
     setStatusLoadError(null);
     setEngineLoadError(null);
     setPoolReady(false);
@@ -492,7 +735,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       dirBrowseSeqRef.current += 1;
       dirBrowseControllerRef.current?.abort();
     };
-  }, [fetchLiveStatus, isQb]);
+  }, [fetchLiveStatus, isQb, resetNewTaskValidation]);
 
   const invalidateDirBrowse = () => {
     dirBrowseSeqRef.current += 1;
@@ -507,8 +750,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (folderModalOpen || mutationBusy) {
       return;
     }
-    setNewTaskError(null);
-    setDownloadUrlInvalid(false);
+    newTaskValidation.reset();
     setNewTaskModalOpen(false);
   };
 
@@ -522,10 +764,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     });
     if (!mountedRef.current) return;
     if (!ok) {
-      setNewTaskError('刷新任务列表失败，待核实项目已保留，请检查连接后重试核实。');
+      newTaskValidation.setFormError('刷新任务列表失败，待核实项目已保留，请检查连接后重试核实。');
       return;
     }
-    setNewTaskError(null);
+    newTaskValidation.setFormError(null);
     setUnconfirmedSubmitItems((prev) =>
       reconcileUnconfirmedDownloadItemsAfterRefresh(prev, true, loadedTasks),
     );
@@ -794,6 +1036,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleUninstallManagedEngine = async (): Promise<string | null> => {
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
+    const originEl = getActiveElementInRoot(containerRef.current);
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       const errMsg = formatBackendUnavailableMessage(actionLabel);
@@ -823,6 +1066,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       await fetchLiveStatus();
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
+      scheduleFocusAfterRemoval(
+        containerRef.current,
+        ['download-engine-deploy-btn', 'download-nat-open-modal-btn'],
+        originEl,
+      );
       return null;
     } finally {
       setMutationBusy(false);
@@ -1280,7 +1528,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const handleSelectTorrentFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     const incoming = Array.from(fileList);
-    setNewTaskError(null);
+    newTaskValidation.clearFieldError('url');
     setSelectedTorrents((prev) => {
       const merged = [...prev];
       const existingKeys = new Set(
@@ -1288,13 +1536,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       );
       for (const file of incoming) {
         if (!file.name.toLowerCase().endsWith('.torrent')) {
-          setNewTaskError(`仅支持选择 .torrent 种子文件，已忽略「${file.name}」。`);
+          newTaskValidation.setFormError(`仅支持选择 .torrent 种子文件，已忽略「${file.name}」。`);
           continue;
         }
         const key = `${file.name}:${file.size}:${file.lastModified}`;
         if (existingKeys.has(key)) continue;
         if (merged.length >= MAX_DOWNLOAD_BATCH_ITEMS) {
-          setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
+          newTaskValidation.setFormError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
           break;
         }
         existingKeys.add(key);
@@ -1312,41 +1560,54 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (mutationBusy) {
       return;
     }
-    setNewTaskError(null);
+    newTaskValidation.setFieldErrors({}, null, false);
     const uris = parseBatchDownloadUris(magnetOrUrl);
     const torrentSnapshot = [...selectedTorrents];
     const existingUnconfirmedCount = unconfirmedSubmitItems.length;
     const knownTaskIds = new Set(tasks.map((item) => item.id));
     if (uris.length === 0 && torrentSnapshot.length === 0) {
-      setDownloadUrlInvalid(true);
-      setNewTaskError('请输入至少一条下载链接，或选择本地 .torrent 种子文件。');
+      newTaskValidation.setFieldErrors(
+        { url: '请输入至少一条下载链接，或选择本地 .torrent 种子文件。' },
+        null,
+        true,
+      );
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     if (uris.length > MAX_DOWNLOAD_BATCH_ITEMS) {
-      setDownloadUrlInvalid(true);
-      setNewTaskError(`单次最多支持批量添加 ${MAX_DOWNLOAD_BATCH_ITEMS} 条下载链接（当前 ${uris.length} 条）。`);
+      newTaskValidation.setFieldErrors(
+        { url: `单次最多支持批量添加 ${MAX_DOWNLOAD_BATCH_ITEMS} 条下载链接（当前 ${uris.length} 条）。` },
+        null,
+        true,
+      );
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     for (let i = 0; i < uris.length; i += 1) {
       const uriCheck = validateDownloadUri(uris[i]);
       if (!uriCheck.valid) {
-        setDownloadUrlInvalid(true);
-        setNewTaskError(uris.length > 1 ? `第 ${i + 1} 条链接格式有误：${uriCheck.message}` : uriCheck.message);
+        newTaskValidation.setFieldErrors(
+          { url: uris.length > 1 ? `第 ${i + 1} 条链接格式有误：${uriCheck.message}` : uriCheck.message },
+          null,
+          true,
+        );
+        scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
         return;
       }
     }
-    setDownloadUrlInvalid(false);
     if (torrentSnapshot.length > MAX_DOWNLOAD_BATCH_ITEMS) {
-      setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
+      newTaskValidation.setFormError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
       return;
     }
     if (!savePath.trim()) {
-      setNewTaskError('请先选择 NAS 落盘保存目录。');
+      const msg = '请先选择 NAS 落盘保存目录。';
+      newTaskValidation.setFieldErrors({ savePath: msg }, null, true);
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNewTaskError('缺少下载后端会话上下文，无法创建下载任务。');
+      newTaskValidation.setFormError('缺少下载后端会话上下文，无法创建下载任务。');
       return;
     }
     beginMutation();
@@ -1373,13 +1634,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 },
               ]),
             );
-            setNewTaskError(null);
+            newTaskValidation.setFormError(null);
           } else {
-            setNewTaskError(res.error ?? '添加下载任务失败。');
+            newTaskValidation.setFormError(res.error ?? '添加下载任务失败。');
           }
           return;
         }
-        setNewTaskError(null);
+        newTaskValidation.reset();
         setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, [singleUri]));
         const created = res.data.task;
         if (created) {
@@ -1475,7 +1736,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       const totalUnconfirmedCount = existingUnconfirmedCount + newUnconfirmedItems.length;
 
       if (result.failedCount === 0 && result.unconfirmedCount === 0) {
-        setNewTaskError(null);
+        newTaskValidation.reset();
         if (totalUnconfirmedCount === 0) {
           setNewTaskModalOpen(false);
           setNotice(`已成功添加 ${result.createdTasks.length} 个下载任务至 ${savePath}`);
@@ -1487,13 +1748,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       } else {
         const firstErr = result.errorMessages[0] ?? '部分任务创建失败';
         if (result.failedCount > 0) {
-          setNewTaskError(
+          newTaskValidation.setFormError(
             result.createdTasks.length > 0
               ? `已确认添加 ${result.createdTasks.length} 个任务，另有 ${result.failedCount} 项失败：${firstErr}`
               : firstErr,
           );
         } else {
-          setNewTaskError(null);
+          newTaskValidation.setFormError(null);
         }
         if (result.createdTasks.length > 0 || totalUnconfirmedCount > 0) {
           const parts: string[] = [];
@@ -1506,7 +1767,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     } catch (err) {
       if (mountedRef.current) {
         const msg = err instanceof Error && err.message ? err.message : '提交下载任务时发生异常，请核对后重试。';
-        setNewTaskError(msg);
+        newTaskValidation.setFormError(msg);
       }
     } finally {
       if (mountedRef.current) {
@@ -1515,8 +1776,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   };
 
+  const summaryError = resolveDownloadSummaryError(statusLoadError, engineLoadError);
+
   return (
-    <div className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
+    <div
+      ref={containerRef}
+      className="hg-workbench-stack"
+      data-testid={`download-workbench-${providerId}`}
+      data-load-status={loadStatus}
+    >
+      {summaryError ? (
+        <WorkbenchErrorState
+          variant="inline"
+          message={summaryError}
+          onRetry={() => void fetchLiveStatus()}
+          retrying={loadingStatus}
+          testId={`download-error-banner-${providerId}`}
+          retryTestId={`download-error-retry-${providerId}`}
+        />
+      ) : null}
+
       {/* Top Overview & Global Speed Stepper Controls */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -1546,8 +1825,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => {
-                setNewTaskError(null);
-                setDownloadUrlInvalid(false);
+                newTaskValidation.reset();
                 setNewTaskModalOpen(true);
               }}
               data-testid="download-open-new-task-btn"
@@ -1573,40 +1851,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           const isEnginePanelOpen = engineSnapshot
             ? !downloadEngineHealthy || Boolean(engineLoadError) || enginePanelExpanded
             : Boolean(activeEngineOp) || Boolean(engineLoadError) || enginePanelExpanded;
-          const engineStatusBadge = !engineSnapshot
-            ? engineLoadError
-              ? { label: '探测失败', tone: 'hg-pill-danger' }
-              : loadingStatus
-                ? { label: '探测中', tone: 'hg-pill-neutral' }
-                : { label: '未探测', tone: 'hg-pill-neutral' }
-            : engineSnapshot.managedEngine.status === 'external_conflict'
-              ? { label: '命名冲突', tone: 'hg-pill-danger' }
-              : !engineSnapshot.diskSpace.sufficient
-                ? { label: '空间不足', tone: 'hg-pill-warn' }
-                : engineSnapshot.managedEngine.running
-                  ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
-                    ? { label: '待重新部署', tone: 'hg-pill-warn' }
-                    : { label: '● 运行中', tone: 'hg-pill-ok' }
-                  : engineSnapshot.managedEngine.exists
-                    ? { label: '已停止', tone: 'hg-pill-warn' }
-                    : { label: '未部署', tone: 'hg-pill-warn' };
-          const engineBarTitle =
-            !engineSnapshot && engineLoadError
-              ? '受管下载引擎 · 状态探测失败'
-              : '受管下载引擎';
-          const engineBarMeta = !engineSnapshot
-            ? engineLoadError
-              ? ''
-              : loadingStatus
-                ? '正在探测本地容器与网络环境'
-                : '尚未探测本地容器与网络环境'
-            : engineSnapshot.managedEngine.status === 'external_conflict'
-              ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-              : engineSnapshot.managedEngine.running
-                ? engineSnapshot.managedEngine.loopbackBind
-                : engineSnapshot.managedEngine.exists
-                  ? engineSnapshot.managedEngine.containerName
-                  : '尚未部署受管容器';
+          const {
+            badge: engineStatusBadge,
+            title: engineBarTitle,
+            meta: engineBarMeta,
+          } = resolveDownloadEngineBarPresentation(
+            engineSnapshot,
+            engineLoadError,
+            loadingStatus,
+          );
           const deployIsPrimary = Boolean(engineSnapshot && !engineSnapshot.managedEngine.exists);
 
           return (
@@ -1688,6 +1941,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                     </div>
                     <div className="hg-wb-actions">
                       <button
+                        id="download-engine-deploy-btn"
                         type="button"
                         className={deployIsPrimary ? 'hg-btn hg-btn-primary' : 'hg-btn'}
                         disabled={
@@ -2097,14 +2351,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           ) : null}
-          {!statusLoadError && visibleTasks.length === 0 ? (
-            <div className="hg-modal-info-box" data-testid="download-live-empty-state">
-              {!liveLoaded
-                ? '尚未获取到下载引擎任务列表，请刷新重试。'
-                : '当前筛选条件下暂无下载任务。'}
-            </div>
-          ) : null}
-          {visibleTasks.map((task) => {
+          {!statusLoadError || visibleTasks.length > 0 ? (
+            <WorkbenchListState
+              isLoading={loadingTaskList}
+              isLoaded={liveLoaded}
+              isEmpty={visibleTasks.length === 0}
+              loadingText="正在读取下载引擎任务列表…"
+              errorText="尚未获取到下载引擎任务列表，请刷新重试。"
+              emptyText="当前筛选条件下暂无下载任务。"
+              testId="download-live-empty-state"
+            >
+              {visibleTasks.map((task) => {
             const model = resolveDownloadTaskCardModel(task, providerId);
             return (
               <div
@@ -2253,6 +2510,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </div>
             );
           })}
+            </WorkbenchListState>
+          ) : null}
         </div>
       </section>
 
@@ -2268,6 +2527,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         closeAriaLabel="关闭新建下载弹窗"
         closeTestId="download-new-task-close-btn"
         onClose={handleCloseNewTaskModal}
+        footerError={newTaskValidation.activeError}
+        footerErrorId={newTaskErrorId}
+        footerErrorTestId="download-new-task-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
@@ -2285,7 +2547,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+        <div ref={newTaskFormRef} className="hg-workbench-stack" style={{ gap: 14 }}>
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <label className="hg-field-label" htmlFor="download-url-input" style={{ marginBottom: 0 }}>
@@ -2313,12 +2575,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   : '每行输入一条 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
               }
               value={magnetOrUrl}
-              aria-invalid={downloadUrlInvalid ? true : undefined}
-              aria-describedby={downloadUrlInvalid && newTaskError ? 'download-new-task-error' : undefined}
+              {...newTaskValidation.getFieldAriaProps('url', { errorId: newTaskErrorId })}
               onChange={(e) => {
                 setMagnetOrUrl(e.target.value);
-                setDownloadUrlInvalid(false);
-                setNewTaskError(null);
+                newTaskValidation.clearFieldError('url');
               }}
               data-testid="download-url-input"
             />
@@ -2433,6 +2693,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 readOnly
                 className="hg-input hg-tabular-nums"
                 value={savePath}
+                {...newTaskValidation.getFieldAriaProps('savePath', { errorId: newTaskErrorId })}
                 data-testid="download-save-path-input"
               />
               <button
@@ -2482,9 +2743,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </div>
             </div>
           ) : null}
-          {newTaskError ? (
-            <div id="download-new-task-error" role="alert" className="hg-modal-danger-box">{newTaskError}</div>
-          ) : null}
         </div>
       </HyperGlassModal>
 
@@ -2507,7 +2765,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           onConfirm={(selected) => {
             invalidateDirBrowse();
             setSavePath(selected);
-            setNewTaskError(null);
+            newTaskValidation.clearFieldError('savePath');
             setFolderModalOpen(false);
           }}
         />

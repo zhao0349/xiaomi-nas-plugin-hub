@@ -36,6 +36,10 @@ import {
   segmentedTabId,
 } from '../components/SegmentedControl';
 import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
+import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
   findConflictingOperation,
@@ -175,6 +179,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
     () => initialLiveSnapshot !== null,
   );
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>(() =>
+    initialLiveSnapshot !== null ? 'ready' : 'loading',
+  );
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [composeStackError, setComposeStackError] = useState<string | null>(null);
   const [composeYamlError, setComposeYamlError] = useState<string | null>(null);
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
@@ -370,6 +378,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
+    setLoadStatus(initialLiveSnapshot !== null ? 'ready' : 'loading');
+    setOverviewError(null);
     setSelectedIds([]);
     composeLoadSeqRef.current += 1;
     setComposeDraft(createEmptyComposeDraft());
@@ -453,18 +463,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return false;
         }
         if (!res.ok || !res.data || res.data.ok !== true) {
-          setStatusNotice(
-            res.timedOut
-              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
-              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
-          );
+          const errMsg = res.timedOut
+            ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+            : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`;
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
         const normalized = normalizeDockerOverviewPayload(res.data);
         if (!normalized) {
-          setStatusNotice('读取 Docker 实时状态返回格式异常');
+          const errMsg = '读取 Docker 实时状态返回格式异常';
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
+        setOverviewError(null);
+        setLoadStatus('ready');
         setLiveSnapshotLoaded(true);
         if (containersRev === containersRevisionRef.current) {
           containersRevisionRef.current += 1;
@@ -1981,7 +1997,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="docker-workbench">
+    <div
+      className="hg-workbench-stack"
+      data-testid="docker-workbench"
+      data-load-status={loadStatus}
+    >
+      {overviewError ? (
+        <WorkbenchErrorState
+          variant="inline"
+          message={overviewError}
+          onRetry={() => void fetchLiveOverview()}
+          retrying={refreshingOverview}
+          testId="docker-overview-error-banner"
+          retryTestId="docker-overview-error-retry-btn"
+        />
+      ) : null}
+
       {/* Top Summary Bento */}
       <section className="hg-dm-bento-grid" data-testid="docker-bento-summary">
         <article className="hg-dm-metric-card">
@@ -2594,40 +2625,23 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         mutationBusy={mutationBusy}
         createVolumeModalOpen={topologyModals.createVolumeModalOpen}
         newVolumeName={topologyModals.newVolumeName}
-        onChangeNewVolumeName={(value) => {
-          topologyModals.setNewVolumeName(value);
-          if (topologyModals.volumeModalError) {
-            topologyModals.setVolumeModalError(null);
-          }
-        }}
+        onChangeNewVolumeName={topologyModals.handleChangeNewVolumeName}
         volumeModalError={topologyModals.volumeModalError}
+        volumeFormRef={topologyModals.volumeFormRef}
+        volumeValidation={topologyModals.volumeValidation}
         onCloseCreateVolumeModal={topologyModals.handleCloseCreateVolumeModal}
         onCreateVolume={() => void topologyModals.handleCreateVolume()}
         createNetworkModalOpen={topologyModals.createNetworkModalOpen}
         newNetworkName={topologyModals.newNetworkName}
-        onChangeNewNetworkName={(value) => {
-          topologyModals.setNewNetworkName(value);
-          if (topologyModals.networkModalError) {
-            topologyModals.setNetworkModalError(null);
-          }
-        }}
+        onChangeNewNetworkName={topologyModals.handleChangeNewNetworkName}
         newNetworkSubnet={topologyModals.newNetworkSubnet}
-        onChangeNewNetworkSubnet={(value) => {
-          topologyModals.setNewNetworkSubnet(value);
-          if (topologyModals.networkModalError) {
-            topologyModals.setNetworkModalError(null);
-          }
-        }}
+        onChangeNewNetworkSubnet={topologyModals.handleChangeNewNetworkSubnet}
         newNetworkGateway={topologyModals.newNetworkGateway}
-        onChangeNewNetworkGateway={(value) => {
-          topologyModals.setNewNetworkGateway(value);
-          if (topologyModals.networkModalError) {
-            topologyModals.setNetworkModalError(null);
-          }
-        }}
+        onChangeNewNetworkGateway={topologyModals.handleChangeNewNetworkGateway}
         newNetworkInternal={topologyModals.newNetworkInternal}
         onChangeNewNetworkInternal={topologyModals.setNewNetworkInternal}
-        networkModalError={topologyModals.networkModalError}
+        networkFormRef={topologyModals.networkFormRef}
+        networkValidation={topologyModals.networkValidation}
         onCloseCreateNetworkModal={topologyModals.handleCloseCreateNetworkModal}
         onCreateNetwork={() => void topologyModals.handleCreateNetwork()}
         removeTopologyTarget={topologyModals.removeTopologyTarget}
