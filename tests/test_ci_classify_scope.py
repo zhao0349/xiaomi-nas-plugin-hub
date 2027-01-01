@@ -18,6 +18,7 @@ from scripts.ci_classify_scope import (
     needs_ui_smoke,
     needs_windows,
 )
+from scripts.ci_classify_windows_scope import classify_windows_scope
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -174,21 +175,27 @@ class CiClassifyScopeTest(unittest.TestCase):
             "companion/pcbackup/app.py",
             "companion/pcbackup/requirements-build.txt",
             "adapters/pcbackup/spec.json",
-            "hub/server.py",
-            "hub/installer.py",
+            "hub/__init__.py",
             "hub/signing.py",
+            "hub/registry.py",
+            "hub/lan_tls.py",
             "hub/security.py",
+            "hub/log_utils.py",
+            "hub/http_delivery.py",
             "hub/services/__init__.py",
             "hub/services/pcbackup_service.py",
             "hub/VERSION",
-            "tests/_helpers.py",
+            "hub/version.py",
             "tests/test_pcbackup_companion.py",
             "tests/_pcbackup_tls.py",
-            "tests/test_release_command.py",
+            "tests/test_openssl_discovery_parity.py",
             "scripts/download_plugin_sdk.py",
+            "scripts/build_pcbackup_companion.py",
+            "scripts/verify_pcbackup_companion.py",
+            "scripts/e2e_pcbackup_windows_exe.py",
+            "scripts/ci_classify_windows_scope.py",
             "COPYING.md",
             ".github/workflows/windows-companion.yml",
-            "scripts/ci_classify_scope.py",
         )
         for path in should_trigger:
             with self.subTest(trigger=path):
@@ -197,15 +204,165 @@ class CiClassifyScopeTest(unittest.TestCase):
         should_skip = (
             "adapters/pcbackup/ui/index.html",
             "adapters/pcbackup/ui/styles.css",
+            "hub/server.py",
+            "hub/installer.py",
+            "hub/native_entry.py",
+            "hub/diagnostics_v2.py",
+            "hub/notifications.py",
+            "hub/manifest.py",
             "hub/web/index.html",
             "hub/services/xiaomi_crypto.py",
             "hub/services/cloudsync_service.py",
+            "tests/_helpers.py",
+            "tests/test_release_command.py",
             "tests/test_pcbackup_backend.py",
+            "scripts/ci_classify_scope.py",
             ".github/workflows/ci.yml",
         )
         for path in should_skip:
             with self.subTest(skip=path):
                 self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+
+    def test_windows_companion_import_closure_matches_explicit_allowlist(self) -> None:
+        def resolve_local_imports(file_path: Path) -> set[str]:
+            rel_posix = file_path.relative_to(REPO_ROOT).as_posix()
+            pkg_parts = list(file_path.relative_to(REPO_ROOT).parent.parts)
+            tree = ast.parse(file_path.read_text(encoding="utf-8"))
+            targets: set[str] = set()
+
+            def _record_module(mod_name: str) -> None:
+                parts = mod_name.split(".")
+                if parts[0] not in {"hub", "scripts", "tests", "companion"}:
+                    return
+                cand_file = REPO_ROOT.joinpath(*parts).with_suffix(".py")
+                cand_pkg = REPO_ROOT.joinpath(*parts, "__init__.py")
+                if cand_file.is_file():
+                    targets.add(cand_file.relative_to(REPO_ROOT).as_posix())
+                elif cand_pkg.is_file():
+                    targets.add(cand_pkg.relative_to(REPO_ROOT).as_posix())
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        _record_module(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                        if node.module:
+                            _record_module(".".join([*base, *node.module.split(".")]))
+                        else:
+                            for alias in node.names:
+                                _record_module(".".join([*base, alias.name]))
+                    elif node.module:
+                        _record_module(node.module)
+                        for alias in node.names:
+                            _record_module(f"{node.module}.{alias.name}")
+            targets.discard(rel_posix)
+            return targets
+
+        # Companion package must have zero hub/ imports.
+        for comp_file in sorted((REPO_ROOT / "companion").rglob("*.py")):
+            hub_deps = {p for p in resolve_local_imports(comp_file) if p.startswith("hub/")}
+            self.assertEqual(hub_deps, set(), f"{comp_file} unexpectedly imports hub/: {hub_deps}")
+
+        entry_files = (
+            "scripts/build_pcbackup_companion.py",
+            "scripts/verify_pcbackup_companion.py",
+            "scripts/e2e_pcbackup_windows_exe.py",
+            "tests/_pcbackup_tls.py",
+            "tests/test_pcbackup_companion.py",
+            "tests/test_openssl_discovery_parity.py",
+        )
+        allowed_direct_hub = {
+            "hub/signing.py",
+            "hub/registry.py",
+            "hub/lan_tls.py",
+            "hub/services/pcbackup_service.py",
+        }
+        for rel in entry_files:
+            direct_hub = {p for p in resolve_local_imports(REPO_ROOT / rel) if p.startswith("hub/")}
+            self.assertTrue(
+                direct_hub <= allowed_direct_hub,
+                f"{rel} directly imports non-allowlisted hub modules: {direct_hub - allowed_direct_hub}",
+            )
+
+        visited: set[str] = set()
+        queue = list(entry_files)
+        while queue:
+            cur = queue.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            for dep in resolve_local_imports(REPO_ROOT / cur):
+                if dep not in visited:
+                    queue.append(dep)
+
+        for forbidden in ("hub/server.py", "hub/installer.py", "hub/native_entry.py", "tests/_helpers.py"):
+            self.assertNotIn(forbidden, visited, f"Forbidden module {forbidden} entered Windows E2E closure")
+
+        for path in sorted(p for p in visited if p.startswith("hub/")):
+            with self.subTest(closure_hub_module=path):
+                self.assertTrue(
+                    needs_windows(path),
+                    f"Windows E2E closure hub module {path} must trigger windows_needed",
+                )
+
+    def test_windows_scope_cli_writes_github_output_and_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "non-doc-paths").write_bytes(b"hub/server.py\0scripts/ci_classify_scope.py\0")
+            github_output = tmp_dir / "github_output.txt"
+            env = {
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "REF_NAME": "refs/pull/42/merge",
+                "DOCS_ONLY": "false",
+                "RUNNER_TEMP": str(tmp_dir),
+                "GITHUB_OUTPUT": str(github_output),
+            }
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Windows required: False", proc.stdout)
+            outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(outputs, {"windows_needed": "false", "force_full": "false"})
+
+            # Missing diff file fails safe to windows_needed=true.
+            (tmp_dir / "non-doc-paths").unlink()
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            fallback_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(fallback_outputs, {"windows_needed": "true", "force_full": "false"})
+
+        for event_name, ref_name in (
+            ("workflow_dispatch", "refs/heads/feature"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
+            ("push", "refs/tags/v1.7.0"),
+        ):
+            self.assertEqual(
+                classify_windows_scope(event_name=event_name, ref_name=ref_name, docs_only=True, paths=()),
+                {"windows_needed": True, "force_full": True},
+            )
 
     def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
         scope = classify_validation_scope(
@@ -366,7 +523,7 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("workflow_dispatch: {}", win_wf)
         self.assertNotIn("\n    paths:", win_wf)
         self.assertNotIn("\n    paths-ignore:", win_wf)
-        self.assertIn("python3 scripts/ci_classify_scope.py", win_wf)
+        self.assertIn("python3 scripts/ci_classify_windows_scope.py", win_wf)
         self.assertIn("filter: blob:none", win_wf)
         self.assertIn("actions/cache@", win_wf)
         self.assertIn("companion-venv", win_wf)
@@ -376,10 +533,8 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
         self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
         self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
-        self.assertIn(
-            "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
-            win_wf,
-        )
+        self.assertIn("tests/test_openssl_discovery_parity.py", win_wf)
+        self.assertNotIn("tests.test_release_command", win_wf)
         self.assertIn("scripts/build_pcbackup_companion.py", win_wf)
         self.assertIn("scripts/e2e_pcbackup_windows_exe.py", win_wf)
 
