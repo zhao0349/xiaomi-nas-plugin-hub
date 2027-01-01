@@ -56,6 +56,7 @@ import {
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
   canSubmitHostPrivilegeRequest,
@@ -91,6 +92,7 @@ import {
   resolveDockerComposeEnginePresentation,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
+  shouldConfirmComposeStackNameSwitch,
   sortDockerImages,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
@@ -730,6 +732,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
   const [containerStackFilter, setContainerStackFilter] = useState<string | null>(null);
+  const [pendingStackNameFill, setPendingStackNameFill] = useState<string | null>(null);
   const [composeCustomUrl, setComposeCustomUrl] = useState('');
   const [composeCustomSha256, setComposeCustomSha256] = useState('');
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
@@ -941,6 +944,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeCustomOpen(false);
     setComposeEnginePanelExpanded(false);
     setContainerStackFilter(null);
+    setPendingStackNameFill(null);
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
@@ -3341,6 +3345,55 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     });
   };
 
+  const applyComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      setComposeDraft((prev) => updateComposeDraftStackName(prev, stackName));
+      setStatusNotice(
+        `已仅填入编排栈名「${stackName}」（当前 YAML 与草稿内容未变动，不会自动读取已有配置）`,
+      );
+      if (typeof document !== 'undefined') {
+        const inputEl = document.getElementById('docker-compose-stack-name-input');
+        if (inputEl instanceof HTMLInputElement) {
+          inputEl.focus();
+          inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    },
+    [setStatusNotice],
+  );
+
+  const handleRequestComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      if (shouldConfirmComposeStackNameSwitch(composeStackName, stackName, composeYaml)) {
+        setPendingStackNameFill(stackName);
+        return;
+      }
+      applyComposeStackNameFill(stackName);
+    },
+    [applyComposeStackNameFill, composeStackName, composeYaml],
+  );
+
+  const composeStackRows = useMemo(
+    () =>
+      buildDockerComposeStackRows(
+        composeStacks,
+        unconfirmedComposeDeployments,
+        containers,
+      ),
+    [composeStacks, unconfirmedComposeDeployments, containers],
+  );
+
+  const composeStackByName = useMemo(() => {
+    const map = new Map<string, DockerComposeStackItem>();
+    for (const stack of composeStacks) {
+      const name = stack.name.trim();
+      if (name && !map.has(name)) {
+        map.set(name, stack);
+      }
+    }
+    return map;
+  }, [composeStacks]);
+
   const handleAddComposeEnvRow = () => {
     const rowId = nextComposeEnvRowId();
     setComposeDraft((prev) => addComposeDraftEnvRow(prev, rowId));
@@ -5206,7 +5259,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                     data-testid="docker-compose-stacks-count"
                   >
-                    {composeStacks.length} 个
+                    {composeStackRows.length} 个
                   </span>
                 </div>
                 <div className="hg-wb-actions">
@@ -5222,7 +5275,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </button>
                 </div>
               </div>
-              {composeStacks.length === 0 ? (
+              {composeStackRows.length === 0 ? (
                 <div
                   className="hg-wb-muted-text"
                   style={{ fontSize: 13 }}
@@ -5234,87 +5287,151 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               ) : (
                 <div className="hg-compose-stack-list" data-testid="docker-compose-stacks-list">
-                  {composeStacks.map((stack) => {
-                    const isSelected = selectedComposeStack === stack.name;
+                  {composeStackRows.map((row) => {
+                    const managedStack = composeStackByName.get(row.name) ?? null;
+                    if (!managedStack) {
+                      return (
+                        <div
+                          key={row.name}
+                          className="hg-compose-stack-row"
+                          data-testid={`docker-compose-stack-row-${row.name}`}
+                        >
+                          <div className="hg-compose-stack-main">
+                            <div className="hg-compose-stack-head">
+                              <span className="hg-dm-drive-model">{row.name}</span>
+                              {row.pendingBadge ? (
+                                <span
+                                  className="hg-dm-status-pill hg-pill-warn"
+                                  data-testid={`docker-compose-stack-pending-${row.name}`}
+                                >
+                                  {row.pendingBadge}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="hg-dm-docker-meta hg-tabular-nums">
+                              <span data-testid={`docker-compose-stack-containers-${row.name}`}>
+                                {row.containerCount > 0
+                                  ? `容器 ${row.runningContainerCount}/${row.containerCount} 运行中`
+                                  : '0 个容器'}
+                              </span>
+                              {row.updatedAt > 0 ? (
+                                <>
+                                  <span>·</span>
+                                  <span>最近更新：{formatComposeStackUpdatedAt(row.updatedAt)}</span>
+                                </>
+                              ) : null}
+                              <span>·</span>
+                              <span>待宿主级权限确认后纳管</span>
+                            </div>
+                          </div>
+                          <div className="hg-wb-actions hg-compose-stack-actions">
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              onClick={() => handleRequestComposeStackNameFill(row.name)}
+                              data-testid={`docker-compose-stack-edit-${row.name}`}
+                            >
+                              <span>仅填入栈名</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              onClick={() => {
+                                setContainerStackFilter(row.name);
+                                setSelectedIds((prev) =>
+                                  filterSelectedContainerIds(prev, containers, row.name),
+                                );
+                                setActiveTab('containers');
+                              }}
+                              data-testid={`docker-compose-stack-inspect-${row.name}`}
+                            >
+                              <span>查看容器</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+                    const isSelected = selectedComposeStack === managedStack.name;
                     const statusLabel =
-                      stack.status === 'running'
+                      managedStack.status === 'running'
                         ? '● 运行中'
-                        : stack.status === 'partial'
+                        : managedStack.status === 'partial'
                           ? '◐ 部分运行'
-                          : stack.status === 'stopped'
+                          : managedStack.status === 'stopped'
                             ? '○ 已停止'
                             : '○ 未启动';
                     const statusPillClass =
-                      stack.status === 'running'
+                      managedStack.status === 'running'
                         ? 'hg-pill-ok'
-                        : stack.status === 'partial'
+                        : managedStack.status === 'partial'
                           ? 'hg-pill-warn'
                           : 'hg-pill-neutral';
                     const actionDisabled =
                       mutationBusy || Boolean(activePullOrComposeOp) || composeStackLoading;
-                    const lifecycleControls = resolveComposeStackLifecycleControls(stack);
+                    const lifecycleControls = resolveComposeStackLifecycleControls(managedStack);
                     return (
                       <div
-                        key={stack.name}
+                        key={row.name}
                         className={`hg-compose-stack-row${isSelected ? ' is-selected' : ''}`}
-                        data-testid={`docker-compose-stack-row-${stack.name}`}
+                        data-testid={`docker-compose-stack-row-${row.name}`}
                       >
                         <div className="hg-compose-stack-main">
                           <div className="hg-compose-stack-head">
-                            <span className="hg-dm-drive-model">{stack.name}</span>
+                            <span className="hg-dm-drive-model">{row.name}</span>
                             <span
                               className={`hg-dm-status-pill ${statusPillClass}`}
-                              data-testid={`docker-compose-stack-status-${stack.name}`}
+                              data-testid={`docker-compose-stack-status-${row.name}`}
                             >
                               {statusLabel}
                             </span>
-                            {stack.hasEnv ? (
+                            {managedStack.hasEnv ? (
                               <span
                                 className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                                 title="已配置栈内独立 .env 变量文件"
                               >
-                                .env · {stack.envCount ?? 0}
+                                .env · {managedStack.envCount ?? 0}
                               </span>
                             ) : null}
-                            {stack.pendingUpdate ? (
+                            {row.pendingBadge ? (
                               <span
                                 className="hg-dm-status-pill hg-pill-warn"
-                                data-testid={`docker-compose-stack-pending-${stack.name}`}
+                                data-testid={`docker-compose-stack-pending-${row.name}`}
                               >
-                                更新待确认
+                                {row.pendingBadge}
                               </span>
                             ) : null}
                           </div>
                           <div className="hg-dm-docker-meta hg-tabular-nums">
-                            <span>服务 {stack.serviceCount ?? 0} 个</span>
+                            <span>服务 {managedStack.serviceCount ?? 0} 个</span>
                             <span>·</span>
-                            <span data-testid={`docker-compose-stack-containers-${stack.name}`}>
-                              容器 {stack.runningCount ?? 0}/{stack.totalCount ?? 0} 运行中
+                            <span data-testid={`docker-compose-stack-containers-${row.name}`}>
+                              容器 {managedStack.runningCount ?? row.runningContainerCount}/
+                              {managedStack.totalCount ?? row.containerCount} 运行中
                             </span>
-                            {stack.updatedAt ? (
+                            {row.updatedAt > 0 ? (
                               <>
                                 <span>·</span>
-                                <span>最近更新：{formatComposeStackUpdatedAt(stack.updatedAt)}</span>
+                                <span>最近更新：{formatComposeStackUpdatedAt(row.updatedAt)}</span>
                               </>
                             ) : null}
                             {lifecycleControls.isEmptyStack ? (
                               <>
                                 <span>·</span>
-                                <span data-testid={`docker-compose-empty-hint-${stack.name}`}>
+                                <span data-testid={`docker-compose-empty-hint-${row.name}`}>
                                   已保留配置，点击「重新部署」重建容器
                                 </span>
                               </>
                             ) : null}
-                            {stack.containers && stack.containers.length > 0 ? (
+                            {managedStack.containers && managedStack.containers.length > 0 ? (
                               <>
                                 <span>·</span>
                                 <span>
-                                  {stack.containers
+                                  {managedStack.containers
                                     .slice(0, 3)
                                     .map((c) => c.name)
                                     .join('、')}
-                                  {stack.containers.length > 3
-                                    ? ` 等 ${stack.containers.length} 个`
+                                  {managedStack.containers.length > 3
+                                    ? ` 等 ${managedStack.containers.length} 个`
                                     : ''}
                                 </span>
                               </>
@@ -5326,22 +5443,30 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             type="button"
                             className={`hg-btn hg-btn-sm${isSelected ? ' hg-btn-primary' : ''}`}
                             disabled={composeStackLoading}
-                            onClick={() => void loadComposeStackDetail(stack.name)}
-                            data-testid={`docker-compose-edit-btn-${stack.name}`}
+                            onClick={() => void loadComposeStackDetail(managedStack.name)}
+                            data-testid={`docker-compose-edit-btn-${row.name}`}
                           >
                             <span>{isSelected ? '编辑中' : '编辑'}</span>
                           </button>
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
+                            onClick={() => handleRequestComposeStackNameFill(row.name)}
+                            data-testid={`docker-compose-stack-edit-${row.name}`}
+                          >
+                            <span>仅填入栈名</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
                             onClick={() => {
-                              setContainerStackFilter(stack.name);
+                              setContainerStackFilter(row.name);
                               setSelectedIds((prev) =>
-                                filterSelectedContainerIds(prev, containers, stack.name),
+                                filterSelectedContainerIds(prev, containers, row.name),
                               );
                               setActiveTab('containers');
                             }}
-                            data-testid={`docker-compose-stack-inspect-${stack.name}`}
+                            data-testid={`docker-compose-stack-inspect-${row.name}`}
                           >
                             <span>查看容器</span>
                           </button>
@@ -5351,8 +5476,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                               className="hg-btn hg-btn-sm"
                               disabled={actionDisabled || !lifecycleControls.canRedeploy}
                               title="当前编排栈已无容器，仅保留配置；点击将复用已保存的 YAML 与 .env 重新部署"
-                              onClick={() => void handleRedeployComposeStack(stack.name)}
-                              data-testid={`docker-compose-redeploy-btn-${stack.name}`}
+                              onClick={() => void handleRedeployComposeStack(managedStack.name)}
+                              data-testid={`docker-compose-redeploy-btn-${row.name}`}
                             >
                               <HyperGlassIcon name="play" size={14} />
                               <span>重新部署</span>
@@ -5362,8 +5487,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                               type="button"
                               className="hg-btn hg-btn-sm"
                               disabled={actionDisabled || !lifecycleControls.canStart}
-                              onClick={() => void handleComposeStackAction(stack.name, 'start')}
-                              data-testid={`docker-compose-start-btn-${stack.name}`}
+                              onClick={() => void handleComposeStackAction(managedStack.name, 'start')}
+                              data-testid={`docker-compose-start-btn-${row.name}`}
                             >
                               <HyperGlassIcon name="play" size={14} />
                               <span>启动</span>
@@ -5373,8 +5498,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             type="button"
                             className="hg-btn hg-btn-sm"
                             disabled={actionDisabled || !lifecycleControls.canStop}
-                            onClick={() => void handleComposeStackAction(stack.name, 'stop')}
-                            data-testid={`docker-compose-stop-btn-${stack.name}`}
+                            onClick={() => void handleComposeStackAction(managedStack.name, 'stop')}
+                            data-testid={`docker-compose-stop-btn-${row.name}`}
                           >
                             <HyperGlassIcon name="pause" size={14} />
                             <span>停止</span>
@@ -5383,8 +5508,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             type="button"
                             className="hg-btn hg-btn-sm"
                             disabled={actionDisabled || !lifecycleControls.canRestart}
-                            onClick={() => void handleComposeStackAction(stack.name, 'restart')}
-                            data-testid={`docker-compose-restart-btn-${stack.name}`}
+                            onClick={() => void handleComposeStackAction(managedStack.name, 'restart')}
+                            data-testid={`docker-compose-restart-btn-${row.name}`}
                           >
                             <HyperGlassIcon name="refresh" size={14} />
                             <span>重启</span>
@@ -5393,8 +5518,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             type="button"
                             className="hg-btn hg-btn-sm"
                             disabled={actionDisabled}
-                            onClick={() => void handlePullComposeStack(stack.name)}
-                            data-testid={`docker-compose-pull-btn-${stack.name}`}
+                            onClick={() => void handlePullComposeStack(managedStack.name)}
+                            data-testid={`docker-compose-pull-btn-${row.name}`}
                           >
                             <HyperGlassIcon name="upgrade-arrow" size={14} />
                             <span>拉取更新</span>
@@ -5405,9 +5530,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             disabled={actionDisabled}
                             onClick={() => {
                               setComposeDownRemoveConfig(false);
-                              setComposeDownTarget(stack);
+                              setComposeDownTarget(managedStack);
                             }}
-                            data-testid={`docker-compose-down-btn-${stack.name}`}
+                            data-testid={`docker-compose-down-btn-${row.name}`}
                           >
                             <HyperGlassIcon name="trash-uninstall" size={14} />
                             <span>清理</span>
@@ -7128,6 +7253,56 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <code>{pendingComposeSwitch.stackName}</code>」吗？
               </div>
             )}
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
+      {/* Compose Stack Name Switch Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={pendingStackNameFill !== null}
+        modalId="docker-compose-stack-name-switch-modal"
+        title="确认仅切换编排栈名称"
+        subtitle="该操作只会修改栈名输入框，不会读取已有栈的 YAML 配置"
+        backdropTestId="docker-compose-stack-name-switch-modal"
+        dialogTestId="docker-compose-stack-name-switch-dialog"
+        closeAriaLabel="关闭切换编排栈名称确认弹窗"
+        onClose={() => setPendingStackNameFill(null)}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => {
+                if (pendingStackNameFill) {
+                  applyComposeStackNameFill(pendingStackNameFill);
+                }
+                setPendingStackNameFill(null);
+              }}
+              data-testid="docker-compose-stack-name-switch-confirm-btn"
+            >
+              确认仅填入栈名
+            </button>
+          </>
+        )}
+      >
+        {pendingStackNameFill ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box">
+              <div>
+                编辑器中当前存在未提交的 YAML 草稿
+                {composeStackName.trim()
+                  ? `（原目标栈名：「${composeStackName.trim()}」）`
+                  : '（尚未指定目标栈名）'}
+                。
+              </div>
+              <div style={{ marginTop: 6 }}>
+                继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
+                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 与环境变量草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
+              </div>
+            </div>
           </div>
         ) : null}
       </HyperGlassModal>

@@ -18,7 +18,11 @@ import {
   updateComposeDraftStackName,
   updateComposeDraftYaml,
 } from './composeDraftState';
-import type { DockerComposeStackDetail } from './pluginWorkbenches';
+import {
+  buildDockerComposeStackRows,
+  shouldConfirmComposeStackNameSwitch,
+  type DockerComposeStackDetail,
+} from './pluginWorkbenches';
 
 const SYNTHETIC_STACK_A_DETAIL: DockerComposeStackDetail = {
   stack: {
@@ -361,4 +365,71 @@ test('auto-named draft changed to another YAML name while deploy is in-flight pr
   assert.equal(afterDelayedAClean.selectedStack, 'stack-a');
   assert.equal(afterDelayedAClean.stackName, 'stack-a');
   assert.equal(isComposeDraftDirty(afterDelayedAClean), false);
+});
+
+test('stack-name-only fill preserves existing YAML and env draft fields and prompts only when non-empty YAML changes target', () => {
+  let seq = 0;
+  const nextId = () => `env-${++seq}`;
+
+  // 1. Empty YAML fills target stack name without confirmation
+  const emptyDraft = createEmptyComposeDraft('');
+  assert.equal(
+    shouldConfirmComposeStackNameSwitch(emptyDraft.stackName, 'stack-b', emptyDraft.yaml),
+    false,
+  );
+  const filledEmpty = updateComposeDraftStackName(emptyDraft, 'stack-b');
+  assert.equal(filledEmpty.stackName, 'stack-b');
+  assert.equal(filledEmpty.yaml, '');
+  assert.equal(filledEmpty.envRows.length, 0);
+
+  // 2. Loaded stack A with edited YAML + edited PORT + added env row + pendingCandidate
+  let draftA = createComposeDraftFromDetail(SYNTHETIC_STACK_A_DETAIL, false, nextId);
+  const customYaml = 'services:\n  web:\n    image: nginx:1.28\n    ports:\n      - "${PORT}:80"\n';
+  draftA = updateComposeDraftYaml(draftA, customYaml);
+  const portRow = draftA.envRows.find((r) => r.key === 'PORT');
+  assert.ok(portRow);
+  draftA = updateComposeDraftEnvRow(draftA, portRow.id, 'value', '9090');
+  draftA = addComposeDraftEnvRow(draftA, nextId());
+  const addedRow = draftA.envRows[draftA.envRows.length - 1];
+  draftA = updateComposeDraftEnvRow(draftA, addedRow.id, 'key', 'CUSTOM_FLAG');
+  draftA = updateComposeDraftEnvRow(draftA, addedRow.id, 'value', 'enabled');
+
+  // Same target stack does not require confirmation
+  assert.equal(
+    shouldConfirmComposeStackNameSwitch(draftA.stackName, 'stack-a', draftA.yaml),
+    false,
+  );
+
+  // Different target stack with non-empty YAML requires confirmation
+  assert.equal(
+    shouldConfirmComposeStackNameSwitch(draftA.stackName, 'stack-b', draftA.yaml),
+    true,
+  );
+
+  // Confirming stack-name-only fill changes ONLY stackName while keeping YAML, envRows, candidate, sessionId, and baseline intact
+  const filledToB = updateComposeDraftStackName(draftA, 'stack-b');
+  assert.equal(filledToB.stackName, 'stack-b');
+  assert.equal(filledToB.yaml, customYaml);
+  assert.deepEqual(filledToB.envRows, draftA.envRows);
+  assert.equal(filledToB.pendingCandidate, draftA.pendingCandidate);
+  assert.equal(filledToB.selectedStack, draftA.selectedStack);
+  assert.equal(filledToB.sessionId, draftA.sessionId);
+  assert.equal(filledToB.revision, draftA.revision + 1);
+  assert.equal(isComposeDraftDirty(filledToB), true);
+  assert.equal(inferComposeStackName(filledToB.stackName, filledToB.yaml), 'stack-b');
+
+  // 3. Pending-only unconfirmed creation rows still render in unified stack row model even with zero managed stacks
+  const pendingOnlyRows = buildDockerComposeStackRows(
+    [],
+    [{ name: 'fresh-draft', kind: 'create', updatedAt: 1_762_650_000 }],
+    [],
+  );
+  assert.equal(pendingOnlyRows.length, 1);
+  assert.deepEqual(pendingOnlyRows[0], {
+    name: 'fresh-draft',
+    updatedAt: 1_762_650_000,
+    pendingBadge: '新建待确认',
+    containerCount: 0,
+    runningContainerCount: 0,
+  });
 });
