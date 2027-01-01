@@ -13,18 +13,18 @@
 | 触发与变更范围 | Linux Python 单测与离线目录 E2E | Linux 前端构建门禁（Node / npm） | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
 | --- | --- | --- | --- | --- |
 | PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 | 跳过 |
-| PR，改动仅涉及纯后端或测试路径（如 `hub/services/`、`hub/diagnostics_v2.py`、`adapters/*/runtime/`、`adapters/*/spec.json`、镜像/发版脚本或 `plugin_sdk/`） | 完整运行 | 跳过 | 跳过 | 按 Windows 路径规则判定 |
-| PR，改动涉及前端源码/构建产物/配置（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行 | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
-| PR，改动涉及 HTTP 壳层或浏览器走查表面（`hub/server.py`、`hub/http_delivery.py`、`hub/web_apps.py`、`hub/webapp_proxy.py`、`adapters/*/assets/`、走查脚本等） | 完整运行 | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
+| PR，改动仅涉及非 UI 路径（如 `hub/cli.py`、`hub/services/xiaomi_*.py`、`adapters/songloft/`、`adapters/micloudbackup/`（不含 `styles.css`）、`adapters/*/spec.json`、`adapters/hub-restore/`、`companion/`、`plugin_sdk/`、非走查脚本或纯 Python 单测） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
+| PR，改动涉及离线走查依赖的业务后端或适配器资产（`hub/` 除 `cli.py` / `xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、`adapters/*/assets/`、走查脚本等） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
+| PR，改动涉及前端源码/构建产物/配置或 Vite 图标源（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`adapters/motrix/assets/motrix.png`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行（全部 7 项） | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
 | 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
 | 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、图标、构建/Lint 配置或前端门禁测试时才触发 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与 HTTP 壳层表面（不含未接入走查的 `adapters/songloft/` 与 `adapters/micloudbackup/`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
+[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/micloudbackup/ui/styles.css`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
 Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
 
-- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`。
-- `verify-frontend`：仅在变更命中前端构建门禁范围（或非纯文档的 `main` 推送、强制全量运行）时触发，独立安装前端依赖并运行 `tests/test_frontend_build_gate.py`，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
+- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`；当 `frontend_needed=false` 且非强制全量导致 `verify-frontend` 跳过时，分片 1 会以 `SKIP_FRONTEND_BUILD_GATE=1` 单独运行 `tests.test_frontend_build_gate`，确保 5 项纯 Python 静态闭包、CSP、样式与走查断言检查常驻执行而不重复运行。
+- `verify-frontend`：仅在变更命中前端构建门禁范围（或非纯文档的 `main` 推送、强制全量运行）时触发，独立安装前端依赖并运行 `tests/test_frontend_build_gate.py` 全部 7 项用例，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
 - `verify-ui-smoke`：仅在变更命中 UI 巡检范围（或非纯文档的 `main` 推送、强制全量运行）时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
 - `verify-e2e`：以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
 

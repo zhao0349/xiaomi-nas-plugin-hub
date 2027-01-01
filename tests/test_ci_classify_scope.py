@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,19 +23,25 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class CiClassifyScopeTest(unittest.TestCase):
-    def test_backend_only_paths_skip_ui_smoke_and_frontend(self) -> None:
-        backend_paths = (
+    def test_non_ui_backend_and_tooling_paths_skip_ui_smoke_and_frontend(self) -> None:
+        non_ui_paths = (
+            "hub/cli.py",
+            "hub/services/xiaomi_auth.py",
             "hub/services/xiaomi_crypto.py",
-            "hub/services/dockerctl_service.py",
-            "hub/diagnostics_v2.py",
-            "hub/installer.py",
-            "adapters/devicemanager/runtime/server.py",
+            "hub/services/xiaomi_e2ee.py",
             "adapters/pcbackup/spec.json",
+            "adapters/dockerctl/runtime/server.py",
             "adapters/nvr/runtime/ui/helper.py",
+            "adapters/hub-restore/boot-restore.sh",
+            "adapters/hub-store/native-api.cgi",
+            "adapters/songloft/runtime/backend/app.py",
+            "adapters/micloudbackup/runtime/backend/app.py",
+            "companion/pcbackup/app.py",
+            "plugin_sdk/VERSION",
             "tests/test_hub_server.py",
             "scripts/build_catalog.py",
         )
-        for path in backend_paths:
+        for path in non_ui_paths:
             with self.subTest(path=path):
                 self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
                 self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
@@ -42,12 +50,12 @@ class CiClassifyScopeTest(unittest.TestCase):
             event_name="pull_request",
             ref_name="refs/pull/999/merge",
             docs_only=False,
-            paths=backend_paths,
+            paths=non_ui_paths,
         )
         self.assertFalse(scope["ui_smoke_needed"])
         self.assertFalse(scope["frontend_needed"])
         self.assertFalse(scope["force_full"])
-        # Shared hub core / pcbackup spec still trigger Windows validation as before.
+        # Shared hub core / pcbackup spec / companion still trigger Windows validation as before.
         self.assertTrue(scope["windows_needed"])
 
     def test_ui_and_frontend_paths_trigger_expected_classifiers(self) -> None:
@@ -57,6 +65,9 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/web/assets/hub-store.js",
             "adapters/nvr/ui/index.html",
             "adapters/devicemanager/ui/styles.css",
+            "adapters/micloudbackup/ui/styles.css",
+            "adapters/motrix/assets/motrix.png",
+            "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
             "assets/icons/pluginhub.png",
             "package.json",
             "package-lock.json",
@@ -71,12 +82,40 @@ class CiClassifyScopeTest(unittest.TestCase):
                 self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
                 self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
 
-    def test_http_shell_and_walkthrough_paths_trigger_ui_smoke_only(self) -> None:
+    def test_vite_plugin_brand_icon_sources_stay_covered(self) -> None:
+        vite_text = (REPO_ROOT / "vite.config.mts").read_text(encoding="utf-8")
+        block = re.search(
+            r"const PLUGIN_BRAND_ICONS\s*:\s*Record<string,\s*string>\s*=\s*\{(.*?)\};",
+            vite_text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(block, "Could not locate PLUGIN_BRAND_ICONS in vite.config.mts")
+        assert block is not None
+        icon_paths = re.findall(r'["\']([^"\']+\.(?:svg|png))["\']', block.group(1))
+        self.assertGreaterEqual(len(icon_paths), 11)
+        for path in icon_paths:
+            with self.subTest(icon_source=path):
+                self.assertTrue(
+                    needs_frontend(path),
+                    f"Vite brand icon source {path} must trigger frontend_needed",
+                )
+                self.assertTrue(
+                    needs_ui_smoke(path),
+                    f"Vite brand icon source {path} must trigger ui_smoke_needed",
+                )
+
+    def test_offline_ui_backends_and_walkthrough_paths_trigger_ui_smoke_without_frontend(self) -> None:
         ui_smoke_only_paths = (
             "hub/server.py",
             "hub/http_delivery.py",
             "hub/web_apps.py",
             "hub/webapp_proxy.py",
+            "hub/diagnostics_v2.py",
+            "hub/installer.py",
+            "hub/services/dockerctl_service.py",
+            "hub/services/pcbackup_service.py",
+            "hub/services/nvr_service.py",
+            "adapters/devicemanager/runtime/server.py",
             "adapters/devicemanager/assets/devicemanager.png",
             "adapters/nvr/assets/nvr.png",
             "scripts/ui_smoke_walkthrough.py",
@@ -88,6 +127,23 @@ class CiClassifyScopeTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
                 self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+    def test_ui_smoke_walkthrough_direct_hub_imports_trigger_ui_smoke(self) -> None:
+        walkthrough = REPO_ROOT / "scripts" / "ui_smoke_walkthrough.py"
+        tree = ast.parse(walkthrough.read_text(encoding="utf-8"))
+        hub_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("hub."):
+                rel = Path(*node.module.split(".")).with_suffix(".py").as_posix()
+                if (REPO_ROOT / rel).is_file():
+                    hub_modules.add(rel)
+        self.assertTrue(hub_modules, "Expected direct hub.* imports in scripts/ui_smoke_walkthrough.py")
+        for path in sorted(hub_modules):
+            with self.subTest(hub_module=path):
+                self.assertTrue(
+                    needs_ui_smoke(path),
+                    f"Direct UI smoke backend import {path} must trigger ui_smoke_needed",
+                )
 
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
@@ -192,7 +248,7 @@ class CiClassifyScopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             (tmp_dir / "non-doc-paths").write_bytes(
-                b"hub/services/xiaomi_crypto.py\0adapters/devicemanager/runtime/server.py\0"
+                b"hub/services/xiaomi_crypto.py\0adapters/pcbackup/spec.json\0"
             )
             github_output = tmp_dir / "github_output.txt"
             env = {
@@ -220,7 +276,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             self.assertEqual(
                 outputs,
                 {
-                    "windows_needed": "false",
+                    "windows_needed": "true",
                     "ui_smoke_needed": "false",
                     "frontend_needed": "false",
                     "force_full": "false",
@@ -241,6 +297,13 @@ class CiClassifyScopeTest(unittest.TestCase):
         for val in ("0", "false", ""):
             with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
                 self.assertFalse(_skip_frontend_build_gate())
+
+    def test_ci_workflow_wires_shard1_static_frontend_checks_when_frontend_skipped(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('SKIP_FRONTEND_BUILD_GATE: "1"', ci_text)
+        self.assertIn("needs.changes.outputs.frontend_needed == 'false'", ci_text)
+        self.assertIn("needs.changes.outputs.frontend_needed != 'false'", ci_text)
+        self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", ci_text)
 
 
 if __name__ == "__main__":

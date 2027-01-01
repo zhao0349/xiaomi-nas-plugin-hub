@@ -299,6 +299,17 @@ jobs:
           PY
           python3 -X utf8 "$RUNNER_TEMP/run_unittest_shard.py"
 
+      - name: Run pure-Python frontend static checks (when verify-frontend is skipped)
+        if: >-
+          ${{
+            matrix.shard == 1 &&
+            needs.changes.outputs.force_full != 'true' &&
+            needs.changes.outputs.frontend_needed == 'false'
+          }}
+        env:
+          SKIP_FRONTEND_BUILD_GATE: "1"
+        run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
+
   verify-frontend:
     name: Frontend Typecheck, Unit Tests & Bundle Gate
     needs: changes

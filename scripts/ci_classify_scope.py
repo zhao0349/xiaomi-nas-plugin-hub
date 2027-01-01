@@ -35,10 +35,9 @@ UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
         ".nvmrc",
-        "hub/http_delivery.py",
-        "hub/server.py",
-        "hub/web_apps.py",
-        "hub/webapp_proxy.py",
+        "adapters/devicemanager/runtime/server.py",
+        "adapters/micloudbackup/ui/styles.css",
+        "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
         "scripts/check_picker_interactions.py",
@@ -51,15 +50,30 @@ UI_SMOKE_FILES = frozenset(
     }
 )
 
+# scripts/ui_smoke_walkthrough.py runs the real offline Hub & plugin service
+# backends under hub/. Only modules outside its runtime import closure are
+# excluded below.
 UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
-    "hub/web/",
+    "hub/",
+)
+
+UI_SMOKE_EXCLUDED_FILES = frozenset(
+    {
+        "hub/cli.py",
+        "hub/services/xiaomi_auth.py",
+        "hub/services/xiaomi_crypto.py",
+        "hub/services/xiaomi_e2ee.py",
+    }
 )
 
 # Songloft and MiCloudBackup are not mounted in scripts/ui_smoke_walkthrough.py.
-# If either is added later, editing scripts/ui_smoke_walkthrough.py triggers UI
-# smoke and the corresponding exclusion should be removed in the same change.
+# (adapters/micloudbackup/ui/styles.css is listed in UI_SMOKE_FILES because
+# scripts/check_picker_interactions.py imports it directly.)
+# If either plugin is mounted later, editing scripts/ui_smoke_walkthrough.py
+# triggers UI smoke and the corresponding exclusion should be removed in the
+# same change.
 UI_SMOKE_EXCLUDED_DIRS = (
     "adapters/songloft/",
     "adapters/micloudbackup/",
@@ -69,6 +83,8 @@ FRONTEND_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
         ".nvmrc",
+        "adapters/motrix/assets/motrix.png",
+        "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
         "scripts/ci_classify_scope.py",
@@ -110,7 +126,7 @@ def needs_windows(path: str) -> bool:
 def needs_ui_smoke(path: str) -> bool:
     if path in UI_SMOKE_FILES:
         return True
-    if path.startswith(UI_SMOKE_EXCLUDED_DIRS):
+    if path in UI_SMOKE_EXCLUDED_FILES or path.startswith(UI_SMOKE_EXCLUDED_DIRS):
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
