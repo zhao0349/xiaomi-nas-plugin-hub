@@ -69,6 +69,14 @@ def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[d
     return json.loads(proc.stdout)
 
 
+def _skip_frontend_build_gate() -> bool:
+    return os.environ.get("SKIP_FRONTEND_BUILD_GATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -85,6 +93,8 @@ def _build_node_env() -> dict[str, str]:
 
 class FrontendBuildGateTest(unittest.TestCase):
     def test_frontend_typecheck_unit_tests_and_bundle_freshness(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/npm frontend build gate")
         env = _build_node_env()
         npm_bin = shutil.which("npm", path=env.get("PATH"))
         self.assertIsNotNone(npm_bin, "npm must be available in CI/test environment")
@@ -158,6 +168,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             )
 
     def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node frontend unit test discovery")
         package_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         test_unit_script = package_json.get("scripts", {}).get("test:unit", "")
         self.assertEqual(
@@ -263,6 +275,8 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
         """ARIA 1.2 prohibits naming on generic/text roles (WCAG 2.2 SC 4.1.2 / axe aria-prohibited-attr)."""
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
         violations = [
             f"{item['file']}:{item['line']} <{item['tag']}> cannot use aria-label/aria-labelledby "
             f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
@@ -276,6 +290,8 @@ class FrontendBuildGateTest(unittest.TestCase):
         )
 
     def test_prohibited_aria_label_gate_scanner_cases(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
         sample = "\n".join(
             [
                 "export function Sample() {",

@@ -1,6 +1,16 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SrOnly } from '../../components/SrOnly';
-import { axisScale, clamp, deviceDate, formatDeviceClockTime, isValidClockTime, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import {
+  axisScale,
+  clamp,
+  deviceDate,
+  findAdjacentMotionEvent,
+  formatDeviceClockTime,
+  isValidClockTime,
+  recentDates,
+  useCoverageWindow,
+  type CoverageLoader,
+} from './nvrTimelineWindow';
 
 export interface NvrTimelineBarProps {
   timeMs: number;
@@ -12,6 +22,7 @@ export interface NvrTimelineBarProps {
   bounds: { firstStart: string | null; lastEnd: string | null } | null;
   cacheKey: string;
   loadCoverage: CoverageLoader;
+  isMotionCamera?: boolean;
   onSelectDate: (date: string) => void;
   onSeek: (unixMs: number) => void;
   onLatest: () => void;
@@ -100,7 +111,7 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
 }
 
 function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtcOffsetMinutes,
-  recordedDays, bounds, loadCoverage, onSelectDate, onSeek, onLatest }: NvrTimelineBarProps) {
+  recordedDays, bounds, loadCoverage, isMotionCamera, onSelectDate, onSeek, onLatest }: NvrTimelineBarProps) {
   const first = Date.parse(bounds?.firstStart ?? '');
   const last = Date.parse(bounds?.lastEnd ?? '');
   const enabled = first < last;
@@ -119,7 +130,10 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   const center = draft ?? timeMs;
   const from = center - span / 2;
   const to = center + span / 2;
-  const { ranges, error, loading, retry } = useCoverageWindow(from, to, first, last, loadCoverage);
+  const { ranges, motionRanges, allMotionEvents, error, loading, retry } = useCoverageWindow(from, to, first, last, loadCoverage);
+  const prevMotionMs = useMemo(() => findAdjacentMotionEvent(allMotionEvents, center, 'prev'), [allMotionEvents, center]);
+  const nextMotionMs = useMemo(() => findAdjacentMotionEvent(allMotionEvents, center, 'next'), [allMotionEvents, center]);
+  const showMotionUi = Boolean(isMotionCamera) || allMotionEvents.length > 0;
 
   useLayoutEffect(() => {
     const el = track.current;
@@ -302,17 +316,74 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
           confirmAfterRelease();
         }}>
         <span className="hg-nvr-axis-sample" ref={sample} aria-hidden="true">00:00:00</span>
-        <div className="hg-nvr-axis-band" aria-hidden="true">
+        <div className="hg-nvr-axis-band" aria-hidden={!showMotionUi || motionRanges.length === 0}>
           {ranges.map(([start, end]) => <i key={start} style={{ left: `${(start - from) / span * 100}%`,
             width: `${(end - start) / span * 100}%` }} />)}
+          {motionRanges.map(([start, end]) => (
+            <button
+              key={`m-${start}`}
+              type="button"
+              className="hg-nvr-motion-marker"
+              data-testid="nvr-timeline-motion-marker"
+              title={`移动侦测 ${clock(start)} – ${clock(end)}`}
+              aria-label={`跳至移动侦测事件 ${clock(start)}`}
+              style={{
+                left: `${(start - from) / span * 100}%`,
+                width: `${Math.max(0.35, (end - start) / span * 100)}%`,
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                cancelDraft();
+                seek.current(start);
+              }}
+            />
+          ))}
         </div>
         {ticks.map(({ ms, pct, text }) => <span key={ms} className="hg-nvr-axis-tick" aria-hidden="true"
           style={{ left: `${pct}%` }}><span>{text}</span></span>)}
         <i className="hg-nvr-axis-center" aria-hidden="true" />
       </div>
       <div className="hg-nvr-axis-tools">
-        <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
         <div>
+          <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
+          {showMotionUi && (
+            <span data-testid="nvr-timeline-motion-legend"><i className="is-motion" aria-hidden="true" />移动侦测</span>
+          )}
+        </div>
+        <div>
+          {showMotionUi && (
+            <>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-nvr-axis-motion-btn"
+                data-testid="nvr-timeline-prev-motion"
+                aria-label="上一移动事件"
+                disabled={!enabled || prevMotionMs === null}
+                onClick={() => {
+                  if (prevMotionMs === null) return;
+                  cancelDraft();
+                  seek.current(prevMotionMs);
+                }}
+              >
+                ‹ 上一事件
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-nvr-axis-motion-btn"
+                data-testid="nvr-timeline-next-motion"
+                aria-label="下一移动事件"
+                disabled={!enabled || nextMotionMs === null}
+                onClick={() => {
+                  if (nextMotionMs === null) return;
+                  cancelDraft();
+                  seek.current(nextMotionMs);
+                }}
+              >
+                下一事件 ›
+              </button>
+            </>
+          )}
           <button type="button" className="hg-btn hg-btn-sm hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
             cancelDraft(); onLatest();
           }}>最近一段</button>
