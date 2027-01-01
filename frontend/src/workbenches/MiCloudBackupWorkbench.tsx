@@ -21,6 +21,9 @@ import {
   computeLocateTaskFilterUpdates,
   hasUnmatchedRunTaskIds,
   resolveRunRowActionState,
+  resolveVerifyModalTriggerElementId,
+  shouldMarkVerifySessionSubmitted,
+  type VerifyModalSessionIdentity,
 } from './micloudbackup/runRecovery';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -154,6 +157,13 @@ export function MiCloudBackupWorkbench() {
   const [failedModalRunId, setFailedModalRunId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [verifySourceRunId, setVerifySourceRunId] = useState<string | null>(null);
+  const [verifySessionId, setVerifySessionId] = useState(0);
+  const verifySessionRef = useRef<VerifyModalSessionIdentity>({
+    sessionId: 0,
+    sourceRunId: null,
+  });
+  const [verifyActionSubmitted, setVerifyActionSubmitted] = useState(false);
+  const verifyActionSubmittedRef = useRef(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [locateSeq, setLocateSeq] = useState(0);
   const [tasksSnapshotStale, setTasksSnapshotStale] = useState(false);
@@ -590,7 +600,12 @@ export function MiCloudBackupWorkbench() {
             className="hg-btn hg-btn-sm hg-btn-primary"
             disabled={verifyDisabled}
             onClick={() => {
+              const nextSessionId = verifySessionRef.current.sessionId + 1;
+              verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: run.runId };
+              setVerifySessionId(nextSessionId);
               setVerifySourceRunId(run.runId);
+              verifyActionSubmittedRef.current = false;
+              setVerifyActionSubmitted(false);
               setVerifyTaskId(run.taskId);
             }}
             data-testid={verifyBtnId}
@@ -1005,7 +1020,12 @@ export function MiCloudBackupWorkbench() {
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => {
+                            const nextSessionId = verifySessionRef.current.sessionId + 1;
+                            verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+                            setVerifySessionId(nextSessionId);
                             setVerifySourceRunId(null);
+                            verifyActionSubmittedRef.current = false;
+                            setVerifyActionSubmitted(false);
                             setVerifyTaskId(task.id);
                           }}
                           id={`mcb-verify-btn-${task.id}`}
@@ -1606,27 +1626,74 @@ export function MiCloudBackupWorkbench() {
       <VerifyModal
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
-        triggerElementId={verifySourceRunId ? `mcb-run-verify-btn-${verifySourceRunId}` : undefined}
-        onClose={() => {
+        triggerElementId={resolveVerifyModalTriggerElementId(verifySourceRunId, verifyActionSubmitted)}
+        onLocateTask={verifyTask && verifySourceRunId ? () => {
+          const targetId = verifyTask.id;
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          locateTask(targetId);
+        } : undefined}
+        onClose={() => {
+          const closedTaskId = verifyTask?.id ?? verifyTaskId ?? '';
+          const closedRunId = verifySourceRunId;
+          const closedTriggerId = resolveVerifyModalTriggerElementId(
+            closedRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
+          setVerifyTaskId(null);
+          setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          if (closedRunId && typeof window !== 'undefined' && typeof document !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, closedTaskId, {
+                runId: closedRunId,
+                triggerElementId: closedTriggerId,
+              });
+            });
+          }
         }}
         onOpenFailedItems={(targetTask) => {
           const sourceRunId = tab === 'runs' ? verifySourceRunId : null;
+          const handoffTriggerId = resolveVerifyModalTriggerElementId(
+            sourceRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
           openFailedModal(
             targetTask.id,
             tab === 'runs' ? 'runs' : 'tasks',
-            sourceRunId
-              ? `mcb-run-verify-btn-${sourceRunId}`
-              : tab === 'runs'
+            handoffTriggerId
+              ?? (tab === 'runs'
                 ? undefined
-                : `mcb-failed-btn-${targetTask.id}`,
+                : `mcb-failed-btn-${targetTask.id}`),
             sourceRunId,
           );
         }}
         onActionSubmitted={(msg) => {
+          if (
+            shouldMarkVerifySessionSubmitted(verifySessionRef.current, {
+              sessionId: verifySessionId,
+              sourceRunId: verifySourceRunId,
+            })
+          ) {
+            verifyActionSubmittedRef.current = true;
+            setVerifyActionSubmitted(true);
+          }
           toast(msg);
           void refreshState(true);
         }}
