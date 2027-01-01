@@ -31,8 +31,11 @@ import {
   formatUninstallSuccessToast,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  matchesCatalogStatusFilter,
   type CatalogPackage,
   type CatalogPayload,
+  type CatalogSortBy,
+  type CatalogStatusFilter,
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
@@ -72,6 +75,8 @@ import {
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
+import { AdaptivePicker } from './components/AdaptivePicker';
+import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { NotificationBell } from './components/NotificationBell';
@@ -192,6 +197,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [authBusy, setAuthBusy] = useState(false);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<CatalogStatusFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
@@ -2004,9 +2013,102 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return [allOption, ...catOptions];
   }, [catalog.categories, catalog.packages]);
 
+  const entryMissingCount = useMemo(
+    () => catalog.packages.filter((p) => p.status === 'entry_missing').length,
+    [catalog.packages],
+  );
+
+  const statusOptions: SegmentedOption[] = useMemo(() => {
+    const items: SegmentedOption[] = [
+      {
+        id: 'all',
+        label: '全部状态',
+        count: catalog.packages.length,
+        testId: 'market-status-all',
+      },
+      {
+        id: 'installed',
+        label: '已安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'installed')).length,
+        testId: 'market-status-installed',
+      },
+      {
+        id: 'not_installed',
+        label: '未安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'not_installed')).length,
+        testId: 'market-status-not-installed',
+      },
+      {
+        id: 'updatable',
+        label: '可更新',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'updatable')).length,
+        testId: 'market-status-updatable',
+      },
+    ];
+    if (entryMissingCount > 0) {
+      items.push({
+        id: 'entry_missing',
+        label: '部署异常',
+        count: entryMissingCount,
+        testId: 'market-status-entry-missing',
+      });
+    }
+    return items;
+  }, [catalog.packages, entryMissingCount]);
+
+  useEffect(() => {
+    if (statusFilter === 'entry_missing' && entryMissingCount === 0) {
+      setStatusFilter('all');
+    }
+  }, [entryMissingCount, statusFilter]);
+
+  const distinctCatalogSources = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const pkg of catalog.packages) {
+      const id = (pkg.sourceId || '').trim();
+      if (!id || seen.has(id)) {
+        continue;
+      }
+      seen.set(id, (pkg.sourceName || '').trim() || id);
+    }
+    return Array.from(seen.entries()).map(([value, label]) => ({ value, label }));
+  }, [catalog.packages]);
+
+  const sourcePickerOptions: AdaptivePickerOption<string>[] = useMemo(() => {
+    if (distinctCatalogSources.length <= 1) {
+      return [];
+    }
+    return [{ value: 'all', label: '全部来源' }, ...distinctCatalogSources];
+  }, [distinctCatalogSources]);
+
+  useEffect(() => {
+    if (
+      sourceFilter !== 'all' &&
+      (distinctCatalogSources.length <= 1 ||
+        !distinctCatalogSources.some((source) => source.value === sourceFilter))
+    ) {
+      setSourceFilter('all');
+    }
+  }, [distinctCatalogSources, sourceFilter]);
+
+  const sortPickerOptions: readonly AdaptivePickerOption<CatalogSortBy>[] = useMemo(
+    () => [
+      { value: 'default', label: '默认排序' },
+      { value: 'name', label: '按名称排序' },
+      { value: 'status', label: '按状态优先' },
+      { value: 'installed_at', label: '按安装时间' },
+    ],
+    [],
+  );
+
   const filteredPackages = useMemo(
-    () => filterCatalogPackages(catalog.packages, activeCategory, searchQuery),
-    [catalog.packages, activeCategory, searchQuery],
+    () =>
+      filterCatalogPackages(catalog.packages, activeCategory, searchQuery, {
+        statusFilter,
+        sourceFilter,
+        sortBy,
+      }),
+    [catalog.packages, activeCategory, searchQuery, statusFilter, sourceFilter, sortBy],
   );
 
   const filteredWebApps = useMemo(
@@ -2022,6 +2124,25 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     filteredWebAppCount: filteredWebApps.length,
     hasActiveSearch,
   });
+
+  const activeSecondaryFilterCount =
+    (statusFilter !== 'all' ? 1 : 0) +
+    (sourceFilter !== 'all' ? 1 : 0) +
+    (sortBy !== 'default' ? 1 : 0);
+
+  const hasActiveMarketFilters =
+    activeCategory !== 'all' ||
+    statusFilter !== 'all' ||
+    sourceFilter !== 'all' ||
+    hasActiveSearch;
+
+  const resetMarketFilters = useCallback(() => {
+    setActiveCategory('all');
+    setStatusFilter('all');
+    setSourceFilter('all');
+    setSortBy('default');
+    setSearchQuery('');
+  }, []);
 
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
@@ -2403,28 +2524,91 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   ariaLabel="插件分类筛选"
                 />
 
-                <div className="hg-search-wrap">
-                  <span className="hg-search-icon" aria-hidden="true">
-                    <HyperGlassIcon name="search" size={16} />
-                  </span>
-                  <input
-                    type="search"
-                    className="hg-search-input"
-                    aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
-                    placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                <div className="hg-toolbar-search-line">
+                  <div className="hg-search-wrap">
+                    <span className="hg-search-icon" aria-hidden="true">
+                      <HyperGlassIcon name="search" size={16} />
+                    </span>
+                    <input
+                      type="search"
+                      className="hg-search-input"
+                      aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
+                      placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="hg-search-clear"
+                        aria-label="清除搜索关键词"
+                        onClick={() => setSearchQuery('')}
+                      >
+                        <HyperGlassIcon name="close" size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`hg-btn hg-btn-glass hg-toolbar-filter-toggle${activeSecondaryFilterCount > 0 ? ' is-active' : ''}${mobileFiltersOpen ? ' is-open' : ''}`}
+                    aria-expanded={mobileFiltersOpen}
+                    aria-controls="marketFilterPanel"
+                    data-testid="market-filters-toggle"
+                    onClick={() => setMobileFiltersOpen((prev) => !prev)}
+                  >
+                    <span>筛选</span>
+                    {activeSecondaryFilterCount > 0 && (
+                      <span className="hg-toolbar-filter-badge hg-tabular-nums">
+                        {activeSecondaryFilterCount}
+                      </span>
+                    )}
+                    <HyperGlassIcon
+                      name="chevron-down"
+                      size={14}
+                      className="hg-toolbar-filter-chevron"
+                    />
+                  </button>
+                </div>
+
+                <div
+                  id="marketFilterPanel"
+                  className={`hg-toolbar-filters${mobileFiltersOpen ? ' is-mobile-open' : ''}`}
+                >
+                  <SegmentedControl
+                    options={statusOptions}
+                    value={statusFilter}
+                    onChange={(nextId) => setStatusFilter(nextId as CatalogStatusFilter)}
+                    ariaLabel="插件状态筛选"
+                    role="radiogroup"
+                    dataTestId="market-status-filter"
                   />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      className="hg-search-clear"
-                      aria-label="清除搜索关键词"
-                      onClick={() => setSearchQuery('')}
-                    >
-                      <HyperGlassIcon name="close" size={14} />
-                    </button>
-                  )}
+
+                  <div className="hg-toolbar-pickers">
+                    {sourcePickerOptions.length > 0 && (
+                      <AdaptivePicker
+                        sheetTitle="插件来源"
+                        ariaLabel="按插件来源筛选"
+                        variant="wheel"
+                        options={sourcePickerOptions}
+                        value={sourceFilter}
+                        onChange={setSourceFilter}
+                        className="hg-toolbar-picker"
+                        testId="market-source-picker"
+                      />
+                    )}
+
+                    <AdaptivePicker
+                      sheetTitle="排序方式"
+                      ariaLabel="插件排序方式"
+                      variant="wheel"
+                      options={sortPickerOptions}
+                      value={sortBy}
+                      onChange={setSortBy}
+                      className="hg-toolbar-picker"
+                      testId="market-sort-picker"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -2457,18 +2641,20 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 </section>
               ) : (
                 <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
-                  <p>{hasActiveSearch ? '没有找到匹配的插件或自定义 Web 应用。' : '没有找到匹配的插件条目。'}</p>
-                  {(activeCategory !== 'all' || hasActiveSearch) && (
+                  <p>
+                    {hasActiveSearch
+                      ? '没有找到匹配的插件或自定义 Web 应用。'
+                      : '没有找到匹配的插件条目。'}
+                  </p>
+                  {hasActiveMarketFilters && (
                     <button
                       type="button"
                       className="hg-btn hg-btn-glass"
                       style={{ marginTop: 12 }}
-                      onClick={() => {
-                        setActiveCategory('all');
-                        setSearchQuery('');
-                      }}
+                      data-testid="market-empty-reset-btn"
+                      onClick={resetMarketFilters}
                     >
-                      {hasActiveSearch ? '清除搜索并显示全部' : '显示全部插件'}
+                      {hasActiveSearch ? '重置搜索与筛选' : '重置筛选条件'}
                     </button>
                   )}
                 </section>
