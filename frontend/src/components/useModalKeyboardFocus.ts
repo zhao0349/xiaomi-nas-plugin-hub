@@ -396,7 +396,6 @@ export function useModalKeyboardFocus({
 
     const capturedRoot = rootNodeRef.current;
     const capturedPrevActive = previousActiveElementRef.current;
-    const capturedTrigger = triggerRef?.current ?? null;
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.cancelAnimationFrame(focusTimer);
@@ -430,7 +429,10 @@ export function useModalKeyboardFocus({
             ? (capturedRoot?.getElementById?.(triggerElementId) ??
               document.getElementById(triggerElementId))
             : null;
-          focusIfLost(targetById ?? capturedTrigger ?? capturedPrevActive);
+          // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live logical trigger button at restore time so desktop/mobile remounts (e.g. TimePicker) restore focus to the newly mounted connected node instead of a detached DOM snapshot.
+          const currentTrigger = triggerRef?.current ?? null;
+          const liveTrigger = currentTrigger?.isConnected ? currentTrigger : null;
+          focusIfLost(targetById ?? liveTrigger ?? capturedPrevActive);
         });
       }
     };
