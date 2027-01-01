@@ -22,6 +22,9 @@ import {
 import {
   assertNever,
   buildPluginMutationPayload,
+  describeServiceStatus,
+  executePluginInfoRefresh,
+  executePluginServiceControl,
   filterCatalogPackages,
   formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
@@ -32,12 +35,14 @@ import {
   getResidualCleanOptions,
   getUninstallCleanOptions,
   matchesCatalogStatusFilter,
+  normalizeServiceStatus,
   type CatalogPackage,
   type CatalogPayload,
   type CatalogSortBy,
   type CatalogStatusFilter,
   type PluginCleanMode,
   type PluginInfoDetail,
+  type PluginServiceAction,
 } from './lib/pluginCardState';
 import {
   normalizeHubAuthSecurityStatus,
@@ -79,6 +84,11 @@ import { AdaptivePicker } from './components/AdaptivePicker';
 import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
+import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './components/LiveStatusRegion';
+import {
+  DEFAULT_STATUS_DEBOUNCE_MS,
+  formatMarketLiveStatusMessage,
+} from './lib/liveStatusAnnouncement';
 import { NotificationBell } from './components/NotificationBell';
 import {
   NotificationCenterProvider,
@@ -158,8 +168,8 @@ interface HubStoreScreenProps {
   authError: string | null;
   setAuthError: React.Dispatch<React.SetStateAction<string | null>>;
   sessionToken: string;
-  sessionTokenRef: React.MutableRefObject<string>;
-  csrfTokenRef: React.MutableRefObject<string>;
+  sessionTokenRef: React.RefObject<string>;
+  csrfTokenRef: React.RefObject<string>;
   buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
   acceptSession: (newSession: string, newCsrf: string) => void;
   clearAuthSession: (message?: string) => void;
@@ -202,6 +212,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [marketStatusArmed, setMarketStatusArmed] = useState<boolean>(false);
+  const [marketStatusDelayMs, setMarketStatusDelayMs] = useState<number>(DEFAULT_STATUS_DEBOUNCE_MS);
+  const [marketRefreshAnnounceKey, setMarketRefreshAnnounceKey] = useState<number>(0);
+  const pendingManualRefreshAnnounceRef = useRef<boolean>(false);
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
   const [modalState, setModalState] = useState<ModalStackState<HubModalPayload>>(
@@ -211,8 +225,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [residualCleanMode, setResidualCleanMode] = useState<'config' | 'all'>('config');
   const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
   const pluginInfoRequest = useRef<AbortController | null>(null);
+  const pluginInfoOpenIdRef = useRef<string | null>(null);
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
+  const [pluginServiceError, setPluginServiceError] = useState<{ pluginId: string; message: string } | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
   const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
@@ -332,7 +348,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   }, [registerAuthCleanup, setModalState]);
 
   const fetchCatalog = useCallback(
-    async (mode: 'load' | 'refresh' | 'background' = 'load', overrideSessionToken?: string) => {
+    async (mode: 'load' | 'refresh' | 'background' | 'silent' = 'load', overrideSessionToken?: string) => {
       const reqSeq = ++catalogSeqRef.current;
       catalogAbortRef.current?.abort();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -343,7 +359,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       } else if (mode === 'load') {
         setLoading(true);
       }
-      if (mode !== 'background') setErrorMessage(null);
+      if (mode !== 'background' && mode !== 'silent') setErrorMessage(null);
 
       try {
         const headers: Record<string, string> = {};
@@ -390,17 +406,26 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
         setView((current) => current === 'reset' ? current : 'market');
         setCatalog(body.catalog);
+        if (mode === 'refresh' && pendingManualRefreshAnnounceRef.current) {
+          pendingManualRefreshAnnounceRef.current = false;
+          setMarketStatusDelayMs(0);
+          setMarketStatusArmed(true);
+          setMarketRefreshAnnounceKey((k) => k + 1);
+        }
         if (Array.isArray(body.operations)) {
           const ops = normalizeOperationList(body.operations);
           setHubOperations(ops);
         }
       } catch (err) {
+        if (mode === 'refresh') {
+          pendingManualRefreshAnnounceRef.current = false;
+        }
         if (controller?.signal.aborted || reqSeq !== catalogSeqRef.current) {
           return;
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
-        if (mode !== 'background') setErrorMessage(msg);
-        if (mode !== 'load') showToast(msg, { tone: 'error' });
+        if (mode !== 'background' && mode !== 'silent') setErrorMessage(msg);
+        if (mode !== 'load' && mode !== 'silent') showToast(msg, { tone: 'error' });
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -982,6 +1007,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             void refreshNotifications();
             void fetchCatalog('refresh');
             void fetchUpdates();
+            const openInfoId = pluginInfoOpenIdRef.current;
+            if (openInfoId && finishedOps.some((op) => op.target === openInfoId)) {
+              void refreshPluginInfoRef.current(openInfoId, false);
+            }
           }
           if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
             timerId = window.setTimeout(() => {
@@ -1251,11 +1280,44 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     ],
   );
 
+  const refreshPluginInfo = useCallback(
+    async (pkgId: string, showLoading: boolean) => {
+      await executePluginInfoRefresh({
+        pkgId,
+        showLoading,
+        requestRef: pluginInfoRequest,
+        fetchInfo: async (id, signal) => {
+          const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(id)}`), {
+            method: 'GET',
+            signal,
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(false, false),
+          });
+          const body = (await resp.json().catch(() => null)) as {
+            ok?: boolean;
+            plugin?: PluginInfoDetail;
+            error?: string;
+          } | null;
+          return { status: resp.status, ok: resp.ok, body };
+        },
+        setLoading: setPluginInfoLoading,
+        setDetail: setPluginInfoDetail,
+        setError: setPluginInfoError,
+        onAuthExpired: clearAuthSession,
+      });
+    },
+    [buildAuthedHeaders, clearAuthSession, hubUrl],
+  );
+
+  const refreshPluginInfoRef = useRef(refreshPluginInfo);
+  refreshPluginInfoRef.current = refreshPluginInfo;
+
   const handleOpenPluginInfo = useCallback(
     async (pkg: CatalogPackage, triggerId: string) => {
-      pluginInfoRequest.current?.abort();
+      pluginInfoOpenIdRef.current = pkg.id;
       setPluginInfoDetail(null);
       setPluginInfoError(null);
+      setPluginServiceError(null);
       setStorageExpanded(false);
       setModalState((prev) =>
         pushModal(prev, {
@@ -1265,42 +1327,71 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           payload: { kind: 'info', pkg },
         }),
       );
-
-      const request = new AbortController();
-      pluginInfoRequest.current = request;
-      setPluginInfoLoading(true);
-      try {
-        const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkg.id)}`), {
-          method: 'GET',
-          signal: request.signal,
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(false, false),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          plugin?: PluginInfoDetail;
-          error?: string;
-        } | null;
-        if (request.signal.aborted) return;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          setPluginInfoError(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok || !body.plugin) {
-          throw new Error(body?.error || '获取插件详细信息失败');
-        }
-        setPluginInfoDetail(body.plugin);
-      } catch (err) {
-        if (!request.signal.aborted) {
-          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
-        }
-      } finally {
-        if (!request.signal.aborted) setPluginInfoLoading(false);
-      }
+      await refreshPluginInfo(pkg.id, true);
     },
-    [buildAuthedHeaders, clearAuthSession, hubUrl],
+    [refreshPluginInfo],
+  );
+
+  const handleControlPluginService = useCallback(
+    async (pkg: CatalogPackage, action: PluginServiceAction) => {
+      await executePluginServiceControl({
+        pkg,
+        action,
+        sendRequest: async (id, act) => {
+          const resp = await fetch(hubUrl(`api/plugin/${act}`), {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(true, true),
+            body: JSON.stringify({ id, waitTimeoutSec: 3.0 }),
+          });
+          const body = (await resp.json().catch(() => null)) as (Record<string, unknown> & {
+            ok?: boolean;
+            accepted?: boolean;
+            serviceStatus?: string;
+            error?: string;
+          }) | null;
+          return { status: resp.status, ok: resp.ok, body };
+        },
+        extractActiveOperation: extractActiveOperationFromPayload,
+        clearServiceError: (id) => {
+          setPluginServiceError((prev) => (prev?.pluginId === id ? null : prev));
+        },
+        setBusy: (id, act) => {
+          setBusyByPluginId((prev) => ({ ...prev, [id]: act }));
+        },
+        clearBusy: clearPluginBusy,
+        onAuthExpired: clearAuthSession,
+        recordIncomingOperation: recordIncomingHubOperation,
+        recordPendingOperationMeta: (operationId, pluginName) => {
+          pendingHubOpMetaRef.current.set(operationId, { pluginName });
+        },
+        applyServiceStatusToDetail: (id, serviceStatus) => {
+          setPluginInfoDetail((prev) => (prev && prev.id === id ? { ...prev, serviceStatus } : prev));
+        },
+        refreshCatalog: (mode) => {
+          void fetchCatalog(mode);
+        },
+        refreshOpenPluginInfo: (id) => {
+          if (pluginInfoOpenIdRef.current === id) {
+            void refreshPluginInfo(id, false);
+          }
+        },
+        setServiceError: (id, message) => {
+          setPluginServiceError({ pluginId: id, message });
+        },
+        showToast,
+      });
+    },
+    [
+      buildAuthedHeaders,
+      clearAuthSession,
+      clearPluginBusy,
+      fetchCatalog,
+      hubUrl,
+      recordIncomingHubOperation,
+      refreshPluginInfo,
+      showToast,
+    ],
   );
 
   const handleClearPluginCache = useCallback(
@@ -2136,7 +2227,48 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     sourceFilter !== 'all' ||
     hasActiveSearch;
 
+  const activeCategoryLabel = useMemo(
+    () => categoryOptions.find((opt) => opt.id === activeCategory)?.label,
+    [activeCategory, categoryOptions],
+  );
+
+  const marketStatusMessage = useMemo(
+    () =>
+      marketStatusArmed
+        ? formatMarketLiveStatusMessage({
+            marketVisible,
+            loading,
+            errorMessage,
+            hasActiveSearch,
+            filteredPluginCount: filteredPackages.length,
+            filteredWebAppCount: filteredWebApps.length,
+            totalWebAppCount: webApps.length,
+            webAppsLoading,
+            activeCategoryLabel,
+          })
+        : '',
+    [
+      marketStatusArmed,
+      marketVisible,
+      loading,
+      errorMessage,
+      hasActiveSearch,
+      filteredPackages.length,
+      filteredWebApps.length,
+      webApps.length,
+      webAppsLoading,
+      activeCategoryLabel,
+    ],
+  );
+
+  const marketStatusAnnouncement = useDebouncedStatusAnnouncement(marketStatusMessage, {
+    delayMs: marketStatusDelayMs,
+    announceKey: marketRefreshAnnounceKey,
+  });
+
   const resetMarketFilters = useCallback(() => {
+    setMarketStatusDelayMs(0);
+    setMarketStatusArmed(true);
     setActiveCategory('all');
     setStatusFilter('all');
     setSourceFilter('all');
@@ -2155,7 +2287,13 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   );
   const hasActiveHostLifecycleOp = useMemo(
     () =>
-      activeHubOps.some((op) => op.kind !== 'plugin_clear_cache') ||
+      activeHubOps.some(
+        (op) =>
+          op.kind !== 'plugin_clear_cache' &&
+          op.kind !== 'plugin_start' &&
+          op.kind !== 'plugin_stop' &&
+          op.kind !== 'plugin_restart',
+      ) ||
       isBatchActive(updateSnapshot?.batch) ||
       reconnectingHub,
     [activeHubOps, reconnectingHub, updateSnapshot?.batch],
@@ -2175,6 +2313,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       if (active.kind === 'plugin_clean_data') return 'clean_data';
       if (active.kind === 'plugin_projection') return 'projection';
       if (active.kind === 'plugin_clear_cache') return 'cache';
+      if (active.kind === 'plugin_start') return 'start';
+      if (active.kind === 'plugin_stop') return 'stop';
+      if (active.kind === 'plugin_restart') return 'restart';
       return null;
     },
     [activeHubOps, busyByPluginId],
@@ -2182,6 +2323,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
   const topModalPayload = topModalEntry?.payload;
+  useEffect(() => {
+    pluginInfoOpenIdRef.current = topModalPayload?.kind === 'info' ? topModalPayload.pkg.id : null;
+  }, [topModalPayload]);
   const isModalBusy = Boolean(
     (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
       (topModalPayload?.kind === 'diagnostics' && (diagnosticsLoading || diagnosticsDownloading)),
@@ -2210,6 +2354,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
                   disabled={loading || refreshing}
                   onClick={() => {
+                    pendingManualRefreshAnnounceRef.current = true;
                     void fetchCatalog('refresh');
                     void fetchWebApps();
                     void fetchUpdates();
@@ -2429,6 +2574,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       </header>
 
       <main id="main-content" tabIndex={-1} className="hg-main">
+        <LiveStatusRegion
+          message={marketStatusAnnouncement}
+          testId="market-live-status"
+        />
         {/* Official App Read-Only Status Monitor (§7.1) */}
         {marketVisible && (
           <>
@@ -2520,7 +2669,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 <SegmentedControl
                   options={categoryOptions}
                   value={activeCategory}
-                  onChange={setActiveCategory}
+                  onChange={(nextCategory) => {
+                    setMarketStatusDelayMs(0);
+                    setMarketStatusArmed(true);
+                    setActiveCategory(nextCategory);
+                  }}
                   ariaLabel="插件分类筛选"
                 />
 
@@ -2535,14 +2688,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
                       placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onChange={(e) => {
+                        setMarketStatusDelayMs(DEFAULT_STATUS_DEBOUNCE_MS);
+                        setMarketStatusArmed(true);
+                        setSearchQuery(e.target.value);
+                      }}
                     />
                     {searchQuery && (
                       <button
                         type="button"
                         className="hg-search-clear"
                         aria-label="清除搜索关键词"
-                        onClick={() => setSearchQuery('')}
+                        onClick={() => {
+                          setMarketStatusDelayMs(0);
+                          setMarketStatusArmed(true);
+                          setSearchQuery('');
+                        }}
                       >
                         <HyperGlassIcon name="close" size={14} />
                       </button>
@@ -2578,7 +2739,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <SegmentedControl
                     options={statusOptions}
                     value={statusFilter}
-                    onChange={(nextId) => setStatusFilter(nextId as CatalogStatusFilter)}
+                    onChange={(nextId) => {
+                      setMarketStatusDelayMs(0);
+                      setMarketStatusArmed(true);
+                      setStatusFilter(nextId as CatalogStatusFilter);
+                    }}
                     ariaLabel="插件状态筛选"
                     role="radiogroup"
                     dataTestId="market-status-filter"
@@ -2592,7 +2757,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         variant="wheel"
                         options={sourcePickerOptions}
                         value={sourceFilter}
-                        onChange={setSourceFilter}
+                        onChange={(nextSource) => {
+                          setMarketStatusDelayMs(0);
+                          setMarketStatusArmed(true);
+                          setSourceFilter(nextSource);
+                        }}
                         className="hg-toolbar-picker"
                         testId="market-source-picker"
                       />
@@ -2604,7 +2773,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       variant="wheel"
                       options={sortPickerOptions}
                       value={sortBy}
-                      onChange={setSortBy}
+                      onChange={(nextSort) => {
+                        setMarketStatusDelayMs(0);
+                        setMarketStatusArmed(true);
+                        setSortBy(nextSort);
+                      }}
                       className="hg-toolbar-picker"
                       testId="market-sort-picker"
                     />
@@ -2635,12 +2808,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               </section>
             ) : filteredPackages.length === 0 ? (
               marketEmptyDisplayState === 'none' ? null : marketEmptyDisplayState === 'loading' ? (
-                <section className="hg-state-panel" aria-live="polite" data-testid="market-search-loading">
+                <section className="hg-state-panel" data-testid="market-search-loading">
                   <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
                   <p style={{ marginTop: 10 }}>正在读取自定义 Web 应用列表并匹配搜索结果…</p>
                 </section>
               ) : (
-                <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
+                <section className="hg-state-panel" data-testid="market-empty-state">
                   <p>
                     {hasActiveSearch
                       ? '没有找到匹配的插件或自定义 Web 应用。'
@@ -2661,7 +2834,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               )
             ) : (
               <section aria-label="插件列表">
-                <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
+                <div id="pluginGrid" className="hg-plugin-grid">
                   {filteredPackages.map((pkg) => {
                     const effectiveBusy = resolveEffectiveBusyAction(pkg.id);
                     return (
@@ -2676,6 +2849,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                         onRequestUninstall={handleRequestUninstall}
                         onRequestCleanData={handleRequestCleanData}
+                        onControlService={(target, action) => void handleControlPluginService(target, action)}
                         onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
                         onCheckUpdate={(target, triggerId) =>
                           requestSingleUpdateCheck(
@@ -2921,6 +3095,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 snapshot={diagnosticsSnapshot}
                 onQueryChange={changeDiagnosticsQuery}
                 requestLogSettings={requestLogSettings}
+                onCopyJson={() => void handleCopyDiagnostics()}
               />
             );
           }
@@ -2945,7 +3120,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             if (!info) {
               return null;
             }
-            const clearingCache = resolveEffectiveBusyAction(pkg.id) === 'cache';
+            const pluginBusy = resolveEffectiveBusyAction(pkg.id);
+            const clearingCache = pluginBusy === 'cache';
+            const serviceDesc = describeServiceStatus(info.serviceStatus);
+            const normalizedInfoSvc = normalizeServiceStatus(info.serviceStatus);
+            const serviceErrorForPkg =
+              pluginServiceError && pluginServiceError.pluginId === pkg.id ? pluginServiceError.message : null;
             const st = info.storage;
             return (
               <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
@@ -3000,9 +3180,93 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <div className="hg-plugin-info-row">
                     <span>运行状态 / 端口</span>
                     <strong className="tabular-nums">
-                      {info.serviceStatus} · 端口 {info.port}
+                      {serviceDesc ? (
+                        <span className={`hg-status-label hg-tone-${serviceDesc.tone}`} data-service-status={serviceDesc.state}>
+                          {serviceDesc.label}
+                        </span>
+                      ) : (
+                        <span>{info.serviceStatus}</span>
+                      )}
+                      {' · '}端口 {info.port}
                     </strong>
                   </div>
+                  {info.managed && (
+                    <>
+                      <div className="hg-plugin-service-controls" data-testid={`hg-modal-service-controls-${pkg.id}`}>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-glass hg-btn-sm"
+                          data-testid={`hg-modal-service-start-${pkg.id}`}
+                          disabled={
+                            pluginBusy !== null ||
+                            normalizedInfoSvc === 'active' ||
+                            normalizedInfoSvc === 'reloading' ||
+                            normalizedInfoSvc === 'activating'
+                          }
+                          onClick={() => void handleControlPluginService(pkg, 'start')}
+                        >
+                          {pluginBusy === 'start' ? (
+                            <>
+                              <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                              <span>启动中…</span>
+                            </>
+                          ) : (
+                            <>
+                              <HyperGlassIcon name="play" size={14} />
+                              <span>启动</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-glass hg-btn-sm"
+                          data-testid={`hg-modal-service-stop-${pkg.id}`}
+                          disabled={
+                            pluginBusy !== null ||
+                            normalizedInfoSvc === 'inactive' ||
+                            normalizedInfoSvc === 'deactivating'
+                          }
+                          onClick={() => void handleControlPluginService(pkg, 'stop')}
+                        >
+                          {pluginBusy === 'stop' ? (
+                            <>
+                              <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                              <span>停止中…</span>
+                            </>
+                          ) : (
+                            <>
+                              <HyperGlassIcon name="stop-square" size={14} />
+                              <span>停止</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-glass hg-btn-sm"
+                          data-testid={`hg-modal-service-restart-${pkg.id}`}
+                          disabled={pluginBusy !== null}
+                          onClick={() => void handleControlPluginService(pkg, 'restart')}
+                        >
+                          {pluginBusy === 'restart' ? (
+                            <>
+                              <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                              <span>重启中…</span>
+                            </>
+                          ) : (
+                            <>
+                              <HyperGlassIcon name="refresh" size={14} />
+                              <span>重启</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {serviceErrorForPkg && (
+                        <div className="hg-plugin-service-error" role="alert">
+                          {serviceErrorForPkg}
+                        </div>
+                      )}
+                    </>
+                  )}
                   {info.unixSocket && (
                     <div className="hg-plugin-info-row">
                       <span>Unix Socket</span>
@@ -3347,15 +3611,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   onClick={onRequestClose}
                 >
                   关闭
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
-                  onClick={() => void handleCopyDiagnostics()}
-                >
-                  <HyperGlassIcon name="copy" size={15} />
-                  <span>复制当前页 JSON</span>
                 </button>
                 <button
                   type="button"

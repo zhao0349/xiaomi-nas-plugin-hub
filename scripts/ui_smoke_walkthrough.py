@@ -7,16 +7,20 @@ import argparse
 import http.client
 import importlib.util
 import json
+import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +32,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
-from scripts.check_picker_interactions import check_picker_interactions
 
 from hub.diagnostics import build_diagnostics_filename
 from hub.installer import HubInstaller
@@ -299,7 +302,28 @@ AUDIT_PROBE_JS = r"""
   const contrastRatio = (c1, c2) => (Math.max(lum(c1), lum(c2)) + 0.05) / (Math.min(lum(c1), lum(c2)) + 0.05);
   const effectiveBg = (el) => {
     const layers = []; let cur = el;
-    while (cur && cur.nodeType === 1) { const bg = parseRgba(getComputedStyle(cur).backgroundColor); if (bg[3] > 0) layers.push(bg); if (bg[3] >= 0.999) break; cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null; }
+    const segItem = el.closest && el.closest('.hg-segmented-item.is-selected, .hg-segmented-item.is-active, .hg-segmented-btn.is-selected, .hg-segmented-btn.is-active');
+    const segGroup = segItem && segItem.closest('.hg-segmented.has-sliding-thumb, .hg-segmented-group.has-sliding-thumb');
+    const thumb = segGroup && segGroup.querySelector(':scope > .hg-sliding-thumb');
+    const thumbBg = thumb ? parseRgba(getComputedStyle(thumb).backgroundColor) : null;
+    const nvrDateBtn = el.closest && el.closest('.hg-nvr-dates-rail button[aria-pressed="true"]');
+    const nvrDateBefore = nvrDateBtn ? getComputedStyle(nvrDateBtn, '::before') : null;
+    const nvrDateBg = (nvrDateBefore && nvrDateBefore.content !== 'none' && nvrDateBefore.display !== 'none' && nvrDateBefore.visibility !== 'hidden')
+      ? parseRgba(nvrDateBefore.backgroundColor) : null;
+    while (cur && cur.nodeType === 1) {
+      if (cur === nvrDateBtn && nvrDateBg && nvrDateBg[3] > 0) {
+        layers.push(nvrDateBg);
+        if (nvrDateBg[3] >= 0.999) break;
+      }
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg[3] > 0) layers.push(bg);
+      if (bg[3] >= 0.999) break;
+      if (cur === segItem && thumbBg && thumbBg[3] > 0) {
+        layers.push(thumbBg);
+        if (thumbBg[3] >= 0.999) break;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
     const rootBg = parseRgba(getComputedStyle((el.ownerDocument && el.ownerDocument.body) || document.body).backgroundColor);
     let acc = rootBg[3] > 0 ? rootBg : [242,245,249,1];
     for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
@@ -329,7 +353,7 @@ AUDIT_PROBE_JS = r"""
       if (el.tagName === 'BUTTON' && getComputedStyle(el).overflowX === 'hidden' && el.scrollWidth > el.clientWidth + 2) clippedButtons.push({ text: el.textContent?.trim().slice(0, 40) });
     }
     for (const dlg of root.querySelectorAll('[role="dialog"]')) { if (isVisible(dlg) && dlg.getAttribute('aria-modal') !== 'true') unlabeledControls.push({ tag: 'dialog-missing-aria-modal' }); }
-    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill']) {
+    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill', '.hg-segmented-item.is-selected .hg-segmented-count', '.hg-chart-readout-val', '.hg-nvr-dates-rail button[aria-pressed=true]']) {
       const n = root.querySelector(sel); if (!n || !isVisible(n)) continue;
       const bg = effectiveBg(n), fg = blend(parseRgba(getComputedStyle(n).color), bg), fs = parseFloat(getComputedStyle(n).fontSize || '14');
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
@@ -442,6 +466,17 @@ AUDIT_PROBE_JS = r"""
     if (authCard && isBoxRendered(authCard)) {
       const ar = authCard.getBoundingClientRect();
       innerChecks.lanAuthCard = { width: Number(ar.width.toFixed(2)) };
+    }
+    const nad = root.querySelector('.hg-nvr-dates-rail button[aria-pressed="true"]');
+    if (nad && isVisible(nad)) {
+      const nr = nad.getBoundingClientRect();
+      const nbg = effectiveBg(nad), nfg = blend(parseRgba(getComputedStyle(nad).color), nbg);
+      innerChecks.nvrActiveDate = {
+        visible: true,
+        width: Number(nr.width.toFixed(1)),
+        height: Number(nr.height.toFixed(1)),
+        ratio: Number(contrastRatio(nfg, nbg).toFixed(2)),
+      };
     }
   }
   return { htmlLang: document.documentElement.lang, innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth, horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth), unlabeledControls, clippedButtons, contrastWarnings, innerChecks };
@@ -571,7 +606,85 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         cw_val = card.get("width") if isinstance(card, dict) else None
         if not isinstance(cw_val, (int, float)) or abs(float(cw_val) - 440.0) > 1.0:
             failures.append(f"{auth_screen}: invalid lanAuthCard ({card})")
+    for nvr_screen in ("15a_desktop_chromium_nvr_playback_dark", "16a_mobile_chromium_nvr_playback_light"):
+        if (ni := get_inner(nvr_screen)) is None:
+            continue
+        nad = ni.get("nvrActiveDate")
+        ratio = nad.get("ratio") if isinstance(nad, dict) else None
+        if (
+            not isinstance(nad, dict)
+            or not nad.get("visible")
+            or float(nad.get("width", 0)) <= 0
+            or float(nad.get("height", 0)) <= 0
+            or not isinstance(ratio, (int, float))
+            or float(ratio) < 4.5
+        ):
+            failures.append(f"{nvr_screen}: invalid nvrActiveDate ({nad})")
     return failures
+
+
+def _seed_nvr_playback_fixture(nvr_engine: ManagedNvrEngine, library: Path) -> None:
+    """Seed one camera, one indexed recording, and a running engine stub so playback date rail renders."""
+    cam_id = "cam-smoke"
+    stream_ref = "stream-smoke"
+    cam_dir = library / cam_id
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    rec_file = cam_dir / "sample.mp4"
+    rec_file.write_bytes(b"\x00" * 64)
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    start_dt = now_utc - timedelta(hours=1)
+    end_dt = now_utc - timedelta(minutes=30)
+    with nvr_engine.lock:
+        nvr_engine.secrets.setdefault("streams", {})[stream_ref] = {
+            "main": {"url": "rtsp://127.0.0.1:554/main", "username": "", "password": ""},
+            "sub": {"url": "rtsp://127.0.0.1:554/sub", "username": "", "password": ""},
+        }
+        nvr_engine.config["cameras"][cam_id] = {
+            "id": cam_id,
+            "name": "玄关门口",
+            "enabled": True,
+            "recordingEnabled": True,
+            "audioEnabled": True,
+            "streamRef": stream_ref,
+            "probed": None,
+            "recordingMode": "continuous",
+            "motionSensitivity": "medium",
+            "recordingRules": [],
+        }
+        nvr_engine._storage_cache = None
+        nvr_engine._live_cache = None
+        db_path = nvr_engine.database_path
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recordings("
+            "id TEXT PRIMARY KEY,camera_id TEXT,file_path TEXT,format TEXT,"
+            "started_at TEXT,ended_at TEXT,duration REAL,file_size INTEGER)"
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "rec-smoke-1",
+                cam_id,
+                str(rec_file),
+                "h264",
+                start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                1800.0,
+                rec_file.stat().st_size,
+            ),
+        )
+        db.commit()
+    nvr_engine.process = types.SimpleNamespace(
+        pid=os.getpid(),
+        poll=lambda: None,
+        terminate=lambda: None,
+        wait=lambda timeout=None: 0,
+        kill=lambda: None,
+    )
+    nvr_engine.started = time.monotonic()
+    nvr_engine._alive = lambda: True  # type: ignore[method-assign]
+    nvr_engine._live_summary = lambda _pid: ({cam_id: {"online": True, "recording": True}}, True)  # type: ignore[method-assign]
 
 
 def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wait_u) -> None:
@@ -587,7 +700,7 @@ def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wai
         cdp.eval_js("document.querySelector('[data-testid=hg-diagnostics-download-btn]').click()")
         deadline = time.monotonic() + 10
         while not (archive := next(directory.glob("*.zip"), None)) and time.monotonic() < deadline:
-            time.sleep(0.1)
+            time.sleep(0.02)
         if archive is None:
             raise AssertionError("LAN diagnostics did not save a ZIP")
         with zipfile.ZipFile(archive) as zf:
@@ -635,7 +748,78 @@ def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
     cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
 
 
-def run_walkthrough(output_dir: Path) -> dict[str, Any]:
+STRICT_FLAG_KEYS: tuple[str, ...] = (
+    "iframeSingleTopbarVerified",
+    "iframeWorkbenchReturnClosed",
+    "nestedEscapeSingleLayerDismissal",
+    "hubMoreMenuVerified",
+    "desktopMicroAppScrollVerified",
+    "chartPopoverVerified",
+    "modalBlurAndZeroJitterVerified",
+    "folderBrowserHierarchyVerified",
+    "downloadNatCheckboxVerified",
+    "pcbackupCompanionAndPairingVerified",
+    "glassButtonsVerified",
+    "springSliderVerified",
+    "officialMonitorVerified",
+    "semanticCapacityCopyVerified",
+    "noWaitingRateCopyVerified",
+    "dockerVolumesNetworksVerified",
+    "webdavEditConnVerified",
+    "webdavAutoCompletionVerified",
+    "webdavConfirmDeleteVerified",
+    "downloadErrorStateVerified",
+    "nvrWorkbenchVerified",
+    "pluginBrandIconsVerified",
+    "lanAuthCardWidthVerified",
+    "sliderNoOverflowVerified",
+    "pluginInfoStorageVerified",
+    "pinnedIndicatorAndToastVerified",
+    "mobileDockerImagesWrapVerified",
+    "mobileDownloadWrapVerified",
+    "mobileModalToastAvoidanceVerified",
+    "mobilePickerFullscreenVerified",
+)
+
+
+def _has_strict_failure(summary: dict[str, Any]) -> bool:
+    captures = summary.get("captures") or []
+    return bool(
+        not all(summary.get(flag) for flag in STRICT_FLAG_KEYS)
+        or summary.get("consoleErrors")
+        or summary.get("pageErrors")
+        or summary.get("innerCheckFailures")
+        or any(
+            int(c["audit"].get("horizontalOverflowPx", 0)) > 0
+            or c["audit"].get("unlabeledControls")
+            or c["audit"].get("clippedButtons")
+            or c["audit"].get("contrastWarnings")
+            for c in captures
+        )
+    )
+
+
+def _capture_diagnostic_screenshot_if_needed(
+    cdp: Any,
+    output_dir: Path,
+    summary: dict[str, Any],
+    *,
+    capture_screenshots: bool,
+) -> Path | None:
+    if capture_screenshots or not _has_strict_failure(summary):
+        return None
+    if any(c.get("screenshot") for c in summary.get("captures") or []):
+        return None
+    diag_path = output_dir / "failure_strict.png"
+    try:
+        cdp.screenshot(diag_path, full_page=False)
+        summary["failureScreenshot"] = str(diag_path)
+        return diag_path
+    except Exception:
+        return None
+
+
+def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
     with tempfile.TemporaryDirectory(prefix="ui-smoke-") as tmp:
@@ -819,7 +1003,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                                 ws_url = str(pts[0]["webSocketDebuggerUrl"]); break
                     except Exception:
                         pass
-                time.sleep(0.2)
+                time.sleep(0.05)
             if ws_url:
                 break
             proc.terminate(); proc.wait(timeout=5)
@@ -832,7 +1016,6 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
-            check_picker_interactions(cdp, REPO_ROOT, fixtures / "picker", fixture_origin + "/picker")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -840,6 +1023,34 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": dpr, "mobile": mob, "screenWidth": w, "screenHeight": h})
                 cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5} if mob else {"enabled": False})
                 cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+
+            def wait_u(pred: str, sec: float = 12.0) -> bool:
+                dl = time.monotonic() + sec
+                while time.monotonic() < dl:
+                    if cdp.eval_js(pred): return True
+                    time.sleep(0.02)
+                raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
+
+            def wait_animations(selector: str | None = None, *, in_shadow: bool = False, timeout: float = 1.0) -> None:
+                cdp.eval_js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
+                root_expr = "document.getElementById('managedPluginView')?.shadowRoot" if in_shadow else "document"
+                if selector is None:
+                    pred = """(() => {
+                        const roots = [document, document.getElementById('managedPluginView')?.shadowRoot].filter(Boolean);
+                        const isFiniteRunning = (a) => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1);
+                        return roots.every(r => typeof r.getAnimations !== 'function' || !r.getAnimations().some(isFiniteRunning));
+                    })()"""
+                else:
+                    pred = f"""(() => {{
+                        const el = ({root_expr})?.querySelector({json.dumps(selector)});
+                        if (!el || typeof el.getAnimations !== 'function') return true;
+                        return !el.getAnimations().some(a => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1));
+                    }})()"""
+                dl = time.monotonic() + timeout
+                while time.monotonic() < dl:
+                    if cdp.eval_js(pred):
+                        return
+                    time.sleep(0.02)
 
             def set_theme(t: str) -> None:
                 changed = cdp.eval_js(f"""(() => {{
@@ -854,14 +1065,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     return changed;
                 }})()""")
                 if changed:
-                    time.sleep(0.18)
-
-            def wait_u(pred: str, sec: float = 12.0) -> bool:
-                dl = time.monotonic() + sec
-                while time.monotonic() < dl:
-                    if cdp.eval_js(pred): return True
-                    time.sleep(0.12)
-                raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
+                    wait_animations(timeout=1.0)
 
             def nav(url: str, sel: str = ".hg-topbar") -> None:
                 cdp.call("Page.navigate", {"url": url})
@@ -959,17 +1163,33 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     return new URL(img.src, window.location.href).pathname.endsWith({json.dumps(expected_suffix)});
                 }})()""")
 
+            def _probe_has_violation(entry: dict[str, Any]) -> bool:
+                audit = entry["audit"]
+                if (
+                    int(audit.get("horizontalOverflowPx", 0)) > 0
+                    or audit.get("unlabeledControls")
+                    or audit.get("clippedButtons")
+                    or audit.get("contrastWarnings")
+                ):
+                    return True
+                screen_prefix = f"{entry['name']}:"
+                return any(err.startswith(screen_prefix) for err in validate_expected_inner_checks([entry]))
+
             def snap(name: str, env_id: str, full: bool = False) -> None:
-                p = output_dir / f"{name}.png"
-                cdp.screenshot(p, full_page=full)
                 pr = cdp.eval_js(AUDIT_PROBE_JS)
                 pr["requestedWidth"] = cur_w
                 pr["horizontalOverflowPx"] = max(int(pr["horizontalOverflowPx"]), max(0, int(pr["innerWidth"]) - cur_w))
-                captures.append({"name": name, "environment": env_id, "screenshot": str(p), "audit": pr})
+                entry: dict[str, Any] = {"name": name, "environment": env_id, "screenshot": None, "audit": pr}
+                if capture_screenshots or _probe_has_violation(entry):
+                    p = output_dir / f"{name}.png"
+                    cdp.screenshot(p, full_page=full)
+                    entry["screenshot"] = str(p)
+                captures.append(entry)
 
             def esc() -> None:
-                for t in ("keyDown", "keyUp"): cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-                time.sleep(0.15)
+                for t in ("keyDown", "keyUp"):
+                    cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                cdp.eval_js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
@@ -987,17 +1207,23 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             # Verify official app monitor normal state (+2 flat pill, alert non-gradient uniform fill, and 3-bar 36x36 Hub menu icon)
             official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');const cnt=btn?.querySelector('[data-testid=\"official-apps-normal-count\"]');if(!btn||(cnt?.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
-            time.sleep(0.12)
+            wait_u("Boolean(document.querySelector('[data-testid=\"official-apps-normal-popover\"]'))", 5.0)
             official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('正常运行中的官方应用（1）') && txt.includes('正常运行中的其他应用（1）') && txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
             esc()
-            official_popover_closed = bool(official_popover_ok and cdp.eval_js("!document.querySelector('[data-testid=\"official-apps-normal-popover\"]')"))
+            official_popover_closed = bool(official_popover_ok and wait_u("Boolean(!document.querySelector('[data-testid=\"official-apps-normal-popover\"]'))", 5.0))
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))
 
             # Verify Hub category segmented sliding thumb moves across full range without overflow, then restore 'all'
             hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||seg.getAttribute('role')!=='radiogroup'||!th||radios.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);radios[radios.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
-            time.sleep(0.45)
+            if isinstance(hub_slider_before, dict):
+                t0_val = float(hub_slider_before.get("t0", 0))
+                wait_u(f"Boolean((() => {{ const th = document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb'); return th && th.getBoundingClientRect().left > {t0_val!r} + 20; }})())", 5.0)
+                wait_animations(".hg-toolbar-row .hg-segmented .hg-sliding-thumb", timeout=1.0)
             hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||!th||!radios.length)return null;const t1=th.getBoundingClientRect().left;radios[0].click();return t1;})()")
-            time.sleep(0.45)
+            if isinstance(hub_slider_before, dict):
+                t0_val = float(hub_slider_before.get("t0", 0))
+                wait_u(f"Boolean((() => {{ const th = document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb'); return th && Math.abs(th.getBoundingClientRect().left - {t0_val!r}) <= 2; }})())", 5.0)
+                wait_animations(".hg-toolbar-row .hg-segmented .hg-sliding-thumb", timeout=1.0)
             hub_slider_max_overflow = cdp.eval_js("(()=>{window.__hgSliderTracking=false;return Number(window.__hgSliderMaxOverflow ?? 999);})()")
             hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
             slider_no_overflow_ok = bool(hub_slider_ok and isinstance(hub_slider_max_overflow, (int, float)) and float(hub_slider_max_overflow) <= 1.0)
@@ -1016,12 +1242,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(!document.querySelector('.hg-coexistence-bar.is-alert') && document.querySelector('[data-testid=\"official-apps-normal-trigger\"] [data-testid=\"official-apps-normal-count\"]')?.textContent?.trim()==='+2')", 5.0)
             official_monitor_ok = bool(official_popover_closed and official_alert_ok)
 
-            cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
+            cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"})
+            wait_u("document.querySelector('.hg-search-input')?.value === 'Docker' && Boolean(document.querySelector('.hg-search-clear'))", 5.0)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
             check_menu_keys("hubMoreMenuBtn", lambda: set_env(844, 390, 1.25, False, "dark"))
             set_env(1280, 800, 1.25, False, "dark")
-            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
+            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-hub-more-menu\"]'))", 5.0)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
             diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
@@ -1168,17 +1396,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_for_brand_logo(in_shadow=True)
             set_theme("light")
             cdp.eval_js("(()=>{const s=document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-svg');if(s){const r=s.getBoundingClientRect();s.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.right-4,clientY:r.top+r.height/2}));}})()")
-            time.sleep(0.18)
+            wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))", 5.0)
             snap("03_pc_app_shadow_dm_normal_light", "pc_xiaomi_app", full=True)
             normal_storage_copy_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const sto=sr?.querySelector('#storageBar')?.closest('.hg-dm-metric-card')?.textContent||'';return sto.includes('存储空间将满') && !sto.includes('负载偏高');})()"))
             popover_shown_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const pop=sr?.querySelector('.hg-chart-popover');const well=sr?.querySelector('.hg-chart-recessed-well');if(!sr||!pop||!well||sr.querySelector('.hg-chart-unpin-btn')||sr.querySelector('.hg-theme-switch'))return false;const pr=pop.getBoundingClientRect(),wr=well.getBoundingClientRect();return pr.width>20&&pr.height>20&&pr.left>=wr.left-2&&pr.right<=wr.right+2;})()"))
             cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const out=sr?.querySelector('.hg-dm-panel-title');if(out){out.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,composed:true}));out.dispatchEvent(new MouseEvent('click',{bubbles:true}));}})()")
-            time.sleep(0.12)
-            popover_dismissed_ok = bool(cdp.eval_js("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))"))
+            popover_dismissed_ok = bool(wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))", 5.0))
             chart_popover_ok = bool(popover_shown_ok and popover_dismissed_ok)
 
             dm_b.ups.on_battery = True
-            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()"); time.sleep(0.3)
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()")
+            wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-ups-countdown-box'))", 5.0)
             set_theme("dark")
             snap("04_pc_app_shadow_dm_ups_emergency_dark", "pc_xiaomi_app", full=True)
             dm_b.ups.on_battery = False
@@ -1227,7 +1455,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("06_mobile_app_360_hub_light", "mobile_xiaomi_app", full=True)
 
             set_env(390, 844, 3.0, True, "dark")
-            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark"); time.sleep(0.25)
+            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark")
+            wait_u("Boolean(document.querySelector('.hg-ups-countdown-box'))", 5.0)
             wait_for_brand_logo()
             snap("07_mobile_app_390_dm_ups_dark", "mobile_xiaomi_app", full=True)
 
@@ -1315,7 +1544,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if border_detected is not False:
                 raise AssertionError("Docker restart picker probe did not reject border:none")
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
-            time.sleep(0.45)
+            wait_u("Boolean((() => { const th = document.querySelector('.hg-segmented .hg-sliding-thumb'); return th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40; })())", 5.0)
+            wait_animations(".hg-segmented .hg-sliding-thumb", timeout=1.0)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
 
             cdp.eval_js("""document.querySelector('[data-testid="docker-tab-images"]').click()""")
@@ -1372,10 +1602,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             wd_slider_ok = bool(cdp.eval_js("(()=>{const seg=document.querySelector('[data-testid=\"webdav-direction-segmented\"]');const th=seg?.querySelector('.hg-sliding-thumb');const dl=seg?.querySelector('[data-testid=\"webdav-direction-download\"]');if(!seg||!th||!dl)return false;dl.click();return th.getBoundingClientRect().width>30;})()"))
-            time.sleep(0.42)
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-direction-segmented\"] .hg-sliding-thumb')?.style.transform.includes('translate3d('))", 5.0)
+            wait_animations('[data-testid="webdav-direction-segmented"] .hg-sliding-thumb', timeout=1.0)
             wd_slider_moved = bool(wd_slider_ok and cdp.eval_js("(()=>{const th=document.querySelector('[data-testid=\"webdav-direction-segmented\"] .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d('));})()"))
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-direction-upload\"]')?.click()")
-            time.sleep(0.35)
+            wait_animations('[data-testid="webdav-direction-segmented"] .hg-sliding-thumb', timeout=1.0)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)'))", 6.0)
             field = "document.querySelector('input[aria-label=新建子目录名称]')"
@@ -1401,7 +1632,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled)", 5.0)
             folder_hierarchy_ok = bool(fb_root_ok)
             snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
-            nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
+            nested_escape = bool(wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0))
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid^=\"webdav-edit-conn-\"]')?.click()")
@@ -1411,7 +1642,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.call("Input.insertText", {"text": "家庭备份盘-已编辑"})
             snap("10a_desktop_chromium_webdav_edit_conn_light", "desktop_chromium")
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-conn-save-btn\"]')?.click()")
-            wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]'))""", 6.0)
+            wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]') && document.querySelector('[data-testid^="webdav-run-task-"]:not(:disabled)'))""", 6.0)
             webdav_edit_conn_ok = bool(wd_edit_modal_ok and wd_edit_saved_ok)
             cdp.eval_js("""document.querySelector('[data-testid^="webdav-run-task-"]').click()""")
             wd_running = wait_u("""document.querySelector('[data-testid^="webdav-run-task-"]')?.textContent.includes('同步中')""", 6.0)
@@ -1421,6 +1652,26 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return row?.textContent.includes('刚刚完成') && !row.querySelector('[data-testid^="webdav-delete-task-"]').disabled;
             })()""", 10.0)
             webdav_auto_completion_ok = bool(wd_running and wd_finished)
+
+            # Pure Mock UI flow regression: referenced connection -> 409 kept in modal -> cancel (0 changes);
+            # delete task & connection -> row removed & keyboard focus stays in list area.
+            wd_conn_del_btn_id = cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.id || ''")
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            wd_conn_copy_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="confirm-action-dialog"]');const txt=dlg?.textContent||'';return txt.includes('若仍有传输任务引用此连接，须先清理关联任务后才能删除') && !txt.includes('依赖该连接的传输任务将无法继续同步');})()"""))
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_conn_in_use_ok = wait_u("""(()=>{const dlg=document.querySelector('[data-testid="confirm-action-dialog"]');const err=dlg?.querySelector('[data-testid="confirm-action-error"]');return Boolean(dlg && err?.getAttribute('role')==='alert' && (err.textContent||'').includes('先删除关联任务'));})()""", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-cancel-btn\"]')?.click()")
+            wd_conn_cancel_ok = wait_u(f"Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && document.getElementById({json.dumps(wd_conn_del_btn_id)}) && document.activeElement?.id === {json.dumps(wd_conn_del_btn_id)})", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-task-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_task_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && !document.querySelector('[data-testid^=\"webdav-task-row-\"]') && document.activeElement?.id === 'webdav-open-task-modal-btn')", 6.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_conn_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && !document.querySelector('[data-testid^=\"webdav-delete-conn-\"]') && document.activeElement?.id === 'webdav-open-conn-modal-btn')", 6.0)
+            webdav_confirm_delete_ok = bool(wd_conn_copy_ok and wd_conn_in_use_ok and wd_conn_cancel_ok and wd_task_del_focus_ok and wd_conn_del_focus_ok)
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
@@ -1564,10 +1815,24 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
               return inputs.length >= 6 && inputs.every((el) => { const r = el.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; });
             })()"""))
 
+            _seed_nvr_playback_fixture(nvr_engine, library)
+            nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("dark")
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
+            nvr_playback_dark_ok = wait_u(
+                "Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"] .hg-nvr-dates-rail button[aria-pressed=\"true\"]'))",
+                6.0,
+            )
+            snap("15a_desktop_chromium_nvr_playback_dark", "desktop_chromium", full=True)
+
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
-            nvr_playback_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"]'))", 5.0)
+            nvr_playback_light_ok = wait_u(
+                "Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"] .hg-nvr-dates-rail button[aria-pressed=\"true\"]'))",
+                6.0,
+            )
+            snap("16a_mobile_chromium_nvr_playback_light", "mobile_chromium", full=True)
+            nvr_playback_ok = bool(nvr_playback_dark_ok and nvr_playback_light_ok)
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-cameras\"]')?.click()")
             nvr_cameras_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-cameras-view\"]'))", 5.0)
             snap("16_mobile_chromium_nvr_cameras_light", "mobile_chromium", full=True)
@@ -1584,8 +1849,26 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("qbittorrent"), "[data-testid='download-managed-engine-panel']"); set_theme("light")
             wait_for_brand_logo()
+            wait_u("document.querySelectorAll('[data-testid=\"download-managed-engine-panel\"] .hg-wb-actions button').length >= 2", 5.0)
             snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)
             mobile_download_wrap_ok = bool(cdp.eval_js("""(()=>{const panel=document.querySelector('[data-testid="download-managed-engine-panel"]');if(!panel)return false;const pr=panel.getBoundingClientRect();const btns=[...panel.querySelectorAll('.hg-wb-actions button')];const ov=Math.max(0, document.documentElement.scrollWidth - window.innerWidth);return btns.length>=2 && ov===0 && btns.every(b=>{const r=b.getBoundingClientRect();return r.right<=pr.right+1 && r.left>=pr.left-1;});})()"""))
+            cdp.eval_js("window.__hgShowToast?.('操作已完成，测试底部通知避让确认按钮')")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-toast-banner\"]:not([hidden])'))", 5.0)
+            cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
+            mobile_modal_toast_avoidance_ok = bool(cdp.eval_js("""(() => {
+              const toast = document.querySelector('[data-testid="hg-toast-banner"]:not([hidden])');
+              const btn = document.querySelector('[data-testid="download-submit-task-btn"]');
+              if (!toast || !btn) return false;
+              const tr = toast.getBoundingClientRect();
+              const br = btn.getBoundingClientRect();
+              if (tr.height <= 0 || br.height <= 0) return false;
+              const noOverlap = tr.bottom <= br.top - 1 || tr.top >= br.bottom + 1;
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return Boolean(noOverlap && hit && (hit === btn || btn.contains(hit)));
+            })()"""))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
 
             inner_failures = validate_expected_inner_checks(captures)
             for extra_err in (mx_logo_err, ali_logo_err):
@@ -1628,6 +1911,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
                 "webdavEditConnVerified": webdav_edit_conn_ok,
                 "webdavAutoCompletionVerified": webdav_auto_completion_ok,
+                "webdavConfirmDeleteVerified": webdav_confirm_delete_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
                 "nvrWorkbenchVerified": nvr_workbench_ok,
                 "pluginBrandIconsVerified": plugin_brand_icons_ok,
@@ -1637,14 +1921,28 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "pinnedIndicatorAndToastVerified": pinned_indicator_toast_ok,
                 "mobileDockerImagesWrapVerified": mobile_docker_images_wrap_ok,
                 "mobileDownloadWrapVerified": mobile_download_wrap_ok,
+                "mobileModalToastAvoidanceVerified": mobile_modal_toast_avoidance_ok,
                 "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
                 "innerCheckFailures": inner_failures,
                 "captures": captures,
             }
+            _capture_diagnostic_screenshot_if_needed(
+                cdp,
+                output_dir,
+                summary,
+                capture_screenshots=capture_screenshots,
+            )
             (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             return summary
+        except Exception:
+            if cdp is not None:
+                try:
+                    cdp.screenshot(output_dir / "failure_crash.png", full_page=False)
+                except Exception:
+                    pass
+            raise
         finally:
             if cdp is not None: cdp.close()
             proc.terminate()
@@ -1660,8 +1958,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=Path(tempfile.gettempdir()) / "ui-smoke-screenshots")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--capture-screenshots", action="store_true")
     args = parser.parse_args()
-    summary = run_walkthrough(args.output_dir)
+    summary = run_walkthrough(args.output_dir, capture_screenshots=args.capture_screenshots)
     ov = sum(1 for c in summary["captures"] if c["audit"]["horizontalOverflowPx"] > 0)
     un = sum(len(c["audit"]["unlabeledControls"]) for c in summary["captures"])
     cl = sum(len(c["audit"]["clippedButtons"]) for c in summary["captures"])
@@ -1687,6 +1986,7 @@ def main() -> int:
         "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
         "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
+        "webdavConfirmDeleteVerified": summary["webdavConfirmDeleteVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "nvrWorkbenchVerified": summary["nvrWorkbenchVerified"],
         "pluginBrandIconsVerified": summary["pluginBrandIconsVerified"],
@@ -1696,6 +1996,7 @@ def main() -> int:
         "pinnedIndicatorAndToastVerified": summary["pinnedIndicatorAndToastVerified"],
         "mobileDockerImagesWrapVerified": summary["mobileDockerImagesWrapVerified"],
         "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
+        "mobileModalToastAvoidanceVerified": summary["mobileModalToastAvoidanceVerified"],
         "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
@@ -1707,37 +2008,7 @@ def main() -> int:
         "innerCheckFailures": in_fail,
         "summaryFile": str(args.output_dir / "summary.json"),
     }, ensure_ascii=False, indent=2))
-    strict_flags = (
-        summary["iframeSingleTopbarVerified"],
-        summary["iframeWorkbenchReturnClosed"],
-        summary["nestedEscapeSingleLayerDismissal"],
-        summary["hubMoreMenuVerified"],
-        summary["desktopMicroAppScrollVerified"],
-        summary["chartPopoverVerified"],
-        summary["modalBlurAndZeroJitterVerified"],
-        summary["folderBrowserHierarchyVerified"],
-        summary["downloadNatCheckboxVerified"],
-        summary["pcbackupCompanionAndPairingVerified"],
-        summary["glassButtonsVerified"],
-        summary["springSliderVerified"],
-        summary["officialMonitorVerified"],
-        summary["semanticCapacityCopyVerified"],
-        summary["noWaitingRateCopyVerified"],
-        summary["dockerVolumesNetworksVerified"],
-        summary["webdavEditConnVerified"],
-        summary["webdavAutoCompletionVerified"],
-        summary["downloadErrorStateVerified"],
-        summary["nvrWorkbenchVerified"],
-        summary["pluginBrandIconsVerified"],
-        summary["lanAuthCardWidthVerified"],
-        summary["sliderNoOverflowVerified"],
-        summary["pluginInfoStorageVerified"],
-        summary["pinnedIndicatorAndToastVerified"],
-        summary["mobileDockerImagesWrapVerified"],
-        summary["mobileDownloadWrapVerified"],
-        summary["mobilePickerFullscreenVerified"],
-    )
-    if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
+    if args.strict and _has_strict_failure(summary):
         return 1
     return 0
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html as html_lib
 import http.client
 import ipaddress
@@ -132,6 +133,9 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "INSTALL_CANCELLED",
         "INSTALL_NOT_CANCELLABLE",
         "PREVIEW_EXPIRED",
+        "INVALID_SERVICE_ACTION",
+        "PLUGIN_SERVICE_UNAVAILABLE",
+        "PLUGIN_SERVICE_CONTROL_FAILED",
     }
 )
 
@@ -2863,34 +2867,39 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
                         "errorCode": "DATA_POOL_NOT_READY", "error": "外挂存储数据目录尚未就绪"})
                     return
-        with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
-                preview_filters=options if not download else None,
-                export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
-            pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
-            filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+        with contextlib.ExitStack() as stack:
+            with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
+                    preview_filters=options if not download else None,
+                    export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
+                pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
+                filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+                if not download:
+                    report = diagnostics_v2.page_diagnostics(report, spool, options)
+                    source = None
+                else:
+                    source = stack.enter_context(diagnostics_v2.build_zip(report, spool, work))
             if not download:
-                report = diagnostics_v2.page_diagnostics(report, spool, options)
                 self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
                     "downloadBridge": build_download_bridge_capabilities(is_lan_direct=session["channel"] == "lan_direct"),
                     "diagnostics": report})
                 return
-            with diagnostics_v2.build_zip(report, spool, work) as source:
-                if not prepare:
-                    # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
-                    content_length = source.seek(0, os.SEEK_END)
-                    source.seek(0)
-                    self._send_bytes(HTTPStatus.OK, source, "application/zip",
-                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-                        content_length=content_length)
-                    return
-                assert sandbox is not None
-                try:
-                    staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
-                        payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
-                except SecurityBoundaryError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                    return
-                self._send_json(HTTPStatus.OK, {"ok": True, **staged})
+            assert source is not None
+            if not prepare:
+                # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
+                content_length = source.seek(0, os.SEEK_END)
+                source.seek(0)
+                self._send_bytes(HTTPStatus.OK, source, "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                    content_length=content_length)
+                return
+            assert sandbox is not None
+            try:
+                staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
+                    payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
     def _handle_diagnostics_prepare_download(self) -> None:
         session = self._require_auth(mutate=True)
@@ -3361,7 +3370,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self._handle_notifications_post(req_path.removeprefix("/api/notifications/"))
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
-                            "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",
+                            "/api/plugin/clean-data", "/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart",
+                            "/api/install/preview", "/api/install/manual",
                             "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -3565,6 +3575,16 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             op_title = f"{'固定' if proj_enabled else '取消固定'}原生入口 {pkg_id}"
             op_stage = "更新原生应用入口投影"
             op_runner = lambda _op_id: self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
+        elif req_path in ("/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart"):
+            svc_action = req_path.rsplit("/", 1)[-1]
+            svc_verb = {"start": "启动", "stop": "停止", "restart": "重启"}[svc_action]
+            op_kind = f"plugin_{svc_action}"
+            op_scopes = [f"plugin:{pkg_id}"]
+            op_title = f"{svc_verb}插件 {pkg_id}"
+            op_stage = f"{svc_verb}插件服务"
+            op_runner = lambda _op_id, _action=svc_action: self.hub_server.installer.control_plugin_service(
+                pkg_id, _action
+            )
         else:
             op_kind = "plugin_clear_cache"
             op_scopes = [f"plugin:{pkg_id}"]

@@ -67,26 +67,6 @@ export function closeModalById<TPayload = unknown>(
   };
 }
 
-/**
- * Pure helper for keyboard Tab / Shift+Tab focus ring wrapping inside the active top modal.
- */
-export function cycleFocusIndex(
-  currentIndex: number,
-  totalFocusable: number,
-  shiftKey: boolean,
-): number {
-  if (totalFocusable <= 0) {
-    return -1;
-  }
-  if (currentIndex < 0 || currentIndex >= totalFocusable) {
-    return shiftKey ? totalFocusable - 1 : 0;
-  }
-  if (shiftKey) {
-    return currentIndex === 0 ? totalFocusable - 1 : currentIndex - 1;
-  }
-  return currentIndex === totalFocusable - 1 ? 0 : currentIndex + 1;
-}
-
 const DOCUMENT_POSITION_PRECEDING = 2;
 const DOCUMENT_POSITION_FOLLOWING = 4;
 
