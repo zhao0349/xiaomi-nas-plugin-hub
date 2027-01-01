@@ -255,8 +255,9 @@ def verify_batch_candidate(
     tag: str | Mapping[str, str],
     public_key: Path,
     manifest_format: str = MANIFEST_FORMAT_COMPAT,
+    github_mirrors: Sequence[str] | None = None,
 ) -> None:
-    """Verify that a catalog candidate updates only the supplied signed plugin assets."""
+    """Verify that a catalog candidate updates only the supplied signed plugin assets (and optional githubMirrors)."""
     previous = _read_index(current, public_key, manifest_format=manifest_format)
     proposed = _read_index(candidate, public_key, manifest_format=manifest_format)
     verified_entries = verify_batch_assets(
@@ -269,6 +270,10 @@ def verify_batch_candidate(
     expected = previous
     for entry in verified_entries:
         expected = _with_plugin(expected, entry)
+    if github_mirrors is not None:
+        validated_mirrors = validate_github_mirrors(github_mirrors)
+        if expected.get("githubMirrors") != validated_mirrors:
+            expected = {**expected, "githubMirrors": validated_mirrors}
     if expected is previous:
         if proposed != previous:
             raise ValueError("An idempotent release must preserve the current catalog")
@@ -287,6 +292,7 @@ def make_batch_candidate(
     signing_key: Path,
     output: Path,
     manifest_format: str = MANIFEST_FORMAT_COMPAT,
+    github_mirrors: Sequence[str] | None = None,
 ) -> None:
     """Sign a catalog candidate incorporating one or more plugin assets in a single commit."""
     if not items:
@@ -313,6 +319,10 @@ def make_batch_candidate(
         if updated is not proposed:
             proposed = updated
             icons_to_write.append((entry["icon"], icon))
+    if github_mirrors is not None:
+        validated_mirrors = validate_github_mirrors(github_mirrors)
+        if proposed.get("githubMirrors") != validated_mirrors:
+            proposed = {**proposed, "githubMirrors": validated_mirrors}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "catalog"
@@ -357,11 +367,12 @@ def verify_mirrors_candidate(
     candidate: Path,
     expected_mirrors: Sequence[str],
     public_key: Path,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> None:
     """Verify that a catalog update changes only githubMirrors (and generatedAt) with identical plugins/icons."""
     mirrors = validate_github_mirrors(expected_mirrors)
-    previous = _read_index(current, public_key)
-    proposed = _read_index(candidate, public_key)
+    previous = _read_index(current, public_key, manifest_format=manifest_format)
+    proposed = _read_index(candidate, public_key, manifest_format=manifest_format)
     if previous.get("githubMirrors") == mirrors:
         if proposed != previous:
             raise ValueError("An idempotent mirror update must preserve the current catalog")
@@ -379,10 +390,11 @@ def make_mirrors_candidate(
     public_key: Path,
     signing_key: Path,
     output: Path,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> dict:
     """Re-sign the current catalog with an updated githubMirrors prefix list."""
     mirrors = validate_github_mirrors(github_mirrors)
-    previous = _read_index(current, public_key)
+    previous = _read_index(current, public_key, manifest_format=manifest_format)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "catalog"
@@ -401,7 +413,7 @@ def make_mirrors_candidate(
             payload = stage / "catalog.json"
             payload.write_bytes((json.dumps(proposed, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             sign_detached(payload, signing_key, stage / "catalog.json.sig")
-        _read_index(stage, public_key)
+        _read_index(stage, public_key, manifest_format=manifest_format)
         if output.exists():
             output.rmdir()
         stage.rename(output)

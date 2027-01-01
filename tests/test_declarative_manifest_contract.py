@@ -820,6 +820,181 @@ class DeclarativeManifestContractTest(unittest.TestCase):
             webdav_after = next(p for p in doc_after["packages"] if p["id"] == "webdav")
             self.assertIs(webdav_after.get("autoUpdate"), False)
 
+    def test_dual_catalog_mirrors_consistency_bootstrap_incremental_and_cnb_exclusion(self) -> None:
+        """Regression: synthetic compat + catalog-v2 mirror metadata consistency & CNB exclusion.
+        - Initial catalog-v2 bootstrap inherits compat catalog's explicit empty githubMirrors ([]), not 3 defaults.
+        - Incremental catalog-v2 plugin update refreshes drifted v2 githubMirrors to compat's [] while keeping all 11 plugins.
+        - MarketSources.snapshot() and Source.icon_urls() preserve explicit empty githubMirrors and never advertise CNB for catalog-v2.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "signing.pem"
+            compat_dir = root / "catalog-compat"
+            decl_dir = root / "catalog-declarative"
+
+            build_catalog.build_catalog(
+                compat_dir,
+                key,
+                create_key=True,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_COMPAT,
+            )
+            pub_key = compat_dir / "repository-public.pem"
+
+            # Prepare clean compat index directory and explicitly clear its githubMirrors to [].
+            compat_branch_base = root / "compat-branch-base"
+            (compat_branch_base / "icons").mkdir(parents=True)
+            for name in ("catalog.json", "catalog.json.sig"):
+                (compat_branch_base / name).write_bytes((compat_dir / name).read_bytes())
+            for icon in (compat_dir / "icons").iterdir():
+                (compat_branch_base / "icons" / icon.name).write_bytes(icon.read_bytes())
+
+            compat_cleared = root / "compat-branch-cleared"
+            prepare_catalog_branch.make_mirrors_candidate(
+                current=compat_branch_base,
+                github_mirrors=[],
+                public_key=pub_key,
+                signing_key=key,
+                output=compat_cleared,
+                manifest_format=MANIFEST_FORMAT_COMPAT,
+            )
+            self.assertEqual(load_verified_catalog(compat_cleared, pub_key)["githubMirrors"], [])
+
+            # Build all 11 declarative plugin assets.
+            decl_info = build_catalog.build_catalog(
+                decl_dir,
+                key,
+                create_key=False,
+                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            decl_catalog = decl_info["catalog"]
+            all_items = []
+            for pkg in decl_catalog["packages"]:
+                asset = decl_dir / "bundles" / pkg["assetName"]
+                entry, _ = prepare_catalog_branch.entry_from_asset(
+                    asset,
+                    build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                    pub_key,
+                    pkg["channel"],
+                    manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                )
+                all_items.append((entry, asset))
+
+            # 1. _compat_catalog_github_mirrors reads explicit [] from compat catalog.
+            with (
+                patch.object(actions_release, "OFFICIAL", pub_key),
+                patch.object(actions_release.publication, "branch_head", return_value="1" * 40),
+                patch.object(actions_release.publication, "export_index", return_value=compat_cleared),
+            ):
+                synced = actions_release._compat_catalog_github_mirrors(root / "sync-work", public_key=pub_key)
+            self.assertEqual(synced, [])
+
+            # 2. Initial catalog-v2 bootstrap inherits explicit [] (not 3 default mirrors) and preserves all 11 plugins.
+            bootstrapped_v2 = root / "bootstrapped-v2"
+            prepare_catalog_branch.make_batch_candidate(
+                current=None,
+                items=all_items,
+                tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                public_key=pub_key,
+                signing_key=key,
+                output=bootstrapped_v2,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                github_mirrors=synced,
+            )
+            prepare_catalog_branch.verify_batch_candidate(
+                current=None,
+                candidate=bootstrapped_v2,
+                assets=[asset for _, asset in all_items],
+                tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
+                public_key=pub_key,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                github_mirrors=synced,
+            )
+            bootstrapped_doc = load_verified_catalog(bootstrapped_v2, pub_key)
+            self.assertEqual(bootstrapped_doc["githubMirrors"], [])
+            self.assertEqual(bootstrapped_doc.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+            self.assertEqual(
+                sorted(p["id"] for p in bootstrapped_doc["packages"]),
+                sorted(build_catalog.ALL_PLUGIN_IDS),
+            )
+
+            # 3. Incremental plugin update on a drifted catalog-v2 (carrying 3 default mirrors) refreshes githubMirrors to []
+            #    while preserving all 11 plugins.
+            drifted_v2 = root / "drifted-v2"
+            (drifted_v2 / "icons").mkdir(parents=True)
+            for name in ("catalog.json", "catalog.json.sig"):
+                (drifted_v2 / name).write_bytes((decl_dir / name).read_bytes())
+            for icon in (decl_dir / "icons").iterdir():
+                (drifted_v2 / "icons" / icon.name).write_bytes(icon.read_bytes())
+            self.assertEqual(len(load_verified_catalog(drifted_v2, pub_key)["githubMirrors"]), 3)
+
+            webdav_entry, webdav_asset = next(item for item in all_items if item[0]["id"] == "webdav")
+            updated_webdav = {**webdav_entry, "autoUpdate": False}
+            refreshed_v2 = root / "refreshed-v2"
+            prepare_catalog_branch.make_batch_candidate(
+                current=drifted_v2,
+                items=[(updated_webdav, webdav_asset)],
+                tag={"webdav": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG},
+                public_key=pub_key,
+                signing_key=key,
+                output=refreshed_v2,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                github_mirrors=synced,
+            )
+            prepare_catalog_branch.verify_batch_candidate(
+                current=drifted_v2,
+                candidate=refreshed_v2,
+                assets=[webdav_asset],
+                tag={"webdav": build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG},
+                public_key=pub_key,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                github_mirrors=synced,
+            )
+            refreshed_doc = load_verified_catalog(refreshed_v2, pub_key)
+            self.assertEqual(refreshed_doc["githubMirrors"], [])
+            self.assertEqual(
+                sorted(p["id"] for p in refreshed_doc["packages"]),
+                sorted(build_catalog.ALL_PLUGIN_IDS),
+            )
+
+            # 4. MarketSources.snapshot() & Source.icon_urls() preserve explicit [] and never advertise CNB for catalog-v2.
+            installer = HubInstaller(compat_cleared, pub_key, "u10001", root / "nas-root", execute_system=False)
+            requested_urls: list[str] = []
+            url_map = {
+                f"{GITHUB_RAW_CATALOG}/catalog.json": (compat_cleared / "catalog.json").read_bytes(),
+                f"{GITHUB_RAW_CATALOG}/catalog.json.sig": (compat_cleared / "catalog.json.sig").read_bytes(),
+                f"{GITHUB_RAW_CATALOG_V2}/catalog.json": (refreshed_v2 / "catalog.json").read_bytes(),
+                f"{GITHUB_RAW_CATALOG_V2}/catalog.json.sig": (refreshed_v2 / "catalog.json.sig").read_bytes(),
+            }
+
+            def _read(url: str, _limit: int, **_kwargs) -> bytes:
+                requested_urls.append(url)
+                if url not in url_map:
+                    raise OSError(f"404 {url}")
+                return url_map[url]
+
+            sources = MarketSources(installer, _read, lambda *_a, **_k: b"")
+            official = next(s for s in sources.list() if s.id == OFFICIAL)
+            doc, err = sources.snapshot(official, force=True)
+            self.assertIsNone(err)
+            self.assertEqual(doc.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+            self.assertEqual(doc["githubMirrors"], [])
+            self.assertEqual(sources.official_github_mirrors(doc), [])
+            self.assertEqual(sorted(p["id"] for p in doc["packages"]), sorted(build_catalog.ALL_PLUGIN_IDS))
+            self.assertFalse(any("cnb.cool" in u and "catalog-v2" in u for u in requested_urls))
+
+            icon_candidates = official.icon_urls(
+                "webdav.png", github_mirrors=[], catalog_branch="catalog-v2"
+            )
+            self.assertFalse(any("cnb.cool" in u and "catalog-v2" in u for _, u in icon_candidates))
+            self.assertTrue(any("cnb.cool" in u and "/catalog/icons/webdav.png" in u for _, u in icon_candidates))
+
 
 if __name__ == "__main__":
     unittest.main()

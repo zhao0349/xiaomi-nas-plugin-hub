@@ -24,6 +24,7 @@ from hub.manifest import (
     PLUGIN_ID_RE,
     SEMVER_RE,
     compare_semver,
+    validate_github_mirrors,
 )
 from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
 from hub.version import parse_version
@@ -489,6 +490,18 @@ def _write_attest_checksums(
     checksums_path.write_bytes("".join(lines).encode("utf-8"))
 
 
+def _compat_catalog_github_mirrors(work: Path, *, public_key: Path = OFFICIAL) -> list[str] | None:
+    """Return signed githubMirrors from compat catalog (preserving explicit []), or None if unavailable."""
+    compat_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+    if not compat_head:
+        return None
+    compat_dir = publication.export_index(compat_head, work / "compat-mirrors-ref", cwd=ROOT)
+    compat_doc = _read_index(compat_dir, public_key, manifest_format=MANIFEST_FORMAT_COMPAT)
+    if "githubMirrors" in compat_doc:
+        return validate_github_mirrors(compat_doc["githubMirrors"])
+    return None
+
+
 def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path) -> None:
     manifest_format = getattr(args, "manifest_format", MANIFEST_FORMAT_COMPAT)
     plugins_tag, catalog_ref, _ = _plugin_channel_targets(manifest_format)
@@ -563,6 +576,11 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
         })
 
     tag_map = {item["id"]: item["releaseTag"] for item in planned}
+    synced_mirrors = (
+        _compat_catalog_github_mirrors(work, public_key=OFFICIAL)
+        if manifest_format == MANIFEST_FORMAT_DECLARATIVE
+        else None
+    )
     catalog_current = publication.export_index(head, work / "catalog-base", cwd=ROOT) if (head and not args.rehearsal) else None
     if args.rehearsal and head:
         # In rehearsal mode, read the official catalog to verify the batch shape,
@@ -570,19 +588,23 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
         make_batch_candidate(
             current=None, items=items, tag=tag_map, public_key=public_key,
             signing_key=key, output=args.output / "catalog", manifest_format=manifest_format,
+            github_mirrors=synced_mirrors,
         )
         verify_batch_candidate(
             current=None, candidate=args.output / "catalog",
             assets=[p for _, p in items], tag=tag_map, public_key=public_key, manifest_format=manifest_format,
+            github_mirrors=synced_mirrors,
         )
     else:
         make_batch_candidate(
             current=catalog_current, items=items, tag=tag_map, public_key=public_key,
             signing_key=key, output=args.output / "catalog", manifest_format=manifest_format,
+            github_mirrors=synced_mirrors,
         )
         verify_batch_candidate(
             current=catalog_current, candidate=args.output / "catalog",
             assets=[p for _, p in items], tag=tag_map, public_key=public_key, manifest_format=manifest_format,
+            github_mirrors=synced_mirrors,
         )
 
     plan = {
@@ -764,13 +786,19 @@ def _publish_plugins(
                 f"with manifest_format={MANIFEST_FORMAT_DECLARATIVE!r} first."
             )
     planned_entries = {item["id"]: next(p for p in proposed_doc["packages"] if p["id"] == item["id"]) for item in planned}
+    synced_mirrors = (
+        _compat_catalog_github_mirrors(work, public_key=OFFICIAL)
+        if resolved_format == MANIFEST_FORMAT_DECLARATIVE
+        else None
+    )
 
     already_published = False
     if current_head != (plan.get("baseCatalog") or None):
         if current_dir is not None:
             current_doc = _read_index(current_dir, OFFICIAL, manifest_format=resolved_format)
             current_by_id = {p["id"]: p for p in current_doc["packages"]}
-            if all(current_by_id.get(pid) == entry for pid, entry in planned_entries.items()):
+            mirrors_match = synced_mirrors is None or current_doc.get("githubMirrors") == synced_mirrors
+            if mirrors_match and all(current_by_id.get(pid) == entry for pid, entry in planned_entries.items()):
                 already_published = True
         if not already_published:
             raise ValueError("CATALOG_BASE_CHANGED: catalog advanced; re-run Release workflow")
@@ -789,6 +817,7 @@ def _publish_plugins(
             tag=tag_map,
             public_key=OFFICIAL,
             manifest_format=resolved_format,
+            github_mirrors=synced_mirrors,
         )
         if current_dir is not None and _read_index(current_dir, OFFICIAL, manifest_format=resolved_format) == proposed_doc:
             already_published = True
