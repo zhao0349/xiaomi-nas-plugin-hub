@@ -8,10 +8,36 @@ const DOCKER_PATH_SEGMENT_RE = /^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$/;
 const DOCKER_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const DOCKER_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const COMPOSE_STACK_NAME_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
-const COMPOSE_TOP_LEVEL_SERVICES_RE =
-  /^(?:services|"services"|'services')[ \t]*:(?:[ \t]*(?:#.*)?|[ \t]*\{.*\}[ \t]*(?:#.*)?)\r?$/m;
-const COMPOSE_TOP_LEVEL_NAME_RE =
-  /^(?:name|"name"|'name')[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m;
+const COMPOSE_TOP_LEVEL_SERVICES_LINE_RE =
+  /^(?:services|"services"|'services')[ \t]*:(?:[ \t]*(?:#.*)?|[ \t]*\{.*\}[ \t]*(?:#.*)?)$/;
+const COMPOSE_TOP_LEVEL_NAME_LINE_RE =
+  /^(?:name|"name"|'name')[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?$/;
+
+function getComposeYamlTopLevelLines(normalizedContent: string): string[] {
+  const contentLines: Array<{ indent: number; trimmedLeft: string }> = [];
+  for (const rawLine of normalizedContent.split(/\r?\n/)) {
+    const trimmedLeft = rawLine.replace(/^[ \t]+/, '');
+    if (!trimmedLeft || trimmedLeft.startsWith('#')) {
+      continue;
+    }
+    contentLines.push({
+      indent: rawLine.length - trimmedLeft.length,
+      trimmedLeft,
+    });
+  }
+  if (contentLines.length === 0) {
+    return [];
+  }
+  let minIndent = contentLines[0].indent;
+  for (let i = 1; i < contentLines.length; i += 1) {
+    if (contentLines[i].indent < minIndent) {
+      minIndent = contentLines[i].indent;
+    }
+  }
+  return contentLines
+    .filter((line) => line.indent === minIndent)
+    .map((line) => line.trimmedLeft);
+}
 
 function isValidDockerRegistry(segment: string): boolean {
   const match = DOCKER_REGISTRY_RE.exec(segment);
@@ -126,9 +152,11 @@ export function resolveComposeStackName(manualInput: string, composeContent: str
     }
     return '';
   }
-  const nameMatch = normalizedContent.match(COMPOSE_TOP_LEVEL_NAME_RE);
-  if (nameMatch) {
-    return nameMatch[1].toLowerCase();
+  for (const line of getComposeYamlTopLevelLines(normalizedContent)) {
+    const nameMatch = COMPOSE_TOP_LEVEL_NAME_LINE_RE.exec(line);
+    if (nameMatch) {
+      return nameMatch[1].toLowerCase();
+    }
   }
   return '';
 }
@@ -175,7 +203,8 @@ export function validateComposeYaml(value: string): ValidationResult {
     }
     return { valid: true };
   }
-  if (!COMPOSE_TOP_LEVEL_SERVICES_RE.test(normalized)) {
+  const topLevelLines = getComposeYamlTopLevelLines(normalized);
+  if (!topLevelLines.some((line) => COMPOSE_TOP_LEVEL_SERVICES_LINE_RE.test(line))) {
     return { valid: false, message: 'Compose YAML 必须包含顶层 services: 服务映射。' };
   }
   return { valid: true };

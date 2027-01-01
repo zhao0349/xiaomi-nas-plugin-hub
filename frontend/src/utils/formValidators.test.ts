@@ -104,6 +104,19 @@ test('normalizeComposeStackName and resolveComposeStackName preserve lowercase n
   assert.equal(fromYamlName, 'myyamlstack');
   assert.deepEqual(validateComposeStackName(fromYamlName), { valid: true });
 
+  const fromIndentedYamlName = resolveComposeStackName(
+    '',
+    '# comment at col 0\n  name: IndentedStack\n  services:\n    demo:\n      image: alpine',
+  );
+  assert.equal(fromIndentedYamlName, 'indentedstack');
+  assert.deepEqual(validateComposeStackName(fromIndentedYamlName), { valid: true });
+
+  const nestedOnlyYamlName = resolveComposeStackName(
+    '',
+    'services:\n  demo:\n    name: nested-not-top-level\n    image: alpine',
+  );
+  assert.equal(nestedOnlyYamlName, '');
+
   const fromJsonName = resolveComposeStackName(
     '',
     '{"name":"MyJsonStack","services":{"demo":{"image":"alpine"}}}',
@@ -131,6 +144,18 @@ test('validateComposeYaml accepts valid Compose JSON and YAML including non-triv
     'services: { web: { image: nginx } }',
     '"services":\n  web:\n    image: alpine',
     [
+      '  services:',
+      '    demo:',
+      '      image: alpine',
+    ].join('\n'),
+    [
+      '# comment at col 0',
+      '  name: indented-stack',
+      '  services:',
+      '    demo:',
+      '      image: alpine',
+    ].join('\n'),
+    [
       'services:',
       '  web:',
       '    image: alpine',
@@ -155,7 +180,8 @@ test('validateComposeYaml rejects empty, invalid JSON, missing services, and non
     '{"services":["demo"]}',
     '{"services":"not-an-object"}',
     'version: "3.9"\nnetworks:\n  default: {}',
-    '  services:\n    web:\n      image: nginx',
+    'x-config:\n  services:\n    demo:\n      image: alpine',
+    '  x-config:\n    services:\n      demo:\n        image: alpine',
     'services: not-a-mapping',
   ];
   for (const payload of invalidPayloads) {
