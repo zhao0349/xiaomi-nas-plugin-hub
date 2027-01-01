@@ -23,8 +23,8 @@ export interface UseContainerActionModalsOptions {
   containers: DockerContainerItem[];
   setContainers: React.Dispatch<React.SetStateAction<DockerContainerItem[]>>;
   setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>;
-  containersRevisionRef: React.MutableRefObject<number>;
-  mountedRef: React.MutableRefObject<boolean>;
+  containersRevisionRef: React.RefObject<number>;
+  mountedRef: React.RefObject<boolean>;
   mutationBusy: boolean;
   setMutationBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setStatusNotice: (notice: string | null) => void;

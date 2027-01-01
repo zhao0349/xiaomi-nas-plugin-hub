@@ -3,7 +3,7 @@ import type { WebAppCardItem } from '../lib/webApps';
 
 export interface UseWebAppsOptions {
   hubUrl: (relPath: string) => string;
-  sessionTokenRef: React.MutableRefObject<string>;
+  sessionTokenRef: React.RefObject<string>;
   buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
   clearAuthSession: (message?: string) => void;
   showToast: (message: string) => void;

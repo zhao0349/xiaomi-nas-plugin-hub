@@ -42,11 +42,11 @@ import {
 
 export interface UseHostPrivilegeWorkflowOptions {
   initialHostPrivilege: DockerHostPrivilegeStatus | null;
-  hostPrivilegeRevisionRef: React.MutableRefObject<number>;
+  hostPrivilegeRevisionRef: React.RefObject<number>;
   mutationBusy: boolean;
   setMutationBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setStatusNotice: (notice: string | null) => void;
-  fetchLiveOverviewRef: React.MutableRefObject<
+  fetchLiveOverviewRef: React.RefObject<
     (opts?: { clearNoticeOnSuccess?: boolean }) => Promise<boolean>
   >;
 }

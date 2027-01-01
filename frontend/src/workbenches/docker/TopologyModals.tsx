@@ -22,7 +22,7 @@ export interface UseTopologyModalsOptions {
   setMutationBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setVolumes: React.Dispatch<React.SetStateAction<DockerVolumeItem[]>>;
   setNetworks: React.Dispatch<React.SetStateAction<DockerNetworkItem[]>>;
-  topologyRevisionRef: React.MutableRefObject<number>;
+  topologyRevisionRef: React.RefObject<number>;
   setStatusNotice: (notice: string | null) => void;
   fetchLiveTopology: (opts?: {
     clearNoticeOnSuccess?: boolean;
