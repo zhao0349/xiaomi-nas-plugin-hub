@@ -3,7 +3,16 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkbenchListState } from '../components/WorkbenchListState.tsx';
-import { runDownloadLiveStatusFetch } from './DownloadWorkbench.tsx';
+import type { WorkbenchLoadStatus } from '../components/WorkbenchErrorState.tsx';
+import {
+  resolveDownloadEngineBarPresentation,
+  resolveDownloadSummaryError,
+  runDownloadLiveStatusFetch,
+} from './DownloadWorkbench.tsx';
+import {
+  normalizeDownloadEngineStatusPayload,
+  type DownloadManagedEngineSnapshot,
+} from '../lib/pluginWorkbenches.ts';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -396,4 +405,226 @@ test('DownloadWorkbench fetch applies tasks 200 independently when engine return
   const finalHtml = renderDownloadListState({ loadingTaskList, liveLoaded, tasks });
   assert.ok(finalHtml.includes('当前筛选条件下暂无下载任务。'));
   assert.ok(!finalHtml.includes('尚未获取到下载引擎任务列表'));
+});
+
+test('DownloadWorkbench per-source error clearing, onSummary loadStatus, stale snapshot marking, and single retry recovery', async () => {
+  const runningSnapshot = normalizeDownloadEngineStatusPayload(
+    {
+      providerId: 'qbittorrent',
+      managedEngine: {
+        containerName: 'xmhub-qbittorrent',
+        exists: true,
+        running: true,
+        status: 'running',
+        loopbackBind: '127.0.0.1:18080',
+      },
+      diskSpace: {
+        freeMiB: 20480,
+        minRequiredMiB: 512,
+        sufficient: true,
+      },
+    },
+    'qbittorrent',
+  );
+  assert.ok(runningSnapshot);
+
+  let currentRequest: AbortController | null = null;
+  let loadingStatus = false;
+  let loadingTaskList = false;
+  let liveLoaded = true;
+  let loadStatus: WorkbenchLoadStatus = 'ready';
+  let tasks: string[] = ['task-existing'];
+  let engineSnapshot: DownloadManagedEngineSnapshot | null = runningSnapshot;
+  let statusLoadError: string | null = null;
+  let engineLoadError: string | null = null;
+
+  const startSession = (
+    statusP: Promise<{ ok: boolean; tasks?: string[]; error?: string }>,
+    engineP: Promise<{ ok: boolean; snapshot?: DownloadManagedEngineSnapshot; error?: string }>,
+  ) => {
+    currentRequest?.abort();
+    const request = new AbortController();
+    currentRequest = request;
+    loadingStatus = true;
+    loadingTaskList = true;
+    // Do NOT clear statusLoadError / engineLoadError before the actual source succeeds
+    return runDownloadLiveStatusFetch({
+      request,
+      isCurrentRequest: () => currentRequest === request,
+      isMounted: () => true,
+      fetchStatus: () => statusP,
+      fetchEngine: () => engineP,
+      onStatusResolved: (res) => {
+        if (!res.ok) {
+          statusLoadError = res.error ?? 'tasks 503';
+          return false;
+        }
+        tasks = res.tasks ?? [];
+        liveLoaded = true;
+        statusLoadError = null;
+        return true;
+      },
+      onTaskListSettled: () => {
+        loadingTaskList = false;
+      },
+      onEngineResolved: (res) => {
+        if (!res.ok || !res.snapshot) {
+          engineLoadError = res.error ?? 'engine 503';
+          return false;
+        }
+        engineSnapshot = res.snapshot;
+        engineLoadError = null;
+        return true;
+      },
+      onSummary: ({ statusOk, engineOk }) => {
+        loadStatus = statusOk && engineOk ? 'ready' : 'error';
+      },
+      onAllSettled: () => {
+        currentRequest = null;
+        loadingStatus = false;
+      },
+    });
+  };
+
+  // 1) Engine 503 + Tasks 200 -> tasks preserved & no status error, engine marked stale non-green, loadStatus='error'
+  const s1Status = createDeferred<{ ok: boolean; tasks?: string[]; error?: string }>();
+  const s1Engine = createDeferred<{ ok: boolean; snapshot?: DownloadManagedEngineSnapshot; error?: string }>();
+  const p1 = startSession(s1Status.promise, s1Engine.promise);
+  s1Engine.resolve({ ok: false, error: 'engine 503' });
+  s1Status.resolve({ ok: true, tasks: ['task-existing', 'task-2'] });
+  assert.equal(await p1, true);
+  assert.equal(statusLoadError, null);
+  assert.equal(engineLoadError, 'engine 503');
+  assert.equal(loadStatus, 'error');
+  assert.deepEqual(tasks, ['task-existing', 'task-2']);
+  assert.equal(resolveDownloadSummaryError(statusLoadError, engineLoadError), 'engine 503');
+
+  const staleBar = resolveDownloadEngineBarPresentation(engineSnapshot, engineLoadError, loadingStatus);
+  assert.equal(staleBar.badge.tone, 'hg-pill-warn');
+  assert.equal(staleBar.badge.label, '上次：运行中');
+  assert.equal(staleBar.meta, '上次状态：127.0.0.1:18080');
+
+  // 2) Single retry: while in-flight, engineLoadError stays set (no green running pill flash)
+  const s2Status = createDeferred<{ ok: boolean; tasks?: string[]; error?: string }>();
+  const s2Engine = createDeferred<{ ok: boolean; snapshot?: DownloadManagedEngineSnapshot; error?: string }>();
+  const p2 = startSession(s2Status.promise, s2Engine.promise);
+  assert.equal(engineLoadError, 'engine 503');
+  const retryingBar = resolveDownloadEngineBarPresentation(engineSnapshot, engineLoadError, loadingStatus);
+  assert.equal(retryingBar.badge.tone, 'hg-pill-warn');
+  assert.equal(retryingBar.badge.label, '上次：运行中');
+
+  // Retry succeeds -> clears engineLoadError, restores green pill and loadStatus='ready'
+  s2Status.resolve({ ok: true, tasks: ['task-existing', 'task-2'] });
+  s2Engine.resolve({ ok: true, snapshot: runningSnapshot });
+  assert.equal(await p2, true);
+  assert.equal(statusLoadError, null);
+  assert.equal(engineLoadError, null);
+  assert.equal(loadStatus, 'ready');
+  const recoveredBar = resolveDownloadEngineBarPresentation(engineSnapshot, engineLoadError, loadingStatus);
+  assert.equal(recoveredBar.badge.tone, 'hg-pill-ok');
+  assert.equal(recoveredBar.badge.label, '● 运行中');
+
+  // 3) Reverse: Engine 200 + Tasks 503 -> existing rows preserved, loadStatus='error', single retry recovers
+  const s3Status = createDeferred<{ ok: boolean; tasks?: string[]; error?: string }>();
+  const s3Engine = createDeferred<{ ok: boolean; snapshot?: DownloadManagedEngineSnapshot; error?: string }>();
+  const p3 = startSession(s3Status.promise, s3Engine.promise);
+  s3Engine.resolve({ ok: true, snapshot: runningSnapshot });
+  s3Status.resolve({ ok: false, error: 'tasks 503' });
+  assert.equal(await p3, false);
+  assert.equal(statusLoadError, 'tasks 503');
+  assert.equal(engineLoadError, null);
+  assert.equal(loadStatus, 'error');
+  assert.deepEqual(tasks, ['task-existing', 'task-2']);
+  const keptRowsHtml = renderDownloadListState({ loadingTaskList, liveLoaded, tasks });
+  assert.ok(keptRowsHtml.includes('data-testid="row-task-existing"'));
+
+  const s4Status = createDeferred<{ ok: boolean; tasks?: string[]; error?: string }>();
+  const s4Engine = createDeferred<{ ok: boolean; snapshot?: DownloadManagedEngineSnapshot; error?: string }>();
+  const p4 = startSession(s4Status.promise, s4Engine.promise);
+  // Error stays visible while retrying
+  assert.equal(statusLoadError, 'tasks 503');
+  s4Status.resolve({ ok: true, tasks: ['task-existing', 'task-2', 'task-3'] });
+  s4Engine.resolve({ ok: true, snapshot: runningSnapshot });
+  assert.equal(await p4, true);
+  assert.equal(statusLoadError, null);
+  assert.equal(loadStatus, 'ready');
+  assert.deepEqual(tasks, ['task-existing', 'task-2', 'task-3']);
+});
+
+test('DownloadWorkbench late old Promise finally and summary never overwrite a newer session or missing-context abort', async () => {
+  const s1Status = createDeferred<{ ok: boolean }>();
+  const s1Engine = createDeferred<{ ok: boolean }>();
+  const s2Status = createDeferred<{ ok: boolean }>();
+  const s2Engine = createDeferred<{ ok: boolean }>();
+
+  let currentRequest: AbortController | null = null;
+  let loadingStatus = false;
+  let loadingTaskList = false;
+  let loadStatus: WorkbenchLoadStatus = 'loading';
+  let summaryCalls = 0;
+  let allSettledCalls = 0;
+
+  const start = (statusP: Promise<{ ok: boolean }>, engineP: Promise<{ ok: boolean }>) => {
+    currentRequest?.abort();
+    const request = new AbortController();
+    currentRequest = request;
+    loadingStatus = true;
+    loadingTaskList = true;
+    return runDownloadLiveStatusFetch({
+      request,
+      isCurrentRequest: () => currentRequest === request,
+      isMounted: () => true,
+      fetchStatus: () => statusP,
+      fetchEngine: () => engineP,
+      onStatusResolved: (res) => res.ok,
+      onTaskListSettled: () => {
+        loadingTaskList = false;
+      },
+      onEngineResolved: (res) => res.ok,
+      onSummary: ({ statusOk, engineOk }) => {
+        summaryCalls += 1;
+        loadStatus = statusOk && engineOk ? 'ready' : 'error';
+      },
+      onAllSettled: () => {
+        allSettledCalls += 1;
+        currentRequest = null;
+        loadingStatus = false;
+      },
+    });
+  };
+
+  const abortActive = () => {
+    currentRequest?.abort();
+    currentRequest = null;
+  };
+
+  // Start session 1, then supersede with session 2
+  const p1 = start(s1Status.promise, s1Engine.promise);
+  const p2 = start(s2Status.promise, s2Engine.promise);
+
+  // Late failure from session 1 must NOT invoke onSummary or onAllSettled or touch session 2 loading flags
+  s1Status.reject(new Error('late network error'));
+  s1Engine.reject(new Error('late engine error'));
+  assert.equal(await p1, false);
+  assert.equal(summaryCalls, 0);
+  assert.equal(allSettledCalls, 0);
+  assert.equal(loadingStatus, true);
+  assert.equal(loadingTaskList, true);
+  assert.equal(loadStatus, 'loading');
+
+  // Now simulate missing runtime context aborting session 2
+  abortActive();
+  loadingStatus = false;
+  loadingTaskList = false;
+  loadStatus = 'error';
+
+  // Late success from session 2 must NOT overwrite missing-context error state
+  s2Status.resolve({ ok: true });
+  s2Engine.resolve({ ok: true });
+  assert.equal(await p2, false);
+  assert.equal(summaryCalls, 0);
+  assert.equal(allSettledCalls, 0);
+  assert.equal(loadStatus, 'error');
+  assert.equal(loadingStatus, false);
+  assert.equal(loadingTaskList, false);
 });

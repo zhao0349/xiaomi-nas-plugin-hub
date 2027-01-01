@@ -22,8 +22,8 @@
 .sl-grip:disabled { cursor: default; opacity: .45; }
 .sl-reordering { user-select: none; overflow-anchor: none; }
 .sl-reordering > li { transition: transform 210ms cubic-bezier(.2,.8,.25,1); }
-.sl-reordering > .sl-dragging {
-  position: relative; z-index: 1; border-radius: 10px; background: var(--surface-glass-2-fallback);
+.sl-tracks.sl-reordering > li.sl-dragging {
+  position: relative; z-index: 1; border-radius: 10px; border-top-color: transparent; background: var(--surface-glass-2-fallback);
   box-shadow: var(--shadow-card); transition: none;
 }
 .sl-dragging .sl-grip { cursor: grabbing; color: var(--accent-primary); }
