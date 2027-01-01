@@ -12,12 +12,14 @@ import {
   type NvrVideoPlayerStatus,
 } from '../../lib/nvrPlayer';
 import {
+  NVR_LIVE_GRID_PAGE_SIZE,
   NVR_LIVE_QUALITY_STORAGE_KEY,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
   buildNvrWebSocketUrl,
   detectBrowserHevcSupport,
   hasConfiguredSubStream,
+  paginateEnabledNvrGridCameras,
   readStoredNvrLiveQuality,
   resolveLiveSettingsHints,
   resolveLiveStreamPlan,
@@ -73,7 +75,9 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
   onFocusCamera,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const retryRequestedRef = useRef<boolean>(false);
   const [status, setStatus] = useState<NvrVideoPlayerStatus>('idle');
+  const [retryNonce, setRetryNonce] = useState<number>(0);
 
   const quality = hasConfiguredSubStream(camera) ? 'sub' : 'main';
   const relPath = `live/${encodeURIComponent(camera.id)}/hls/index.m3u8?quality=${quality}&audio=none`;
@@ -87,14 +91,20 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
       !camera.enabled ||
       !isVisible
     ) {
+      retryRequestedRef.current = false;
       setStatus('idle');
       return undefined;
     }
 
     let handle: NvrVideoPlayerHandle | null = null;
     let cancelled = false;
+    const forceSession = retryRequestedRef.current;
+    retryRequestedRef.current = false;
+    if (forceSession) {
+      setStatus('connecting');
+    }
 
-    void ensureMediaSession(false).then((ok) => {
+    void ensureMediaSession(forceSession).then((ok) => {
       if (cancelled || !videoEl) {
         return;
       }
@@ -122,7 +132,7 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
       cancelled = true;
       handle?.destroy();
     };
-  }, [runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession]);
+  }, [runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession, retryNonce]);
 
   const badge = STATUS_BADGE_MAP[status];
 
@@ -137,7 +147,7 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
           aria-label={`${camera.name} 实时画面`}
         />
         <div className="hg-nvr-grid-overlay">
-          <span className="hg-nvr-tile-name">{camera.name}</span>
+          <span className="hg-nvr-tile-name" title={camera.name}>{camera.name}</span>
           <span className={`hg-dm-status-pill ${badge.cls}`}>{badge.label}</span>
         </div>
       </div>
@@ -145,14 +155,30 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
         <span className="hg-nvr-codec-text">
           {quality === 'sub' ? '子码流（静音）' : '主码流（静音）'}
         </span>
-        <button
-          type="button"
-          className="hg-btn hg-btn-sm"
-          aria-label={`单路放大 ${camera.name}`}
-          onClick={() => onFocusCamera(camera.id)}
-        >
-          单路放大
-        </button>
+        <div className="hg-nvr-grid-foot-actions">
+          {status === 'error' ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              aria-label={`重试 ${camera.name}`}
+              onClick={() => {
+                retryRequestedRef.current = true;
+                setRetryNonce((n) => n + 1);
+              }}
+              data-testid={`nvr-grid-retry-${camera.id}`}
+            >
+              重试
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm"
+            aria-label={`单路放大 ${camera.name}`}
+            onClick={() => onFocusCamera(camera.id)}
+          >
+            单路放大
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -180,6 +206,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     () => cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? '',
   );
   const [viewMode, setViewMode] = useState<'single' | 'grid'>('single');
+  const [gridPage, setGridPage] = useState<number>(1);
   const [qualityPref, setQualityPref] = useState<NvrQualityMode>(() => readStoredNvrLiveQuality());
   const [muted, setMuted] = useState<boolean>(true);
   const [audioMode, setAudioMode] = useState<NvrLiveAudioMode>('hls_aac');
@@ -518,6 +545,16 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     }
   }, [activeCamera?.name, downloadBridge, runtimeCtx, snapshotBusy, toast]);
 
+  const gridPageState = useMemo(
+    () => paginateEnabledNvrGridCameras(cameras, gridPage, NVR_LIVE_GRID_PAGE_SIZE),
+    [cameras, gridPage],
+  );
+  useEffect(() => {
+    if (gridPage !== gridPageState.page) {
+      setGridPage(gridPageState.page);
+    }
+  }, [gridPage, gridPageState.page]);
+
   if (!activeCamera) {
     return (
       <div className="hg-dm-panel">
@@ -536,7 +573,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         : playerStatus === 'idle'
           ? 'is-idle'
           : 'is-warn';
-  const gridCameras = cameras.filter((c) => c.enabled).slice(0, 4);
+  const gridCameras = gridPageState.items;
+  const gridRangeLabel =
+    gridPageState.startIndex === gridPageState.endIndex
+      ? `${gridPageState.startIndex}`
+      : `${gridPageState.startIndex}–${gridPageState.endIndex}`;
   const canToggleAudio = Boolean(plan?.hasAudioTrack);
   const settingsHints = plan
     ? resolveLiveSettingsHints({ camera: activeCamera, plan, hasFfmpeg, qualityPref })
@@ -596,27 +637,61 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       ) : null}
 
       {viewMode === 'grid' ? (
-        <div className="hg-nvr-grid-2x2" data-testid="nvr-grid-2x2">
-          {gridCameras.length > 0 ? (
-            gridCameras.map((cam) => (
-              <LiveGridTile
-                key={cam.id}
-                camera={cam}
-                engineStatus={engineStatus}
-                mediaBasePath={mediaBasePath}
-                runtimeCtx={runtimeCtx}
-                ensureMediaSession={ensureMediaSession}
-                isVisible={isVisible}
-                onFocusCamera={(id) => {
-                  setSelectedCameraId(id);
-                  setViewMode('single');
-                }}
-              />
-            ))
-          ) : (
-            <div className="hg-dm-panel">当前没有启用的摄像机，请在「摄像机」页启用设备。</div>
-          )}
-        </div>
+        <>
+          <div className="hg-nvr-grid-2x2" data-testid="nvr-grid-2x2">
+            {gridCameras.length > 0 ? (
+              gridCameras.map((cam) => (
+                <LiveGridTile
+                  key={cam.id}
+                  camera={cam}
+                  engineStatus={engineStatus}
+                  mediaBasePath={mediaBasePath}
+                  runtimeCtx={runtimeCtx}
+                  ensureMediaSession={ensureMediaSession}
+                  isVisible={isVisible}
+                  onFocusCamera={(id) => {
+                    setSelectedCameraId(id);
+                    setViewMode('single');
+                  }}
+                />
+              ))
+            ) : (
+              <div className="hg-dm-panel">当前没有启用的摄像机，请在「摄像机」页启用设备。</div>
+            )}
+          </div>
+          {gridPageState.totalEnabled > NVR_LIVE_GRID_PAGE_SIZE ? (
+            <nav
+              className="hg-nvr-grid-pagination"
+              aria-label="监控画面分页"
+              data-testid="nvr-grid-pagination"
+            >
+              <p className="hg-nvr-grid-pagination-summary hg-tabular-nums">
+                当前显示第 {gridRangeLabel} 路，共 {gridPageState.totalEnabled} 路已启用（第{' '}
+                {gridPageState.page} / {gridPageState.totalPages} 页）
+              </p>
+              <div className="hg-nvr-grid-pagination-actions">
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={gridPageState.page <= 1}
+                  onClick={() => setGridPage(Math.max(1, gridPageState.page - 1))}
+                  data-testid="nvr-grid-prev-page-btn"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={gridPageState.page >= gridPageState.totalPages}
+                  onClick={() => setGridPage(Math.min(gridPageState.totalPages, gridPageState.page + 1))}
+                  data-testid="nvr-grid-next-page-btn"
+                >
+                  下一页
+                </button>
+              </div>
+            </nav>
+          ) : null}
+        </>
       ) : (
         <div className="hg-dm-panel hg-nvr-stage-card">
           <div className="hg-nvr-stage-header">
