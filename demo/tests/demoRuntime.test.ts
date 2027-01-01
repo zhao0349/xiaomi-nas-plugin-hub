@@ -858,12 +858,23 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
 
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
-  ).json()) as { ok: boolean; containerId: string; logs: string };
+  ).json()) as { ok: boolean; containerId: string; logs: string; truncated: boolean; fetchedAt: string };
   assert.equal(dkLogs100.ok, true);
   assert.equal(dkLogs100.containerId, 'c-jellyfin');
   assert.equal(dkLogs100.logs.split('\n').length, 100);
+  assert.equal(dkLogs100.truncated, false);
+  assert.match(dkLogs100.fetchedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(dkLogs100.logs.includes('jellyfin-hw'));
   assert.ok(dkLogs100.logs.includes('Healthcheck passing'));
+
+  const dkLogsTsSince = (await (
+    await router.handleFetch(
+      `/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100&timestamps=1&since=${encodeURIComponent(dkLogs100.fetchedAt)}`,
+    )
+  ).json()) as { ok: boolean; logs: string; truncated: boolean; fetchedAt: string };
+  assert.equal(dkLogsTsSince.ok, true);
+  assert.ok(dkLogsTsSince.logs.includes('Incremental follow tick'));
+  assert.match(dkLogsTsSince.logs, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z /);
 
   const dkLogs500 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=500')
@@ -874,6 +885,14 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const dkLogsBad = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=abc');
   assert.equal(dkLogsBad.status, 400);
   assert.equal(((await dkLogsBad.json()) as { errorCode?: string }).errorCode, 'INVALID_TAIL');
+
+  const dkLogsBadTs = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&timestamps=maybe');
+  assert.equal(dkLogsBadTs.status, 400);
+  assert.equal(((await dkLogsBadTs.json()) as { errorCode?: string }).errorCode, 'INVALID_TIMESTAMPS');
+
+  const dkLogsBadSince = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&since=--follow');
+  assert.equal(dkLogsBadSince.status, 400);
+  assert.equal(((await dkLogsBadSince.json()) as { errorCode?: string }).errorCode, 'INVALID_SINCE');
 
   const dkRemoveImg = (await (
     await router.handleFetch('/demo/dockerctl/api/images/remove', {
@@ -3571,4 +3590,75 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.failedCount, 0);
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
+});
+
+test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera retentionDays, and motionEvents', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/';
+
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  assert.equal(stateResp.ok, true);
+  assert.equal(stateResp.storage.maxArchiveGb, 500);
+  assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
+  const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
+  assert.equal(living.retentionDays, 14);
+
+  // Webhook validation rejects loopback and cloud metadata URLs.
+  const badLoopback = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://127.0.0.1:8080/hook' }),
+  });
+  assert.equal(badLoopback.status, 400);
+
+  const badMeta = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert.equal(badMeta.status, 400);
+
+  // Valid HTTPS webhook and cooldown persist.
+  const goodAlerts = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      engineExit: true,
+      cameraOffline: true,
+      motionDetected: true,
+      storageQuota: true,
+      cooldownMinutes: 10,
+      webhookUrl: 'https://hooks.example.com/nvr',
+    }),
+  });
+  assert.equal(goodAlerts.status, 200);
+  const goodBody = await goodAlerts.json();
+  assert.equal(goodBody.alerts.webhookUrl, 'https://hooks.example.com/nvr');
+  assert.equal(goodBody.alerts.cooldownMinutes, 10);
+
+  // Storage config updates maxArchiveGb.
+  const storageResp = await (
+    await router.handleFetch(base + 'storage/config', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        recordingDir: stateResp.storage.recordingDir,
+        retentionDays: 21,
+        diskThresholdPercent: 85,
+        maxArchiveGb: 300,
+      }),
+    })
+  ).json();
+  assert.equal(storageResp.storage.maxArchiveGb, 300);
+
+  // Coverage returns motionEvents for motion-mode camera cam-living.
+  const covResp = await (
+    await router.handleFetch(
+      `${base}recordings/coverage?cameraId=cam-living&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z`,
+    )
+  ).json();
+  assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
+  assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
 });

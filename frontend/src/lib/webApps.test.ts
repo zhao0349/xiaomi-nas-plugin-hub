@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { WebAppSection } from '../components/WebAppSection.tsx';
 import {
   applyCandidateToDraft,
   applyPresetToDraft,
@@ -288,6 +291,33 @@ test('filterWebAppCards matches name, key, summary, container name, and target p
   assert.deepEqual(filterWebAppCards(all, '9443').map((item) => item.key), ['xmhubweb12001']);
   assert.deepEqual(filterWebAppCards(all, '8096').map((item) => item.key), ['xmhubweb12002']);
   assert.deepEqual(filterWebAppCards(all, 'nonexistent-app-xyz'), []);
+
+  const renderSection = (searchQuery?: string) =>
+    renderToStaticMarkup(
+      React.createElement(WebAppSection, {
+        apps: all,
+        searchQuery,
+        loading: false,
+        busyKey: null,
+        hostChannel: 'lan_browser',
+        hubUrl: (relPath: string) => `./${relPath}`,
+        onAddCard: () => undefined,
+        onEditCard: () => undefined,
+        onTogglePin: async () => undefined,
+        onDeleteCard: async () => true,
+      }),
+    );
+
+  const filteredHtml = renderSection('9443');
+  assert.ok(filteredHtml.includes('Portainer'));
+  assert.ok(!filteredHtml.includes('Jellyfin'));
+  assert.ok(filteredHtml.includes('已匹配 1 / 2 个自定义 Web 应用'));
+
+  const emptySearchHtml = renderSection('no-match-xyz');
+  assert.ok(emptySearchHtml.includes('当前搜索下暂无匹配的自定义 Web 应用'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-empty-strip"'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-search-empty-strip"'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-grid"'));
 });
 
 test('resolveMarketEmptyDisplayState waits for webAppsLoading before showing search empty state', () => {
