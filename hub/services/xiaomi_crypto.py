@@ -1,7 +1,7 @@
 """Stdlib-only OpenSSL libcrypto / CLI crypto helpers for Xiaomi Cloud E2EE & KSS.
 
 Uses opaque-pointer ctypes bindings to system OpenSSL libcrypto (AES-256-CTR /
-AES-256-GCM) and the system `openssl` CLI for ephemeral RSA-2048 OAEP-SHA1
+AES-256-GCM / RC4) and the system `openssl` CLI for ephemeral RSA-2048 OAEP-SHA1
 operations, avoiding any bundled .so wheels or third-party pip packages.
 """
 
@@ -33,6 +33,9 @@ _EVP_CTRL_GCM_SET_IVLEN = 0x9
 _EVP_CTRL_GCM_GET_TAG = 0x10
 _EVP_CTRL_GCM_SET_TAG = 0x11
 _GCM_TAG_LEN = 16
+# Opaque 4096-byte 8-byte-aligned buffer for OpenSSL RC4_KEY across ARM64/x86_64
+# and OpenSSL 1.1/3.x (RC4_KEY is 258 * sizeof(RC4_INT), at most 2064 bytes).
+_RC4_KEY_U64_COUNT = 512
 
 _LIBCRYPTO: ctypes.CDLL | None = None
 _LIBCRYPTO_ERR: str | None = None
@@ -42,6 +45,7 @@ def _bind_libcrypto(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_void_p = ctypes.c_void_p
     c_int = ctypes.c_int
     c_int_p = ctypes.POINTER(c_int)
+    c_size_t = ctypes.c_size_t
 
     lib.EVP_CIPHER_CTX_new.argtypes = []
     lib.EVP_CIPHER_CTX_new.restype = c_void_p
@@ -59,7 +63,28 @@ def _bind_libcrypto(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.EVP_CipherFinal_ex.restype = c_int
     lib.EVP_CIPHER_CTX_ctrl.argtypes = [c_void_p, c_int, c_int, c_void_p]
     lib.EVP_CIPHER_CTX_ctrl.restype = c_int
+
+    rc4_set_key = getattr(lib, "RC4_set_key", None)
+    rc4_fn = getattr(lib, "RC4", None)
+    if rc4_set_key is not None and rc4_fn is not None:
+        rc4_set_key.argtypes = [c_void_p, c_int, c_void_p]
+        rc4_set_key.restype = None
+        rc4_fn.argtypes = [c_void_p, c_size_t, c_void_p, c_void_p]
+        rc4_fn.restype = None
     return lib
+
+
+def _get_rc4_funcs() -> tuple[Any, Any] | None:
+    """Return bound (RC4_set_key, RC4) functions if available in libcrypto."""
+    try:
+        lib = load_libcrypto()
+    except CryptoError:
+        return None
+    rc4_set_key = getattr(lib, "RC4_set_key", None)
+    rc4_fn = getattr(lib, "RC4", None)
+    if rc4_set_key is None or rc4_fn is None:
+        return None
+    return rc4_set_key, rc4_fn
 
 
 def load_libcrypto() -> ctypes.CDLL:
@@ -420,28 +445,53 @@ def rsa_oaep_sha1_decrypt(priv_pem: bytes, ciphertext: bytes) -> bytes:
 
 
 class Rc4Stream:
-    """Pure-Python streaming RC4 cipher (supports arbitrary key lengths including 16B KSS keys)."""
+    """Streaming RC4 cipher backed by OpenSSL libcrypto with pure-Python fallback.
+
+    Supports arbitrary key lengths including 16B KSS keys. Uses low-level
+    ``RC4_set_key`` / ``RC4`` symbols via ``ctypes.CDLL`` (which releases the GIL
+    and avoids OpenSSL 3 legacy-provider requirements for ``EVP_rc4``), falling
+    back to a pure-Python S-box loop when ``libcrypto`` or RC4 symbols are absent.
+    """
 
     def __init__(self, key: bytes) -> None:
-        if not key:
+        key_bytes = key if isinstance(key, bytes) else bytes(key)
+        if not key_bytes:
             raise CryptoError("RC4 密钥不能为空")
-        s = list(range(256))
-        j = 0
-        key_len = len(key)
-        for i in range(256):
-            j = (j + s[i] + key[i % key_len]) & 0xFF
-            s[i], s[j] = s[j], s[i]
-        self._s = s
+        self._rc4_fn: Any = None
+        self._rc4_key: Any = None
+        self._s: list[int] = []
         self._i = 0
         self._j = 0
+
+        rc4_funcs = _get_rc4_funcs()
+        if rc4_funcs is not None:
+            rc4_set_key, rc4_fn = rc4_funcs
+            rc4_key = (ctypes.c_uint64 * _RC4_KEY_U64_COUNT)()
+            rc4_set_key(rc4_key, len(key_bytes), key_bytes)
+            self._rc4_key = rc4_key
+            self._rc4_fn = rc4_fn
+            return
+
+        s = list(range(256))
+        j = 0
+        key_len = len(key_bytes)
+        for i in range(256):
+            j = (j + s[i] + key_bytes[i % key_len]) & 0xFF
+            s[i], s[j] = s[j], s[i]
+        self._s = s
 
     def update(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._rc4_fn is not None:
+            buf = data if isinstance(data, bytes) else bytes(data)
+            out = ctypes.create_string_buffer(len(buf))
+            self._rc4_fn(self._rc4_key, len(buf), buf, out)
+            return out.raw
         s = self._s
         i = self._i
         j = self._j
-        out = bytearray(len(data))
+        out_py = bytearray(len(data))
         for idx, b in enumerate(data):
             i = (i + 1) & 0xFF
             j = (j + s[i]) & 0xFF
@@ -449,10 +499,10 @@ class Rc4Stream:
             sj = s[j]
             s[i] = sj
             s[j] = si
-            out[idx] = b ^ s[(si + sj) & 0xFF]
+            out_py[idx] = b ^ s[(si + sj) & 0xFF]
         self._i = i
         self._j = j
-        return bytes(out)
+        return bytes(out_py)
 
     def finalize(self) -> bytes:
         return b""

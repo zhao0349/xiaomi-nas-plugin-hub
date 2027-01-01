@@ -149,6 +149,68 @@ class MiCloudBackupCryptoAndE2eeTest(unittest.TestCase):
         pt_rc4 = crypto_openssl.Rc4Stream(rc4_key).update(ct_rc4)
         self.assertEqual(pt_rc4, sample)
 
+    def test_rc4_stream_native_parity_edge_cases_and_fallback(self) -> None:
+        # Standard RC4 test vector ("Key" / "Plaintext" -> bbf316e8d940af0ad3)
+        vec_key = b"Key"
+        vec_plain = b"Plaintext"
+        vec_expected = bytes.fromhex("bbf316e8d940af0ad3")
+
+        native_vec = crypto_openssl.Rc4Stream(vec_key)
+        self.assertIsNotNone(native_vec._rc4_fn, "expected native OpenSSL libcrypto RC4 binding")
+        self.assertEqual(native_vec.update(vec_plain) + native_vec.finalize(), vec_expected)
+
+        # Bit-for-bit parity between native libcrypto RC4 and pure-Python fallback
+        # across single-shot and 64 KiB chunked streams (including trailing partial chunk).
+        rc4_key = os.urandom(16)
+        payload = os.urandom(256 * 1024 + 137)
+
+        native_single = crypto_openssl.Rc4Stream(rc4_key).update(payload)
+        native_chunked_stream = crypto_openssl.Rc4Stream(rc4_key)
+        native_chunked = b"".join(
+            native_chunked_stream.update(payload[off : off + 65536])
+            for off in range(0, len(payload), 65536)
+        ) + native_chunked_stream.finalize()
+        self.assertEqual(native_chunked, native_single)
+
+        # Fallback when RC4 symbols are absent on libcrypto
+        with mock.patch.object(crypto_openssl, "load_libcrypto", return_value=object()):
+            py_vec = crypto_openssl.Rc4Stream(vec_key)
+            self.assertIsNone(py_vec._rc4_fn)
+            self.assertEqual(py_vec.update(vec_plain) + py_vec.finalize(), vec_expected)
+
+            py_single = crypto_openssl.Rc4Stream(rc4_key).update(payload)
+            py_chunked_stream = crypto_openssl.Rc4Stream(rc4_key)
+            py_chunked = b"".join(
+                py_chunked_stream.update(payload[off : off + 65536])
+                for off in range(0, len(payload), 65536)
+            ) + py_chunked_stream.finalize()
+            self.assertEqual(py_single, native_single)
+            self.assertEqual(py_chunked, native_single)
+
+        # Fallback when load_libcrypto raises CryptoError
+        with mock.patch.object(
+            crypto_openssl,
+            "load_libcrypto",
+            side_effect=crypto_openssl.CryptoError("libcrypto unavailable"),
+        ):
+            err_stream = crypto_openssl.Rc4Stream(vec_key)
+            self.assertIsNone(err_stream._rc4_fn)
+            self.assertEqual(err_stream.update(vec_plain), vec_expected)
+
+        # Edge cases: empty key rejection, empty chunk, and non-bytes buffer inputs
+        for empty_key in (b"", bytearray(), memoryview(b"")):
+            with self.assertRaises(crypto_openssl.CryptoError):
+                crypto_openssl.Rc4Stream(empty_key)  # type: ignore[arg-type]
+
+        stream = crypto_openssl.Rc4Stream(bytearray(rc4_key))
+        self.assertEqual(stream.update(b""), b"")
+        self.assertEqual(stream.update(bytearray()), b"")
+        self.assertEqual(stream.update(memoryview(b"")), b"")
+        part1 = stream.update(bytearray(payload[:1024]))  # type: ignore[arg-type]
+        part2 = stream.update(memoryview(payload)[1024:4096])  # type: ignore[arg-type]
+        self.assertEqual(part1 + part2, native_single[:4096])
+        self.assertEqual(stream.finalize(), b"")
+
     def test_e2ee_hsm_map_tickets_recordkey_crc_and_block_iv(self) -> None:
         self.assertEqual(len(e2ee.HSM_PUBLIC_KEY_MAP), 15)
         for zone in sorted(e2ee.HSM_PUBLIC_KEY_MAP):
