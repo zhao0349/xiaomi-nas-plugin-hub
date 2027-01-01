@@ -729,7 +729,57 @@ export function shouldAllowRunMessageExpand(message: string | null | undefined):
   return trimmed.length > 0 && (trimmed.includes('\n') || trimmed.length > 36);
 }
 
-export type MiCloudBatchTaskAction = 'run' | 'verify_quick' | 'verify_deep' | 'delete';
+export type MiCloudBatchTaskAction = 'run' | 'retry_failed' | 'verify_quick' | 'verify_deep' | 'delete';
+
+export interface MiCloudRetryFailedResponse {
+  queued?: boolean;
+  alreadyRunning?: boolean;
+  alreadyQueued?: boolean;
+  rebuildPending?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  mode?: string;
+}
+
+export type MiCloudBatchRetryFailedOutcome =
+  | { outcome: 'queued' }
+  | { outcome: 'skipped_rebuild_pending' }
+  | { outcome: 'skipped_active' }
+  | { outcome: 'failed'; message: string };
+
+export function classifyBatchRetryFailedResponse(
+  resp: MiCloudRetryFailedResponse | null | undefined,
+): MiCloudBatchRetryFailedOutcome {
+  if (resp?.queued === true && resp.mode === 'retry_failed') {
+    return { outcome: 'queued' };
+  }
+  if (resp?.queued === false && (resp.rebuildPending || resp.reason === 'rebuild_pending')) {
+    return { outcome: 'skipped_rebuild_pending' };
+  }
+  if (resp?.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
+    return { outcome: 'skipped_active' };
+  }
+  if (resp?.queued === true) {
+    return {
+      outcome: 'failed',
+      message: '后端未按普通失败项重试入队，请刷新任务状态后检查是否已转为待重建',
+    };
+  }
+  return {
+    outcome: 'failed',
+    message: '未能加入失败项重试队列',
+  };
+}
+
+export function resolveBatchTaskStatusMeta(
+  task: Pick<MiCloudTaskSummary, 'runtimeState' | 'lastRunStatus' | 'failedCount'>,
+): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } {
+  const idle = task.runtimeState === 'idle';
+  if (idle && task.lastRunStatus === 'succeeded' && task.failedCount > 0) {
+    return { label: '上次运行成功', tone: 'warning' };
+  }
+  return runStatusMeta(idle ? task.lastRunStatus : task.runtimeState);
+}
 
 export function toggleTaskSelection(selectedIds: readonly string[], taskId: string): string[] {
   if (selectedIds.includes(taskId)) {
@@ -756,9 +806,21 @@ export function pruneTaskSelection(
 
 export function formatBatchTaskActionToast(
   action: MiCloudBatchTaskAction,
-  summary: { succeeded: number; skippedActive: number; failed: number },
+  summary: {
+    succeeded: number;
+    skippedActive: number;
+    failed: number;
+    skippedNoFailed?: number;
+    skippedRebuildPending?: number;
+  },
 ): string {
-  const { succeeded, skippedActive, failed } = summary;
+  const {
+    succeeded,
+    skippedActive,
+    failed,
+    skippedNoFailed = 0,
+    skippedRebuildPending = 0,
+  } = summary;
   if (action === 'delete') {
     if (succeeded > 0 && failed === 0) {
       return `已删除 ${succeeded} 个备份任务（NAS 已备份文件保持不变）`;
@@ -769,11 +831,13 @@ export function formatBatchTaskActionToast(
     return `删除失败（${failed} 个任务未能删除）`;
   }
   const label =
-    action === 'verify_deep'
-      ? '深度校验队列'
-      : action === 'verify_quick'
-        ? '快速校验队列'
-        : '备份队列';
+    action === 'retry_failed'
+      ? '失败项重试队列'
+      : action === 'verify_deep'
+        ? '深度校验队列'
+        : action === 'verify_quick'
+          ? '快速校验队列'
+          : '备份队列';
   const parts: string[] = [];
   if (succeeded > 0) {
     parts.push(`已将 ${succeeded} 个任务加入${label}`);
@@ -781,18 +845,25 @@ export function formatBatchTaskActionToast(
   if (skippedActive > 0) {
     parts.push(`${skippedActive} 个已在运行或排队中`);
   }
+  if (skippedNoFailed > 0) {
+    parts.push(`${skippedNoFailed} 个无失败项已跳过`);
+  }
+  if (skippedRebuildPending > 0) {
+    parts.push(`${skippedRebuildPending} 个待完成重建已跳过`);
+  }
   if (failed > 0) {
     parts.push(`${failed} 个失败`);
   }
   return parts.length > 0 ? parts.join('，') : '未执行任何任务操作';
 }
 
-export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both';
+export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both' | 'stack-compact';
 
 export interface MiCloudBatchToolbarMetrics {
   fullLeftWidth: number;
   compactLeftWidth: number;
   fullRightWidth: number;
+  compactRightWidth?: number;
   minGap: number;
 }
 
@@ -808,6 +879,13 @@ export function resolveBatchToolbarMode(
   }
   if (availableWidth >= metrics.compactLeftWidth + metrics.fullRightWidth + metrics.minGap) {
     return 'collapse-left';
+  }
+  if (
+    typeof metrics.compactRightWidth === 'number' &&
+    Number.isFinite(metrics.compactRightWidth) &&
+    availableWidth < metrics.compactLeftWidth + metrics.compactRightWidth + metrics.minGap
+  ) {
+    return 'stack-compact';
   }
   return 'collapse-both';
 }

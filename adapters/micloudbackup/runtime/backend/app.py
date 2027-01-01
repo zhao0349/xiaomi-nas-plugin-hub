@@ -177,7 +177,12 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
     if path == "/api/tasks/stop":
         return svc.stop_task(str(body.get("taskId") or "").strip())
     if path == "/api/tasks/retry-failed":
-        return svc.enqueue_task(str(body.get("taskId") or "").strip(), mode="retry_failed", trigger_type="retry")
+        return svc.enqueue_task(
+            str(body.get("taskId") or "").strip(),
+            mode="retry_failed",
+            trigger_type="retry",
+            retry_failed_only=body.get("retryFailedOnly") is True,
+        )
     if path == "/api/tasks/clear-failed":
         return svc.clear_failed_items(str(body.get("taskId") or "").strip())
     if path == "/api/tasks/verify":

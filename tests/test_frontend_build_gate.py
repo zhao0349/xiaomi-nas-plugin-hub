@@ -504,6 +504,17 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertRegex(tag, r'\bsrc=["\']', f"Inline script violates CSP in {pid}: {tag}")
 
                 bundle_js = (ui_dir / "assets" / f"{pid}.js").read_text(encoding="utf-8")
+                self.assertRegex(
+                    bundle_js,
+                    rf'pluginId:"{re.escape(pid)}"[^}}]*?port:{int(spec["port"])}\b',
+                    f"{pid}.js published entry metadata does not match spec.json port {spec['port']}",
+                )
+                if pid == "motrix":
+                    self.assertRegex(
+                        bundle_js,
+                        r'pluginId:"motrix"[^}]*?iconFile:"icon\.png"',
+                        "motrix.js published entry metadata missing iconFile:'icon.png'",
+                    )
                 for marker in forbidden_demo_markers:
                     self.assertNotIn(
                         marker,
