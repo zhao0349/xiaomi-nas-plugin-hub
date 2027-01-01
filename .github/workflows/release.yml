@@ -67,7 +67,8 @@ jobs:
     needs: windows
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' &&
-          (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
+          ((inputs.target == 'windows-companion' && needs.windows.result == 'success') ||
+           (inputs.target != 'windows-companion' && needs.windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -150,6 +151,24 @@ jobs:
           else
             echo "has_attest_subjects=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Exercise the verified SDK outside the checkout
+        if: inputs.target == 'plugin-sdk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cat plugin_sdk/VERSION)
+          sdk="$RUNNER_TEMP/signed/assets/xmhub-plugin-$version.pyz"
+          cd "$RUNNER_TEMP"
+          test "$(python -I "$sdk" --version)" = "$version"
+          for template in static wsgi; do
+            project=$(mktemp -d "$RUNNER_TEMP/example.XXXXXXXX")
+            python -I "$sdk" init "$project" --template "$template" --id formats \
+              --plugin-id 59014 --port 19884 --author Example --source https://github.com/example/formats
+            python -I "$sdk" check "$project"
+            caller="$project/.github/workflows/release.yml"
+            grep -Fx "    uses: $GITHUB_REPOSITORY/.github/workflows/publish-extension.yml@sdk-v$version" "$caller"
+            grep -Fx "      sdk_version: '$version'" "$caller"
+          done
       - name: Generate build provenance attestations
         if: inputs.publish && steps.sign.outputs.has_attest_subjects == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
