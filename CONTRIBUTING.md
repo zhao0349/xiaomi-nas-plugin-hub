@@ -28,7 +28,7 @@ python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
 npm run typecheck:demo && npm run build:demo && npm run test:demo
 ```
 
-仓库根目录提供了可选的 [`.pre-commit-config.yaml`](.pre-commit-config.yaml)，可在本地提交前检查冲突标记、YAML 语法、文件末尾换行与 Ruff 规则（CI 仍作为最终强制门禁）：
+仓库根目录提供了可选的 [`.pre-commit-config.yaml`](.pre-commit-config.yaml)，可在本地提交前检查冲突标记、工作流配置（`actionlint`）、Shell 脚本（`shellcheck`）、YAML 语法、文件末尾换行与 Ruff 规则；CI 会对工作流、Shell 脚本、YAML 语法、文件末尾换行与 Ruff 规则执行同等强制门禁：
 
 ```bash
 # 安装并启用本地 Git 钩子（可选）

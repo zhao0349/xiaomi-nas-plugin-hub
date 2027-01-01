@@ -77,6 +77,65 @@ jobs:
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
         run: python3 scripts/ci_classify_scope.py
 
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          printf '%s  %s\n' \
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -ignore 'unexpected key "queue" for "concurrency" section'
+
+      - name: Lint shell scripts (shellcheck)
+        run: shellcheck --shell=sh --severity=warning scripts/deploy.sh adapters/hub-restore/boot-restore.sh install.sh
+
+      - name: Validate YAML syntax and trailing newlines
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+          import yaml
+
+          exclude_re = re.compile(r"(^scripts/nvr-motion-eval/vibe/|\.svg$)")
+          tracked = [
+              p
+              for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+              if p
+          ]
+
+          yaml_checked = 0
+          text_checked = 0
+          errors = []
+
+          for rel in tracked:
+              path = Path(rel)
+              if not path.is_file() or path.is_symlink():
+                  continue
+              raw = path.read_bytes()
+              if rel.lower().endswith((".yml", ".yaml")):
+                  yaml_checked += 1
+                  try:
+                      list(yaml.safe_load_all(raw.decode("utf-8")))
+                  except (UnicodeDecodeError, yaml.YAMLError) as exc:
+                      errors.append(f"Invalid YAML in {rel}: {exc}")
+              if exclude_re.search(rel) or not raw or b"\x00" in raw:
+                  continue
+              try:
+                  raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              text_checked += 1
+              if not raw.endswith(b"\n"):
+                  errors.append(f"Missing trailing newline in {rel}")
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print(f"Verified {yaml_checked} YAML files and {text_checked} UTF-8 text files.")
+          PY
+
       - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
@@ -366,6 +425,9 @@ jobs:
       - name: Run frontend build and unit test gate
         run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
 
+      - name: Run picker and modal interaction checks
+        run: python3 -X utf8 scripts/check_picker_interactions.py
+
   verify-ui-smoke:
     name: UI 4-Environment Smoke Walkthrough & Accessibility
     needs: changes
@@ -391,13 +453,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Node and npm cache
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: package-lock.json
-
       - name: Cache Noto CJK fonts for browser checks
         id: noto_cjk_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -405,42 +460,35 @@ jobs:
           path: ~/.local/share/fonts/noto-cjk
           key: fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1
 
-      - name: Install frontend dependencies and prepare CJK fonts
+      - name: Prepare CJK fonts for browser checks
         env:
           FONT_CACHE_HIT: ${{ steps.noto_cjk_cache.outputs.cache-hit }}
         run: |
-          (
-            if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
-              if ! fc-cache -f; then
-                echo "Font cache refresh failed; checking installed fonts"
-              fi
+          if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
+            if ! fc-cache -f; then
+              echo "Font cache refresh failed; checking installed fonts"
             fi
-            if ! fc-list :lang=zh | grep . >/dev/null; then
-              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
-                sudo apt-get update -qq
-                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-              }
-              if [[ -d /usr/share/fonts/opentype/noto ]]; then
-                mkdir -p "$HOME/.local/share/fonts/noto-cjk"
-                cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
-              fi
-            fi
-          ) &
-          font_job=$!
-          npm_status=0
-          npm ci --no-audit --no-fund || npm_status=$?
-          font_status=0
-          wait "$font_job" || font_status=$?
-          if [[ "$npm_status" -ne 0 ]]; then
-            exit "$npm_status"
           fi
-          exit "$font_status"
+          if ! fc-list :lang=zh | grep . >/dev/null; then
+            sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+            }
+            if [[ -d /usr/share/fonts/opentype/noto ]]; then
+              mkdir -p "$HOME/.local/share/fonts/noto-cjk"
+              cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
+            fi
+          fi
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
+        env:
+          CAPTURE_SCREENSHOTS: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
         run: |
-          python3 -X utf8 scripts/ui_smoke_walkthrough.py \
-            --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
-            --strict
+          args=(--output-dir "${RUNNER_TEMP}/ui-smoke-evidence" --strict)
+          if [[ "${CAPTURE_SCREENSHOTS}" == "true" ]]; then
+            args+=(--capture-screenshots)
+          fi
+          python3 -X utf8 scripts/ui_smoke_walkthrough.py "${args[@]}"
 
       - name: Upload UI smoke walkthrough & accessibility evidence
         if: ${{ !cancelled() }}
