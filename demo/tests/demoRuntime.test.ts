@@ -917,6 +917,112 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(dkEngineRes.ok, true);
   assert.equal(dkEngineRes.composeEngine.available, true);
 
+  const dkStackMasked = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack')
+  ).json()) as {
+    ok: boolean;
+    stack: { name: string };
+    yaml: string;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackMasked.ok, true);
+  assert.equal(dkStackMasked.stack.name, 'media-stack');
+  assert.ok(dkStackMasked.yaml.includes('${DB_PASSWORD}'));
+  const maskedPwd = dkStackMasked.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(maskedPwd?.secret && maskedPwd.masked && maskedPwd.value === '');
+
+  const dkStackRevealed = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack&reveal=1')
+  ).json()) as {
+    ok: boolean;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackRevealed.ok, true);
+  const revealedPwd = dkStackRevealed.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(revealedPwd && !revealedPwd.masked && revealedPwd.value.length > 0);
+
+  const dkStopStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'stop' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string; runningCount?: number }> };
+  assert.equal(dkStopStack.ok, true);
+  assert.equal(dkStopStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'stopped');
+
+  const dkPullStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/pull', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string }> };
+  assert.equal(dkPullStack.ok, true);
+  assert.equal(dkPullStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'running');
+
+  const dkDownKeepConfig = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', removeConfig: false }),
+    })
+  ).json()) as {
+    ok: boolean;
+    removedConfig: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkDownKeepConfig.ok, true);
+  assert.equal(dkDownKeepConfig.removedConfig, false);
+  const emptyMediaStack = dkDownKeepConfig.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(emptyMediaStack?.status, 'empty');
+  assert.equal(emptyMediaStack?.totalCount, 0);
+
+  // start action only operates on existing containers and must not recreate removed containers
+  const dkStartEmptyStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'start' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkStartEmptyStack.ok, true);
+  assert.equal(
+    dkStartEmptyStack.composeStacks.find((s) => s.name === 'media-stack')?.status,
+    'empty',
+  );
+
+  // redeploy via POST /api/compose/up recreates containers and preserves masked secrets
+  const dkRedeployStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/up', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        stackName: 'media-stack',
+        env: [
+          { key: 'IMMICH_PORT', value: '2283' },
+          { key: 'TZ', value: 'Asia/Shanghai' },
+          { key: 'DB_PASSWORD', value: '', keepExisting: true },
+        ],
+      }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkRedeployStack.ok, true);
+  const redeployedMedia = dkRedeployStack.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(redeployedMedia?.status, 'running');
+  assert.ok((redeployedMedia?.totalCount ?? 0) >= 1);
+
+  const dkDownStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'home-automation', removeConfig: true }),
+    })
+  ).json()) as { ok: boolean; removedConfig: boolean; composeStacks: Array<{ name: string }> };
+  assert.equal(dkDownStack.ok, true);
+  assert.equal(dkDownStack.removedConfig, true);
+  assert.ok(!dkDownStack.composeStacks.some((s) => s.name === 'home-automation'));
+
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
   ).json()) as { ok: boolean; containerId: string; logs: string; truncated: boolean; fetchedAt: string };
