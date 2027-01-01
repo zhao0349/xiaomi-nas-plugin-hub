@@ -2137,6 +2137,38 @@ main.hg-main:focus:not(:focus-visible) {
   word-break: break-word;
 }
 
+.hg-inline-alert-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.hg-inline-alert-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.hg-inline-alert-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--status-danger-icon);
+}
+
+.hg-inline-alert-text {
+  min-width: 0;
+  line-height: 1.5;
+}
+
+.hg-inline-alert-action {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 /* ============================================================================
  * Empty, Skeleton & Error States + Toast Banner
  * ============================================================================ */
@@ -5259,6 +5291,64 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-route-summary-row > strong {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.hg-route-summary-head {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.hg-route-summary-label {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.hg-route-summary-pending {
+  color: var(--status-warn-text);
+}
+
+.hg-route-summary-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--status-warn-text);
+}
+
+.hg-route-summary-hint svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--status-warn-icon);
+}
+
+.hg-submit-inline-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hg-submit-inline-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--status-warn-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hg-submit-inline-hint svg {
+  flex-shrink: 0;
+  color: var(--status-warn-icon);
 }
 
 .hg-qr-quiet-box {
