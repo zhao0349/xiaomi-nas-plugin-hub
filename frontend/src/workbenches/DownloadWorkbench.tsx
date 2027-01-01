@@ -17,6 +17,7 @@ import { useNotificationCenter } from '../components/NotificationCenterProvider'
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { validateDownloadUri } from '../utils/formValidators';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -188,6 +189,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [scheduleModalError, setScheduleModalError] = useState<string | null>(null);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const [downloadUrlInvalid, setDownloadUrlInvalid] = useState<boolean>(false);
   const [unconfirmedSubmitItems, setUnconfirmedSubmitItems] = useState<UnconfirmedDownloadSubmitItem[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
@@ -508,6 +510,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    setDownloadUrlInvalid(false);
     setNewTaskModalOpen(false);
   };
 
@@ -1323,13 +1326,24 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const existingUnconfirmedCount = unconfirmedSubmitItems.length;
     const knownTaskIds = new Set(tasks.map((item) => item.id));
     if (uris.length === 0 && torrentSnapshot.length === 0) {
+      setDownloadUrlInvalid(true);
       setNewTaskError('请输入至少一条下载链接，或选择本地 .torrent 种子文件。');
       return;
     }
     if (uris.length > MAX_DOWNLOAD_BATCH_ITEMS) {
+      setDownloadUrlInvalid(true);
       setNewTaskError(`单次最多支持批量添加 ${MAX_DOWNLOAD_BATCH_ITEMS} 条下载链接（当前 ${uris.length} 条）。`);
       return;
     }
+    for (let i = 0; i < uris.length; i += 1) {
+      const uriCheck = validateDownloadUri(uris[i]);
+      if (!uriCheck.valid) {
+        setDownloadUrlInvalid(true);
+        setNewTaskError(uris.length > 1 ? `第 ${i + 1} 条链接格式有误：${uriCheck.message}` : uriCheck.message);
+        return;
+      }
+    }
+    setDownloadUrlInvalid(false);
     if (torrentSnapshot.length > MAX_DOWNLOAD_BATCH_ITEMS) {
       setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
       return;
@@ -1541,6 +1555,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               className="hg-btn hg-btn-primary"
               onClick={() => {
                 setNewTaskError(null);
+                setDownloadUrlInvalid(false);
                 setNewTaskModalOpen(true);
               }}
               data-testid="download-open-new-task-btn"
@@ -2307,8 +2322,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   : '每行输入一条 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
               }
               value={magnetOrUrl}
+              aria-invalid={downloadUrlInvalid ? true : undefined}
+              aria-describedby={downloadUrlInvalid && newTaskError ? 'download-new-task-error' : undefined}
               onChange={(e) => {
                 setMagnetOrUrl(e.target.value);
+                setDownloadUrlInvalid(false);
                 setNewTaskError(null);
               }}
               data-testid="download-url-input"
@@ -2474,7 +2492,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
           ) : null}
           {newTaskError ? (
-            <div role="alert" className="hg-modal-danger-box">{newTaskError}</div>
+            <div id="download-new-task-error" role="alert" className="hg-modal-danger-box">{newTaskError}</div>
           ) : null}
         </div>
       </HyperGlassModal>
