@@ -739,6 +739,21 @@ class Preparations:
             raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
         return info
 
+    def locked_recording_ids(self):
+        """Return recording IDs referenced by active or still-leased preparation jobs."""
+        with self.lock:
+            self._expire()
+            locked = set()
+            for job in self.jobs.values():
+                if job.cancel.is_set():
+                    continue
+                if job.state in ('queued', 'running') or (job.state == 'ready' and job.refs):
+                    for rec in job.records:
+                        rec_id = rec.get('id') if isinstance(rec, dict) else None
+                        if rec_id:
+                            locked.add(rec_id)
+            return locked
+
     def close(self):
         self.closed.set()
         with self.lock:
