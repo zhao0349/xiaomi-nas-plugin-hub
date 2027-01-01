@@ -19,7 +19,6 @@ import re
 import sqlite3
 import subprocess
 import threading
-import time
 from typing import Any
 
 from ..security import resolve_data_owner_identity
