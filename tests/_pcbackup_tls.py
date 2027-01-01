@@ -110,10 +110,11 @@ def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
         require_account_header=True, lan_tls_cert_path=cert_path,
     )
     if use_unix:
-        bridge_patch = mock.patch.dict(
-            "hub.native_entry.MANAGED_APP_BRIDGES",
-            {"pcbackup": ("pcbackup", str(address), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")},
-        )
+        from hub import native_entry as _native_entry
+        _orig_socket_path = _native_entry.plugin_socket_path
+        def _patched_socket_path(app_id: str, manifest=None) -> str:
+            return str(address) if app_id == "pcbackup" else _orig_socket_path(app_id, manifest)
+        bridge_patch = mock.patch("hub.native_entry.plugin_socket_path", side_effect=_patched_socket_path)
     else:
         def tcp_bridge(host: str, timeout: float = 60, socket_path: str = "") -> http.client.HTTPConnection:
             return http.client.HTTPConnection("127.0.0.1", pcb_srv.server_port, timeout=timeout)

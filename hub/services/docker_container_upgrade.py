@@ -11,7 +11,8 @@ import socket
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection
+from typing import Any
+from collections.abc import Callable, Collection
 
 from ..security import SecurityBoundaryError
 
