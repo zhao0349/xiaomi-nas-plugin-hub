@@ -37,11 +37,9 @@ UI_SMOKE_FILES = frozenset(
         ".github/workflows/ci.yml",
         ".nvmrc",
         "adapters/devicemanager/runtime/server.py",
-        "adapters/micloudbackup/ui/styles.css",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
-        "scripts/check_picker_interactions.py",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "scripts/ui_smoke_walkthrough.py",
@@ -62,6 +60,8 @@ UI_SMOKE_DIRS = (
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(
     {
+        "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
+        "frontend/src/workbenches/SongloftWorkbench.tsx",
         "hub/cli.py",
         "hub/services/xiaomi_auth.py",
         "hub/services/xiaomi_crypto.py",
@@ -70,14 +70,16 @@ UI_SMOKE_EXCLUDED_FILES = frozenset(
 )
 
 # Songloft and MiCloudBackup are not mounted in scripts/ui_smoke_walkthrough.py.
-# (adapters/micloudbackup/ui/styles.css is listed in UI_SMOKE_FILES because
-# scripts/check_picker_interactions.py imports it directly.)
+# Their UI components and adapters/micloudbackup/ui/styles.css are covered by
+# scripts/check_picker_interactions.py in verify-frontend instead.
 # If either plugin is mounted later, editing scripts/ui_smoke_walkthrough.py
 # triggers UI smoke and the corresponding exclusion should be removed in the
 # same change.
 UI_SMOKE_EXCLUDED_DIRS = (
     "adapters/songloft/",
     "adapters/micloudbackup/",
+    "frontend/src/workbenches/micloudbackup/",
+    "frontend/src/workbenches/songloft/",
 )
 
 FRONTEND_FILES = frozenset(
@@ -88,6 +90,8 @@ FRONTEND_FILES = frozenset(
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
+        "scripts/check_picker_interactions.py",
+        "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "tests/test_frontend_build_gate.py",
         "tsconfig.json",
@@ -123,6 +127,8 @@ def needs_ui_smoke(path: str) -> bool:
     if path in UI_SMOKE_FILES:
         return True
     if path in UI_SMOKE_EXCLUDED_FILES or path.startswith(UI_SMOKE_EXCLUDED_DIRS):
+        return False
+    if path.startswith("frontend/") and path.endswith((".test.ts", ".test.tsx")):
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
