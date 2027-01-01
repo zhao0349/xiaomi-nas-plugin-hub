@@ -71,9 +71,6 @@
   "logging": {
     "persistent": true
   },
-  "verification": {
-    "requireVendoredSecurity": false
-  },
   "registry": {
     "icon": "/icon/xiaomi-device-manager.icon?v=1.0.4",
     "progress": "100",
