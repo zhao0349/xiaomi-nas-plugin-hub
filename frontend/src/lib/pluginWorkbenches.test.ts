@@ -142,6 +142,7 @@ import {
   buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
+  createDockerWizardFileImportController,
   filterSelectedContainerIds,
   formatComposeStackUpdatedAt,
   formatDockerCpuLimit,
@@ -153,6 +154,8 @@ import {
   resolveDockerComposeEnginePresentation,
   shouldConfirmComposeStackNameSwitch,
   validateDockerResourceLimitInput,
+  validateDockerWizardBasicStep,
+  type DockerWizardFileReaderLike,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
   cancelMobilePickerDraft,
@@ -5252,7 +5255,37 @@ test('Docker single-container resource limits, JSON config import/export, and ov
   });
   assert.equal(validateDockerResourceLimitInput('-1', '').ok, false);
   assert.equal(validateDockerResourceLimitInput('0.01', '').ok, false);
-  assert.equal(validateDockerResourceLimitInput('', '8').ok, false);
+  const lowMem = validateDockerResourceLimitInput('', '8');
+  assert.equal(lowMem.ok, false);
+  assert.match(lowMem.error, /16/);
+  assert.match(lowMem.error, /1048576/);
+  const highMem = validateDockerResourceLimitInput('', '1048577');
+  assert.equal(highMem.ok, false);
+  assert.match(highMem.error, /16/);
+  assert.match(highMem.error, /1048576/);
+
+  assert.deepEqual(
+    validateDockerWizardBasicStep({ name: '  ', image: 'nginx:alpine', cpuInput: '', memoryMibInput: '' }),
+    { ok: false, error: '请填写容器名称' },
+  );
+  assert.deepEqual(
+    validateDockerWizardBasicStep({ name: 'web-a', image: '   ', cpuInput: '', memoryMibInput: '' }),
+    { ok: false, error: '请填写目标镜像名称与标签' },
+  );
+  assert.equal(
+    validateDockerWizardBasicStep({ name: 'web-a', image: 'nginx:alpine', cpuInput: '', memoryMibInput: '1048577' }).ok,
+    false,
+  );
+  assert.deepEqual(
+    validateDockerWizardBasicStep({ name: ' web-a ', image: ' nginx:alpine ', cpuInput: '1.5', memoryMibInput: '512' }),
+    {
+      ok: true,
+      trimmedName: 'web-a',
+      trimmedImage: 'nginx:alpine',
+      cpuLimitCores: 1.5,
+      memoryLimitBytes: 512 * 1024 * 1024,
+    },
+  );
 
   const normalized = normalizeDockerContainerConfigSpec({
     name: 'demo-web',
@@ -5308,4 +5341,164 @@ test('Docker single-container resource limits, JSON config import/export, and ov
   assert.ok(hpCreate);
   assert.equal(hpCreate.actionKind, 'container_create');
   assert.equal(hpCreate.containerName, 'priv-app');
+});
+
+function createSyntheticFileReaderPool() {
+  const readers: Array<
+    DockerWizardFileReaderLike & {
+      aborted: boolean;
+      triggerLoad: (text: string) => void;
+      triggerError: () => void;
+    }
+  > = [];
+  const createReader = () => {
+    const synthetic: DockerWizardFileReaderLike & {
+      aborted: boolean;
+      triggerLoad: (text: string) => void;
+      triggerError: () => void;
+    } = {
+      result: null,
+      onload: null,
+      onerror: null,
+      onabort: null,
+      aborted: false,
+      abort() {
+        this.aborted = true;
+        this.onabort?.({} as ProgressEvent<FileReader>);
+      },
+      readAsText() {
+        // Deferred synthetic read completed by test driver.
+      },
+      triggerLoad(text: string) {
+        this.result = text;
+        this.onload?.({} as ProgressEvent<FileReader>);
+      },
+      triggerError() {
+        this.onerror?.({} as ProgressEvent<FileReader>);
+      },
+    };
+    readers.push(synthetic);
+    return synthetic;
+  };
+  return { readers, createReader };
+}
+
+test('Docker wizard FileReader import prevents A->B cross-session draft pollution', () => {
+  const { readers, createReader } = createSyntheticFileReaderPool();
+  const controller = createDockerWizardFileImportController(createReader);
+
+  // Synthetic wizard form state (name, image, step, error, statusNotice).
+  const form = {
+    name: 'target-a',
+    image: 'nginx:1.25',
+    step: 'storage' as 'basic' | 'network' | 'storage',
+    error: null as string | null,
+    statusNotice: null as string | null,
+  };
+
+  // Session A opens and begins reading file A.
+  controller.beginSession();
+  controller.readFile(new Blob(['{}']), {
+    onSuccess: (cfg) => {
+      form.name = cfg.name;
+      form.image = cfg.image;
+      form.step = 'basic';
+      form.error = null;
+      form.statusNotice = `已导入容器 JSON 配置（镜像：${cfg.image}），请核对后提交`;
+    },
+    onError: (err) => {
+      form.error = err;
+    },
+  });
+  assert.equal(readers.length, 1);
+
+  // Close Session A and open Session B for target B.
+  controller.invalidateSession();
+  assert.equal(readers[0].aborted, true);
+  controller.beginSession();
+  form.name = 'target-b';
+  form.image = 'redis:7-alpine';
+  form.step = 'basic';
+  form.error = null;
+  form.statusNotice = null;
+
+  // Stale FileReader from Session A completes (both success and error callbacks must be ignored).
+  readers[0].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'stale-a', image: 'alpine:3.19' }),
+  );
+  assert.equal(form.name, 'target-b');
+  assert.equal(form.image, 'redis:7-alpine');
+  assert.equal(form.error, null);
+  assert.equal(form.statusNotice, null);
+
+  readers[0].triggerError();
+  assert.equal(form.name, 'target-b');
+  assert.equal(form.error, null);
+  assert.equal(form.statusNotice, null);
+});
+
+test('Docker wizard FileReader import ignores out-of-order completion and pasted-JSON override', () => {
+  const { readers, createReader } = createSyntheticFileReaderPool();
+  const controller = createDockerWizardFileImportController(createReader);
+
+  const form = {
+    name: '',
+    image: '',
+    step: 'storage' as 'basic' | 'network' | 'storage',
+    error: null as string | null,
+    statusNotice: null as string | null,
+  };
+  const callbacks = {
+    onSuccess: (cfg: { name: string; image: string }) => {
+      form.name = cfg.name;
+      form.image = cfg.image;
+      form.step = 'basic';
+      form.error = null;
+      form.statusNotice = `已导入容器 JSON 配置（镜像：${cfg.image}），请核对后提交`;
+    },
+    onError: (err: string) => {
+      form.error = err;
+    },
+  };
+
+  controller.beginSession();
+  // Start reading file 1, then start reading file 2 before file 1 finishes.
+  controller.readFile(new Blob(['{}']), callbacks);
+  controller.readFile(new Blob(['{}']), callbacks);
+  assert.equal(readers.length, 2);
+  assert.equal(readers[0].aborted, true);
+  assert.equal(readers[1].aborted, false);
+
+  // File 2 finishes first -> updates form and returns wizard to basic step.
+  readers[1].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'newer-app', image: 'nginx:1.27' }),
+  );
+  assert.equal(form.name, 'newer-app');
+  assert.equal(form.image, 'nginx:1.27');
+  assert.equal(form.step, 'basic');
+  assert.match(form.statusNotice ?? '', /nginx:1\.27/);
+
+  // File 1 finishes later (both onload and onerror) -> must NOT overwrite file 2's imported draft.
+  readers[0].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'older-app', image: 'busybox:latest' }),
+  );
+  assert.equal(form.name, 'newer-app');
+  assert.equal(form.image, 'nginx:1.27');
+  assert.equal(form.error, null);
+  assert.match(form.statusNotice ?? '', /nginx:1\.27/);
+
+  readers[0].triggerError();
+  assert.equal(form.error, null);
+
+  // Start reading file 3, then user applies pasted JSON before file 3 completes.
+  controller.readFile(new Blob(['{}']), callbacks);
+  controller.cancelPendingRead();
+  assert.equal(readers[2].aborted, true);
+  form.name = 'pasted-app';
+  form.image = 'caddy:2';
+  readers[2].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'late-file', image: 'httpd:2' }),
+  );
+  assert.equal(form.name, 'pasted-app');
+  assert.equal(form.image, 'caddy:2');
 });

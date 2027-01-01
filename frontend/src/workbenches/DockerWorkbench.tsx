@@ -88,11 +88,14 @@ import {
   type DockerHostPrivilegeStatus,
   type DockerPendingContainerUpgradeItem,
   type DockerUnconfirmedComposeDeploymentItem,
+  DOCKER_MAX_MEMORY_LIMIT_MIB,
+  createDockerWizardFileImportController,
   formatDockerCpuLimit,
   formatDockerMemoryLimit,
   normalizeDockerContainerConfigSpec,
   parseImportedDockerContainerConfigJson,
   validateDockerResourceLimitInput,
+  validateDockerWizardBasicStep,
 } from '../lib/pluginWorkbenches';
 
 const RECOVERY_STATE_LABELS: Record<string, string> = {
@@ -728,8 +731,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [wizardError, setWizardError] = useState<string | null>(null);
   const [wizardBusy, setWizardBusy] = useState(false);
   const wizardFileInputRef = useRef<HTMLInputElement | null>(null);
+  const wizardImportControllerRef = useRef(createDockerWizardFileImportController());
   const wizardRowSeqRef = useRef(0);
   const nextWizardRowId = (prefix: string) => `${prefix}-${++wizardRowSeqRef.current}`;
+
+  useEffect(() => {
+    const controller = wizardImportControllerRef.current;
+    return () => {
+      controller.invalidateSession();
+    };
+  }, []);
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
   const [containerStackFilter, setContainerStackFilter] = useState<string | null>(null);
@@ -3535,6 +3546,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     config?: DockerContainerConfigSpec;
     overrideName?: string;
   }) => {
+    wizardImportControllerRef.current.beginSession();
     const mode = options?.mode ?? 'create';
     setWizardMode(mode);
     setWizardStep('basic');
@@ -3631,52 +3643,84 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setStatusNotice(`已导出容器 ${container.name} 的 JSON 配置文件`);
   };
 
+  const handleCloseWizard = () => {
+    if (wizardBusy) return;
+    wizardImportControllerRef.current.invalidateSession();
+    setWizardOpen(false);
+  };
+
+  const applyImportedWizardConfig = (config: DockerContainerConfigSpec) => {
+    applyConfigToWizardForm(config);
+    setWizardStep('basic');
+    setWizardError(null);
+    setWizardImportOpen(false);
+    setWizardImportJsonText('');
+    setStatusNotice(`已导入容器 JSON 配置（镜像：${config.image}），请核对后提交`);
+  };
+
   const handleImportWizardJsonText = (rawText: string) => {
+    wizardImportControllerRef.current.cancelPendingRead();
     const parsed = parseImportedDockerContainerConfigJson(rawText);
     if (!parsed.ok) {
       setWizardError(parsed.error);
       return;
     }
-    applyConfigToWizardForm(parsed.config);
-    setWizardError(null);
-    setWizardImportOpen(false);
-    setWizardImportJsonText('');
-    setStatusNotice(`已导入容器 JSON 配置（镜像：${parsed.config.image}），请核对后提交`);
+    applyImportedWizardConfig(parsed.config);
   };
 
   const handleImportWizardJsonFile = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      handleImportWizardJsonText(typeof reader.result === 'string' ? reader.result : '');
-    };
-    reader.onerror = () => {
-      setWizardError('读取本地 JSON 文件失败');
-    };
-    reader.readAsText(file, 'utf-8');
+    wizardImportControllerRef.current.readFile(file, {
+      onSuccess: (config) => {
+        applyImportedWizardConfig(config);
+      },
+      onError: (error) => {
+        setWizardError(error);
+      },
+    });
+  };
+
+  const handleSelectWizardStep = (nextStep: 'basic' | 'network' | 'storage') => {
+    if (wizardBusy || nextStep === wizardStep) return;
+    if (wizardStep === 'basic' && nextStep !== 'basic') {
+      const basicValidation = validateDockerWizardBasicStep({
+        name: wizardName,
+        image: wizardImage,
+        cpuInput: wizardCpuInput,
+        memoryMibInput: wizardMemMibInput,
+      });
+      if (!basicValidation.ok) {
+        setWizardError(basicValidation.error);
+        return;
+      }
+      setWizardError(null);
+    }
+    setWizardStep(nextStep);
+  };
+
+  const handleWizardNextStep = () => {
+    handleSelectWizardStep(wizardStep === 'basic' ? 'network' : 'storage');
   };
 
   const handleSubmitContainerWizard = async (confirmHostPrivilege = false) => {
-    const trimmedName = wizardName.trim();
-    const trimmedImage = wizardImage.trim();
-    if (!trimmedName) {
+    const basicValidation = validateDockerWizardBasicStep({
+      name: wizardName,
+      image: wizardImage,
+      cpuInput: wizardCpuInput,
+      memoryMibInput: wizardMemMibInput,
+    });
+    if (!basicValidation.ok) {
       setWizardStep('basic');
-      setWizardError('请填写容器名称');
+      setWizardError(basicValidation.error);
       return;
     }
-    if (!trimmedImage) {
-      setWizardStep('basic');
-      setWizardError('请填写目标镜像名称与标签');
-      return;
-    }
-    const limitValidation = validateDockerResourceLimitInput(wizardCpuInput, wizardMemMibInput);
-    if (!limitValidation.ok) {
-      setWizardStep('basic');
-      setWizardError(limitValidation.error);
-      return;
-    }
+    const { trimmedName, trimmedImage } = basicValidation;
+    const limitValidation = {
+      cpuLimitCores: basicValidation.cpuLimitCores,
+      memoryLimitBytes: basicValidation.memoryLimitBytes,
+    };
 
     const portsPayload: Array<{
       hostIp?: string;
@@ -3818,6 +3862,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       } else {
         await fetchLiveOverview({ clearNoticeOnSuccess: false });
       }
+      wizardImportControllerRef.current.invalidateSession();
       setWizardOpen(false);
       setActiveTab('containers');
       setStatusNotice(
@@ -4876,12 +4921,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             className="hg-field-label"
                             htmlFor={`docker-limit-mem-input-${container.id}`}
                           >
-                            内存上限（MiB，最小 16）
+                            内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}）
                           </label>
                           <input
                             id={`docker-limit-mem-input-${container.id}`}
                             type="number"
                             min="0"
+                            max={DOCKER_MAX_MEMORY_LIMIT_MIB}
                             step="64"
                             className="hg-input hg-tabular-nums"
                             placeholder="0 表示不限制"
@@ -7005,12 +7051,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         backdropTestId="docker-container-wizard-modal"
         dialogTestId="docker-container-wizard-dialog"
+        closeDisabled={wizardBusy}
         closeAriaLabel="关闭单容器配置向导"
-        onClose={() => {
-          if (!wizardBusy) {
-            setWizardOpen(false);
-          }
-        }}
+        onClose={handleCloseWizard}
         footer={({ onRequestClose }) => (
           <>
             <button
@@ -7039,9 +7082,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="button"
                 className="hg-btn hg-btn-primary"
                 disabled={wizardBusy}
-                onClick={() =>
-                  setWizardStep((prev) => (prev === 'basic' ? 'network' : 'storage'))
-                }
+                onClick={handleWizardNextStep}
                 data-testid="docker-wizard-next-btn"
               >
                 下一步
@@ -7076,7 +7117,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               idPrefix="docker-wizard-steps"
               ariaLabel="容器向导步骤"
               value={wizardStep}
-              onChange={(next) => setWizardStep(next as 'basic' | 'network' | 'storage')}
+              onChange={(next) =>
+                handleSelectWizardStep(next as 'basic' | 'network' | 'storage')
+              }
               options={[
                 { id: 'basic', label: '1. 基本与限制', testId: 'docker-wizard-step-basic' },
                 { id: 'network', label: '2. 端口与网络', testId: 'docker-wizard-step-network' },
@@ -7197,12 +7240,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
                 <div>
                   <label className="hg-field-label" htmlFor="docker-wizard-mem-input">
-                    内存上限（MiB，最小 16，留空或 0 表示不限制）
+                    内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}，留空或 0 表示不限制）
                   </label>
                   <input
                     id="docker-wizard-mem-input"
                     type="number"
                     min="0"
+                    max={DOCKER_MAX_MEMORY_LIMIT_MIB}
                     step="64"
                     className="hg-input hg-tabular-nums"
                     placeholder="例如 512（保护 RP05 内存）"

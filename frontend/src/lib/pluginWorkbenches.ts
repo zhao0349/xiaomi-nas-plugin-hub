@@ -1373,7 +1373,7 @@ export function validateDockerResourceLimitInput(
     if (parsedMem > 0 && (parsedMem < DOCKER_MIN_MEMORY_LIMIT_MIB || parsedMem > DOCKER_MAX_MEMORY_LIMIT_MIB)) {
       return {
         ok: false,
-        error: `内存上限最小为 ${DOCKER_MIN_MEMORY_LIMIT_MIB} MiB（留空或 0 表示不限制）`,
+        error: `内存上限须在 ${DOCKER_MIN_MEMORY_LIMIT_MIB} 至 ${DOCKER_MAX_MEMORY_LIMIT_MIB} MiB 之间（留空或 0 表示不限制）`,
       };
     }
     memoryLimitBytes = parsedMem * 1024 * 1024;
@@ -1503,6 +1503,138 @@ export function parseImportedDockerContainerConfigJson(
     return { ok: false, error: '导入配置缺少必需的 image 镜像字段' };
   }
   return { ok: true, config: normalized };
+}
+
+export function validateDockerWizardBasicStep(input: {
+  name: string;
+  image: string;
+  cpuInput: string;
+  memoryMibInput: string;
+}):
+  | { ok: true; trimmedName: string; trimmedImage: string; cpuLimitCores: number; memoryLimitBytes: number }
+  | { ok: false; error: string } {
+  const trimmedName = input.name.trim();
+  const trimmedImage = input.image.trim();
+  if (!trimmedName) {
+    return { ok: false, error: '请填写容器名称' };
+  }
+  if (!trimmedImage) {
+    return { ok: false, error: '请填写目标镜像名称与标签' };
+  }
+  const limitValidation = validateDockerResourceLimitInput(input.cpuInput, input.memoryMibInput);
+  if (!limitValidation.ok) {
+    return { ok: false, error: limitValidation.error };
+  }
+  return {
+    ok: true,
+    trimmedName,
+    trimmedImage,
+    cpuLimitCores: limitValidation.cpuLimitCores,
+    memoryLimitBytes: limitValidation.memoryLimitBytes,
+  };
+}
+
+export interface DockerWizardFileReaderLike {
+  result: string | ArrayBuffer | null;
+  onload: ((ev: ProgressEvent<FileReader>) => unknown) | null;
+  onerror: ((ev: ProgressEvent<FileReader>) => unknown) | null;
+  onabort?: ((ev: ProgressEvent<FileReader>) => unknown) | null;
+  abort?: () => void;
+  readAsText: (file: Blob, encoding?: string) => void;
+}
+
+export interface DockerWizardFileImportController {
+  beginSession: () => void;
+  invalidateSession: () => void;
+  cancelPendingRead: () => void;
+  readFile: (
+    file: Blob,
+    callbacks: {
+      onSuccess: (config: DockerContainerConfigSpec) => void;
+      onError: (error: string) => void;
+    },
+  ) => void;
+}
+
+export function createDockerWizardFileImportController(
+  createReader: () => DockerWizardFileReaderLike = () => new FileReader(),
+): DockerWizardFileImportController {
+  let sessionId = 0;
+  let readSeq = 0;
+  let activeReader: DockerWizardFileReaderLike | null = null;
+
+  const abortActiveReader = () => {
+    const reader = activeReader;
+    activeReader = null;
+    if (!reader) return;
+    try {
+      reader.abort?.();
+    } catch {
+      // Ignore abort errors from readers that already settled.
+    }
+  };
+
+  return {
+    beginSession() {
+      sessionId += 1;
+      readSeq += 1;
+      abortActiveReader();
+    },
+    invalidateSession() {
+      sessionId += 1;
+      readSeq += 1;
+      abortActiveReader();
+    },
+    cancelPendingRead() {
+      readSeq += 1;
+      abortActiveReader();
+    },
+    readFile(file, callbacks) {
+      readSeq += 1;
+      abortActiveReader();
+      const capturedSession = sessionId;
+      const capturedReadSeq = readSeq;
+      const reader = createReader();
+      activeReader = reader;
+
+      const isCurrent = () => sessionId === capturedSession && readSeq === capturedReadSeq;
+
+      reader.onload = () => {
+        if (activeReader === reader) {
+          activeReader = null;
+        }
+        if (!isCurrent()) {
+          return;
+        }
+        const parsed = parseImportedDockerContainerConfigJson(
+          typeof reader.result === 'string' ? reader.result : '',
+        );
+        if (!parsed.ok) {
+          callbacks.onError(parsed.error);
+          return;
+        }
+        callbacks.onSuccess(parsed.config);
+      };
+
+      reader.onerror = () => {
+        if (activeReader === reader) {
+          activeReader = null;
+        }
+        if (!isCurrent()) {
+          return;
+        }
+        callbacks.onError('读取本地 JSON 文件失败');
+      };
+
+      reader.onabort = () => {
+        if (activeReader === reader) {
+          activeReader = null;
+        }
+      };
+
+      reader.readAsText(file, 'utf-8');
+    },
+  };
 }
 
 export function normalizeDockerComposeEnginePayload(
