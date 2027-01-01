@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
-import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SrOnly } from '../components/SrOnly';
 import {
   WorkbenchErrorState,
@@ -186,8 +185,7 @@ export function MiCloudBackupWorkbench() {
   const [e2eeAccount, setE2eeAccount] = useState<MiCloudAccountSummary | null>(null);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<MiCloudTaskSummary | null>(null);
-  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<MiCloudAccountSummary | null>(null);
-  const [confirmDeleteTask, setConfirmDeleteTask] = useState<MiCloudTaskSummary | null>(null);
+  const confirmAction = useConfirmAction();
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [tabRefreshing, setTabRefreshing] = useState(false);
 
@@ -211,14 +209,6 @@ export function MiCloudBackupWorkbench() {
   const tasksRef = useRef<MiCloudTaskSummary[]>([]);
   const pendingScrollTaskIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const [modalBusy, setModalBusy] = useState(false);
-  const [modalError, setModalError] = useState('');
-  const [modalErrorSeq, setModalErrorSeq] = useState(0);
-
-  const showModalError = useCallback((msg: string) => {
-    setModalError(msg);
-    setModalErrorSeq((s) => s + 1);
-  }, []);
 
   // Full and partial reads publish to the same state; a later request owns it.
   const abortRef = useRef<AbortController | null>(null);
@@ -1233,11 +1223,33 @@ export function MiCloudBackupWorkbench() {
                         </button>
                         <button
                           type="button"
+                          id={`mcb-delete-task-${task.id}`}
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           data-testid={`mcb-delete-task-${task.id}`}
                           onClick={() => {
-                            setModalError('');
-                            setConfirmDeleteTask(task);
+                            confirmAction.requestConfirm({
+                              modalId: 'mcb-delete-task-modal',
+                              title: `删除任务：${task.name}`,
+                              info: (
+                                <>
+                                  删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的本地文件。
+                                </>
+                              ),
+                              confirmLabel: '确认删除',
+                              busyLabel: '正在删除…',
+                              triggerElementId: `mcb-delete-task-${task.id}`,
+                              confirmTestId: 'mcb-confirm-delete-task-btn',
+                              errorTestId: 'mcb-delete-task-error',
+                              onConfirm: async () => {
+                                try {
+                                  await mcbPost('tasks/delete', { taskId: task.id });
+                                  toast('已删除备份任务（NAS 已备份文件保持不变）');
+                                  void refreshState(true);
+                                } catch (e) {
+                                  return { ok: false, error: e instanceof Error ? e.message : '删除任务失败' };
+                                }
+                              },
+                            });
                           }}
                         >
                           删除
@@ -1497,11 +1509,36 @@ export function MiCloudBackupWorkbench() {
                         </button>
                         <button
                           type="button"
+                          id={`mcb-delete-account-${acct.accountId}`}
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           data-testid={`mcb-delete-account-${acct.accountId}`}
                           onClick={() => {
-                            setModalError('');
-                            setConfirmDeleteAccount(acct);
+                            confirmAction.requestConfirm({
+                              modalId: 'mcb-delete-account-modal',
+                              title: `移除账号：${acct.nickname}`,
+                              warning: (
+                                <>
+                                  移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的本地文件。
+                                </>
+                              ),
+                              confirmLabel: '确认移除',
+                              busyLabel: '正在移除…',
+                              triggerElementId: `mcb-delete-account-${acct.accountId}`,
+                              confirmTestId: 'mcb-confirm-delete-account-btn',
+                              errorTestId: 'mcb-delete-account-error',
+                              onConfirm: async () => {
+                                try {
+                                  await mcbPost('accounts/delete', {
+                                    accountId: acct.accountId,
+                                    deleteTasks: true,
+                                  });
+                                  toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
+                                  void refreshState(true);
+                                } catch (e) {
+                                  return { ok: false, error: e instanceof Error ? e.message : '移除账号失败' };
+                                }
+                              },
+                            });
                           }}
                         >
                           移除账号
@@ -1935,144 +1972,7 @@ export function MiCloudBackupWorkbench() {
           });
         }} />}
 
-      <HyperGlassModal
-        isOpen={Boolean(confirmDeleteAccount)}
-        modalId="mcb-delete-account-modal"
-        closeDisabled={modalBusy}
-        title={`移除账号：${confirmDeleteAccount?.nickname || ''}`}
-        onClose={() => {
-          setModalError('');
-          setConfirmDeleteAccount(null);
-        }}
-        footer={
-          <div className="mcb-modal-footer-stack">
-            {modalError ? (
-              <div
-                key={modalErrorSeq}
-                role="alert"
-                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-                data-testid="mcb-delete-account-error"
-              >
-                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
-                  {modalError}
-                </ScrollableRegion>
-              </div>
-            ) : null}
-            <div className="mcb-modal-footer-actions">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={modalBusy}
-                onClick={() => {
-                  setModalError('');
-                  setConfirmDeleteAccount(null);
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger"
-                disabled={modalBusy}
-                data-testid="mcb-confirm-delete-account-btn"
-                onClick={async () => {
-                  if (!confirmDeleteAccount || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('accounts/delete', {
-                      accountId: confirmDeleteAccount.accountId,
-                      deleteTasks: true,
-                    });
-                    setConfirmDeleteAccount(null);
-                    setModalError('');
-                    toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '移除账号失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-              >
-                确认移除
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <p className="hg-modal-warn-box">
-          移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的本地文件。
-        </p>
-      </HyperGlassModal>
-
-      <HyperGlassModal
-        isOpen={Boolean(confirmDeleteTask)}
-        modalId="mcb-delete-task-modal"
-        closeDisabled={modalBusy}
-        title={`删除任务：${confirmDeleteTask?.name || ''}`}
-        onClose={() => {
-          setModalError('');
-          setConfirmDeleteTask(null);
-        }}
-        footer={
-          <div className="mcb-modal-footer-stack">
-            {modalError ? (
-              <div
-                key={modalErrorSeq}
-                role="alert"
-                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-                data-testid="mcb-delete-task-error"
-              >
-                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
-                  {modalError}
-                </ScrollableRegion>
-              </div>
-            ) : null}
-            <div className="mcb-modal-footer-actions">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={modalBusy}
-                onClick={() => {
-                  setModalError('');
-                  setConfirmDeleteTask(null);
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger"
-                disabled={modalBusy}
-                data-testid="mcb-confirm-delete-task-btn"
-                onClick={async () => {
-                  if (!confirmDeleteTask || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('tasks/delete', { taskId: confirmDeleteTask.id });
-                    setConfirmDeleteTask(null);
-                    setModalError('');
-                    toast('已删除备份任务（NAS 已备份文件保持不变）');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '删除任务失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-              >
-                确认删除
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <p className="hg-modal-info-box">
-          删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的本地文件。
-        </p>
-      </HyperGlassModal>
+      <ConfirmActionModal {...confirmAction.modalProps} />
 
       <BatchManageTasksModal
         isOpen={batchModalOpen}

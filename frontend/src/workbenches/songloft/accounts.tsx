@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { ConfirmActionModal, useConfirmAction } from '../../components/ConfirmActionModal';
 import { useToast } from '../../components/NotificationCenterProvider';
 import {
   closeReservedXiaomiAuthPopup,
@@ -97,9 +97,7 @@ export function SongloftAccounts({
   const toast = useToast();
   const bindButtonRef = useRef<HTMLButtonElement>(null);
   const [modalOpen, setModalOpen] = useState(false);
-  const [logoutTarget, setLogoutTarget] = useState<{ id: string; name: string } | null>(null);
-  const [logoutBusy, setLogoutBusy] = useState(false);
-  const [logoutError, setLogoutError] = useState('');
+  const confirmAction = useConfirmAction();
   const [tab, setTab] = useState<LoginTab>('qr');
   const [login, setLogin] = useState<Login | null>(null);
   const [qrStatus, setQrStatus] = useState<string>('');
@@ -437,25 +435,17 @@ export function SongloftAccounts({
     />
   );
 
-  const handleConfirmLogout = async () => {
-    if (!logoutTarget || logoutBusy) return;
-    const target = logoutTarget;
-    setLogoutBusy(true);
-    setLogoutError('');
+  const handleConfirmLogout = async (target: { id: string; name: string }) => {
     let message = '已退出小米账号。';
     try {
       await post<{ accountId: string; loggedOut: boolean }>('auth/logout', { accountId: target.id });
     } catch (e) {
       if (!(e instanceof SongloftApiError && e.code === 'ACCOUNT_NOT_FOUND')) {
-        setLogoutError(e instanceof Error ? e.message : '退出登录失败，请稍后重试');
-        return;
+        return { ok: false, error: e instanceof Error ? e.message : '退出登录失败，请稍后重试' };
       }
       message = '该小米账号已退出。';
-    } finally {
-      setLogoutBusy(false);
     }
     onLogout(target.id);
-    setLogoutTarget(null);
     setProgress(message);
     toast(message);
     onRefresh();
@@ -476,10 +466,20 @@ export function SongloftAccounts({
               id={`sl-logout-account-${account.id}`}
               data-testid={`sl-logout-account-${account.id}`}
               className="hg-btn hg-btn-sm hg-btn-danger-subtle"
-              disabled={qrBusy || cancelling || modalOpen || logoutBusy}
+              disabled={qrBusy || cancelling || modalOpen || confirmAction.busy}
               onClick={() => {
-                setLogoutError('');
-                setLogoutTarget({ id: account.id, name: account.name });
+                confirmAction.requestConfirm({
+                  modalId: 'sl-logout-confirm',
+                  title: '退出小米账号',
+                  warning: `退出后将移除账号「${account.name}」在 NAS 上保存的小米登录凭据及云端播放进度，该账号下的小爱音箱将不可用；本地曲库与歌单不受影响。`,
+                  confirmLabel: '确认退出',
+                  busyLabel: '正在退出…',
+                  triggerElementId: `sl-logout-account-${account.id}`,
+                  triggerRef: bindButtonRef,
+                  confirmTestId: 'sl-confirm-logout-btn',
+                  errorTestId: 'sl-logout-error',
+                  onConfirm: () => handleConfirmLogout({ id: account.id, name: account.name }),
+                });
               }}
             >
               退出登录
@@ -491,59 +491,12 @@ export function SongloftAccounts({
     {!modalOpen && progress && <p role="status">{progress}</p>}
     {readError && <p role="alert" className="hg-modal-danger-box">{readError}</p>}
     <div className="sl-row">
-      <button ref={bindButtonRef} className="hg-btn" type="button" aria-disabled={qrBusy || cancelling || modalOpen || logoutBusy}
-        id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen && !logoutBusy) startLogin(); }}>
+      <button ref={bindButtonRef} className="hg-btn" type="button" aria-disabled={qrBusy || cancelling || modalOpen || confirmAction.busy}
+        id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen && !confirmAction.busy) startLogin(); }}>
         {triggerLabel}
       </button>
     </div>
-    <HyperGlassModal
-      isOpen={Boolean(logoutTarget)}
-      modalId="sl-logout-confirm"
-      triggerElementId={logoutTarget ? `sl-logout-account-${logoutTarget.id}` : undefined}
-      triggerRef={bindButtonRef}
-      title="退出小米账号"
-      closeDisabled={logoutBusy}
-      onClose={() => {
-        if (logoutBusy) return;
-        setLogoutError('');
-        setLogoutTarget(null);
-      }}
-      footer={
-        <>
-          <button
-            type="button"
-            className="hg-btn"
-            disabled={logoutBusy}
-            onClick={() => {
-              setLogoutError('');
-              setLogoutTarget(null);
-            }}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className="hg-btn hg-btn-danger-solid"
-            data-testid="sl-confirm-logout-btn"
-            disabled={logoutBusy}
-            onClick={() => void handleConfirmLogout()}
-          >
-            {logoutBusy ? '正在退出…' : '确认退出'}
-          </button>
-        </>
-      }
-    >
-      <div className="hg-workbench-stack" style={{ gap: 12 }}>
-        <p className="hg-modal-warn-box" style={{ margin: 0 }}>
-          退出后将移除账号「{logoutTarget?.name || ''}」在 NAS 上保存的小米登录凭据及云端播放进度，该账号下的小爱音箱将不可用；本地曲库与歌单不受影响。
-        </p>
-        {logoutError ? (
-          <p role="alert" className="hg-modal-danger-box" data-testid="sl-logout-error" style={{ margin: 0 }}>
-            {logoutError}
-          </p>
-        ) : null}
-      </div>
-    </HyperGlassModal>
+    <ConfirmActionModal {...confirmAction.modalProps} />
     <XiaomiAccountLoginModal
       isOpen={modalOpen}
       modalId="sl-login-modal"
