@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -83,6 +84,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                             statvfs.assert_not_called()
 
             self.assertTrue(pool.is_dir())
+            self.assertTrue(backend.flush_history(force=True))
             saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
             reloaded = dm.DeviceMonitorBackend(state_dir=root / "state")
             self.assertEqual(reloaded.get_history()["points"], saved)
@@ -258,6 +260,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             backend.record_history_point(backend.sample_live_snapshot())
 
             # Include a point persisted by an older version alongside the new samples.
+            self.assertTrue(backend.flush_history(force=True))
             saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
             legacy = {"at": saved[0]["at"] - 60000, "cpuPercent": 12.5, "storagePercent": 60.0}
             backend.history_file.write_text(json.dumps([legacy, *saved]), encoding="utf-8")
@@ -879,6 +882,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 backend.ups.set_policy(True)
                 backend.ups.tick()
                 backend.record_history_point()
+                self.assertTrue(backend.flush_history(force=True))
                 target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
                 expected_gid = dm.resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "dm-proxy" / "http.sock"
@@ -1114,6 +1118,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 self.assertEqual([pt["at"] for pt in client_points], [500_000])
 
                 # 8. Service restart + first sample within 54s replacing tail -> new epoch forces full fallback
+                self.assertTrue(backend.flush_history(force=True))
                 restarted = dm.DeviceMonitorBackend(
                     state_dir=root / "state",
                     pool_mount=root / "pool0",
@@ -1149,6 +1154,221 @@ class DeviceManagerBackendTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_history_flush_runs_outside_history_lock_without_blocking_readers_or_dropping_dirty_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1_700_000_000.0)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+                history_flush_interval_sec=0,
+            )
+
+            def make_snap(at_ms: int, cpu: float) -> dict[str, Any]:
+                return {
+                    "sampledAtMs": at_ms,
+                    "cpu": {"percent": cpu},
+                    "memory": {"percent": 40.0},
+                    "storage": {"percent": 50.0, "usedBytes": 1024 * 1024},
+                    "sensors": {"summary": {"maxCelsius": 45.0}, "fans": [{"rpm": 1200}]},
+                    "network": {"rxBps": 100, "txBps": 200},
+                    "diskIo": {"readBps": 300, "writeBps": 400},
+                }
+
+            real_atomic_write_bytes = dm._atomic_write_bytes
+            write_started = threading.Event()
+            allow_write_finish = threading.Event()
+            lock_held_during_write: list[bool] = []
+            write_calls = 0
+
+            def slow_atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                nonlocal write_calls
+                write_calls += 1
+                acquired = backend._history_lock.acquire(blocking=False)
+                lock_held_during_write.append(not acquired)
+                if acquired:
+                    backend._history_lock.release()
+                if write_calls == 1:
+                    write_started.set()
+                    self.assertTrue(allow_write_finish.wait(timeout=5.0))
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=slow_atomic_write_bytes):
+                writer = threading.Thread(
+                    target=backend.record_history_point,
+                    args=(make_snap(60_000, 11.0),),
+                    daemon=True,
+                )
+                writer.start()
+                self.assertTrue(write_started.wait(timeout=5.0))
+
+                # Concurrent reader must acquire _history_lock immediately while disk I/O is blocked.
+                reader_done = threading.Event()
+                reader_result: list[dict[str, Any]] = []
+
+                def _read() -> None:
+                    reader_result.append(backend.get_history())
+                    reader_done.set()
+
+                reader = threading.Thread(target=_read, daemon=True)
+                reader.start()
+                self.assertTrue(reader_done.wait(timeout=1.0), "get_history() blocked on slow disk write")
+                self.assertEqual([pt["at"] for pt in reader_result[0]["points"]], [60_000])
+
+                # A new point arriving while the first flush is in flight must keep dirty state set.
+                backend.history_flush_interval_sec = 900.0
+                mid_writer_done = threading.Event()
+
+                def _mid_write() -> None:
+                    backend.record_history_point(make_snap(120_000, 22.0))
+                    mid_writer_done.set()
+
+                mid_writer = threading.Thread(target=_mid_write, daemon=True)
+                mid_writer.start()
+                self.assertTrue(mid_writer_done.wait(timeout=1.0), "record_history_point() blocked during unrelated flush")
+
+                allow_write_finish.set()
+                writer.join(timeout=5.0)
+                mid_writer.join(timeout=5.0)
+                self.assertFalse(writer.is_alive())
+                self.assertFalse(mid_writer.is_alive())
+
+                # First flush only persisted point 1; dirty state must still be pending for point 2.
+                on_disk_after_first = json.loads(backend.history_file.read_text(encoding="utf-8"))
+                self.assertEqual([pt["at"] for pt in on_disk_after_first], [60_000])
+                self.assertTrue(backend.flush_history(force=True))
+                self.assertFalse(backend.flush_history(force=True))
+                on_disk_after_second = json.loads(backend.history_file.read_text(encoding="utf-8"))
+                self.assertEqual([pt["at"] for pt in on_disk_after_second], [60_000, 120_000])
+                self.assertEqual(lock_held_during_write, [False, False])
+
+    def test_history_coalesces_15min_compact_json_and_flushes_immediately_on_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=0.0, walltime=1_700_000_000.0)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+            )
+            self.assertEqual(backend.history_flush_interval_sec, 900.0)
+
+            real_atomic_write_bytes = dm._atomic_write_bytes
+            history_writes: list[int] = []
+
+            def counting_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                if path == backend.history_file:
+                    history_writes.append(len(payload))
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=counting_write):
+                for idx in range(1, 1441):
+                    clock.advance(60.0)
+                    backend.record_history_point(
+                        {
+                            "sampledAtMs": int(clock.wall() * 1000),
+                            "cpu": {"percent": round((idx % 100) + 0.5, 1)},
+                            "memory": {"percent": 42.3},
+                            "storage": {"percent": 61.8, "usedBytes": 1_234_567_890_123},
+                            "sensors": {"summary": {"maxCelsius": 47.5}, "fans": [{"rpm": 1450}]},
+                            "network": {"rxBps": 123_456, "txBps": 654_321},
+                            "diskIo": {"readBps": 987_654, "writeBps": 456_789},
+                        }
+                    )
+
+            self.assertEqual(len(history_writes), 96)
+            raw_history = backend.history_file.read_bytes()
+            self.assertLess(len(raw_history), 285 * 1024)
+            self.assertNotIn(b"\n  ", raw_history)
+            parsed = json.loads(raw_history.decode("utf-8"))
+            self.assertEqual(len(parsed), 1440)
+            self.assertFalse(backend.flush_history(force=True))
+
+            # Other _atomic_write_json callers keep pretty-printed indent=2 formatting.
+            backend.ups.set_policy(True)
+            config_text = (root / "state" / "config.json").read_text(encoding="utf-8")
+            self.assertIn("\n  ", config_text)
+
+            # max_history_points <= 0 clears history and flushes immediately outside _history_lock.
+            clear_backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+                max_history_points=0,
+            )
+            lock_held_on_clear: list[bool] = []
+
+            def check_clear_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                acquired = clear_backend._history_lock.acquire(blocking=False)
+                lock_held_on_clear.append(not acquired)
+                if acquired:
+                    clear_backend._history_lock.release()
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=check_clear_write):
+                clear_backend.record_history_point(
+                    {
+                        "sampledAtMs": int(clock.wall() * 1000),
+                        "cpu": {"percent": 10.0},
+                        "memory": {"percent": 20.0},
+                        "storage": {"percent": 30.0, "usedBytes": 100},
+                        "sensors": {"summary": {"maxCelsius": 40.0}, "fans": []},
+                        "network": {"rxBps": 0, "txBps": 0},
+                        "diskIo": {"readBps": 0, "writeBps": 0},
+                    }
+                )
+            self.assertEqual(lock_held_on_clear, [False])
+            self.assertEqual(json.loads(clear_backend.history_file.read_text(encoding="utf-8")), [])
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM"), "SIGTERM required")
+    def test_main_flushes_dirty_history_on_sigterm_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+            state_dir = root / "state"
+
+            class _SigtermTriggerServer(dm.DeviceManagerHTTPServer):
+                def serve_forever(self, poll_interval: float = 0.05) -> None:
+                    self.backend.record_history_point(
+                        {
+                            "sampledAtMs": 1_700_000_060_000,
+                            "cpu": {"percent": 33.5},
+                            "memory": {"percent": 44.0},
+                            "storage": {"percent": 55.0, "usedBytes": 4096},
+                            "sensors": {"summary": {"maxCelsius": 41.0}, "fans": [{"rpm": 1200}]},
+                            "network": {"rxBps": 10, "txBps": 20},
+                            "diskIo": {"readBps": 30, "writeBps": 40},
+                        }
+                    )
+                    # Dirty point is buffered in memory and not yet written before SIGTERM.
+                    assert not self.backend.history_file.exists()
+                    threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+                    super().serve_forever(poll_interval=poll_interval)
+
+            with patch.object(dm, "DeviceManagerHTTPServer", _SigtermTriggerServer):
+                rc = dm.main(
+                    [
+                        "--host", "127.0.0.1",
+                        "--port", "0",
+                        "--unix-socket", "",
+                        "--user-id", "u10001",
+                        "--ui-dir", str(ui_dir),
+                        "--state-dir", str(state_dir),
+                        "--pool-mount", str(root / "pool0"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            history_file = state_dir / "history.json"
+            self.assertTrue(history_file.exists(), "history.json was not flushed on SIGTERM shutdown")
+            saved = json.loads(history_file.read_text(encoding="utf-8"))
+            self.assertTrue(any(pt["cpuPercent"] == 33.5 for pt in saved))
 
 
 if __name__ == "__main__":

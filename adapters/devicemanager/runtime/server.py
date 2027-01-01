@@ -374,8 +374,11 @@ def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
         raise
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
-    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600, *, compact: bool = False) -> None:
+    if compact:
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    else:
+        encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _atomic_write_bytes(path, encoded, mode=mode)
 
 
@@ -1312,6 +1315,7 @@ class DeviceMonitorBackend:
         drive_ttl_sec: int = 300,
         docker_stats_ttl_sec: int = 10,
         history_interval_sec: int = 60,
+        history_flush_interval_sec: float = 900.0,
         max_history_points: int = 1440,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -1332,6 +1336,7 @@ class DeviceMonitorBackend:
         self.drive_ttl_sec = drive_ttl_sec
         self.docker_stats_ttl_sec = docker_stats_ttl_sec
         self.history_interval_sec = history_interval_sec
+        self.history_flush_interval_sec = max(0.0, float(history_flush_interval_sec))
         self.max_history_points = max_history_points
         self.history_file = state_dir / "history.json"
 
@@ -1359,10 +1364,14 @@ class DeviceMonitorBackend:
         self._docker_payload_clock: float | None = None
 
         self._history_lock = threading.Lock()
+        self._history_io_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
         self._history_epoch: str = ""
         self._history_seq: int = 0
         self._history_meta: list[tuple[int, tuple[Any, ...]]] = []
+        self._history_dirty_gen: int = 0
+        self._history_flushed_gen: int = 0
+        self._history_last_flush_clock: float = self.clock()
         self._reset_history_meta_locked()
 
         self.ups = UpsMonitor(
@@ -1389,11 +1398,40 @@ class DeviceMonitorBackend:
             pass
         return []
 
-    def _save_history_locked(self) -> None:
-        try:
-            _atomic_write_json(self.history_file, self._history, mode=0o600)
-        except OSError:
-            pass
+    def flush_history(self, force: bool = True) -> bool:
+        """Persist dirty history points as compact JSON outside `_history_lock`."""
+        if not force:
+            now_bt = self.clock()
+            with self._history_lock:
+                if self._history_dirty_gen <= self._history_flushed_gen:
+                    return False
+                if (
+                    self.history_flush_interval_sec > 0
+                    and (now_bt - self._history_last_flush_clock) < self.history_flush_interval_sec
+                ):
+                    return False
+        with self._history_io_lock:
+            now_bt = self.clock()
+            with self._history_lock:
+                dirty_gen = self._history_dirty_gen
+                if dirty_gen <= self._history_flushed_gen:
+                    return False
+                if (
+                    not force
+                    and self.history_flush_interval_sec > 0
+                    and (now_bt - self._history_last_flush_clock) < self.history_flush_interval_sec
+                ):
+                    return False
+                snapshot = [dict(item) for item in self._history]
+            try:
+                _atomic_write_json(self.history_file, snapshot, mode=0o600, compact=True)
+            except OSError:
+                return False
+            with self._history_lock:
+                if dirty_gen > self._history_flushed_gen:
+                    self._history_flushed_gen = dirty_gen
+                self._history_last_flush_clock = now_bt
+            return True
 
     def _reset_history_meta_locked(self) -> None:
         self._history_epoch = secrets.token_hex(6)
@@ -1601,30 +1639,33 @@ class DeviceMonitorBackend:
             "diskIoBps": disk_total,
         }
         window_ms = int(self.history_interval_sec * 900)
+        force_flush = False
         with self._history_lock:
             self._sync_history_meta_locked()
             if self.max_history_points <= 0:
                 self._history.clear()
                 self._reset_history_meta_locked()
-                self._save_history_locked()
-                return point
-            last_at: int | None = None
-            if self._history:
-                raw_last_at = self._history[-1].get("at", 0)
-                if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
-                    last_at = int(raw_last_at)
-            self._history_seq += 1
-            fp = _history_point_fingerprint(point)
-            if last_at is not None and (point["at"] - last_at) < window_ms:
-                self._history[-1] = point
-                self._history_meta[-1] = (self._history_seq, fp)
+                self._history_dirty_gen += 1
+                force_flush = True
             else:
-                self._history.append(point)
-                self._history_meta.append((self._history_seq, fp))
-            if len(self._history) > self.max_history_points:
-                del self._history[: -self.max_history_points]
-                del self._history_meta[: -self.max_history_points]
-            self._save_history_locked()
+                last_at: int | None = None
+                if self._history:
+                    raw_last_at = self._history[-1].get("at", 0)
+                    if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
+                        last_at = int(raw_last_at)
+                self._history_seq += 1
+                fp = _history_point_fingerprint(point)
+                if last_at is not None and (point["at"] - last_at) < window_ms:
+                    self._history[-1] = point
+                    self._history_meta[-1] = (self._history_seq, fp)
+                else:
+                    self._history.append(point)
+                    self._history_meta.append((self._history_seq, fp))
+                if len(self._history) > self.max_history_points:
+                    del self._history[: -self.max_history_points]
+                    del self._history_meta[: -self.max_history_points]
+                self._history_dirty_gen += 1
+        self.flush_history(force=force_flush)
         return point
 
     def get_history(self, cursor: str | None = None) -> dict[str, Any]:
@@ -3648,6 +3689,7 @@ def main(argv: list[str] | None = None) -> int:
             stop_event.set()
             for wt in worker_threads:
                 wt.join(timeout=3.0)
+            backend.flush_history(force=True)
 
 
 if __name__ == "__main__":
