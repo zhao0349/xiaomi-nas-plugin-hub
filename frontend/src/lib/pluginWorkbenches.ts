@@ -690,6 +690,8 @@ export interface DockerContainerItem {
   ports: string;
   cpuPercent: number;
   memoryText: string;
+  cpuLimitCores?: number;
+  memoryLimitBytes?: number;
   restartPolicy: DockerRestartPolicy;
   protectedSystem?: boolean;
   composeProject?: string;
@@ -697,6 +699,43 @@ export interface DockerContainerItem {
   upgradeSupported?: boolean;
   upgradeDisabledReason?: string;
 }
+
+export interface DockerContainerPortMapping {
+  hostIp?: string;
+  hostPort?: number;
+  containerPort: number;
+  protocol: 'tcp' | 'udp';
+}
+
+export interface DockerContainerMountSpec {
+  type: 'bind' | 'volume';
+  source: string;
+  target: string;
+  readOnly: boolean;
+}
+
+export interface DockerContainerEnvVar {
+  key: string;
+  value: string;
+}
+
+export interface DockerContainerConfigSpec {
+  schemaVersion: number;
+  kind: 'dockerctl.container-config';
+  name: string;
+  image: string;
+  restartPolicy: DockerRestartPolicy;
+  network: string;
+  ports: DockerContainerPortMapping[];
+  mounts: DockerContainerMountSpec[];
+  env: DockerContainerEnvVar[];
+  cpuLimitCores: number;
+  memoryLimitBytes: number;
+  privileged: boolean;
+  devices: string[];
+}
+
+export type DockerContainerWizardMode = 'create' | 'duplicate' | 'edit';
 
 export interface DockerPendingContainerUpgradeItem {
   transactionId: string;
@@ -813,11 +852,12 @@ export interface DockerHostPrivilegeFinding {
 }
 
 export interface DockerHostPrivilegeConfirmPayload {
-  actionKind: 'compose_up' | 'compose_engine_install';
+  actionKind: 'compose_up' | 'compose_engine_install' | 'container_create' | 'container_recreate';
   message: string;
   warning: string;
   findings: DockerHostPrivilegeFinding[];
   stackName?: string;
+  containerName?: string;
   sourceMode?: 'official' | 'custom';
   url?: string;
   requestedSha256?: string;
@@ -1132,7 +1172,7 @@ function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeF
 
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
-  fallbackActionKind: 'compose_up' | 'compose_engine_install',
+  fallbackActionKind: DockerHostPrivilegeConfirmPayload['actionKind'],
 ): DockerHostPrivilegeConfirmPayload | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -1141,8 +1181,11 @@ export function parseHostPrivilegeConfirmPayload(
   if (obj.errorCode !== 'HOST_PRIVILEGE_CONFIRM_REQUIRED') {
     return null;
   }
-  const actionKind =
-    obj.actionKind === 'compose_engine_install' || obj.actionKind === 'compose_up'
+  const actionKind: DockerHostPrivilegeConfirmPayload['actionKind'] =
+    obj.actionKind === 'compose_engine_install' ||
+    obj.actionKind === 'compose_up' ||
+    obj.actionKind === 'container_create' ||
+    obj.actionKind === 'container_recreate'
       ? obj.actionKind
       : fallbackActionKind;
   const findings = normalizeDockerFindingsList(obj.findings);
@@ -1159,6 +1202,7 @@ export function parseHostPrivilegeConfirmPayload(
         : '一旦授权宿主级能力（如特权容器、Docker Socket 或系统路径挂载），容器可能绕过管理边界并影响系统组件或数据目录。',
     findings,
     stackName: typeof obj.stackName === 'string' ? obj.stackName : undefined,
+    containerName: typeof obj.containerName === 'string' ? obj.containerName : undefined,
     sourceMode: obj.sourceMode === 'official' || obj.sourceMode === 'custom' ? obj.sourceMode : undefined,
     url: typeof obj.url === 'string' ? obj.url : undefined,
     requestedSha256: typeof obj.requestedSha256 === 'string' ? obj.requestedSha256 : undefined,
@@ -1273,6 +1317,194 @@ export function resolveDockerContainerUpgradeEligibility(
   return { supported: true, reason: '' };
 }
 
+export const DOCKER_MIN_MEMORY_LIMIT_MIB = 16;
+export const DOCKER_MAX_MEMORY_LIMIT_MIB = 1024 * 1024;
+export const DOCKER_MIN_CPU_LIMIT_CORES = 0.05;
+export const DOCKER_MAX_CPU_LIMIT_CORES = 128;
+
+export function formatDockerCpuLimit(cores?: number): string {
+  if (!cores || !Number.isFinite(cores) || cores <= 0) {
+    return '不限';
+  }
+  const rounded = Number(cores.toFixed(2));
+  return `${rounded} 核`;
+}
+
+export function formatDockerMemoryLimit(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) {
+    return '不限';
+  }
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 1024 && Number.isInteger(Number((mib / 1024).toFixed(2)))) {
+    return `${Number((mib / 1024).toFixed(2))} GiB`;
+  }
+  if (mib >= 1024) {
+    return `${(mib / 1024).toFixed(2).replace(/\.?0+$/, '')} GiB`;
+  }
+  return `${Math.round(mib)} MiB`;
+}
+
+export function validateDockerResourceLimitInput(
+  cpuInput: string,
+  memoryMibInput: string,
+): { ok: true; cpuLimitCores: number; memoryLimitBytes: number } | { ok: false; error: string } {
+  const cpuTrim = cpuInput.trim();
+  const memTrim = memoryMibInput.trim();
+  let cpuLimitCores = 0;
+  if (cpuTrim !== '' && cpuTrim !== '0') {
+    const parsedCpu = Number(cpuTrim);
+    if (!Number.isFinite(parsedCpu) || parsedCpu < 0) {
+      return { ok: false, error: 'CPU 上限必须为非负数字（留空或 0 表示不限制）' };
+    }
+    if (parsedCpu > 0 && (parsedCpu < DOCKER_MIN_CPU_LIMIT_CORES || parsedCpu > DOCKER_MAX_CPU_LIMIT_CORES)) {
+      return {
+        ok: false,
+        error: `CPU 上限须在 ${DOCKER_MIN_CPU_LIMIT_CORES} 至 ${DOCKER_MAX_CPU_LIMIT_CORES} 核之间（留空或 0 表示不限制）`,
+      };
+    }
+    cpuLimitCores = Number(parsedCpu.toFixed(4));
+  }
+  let memoryLimitBytes = 0;
+  if (memTrim !== '' && memTrim !== '0') {
+    const parsedMem = Number(memTrim);
+    if (!Number.isFinite(parsedMem) || !Number.isInteger(parsedMem) || parsedMem < 0) {
+      return { ok: false, error: '内存上限必须为非负整数（单位 MiB，留空或 0 表示不限制）' };
+    }
+    if (parsedMem > 0 && (parsedMem < DOCKER_MIN_MEMORY_LIMIT_MIB || parsedMem > DOCKER_MAX_MEMORY_LIMIT_MIB)) {
+      return {
+        ok: false,
+        error: `内存上限最小为 ${DOCKER_MIN_MEMORY_LIMIT_MIB} MiB（留空或 0 表示不限制）`,
+      };
+    }
+    memoryLimitBytes = parsedMem * 1024 * 1024;
+  }
+  return { ok: true, cpuLimitCores, memoryLimitBytes };
+}
+
+export function normalizeDockerContainerConfigSpec(raw: unknown): DockerContainerConfigSpec | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  const image = typeof obj.image === 'string' ? obj.image.trim() : '';
+  const rawPolicy = typeof obj.restartPolicy === 'string' ? obj.restartPolicy.trim() : 'unless-stopped';
+  const restartPolicy: DockerRestartPolicy =
+    rawPolicy === 'no' || rawPolicy === 'always' || rawPolicy === 'unless-stopped' || rawPolicy === 'on-failure'
+      ? rawPolicy
+      : 'unless-stopped';
+  const network = typeof obj.network === 'string' && obj.network.trim() ? obj.network.trim() : 'bridge';
+
+  const ports: DockerContainerPortMapping[] = [];
+  if (Array.isArray(obj.ports)) {
+    for (const item of obj.ports) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const containerPort = Number(p.containerPort);
+      if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) continue;
+      const protocol: 'tcp' | 'udp' = p.protocol === 'udp' ? 'udp' : 'tcp';
+      const rawHostPort = p.hostPort;
+      const hostPort =
+        rawHostPort !== undefined && rawHostPort !== null && rawHostPort !== ''
+          ? Number(rawHostPort)
+          : undefined;
+      const entry: DockerContainerPortMapping = { containerPort, protocol };
+      if (hostPort !== undefined && Number.isInteger(hostPort) && hostPort >= 1 && hostPort <= 65535) {
+        entry.hostPort = hostPort;
+      }
+      if (typeof p.hostIp === 'string' && p.hostIp.trim()) {
+        entry.hostIp = p.hostIp.trim();
+      }
+      ports.push(entry);
+    }
+  }
+
+  const mounts: DockerContainerMountSpec[] = [];
+  if (Array.isArray(obj.mounts)) {
+    for (const item of obj.mounts) {
+      if (!item || typeof item !== 'object') continue;
+      const m = item as Record<string, unknown>;
+      const type: 'bind' | 'volume' = m.type === 'volume' ? 'volume' : 'bind';
+      const source = typeof m.source === 'string' ? m.source.trim() : '';
+      const target = typeof m.target === 'string' ? m.target.trim() : '';
+      if (!source || !target) continue;
+      mounts.push({ type, source, target, readOnly: Boolean(m.readOnly) });
+    }
+  }
+
+  const env: DockerContainerEnvVar[] = [];
+  if (Array.isArray(obj.env)) {
+    for (const item of obj.env) {
+      if (typeof item === 'string' && item.includes('=')) {
+        const eqIdx = item.indexOf('=');
+        const key = item.slice(0, eqIdx).trim();
+        const value = item.slice(eqIdx + 1);
+        if (key) env.push({ key, value });
+      } else if (item && typeof item === 'object') {
+        const e = item as Record<string, unknown>;
+        const key = typeof e.key === 'string' ? e.key.trim() : '';
+        const value = e.value === undefined || e.value === null ? '' : String(e.value);
+        if (key) env.push({ key, value });
+      }
+    }
+  }
+
+  const rawCpu = Number(obj.cpuLimitCores ?? 0);
+  const cpuLimitCores = Number.isFinite(rawCpu) && rawCpu > 0 ? Number(rawCpu.toFixed(4)) : 0;
+  const rawMem = Number(obj.memoryLimitBytes ?? 0);
+  const memoryLimitBytes = Number.isFinite(rawMem) && rawMem > 0 ? Math.floor(rawMem) : 0;
+  const devices = Array.isArray(obj.devices)
+    ? obj.devices.filter((d): d is string => typeof d === 'string' && Boolean(d.trim())).map((d) => d.trim())
+    : [];
+
+  return {
+    schemaVersion: 1,
+    kind: 'dockerctl.container-config',
+    name,
+    image,
+    restartPolicy,
+    network,
+    ports,
+    mounts,
+    env,
+    cpuLimitCores,
+    memoryLimitBytes,
+    privileged: Boolean(obj.privileged),
+    devices,
+  };
+}
+
+export function parseImportedDockerContainerConfigJson(
+  rawText: string,
+): { ok: true; config: DockerContainerConfigSpec } | { ok: false; error: string } {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, error: '请先选择或粘贴容器配置 JSON 内容' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'JSON 语法无效，请检查导入文件内容' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: '配置文件顶层必须为 JSON 对象' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const candidate =
+    obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config)
+      ? (obj.config as Record<string, unknown>)
+      : obj;
+  if (candidate.kind !== undefined && candidate.kind !== 'dockerctl.container-config') {
+    return { ok: false, error: '不支持的 JSON 配置类型（期望 dockerctl.container-config）' };
+  }
+  const normalized = normalizeDockerContainerConfigSpec(candidate);
+  if (!normalized || !normalized.image) {
+    return { ok: false, error: '导入配置缺少必需的 image 镜像字段' };
+  }
+  return { ok: true, config: normalized };
+}
+
 export function normalizeDockerComposeEnginePayload(
   raw: unknown,
 ): DockerComposeEngineStatus | null {
@@ -1351,6 +1583,8 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
         ? rawPolicy
         : 'no';
     const rawCpu = Number(raw.cpuPercent ?? raw.cpu_percent ?? 0);
+    const rawCpuLimit = Number(raw.cpuLimitCores ?? 0);
+    const rawMemLimit = Number(raw.memoryLimitBytes ?? 0);
     const protectedSystem = Boolean(raw.protectedSystem) || isProtectedDockerContainer(name);
     const composeProject = typeof raw.composeProject === 'string' ? raw.composeProject.trim() : '';
     const managedByHub = Boolean(raw.managedByHub);
@@ -1372,6 +1606,8 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
       ports: String(raw.ports ?? '-'),
       cpuPercent: Number.isFinite(rawCpu) ? rawCpu : 0,
       memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
+      cpuLimitCores: Number.isFinite(rawCpuLimit) && rawCpuLimit > 0 ? rawCpuLimit : 0,
+      memoryLimitBytes: Number.isFinite(rawMemLimit) && rawMemLimit > 0 ? Math.floor(rawMemLimit) : 0,
       restartPolicy,
       protectedSystem,
       composeProject,

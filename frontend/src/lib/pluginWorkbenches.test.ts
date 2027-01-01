@@ -144,10 +144,17 @@ import {
   buildHostPrivilegeChallengeTriplet,
   filterSelectedContainerIds,
   formatComposeStackUpdatedAt,
+  formatDockerCpuLimit,
+  formatDockerMemoryLimit,
   isDockerComposeEngineHealthy,
   isDownloadEngineHealthy,
+  normalizeDockerContainerConfigSpec,
+  normalizeDockerOverviewPayload,
+  parseHostPrivilegeConfirmPayload,
+  parseImportedDockerContainerConfigJson,
   resolveDockerComposeEnginePresentation,
   shouldConfirmComposeStackNameSwitch,
+  validateDockerResourceLimitInput,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
   cancelMobilePickerDraft,
@@ -5225,4 +5232,82 @@ test('buildDockerComposeStackRows merges stacks, unconfirmed deployments, and as
   assert.equal(formatComposeStackUpdatedAt(Number.NaN), '--');
   assert.match(formatComposeStackUpdatedAt(1_762_600_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
   assert.match(formatComposeStackUpdatedAt(1_762_600_000_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+});
+
+test('Docker single-container resource limits, JSON config import/export, and overview normalization', () => {
+  assert.equal(formatDockerCpuLimit(0), '不限');
+  assert.equal(formatDockerCpuLimit(2), '2 核');
+  assert.equal(formatDockerCpuLimit(1.5), '1.5 核');
+  assert.equal(formatDockerMemoryLimit(0), '不限');
+  assert.equal(formatDockerMemoryLimit(512 * 1024 * 1024), '512 MiB');
+  assert.equal(formatDockerMemoryLimit(2 * 1024 * 1024 * 1024), '2 GiB');
+
+  assert.deepEqual(validateDockerResourceLimitInput('', ''), {
+    ok: true,
+    cpuLimitCores: 0,
+    memoryLimitBytes: 0,
+  });
+  assert.deepEqual(validateDockerResourceLimitInput('2.5', '1024'), {
+    ok: true,
+    cpuLimitCores: 2.5,
+    memoryLimitBytes: 1024 * 1024 * 1024,
+  });
+  assert.equal(validateDockerResourceLimitInput('-1', '').ok, false);
+  assert.equal(validateDockerResourceLimitInput('0.01', '').ok, false);
+  assert.equal(validateDockerResourceLimitInput('', '8').ok, false);
+
+  const normalized = normalizeDockerContainerConfigSpec({
+    name: 'demo-web',
+    image: 'nginx:alpine',
+    restartPolicy: 'unless-stopped',
+    network: 'bridge',
+    ports: [{ hostPort: 8080, containerPort: 80, protocol: 'tcp' }],
+    mounts: [{ type: 'bind', source: '/nas/pool0/owner/data/web', target: '/usr/share/nginx/html', readOnly: true }],
+    env: [{ key: 'TZ', value: 'Asia/Shanghai' }],
+    cpuLimitCores: 2,
+    memoryLimitBytes: 512 * 1024 * 1024,
+  });
+  assert.ok(normalized);
+  assert.equal(normalized.name, 'demo-web');
+  assert.equal(normalized.ports.length, 1);
+  assert.equal(normalized.mounts.length, 1);
+
+  const parsed = parseImportedDockerContainerConfigJson(JSON.stringify({ config: normalized }));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.config?.image, 'nginx:alpine');
+  assert.equal(parseImportedDockerContainerConfigJson('{not json').ok, false);
+
+  const overview = normalizeDockerOverviewPayload({
+    containers: [
+      {
+        id: 'c1',
+        name: 'jellyfin-hw',
+        image: 'jellyfin/jellyfin:10.9.11',
+        state: 'running',
+        statusText: 'Up',
+        ports: '8096->8096/tcp',
+        cpuPercent: 5,
+        memoryText: '256 MB',
+        cpuLimitCores: 2,
+        memoryLimitBytes: 1024 * 1024 * 1024,
+        restartPolicy: 'unless-stopped',
+      },
+    ],
+  });
+  assert.ok(overview);
+  assert.equal(overview.containers[0].cpuLimitCores, 2);
+  assert.equal(overview.containers[0].memoryLimitBytes, 1024 * 1024 * 1024);
+
+  const hpCreate = parseHostPrivilegeConfirmPayload(
+    {
+      errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED',
+      actionKind: 'container_create',
+      containerName: 'priv-app',
+      findings: [{ code: 'PRIVILEGED', severity: 'high', title: '特权模式', detail: 'privileged: true' }],
+    },
+    'container_create',
+  );
+  assert.ok(hpCreate);
+  assert.equal(hpCreate.actionKind, 'container_create');
+  assert.equal(hpCreate.containerName, 'priv-app');
 });
