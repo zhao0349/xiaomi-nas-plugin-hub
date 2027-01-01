@@ -33,7 +33,7 @@
   outline-offset: -2px;
 }
 .hg-time-field input[aria-invalid="true"] { color: var(--status-danger-text); text-decoration: underline; }
-.hg-time-field input::selection { background: var(--accent-primary); color: white; }
+.hg-time-field input::selection { background: var(--btn-primary-bg-color); color: white; }
 .hg-time-colon { color: var(--text-secondary); }
 .hg-time-trigger {
   display: grid;
