@@ -308,7 +308,8 @@ test('scoped query rejects unscoped/mismatched reports and separates view filter
     onCopyJson() {},
   }));
   assert.ok(html.includes('仅筛选当前查看内容') && html.includes('hg-diagnostics-preview'));
-  assert.ok(html.includes('筛选当前页日志') && html.includes('查看技术详情（原始 JSON）') && html.includes('复制当前页 JSON'));
+  assert.ok(html.includes('筛选预览日志') && html.includes('查看技术详情（原始 JSON）') && html.includes('复制当前页 JSON'));
+  assert.ok(html.includes('ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响'));
   assert.ok(!html.includes('<details open'));
   assert.ok(!html.includes('hg-diagnostics-summary') && !html.includes('软件源与存储池'));
   assert.ok(html.includes('未知级别'));
@@ -360,8 +361,30 @@ test('DiagnosticsModal preserves overview summary and shows explicit time/export
     logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'ERROR', message: 'example', truncated: true }] },
   }, all);
   const allHtml = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: all, snapshot: allSnap }));
-  for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP','筛选当前页日志','[错误]']) assert.ok(allHtml.includes(token), token);
+  for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP','筛选预览日志','ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响','[错误]']) assert.ok(allHtml.includes(token), token);
   assert.ok(!allHtml.includes('<details open'));
+
+  const filteredQuery = { ...overview, scope: 'all' as const, windowMinutes: 60, level: 'error' as const, keyword: 'failed' };
+  const filteredSnap = serializeScopedDiagnosticsSnapshot({
+    ...report,
+    scope: { kind: 'all', pluginIds: [] },
+    options: { ...report.options, windowMinutes: 60, includeLogs: true },
+    logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'ERROR', message: 'sync failed', truncated: false }] },
+    pagination: { page: 1, hasMore: true, nextCursor: 'cursor-2', totalEntries: 70, pageSize: 200 },
+  }, filteredQuery);
+  const filteredPreviewParams = new URL(buildScopedDiagnosticsEndpoint(filteredQuery), 'https://test.invalid').searchParams;
+  const filteredExportParams = new URL(buildScopedDiagnosticsEndpoint(filteredQuery, true), 'https://test.invalid').searchParams;
+  assert.equal(filteredPreviewParams.get('level'), 'error');
+  assert.equal(filteredPreviewParams.get('keyword'), 'failed');
+  assert.deepEqual([...filteredExportParams.keys()].sort(), ['scope', 'windowMinutes']);
+  assert.equal(filteredExportParams.get('scope'), 'all');
+  assert.equal(filteredExportParams.get('windowMinutes'), '60');
+  const filteredHtml = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: filteredQuery, snapshot: filteredSnap }));
+  assert.ok(!filteredHtml.includes('<details open'));
+  const outsideDetailsHtml = filteredHtml.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '');
+  assert.ok(outsideDetailsHtml.includes('ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响'));
+  assert.ok(outsideDetailsHtml.includes('当前页 1 条 / 筛选后共 70 条'));
+  assert.ok(filteredHtml.includes('<summary class="hg-diag-disclosure-summary">筛选预览日志</summary>'));
 });
 
 test('ThemeSwitch renders compact icon-only controls and Hub overflow menu houses theme/diagnostics/logout', () => {

@@ -338,6 +338,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 className={`hg-diag-window-btn${query.windowMinutes === minutes ? ' is-selected' : ''}`}
                 onClick={() => { if (!loading) onQueryChange({ ...query, windowMinutes: minutes, page: 1, cursorHistory: [] }); }}>{windowLabel(minutes)}</button>)}
             </div>
+            <span className="hg-diagnostics-export-hint" data-testid="hg-diag-export-scope-hint">ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响。</span>
             <span className="hg-diagnostics-window-hint">内存日志在设备重启后会清空；磁盘日志仅保留有限文件，同一事件可能同时出现在两者中。“全部可用”不代表完整历史记录。</span>
           </div>}
         </div>
@@ -357,7 +358,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
 
       {query.scope !== 'overview' && (
         <details className="hg-diag-disclosure" data-testid="hg-diag-filters-disclosure">
-          <summary className="hg-diag-disclosure-summary">筛选当前页日志</summary>
+          <summary className="hg-diag-disclosure-summary">筛选预览日志</summary>
           <form className="hg-diag-view-filters" onSubmit={(e) => {
             e.preventDefault();
             onQueryChange({ ...query, keyword: keyword.trim(), from: localTimeToUTC(from), to: localTimeToUTC(to), page: 1, cursorHistory: [] });
