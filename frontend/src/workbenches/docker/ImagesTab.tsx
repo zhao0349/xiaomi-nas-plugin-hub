@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { validateDockerImageRef } from '../../utils/formValidators';
 import type { DockerImageItem } from './model';
 
 export interface ImagesTabProps {
@@ -20,10 +21,18 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
   onRequestRemoveImage,
 }) => {
   const [pullInput, setPullInput] = useState('');
+  const [pullImageError, setPullImageError] = useState<string | null>(null);
   const hasActiveOp = Boolean(activePullOrComposeKind);
 
   const handlePull = async () => {
-    const ok = await onPullImage(pullInput);
+    const trimmed = pullInput.trim();
+    const imageCheck = validateDockerImageRef(trimmed);
+    if (!imageCheck.valid) {
+      setPullImageError(imageCheck.message);
+      return;
+    }
+    setPullImageError(null);
+    const ok = await onPullImage(trimmed);
     if (ok) {
       setPullInput('');
     }
@@ -36,10 +45,17 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
           type="text"
           className="hg-input"
           aria-label="镜像名称与标签"
+          aria-invalid={pullImageError ? true : undefined}
+          aria-describedby={pullImageError ? 'docker-pull-image-error' : undefined}
           placeholder="输入镜像名称与标签（如 lscr.io/linuxserver/transmission:latest）"
           value={pullInput}
           disabled={hasActiveOp || mutationBusy}
-          onChange={(e) => setPullInput(e.target.value)}
+          onChange={(e) => {
+            setPullInput(e.target.value);
+            if (pullImageError) {
+              setPullImageError(null);
+            }
+          }}
         />
         <button
           type="button"
@@ -52,6 +68,16 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
           <span>{activePullOrComposeKind === 'pull_image' ? '正在拉取镜像…' : '拉取镜像'}</span>
         </button>
       </div>
+      {pullImageError ? (
+        <div
+          id="docker-pull-image-error"
+          role="alert"
+          className="hg-modal-danger-box"
+          data-testid="docker-pull-image-error"
+        >
+          {pullImageError}
+        </div>
+      ) : null}
 
       <div className="hg-dm-docker-list">
         {sortedImages.length === 0 ? (

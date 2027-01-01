@@ -5,7 +5,6 @@ import {
   createComposeDraftFromDetail,
   createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
-  inferComposeStackName,
   isComposeDraftDirty,
   reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
@@ -17,6 +16,13 @@ import {
   type PendingComposeSwitchAction,
 } from '../lib/composeDraftState';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
+import {
+  normalizeComposeStackName,
+  resolveComposeStackName,
+  validateComposeStackName,
+  validateComposeYaml,
+  validateDockerImageRef,
+} from '../utils/formValidators';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
@@ -169,6 +175,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
     () => initialLiveSnapshot !== null,
   );
+  const [composeStackError, setComposeStackError] = useState<string | null>(null);
+  const [composeYamlError, setComposeYamlError] = useState<string | null>(null);
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
   notifActiveCountRef.current = notifSummary.activeCount;
@@ -806,11 +814,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     );
   };
 
-  const inferStackName = useCallback(
-    (): string => inferComposeStackName(composeStackName, composeYaml),
-    [composeStackName, composeYaml],
-  );
-
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
     sessionOpIdsRef.current.add(op.operationId);
@@ -1203,7 +1206,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handlePullImage = async (imageRef: string): Promise<boolean> => {
     const trimmed = imageRef.trim();
-    if (!trimmed) {
+    const imageCheck = validateDockerImageRef(trimmed);
+    if (!imageCheck.valid) {
       return false;
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -1692,8 +1696,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       submittedDraftOverride?: ComposeSubmittedDraftSnapshot;
     },
   ) => {
-    const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
+    const resolvedStack = normalizeComposeStackName(
+      opts?.stackNameOverride ?? resolveComposeStackName(composeStackName, targetYaml),
+    );
+    const stackCheck = validateComposeStackName(resolvedStack);
+    const yamlCheck = validateComposeYaml(targetYaml);
+    setComposeStackError(stackCheck.valid ? null : stackCheck.message);
+    setComposeYamlError(yamlCheck.valid ? null : yamlCheck.message);
+    if (!stackCheck.valid || !yamlCheck.valid) {
+      return;
+    }
     const targetEnv = opts?.envOverride ?? buildComposeEnvPayload(composeEnvRows);
     const isEditorDraftDeploy =
       opts?.stackNameOverride === undefined &&
@@ -1709,10 +1722,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(
         formatBackendUnavailableMessage(`验证并部署 Compose 编排栈 ${resolvedStack || ''}`),
       );
-      return;
-    }
-    if (!resolvedStack || !targetYaml.trim()) {
-      setStatusNotice('请填写 Compose 编排栈名称（小写字母/数字/连字符）与 YAML 内容');
       return;
     }
     setMutationBusy(true);
@@ -2446,13 +2455,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 });
               }}
               composeStackName={composeStackName}
-              onChangeComposeStackName={(nextName) =>
-                setComposeDraft((prev) => updateComposeDraftStackName(prev, nextName))
-              }
+              composeStackError={composeStackError}
+              onChangeComposeStackName={(nextName) => {
+                setComposeDraft((prev) => updateComposeDraftStackName(prev, nextName));
+                if (composeStackError) {
+                  setComposeStackError(null);
+                }
+              }}
               composeYaml={composeYaml}
-              onChangeComposeYaml={(nextYaml) =>
-                setComposeDraft((prev) => updateComposeDraftYaml(prev, nextYaml))
-              }
+              composeYamlError={composeYamlError}
+              onChangeComposeYaml={(nextYaml) => {
+                setComposeDraft((prev) => updateComposeDraftYaml(prev, nextYaml));
+                if (composeYamlError) {
+                  setComposeYamlError(null);
+                }
+                if (!composeStackName.trim() && composeStackError) {
+                  setComposeStackError(null);
+                }
+              }}
               selectedComposeStack={selectedComposeStack}
               composeStackLoading={composeStackLoading}
               composeDraftDirty={composeDraftDirty}

@@ -46,8 +46,10 @@ export interface ComposeTabProps {
   onInstallComposeEngine: (mode: 'official' | 'custom') => void;
   onRequestUninstallComposeEngine: () => void;
   composeStackName: string;
+  composeStackError: string | null;
   onChangeComposeStackName: (value: string) => void;
   composeYaml: string;
+  composeYamlError: string | null;
   onChangeComposeYaml: (value: string) => void;
   selectedComposeStack: string | null;
   composeStackLoading: boolean;
@@ -101,8 +103,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   onInstallComposeEngine,
   onRequestUninstallComposeEngine,
   composeStackName,
+  composeStackError,
   onChangeComposeStackName,
   composeYaml,
+  composeYamlError,
   onChangeComposeYaml,
   selectedComposeStack,
   composeStackLoading,
@@ -834,9 +838,22 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             className="hg-input hg-tabular-nums"
             placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
             value={composeStackName}
+            aria-invalid={composeStackError ? true : undefined}
+            aria-describedby={composeStackError ? 'docker-compose-stack-name-error' : undefined}
             onChange={(e) => onChangeComposeStackName(e.target.value)}
             data-testid="docker-compose-stack-name-input"
           />
+          {composeStackError ? (
+            <div
+              id="docker-compose-stack-name-error"
+              role="alert"
+              className="hg-modal-danger-box"
+              style={{ marginTop: 8 }}
+              data-testid="docker-compose-stack-name-error"
+            >
+              {composeStackError}
+            </div>
+          ) : null}
         </div>
         {composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0 ? (
           <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
@@ -854,11 +871,23 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         <HyperGlassTextarea
           variant="code"
           value={composeYaml}
+          aria-invalid={composeYamlError ? true : undefined}
+          aria-describedby={composeYamlError ? 'docker-compose-yaml-error' : undefined}
           onChange={(e) => onChangeComposeYaml(e.target.value)}
           placeholder="粘贴或输入 docker-compose.yml 配置内容…"
           aria-label="Docker Compose YAML 编辑器"
           rows={11}
         />
+        {composeYamlError ? (
+          <div
+            id="docker-compose-yaml-error"
+            role="alert"
+            className="hg-modal-danger-box"
+            data-testid="docker-compose-yaml-error"
+          >
+            {composeYamlError}
+          </div>
+        ) : null}
 
         <div className="hg-compose-env-panel" data-testid="docker-compose-env-panel">
           <div className="hg-wb-toolbar">
