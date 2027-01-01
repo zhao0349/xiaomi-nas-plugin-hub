@@ -14,7 +14,7 @@ from gallery import (PRIVATE_ALBUM_ID, apply_media_timestamp, backfill_gallery_j
 from paths import (VALID_RECORDER_CATEGORIES, compute_recorder_rel_path, compute_target_rel_path,
                    drive_disambiguated_segment, drive_smb_name_key, is_drive_disambiguated_name,
                    sanitize_album_dir_name, sanitize_media_filename)
-from rebuild import DirectStageSource, RebuildError
+from rebuild import RebuildError
 from rebuild_provider import snapshot_from_allocated_rows
 from recorder import download_and_decrypt_recording, list_recordings_ex
 from xmp import render_xmp_sidecar
@@ -178,40 +178,6 @@ class _MediaSource:
         item = self.items.get(entry.item_id)
         return dict(item) if item is not None else None
 
-    def stage_download(self, entry, *, metadata, cancel):
-        if entry.item_id not in self.items:
-            return None
-        return DirectStageSource(lambda staged_path: self._download_to_staging(entry, staged_path, metadata, cancel))
-
-    def _download_to_staging(self, entry, staged_path: Path, metadata, cancel) -> tuple[int, str] | None:
-        sandbox = self.service.sandbox
-        kwargs = dict(
-            sandbox=sandbox,
-            dest_dir=staged_path.parent,
-            final_filename=staged_path.name,
-            force_target_path=staged_path,
-            repair_mode="overwrite",
-            speed_limit_kbps=int(self.task.get("speedLimitKBps") or 0),
-            cancel_event=cancel,
-            resume_enabled=False,
-        )
-        account = self.task["accountId"]
-        item = self.items[entry.item_id]
-        if self.recorder:
-            result = download_and_decrypt_recording(
-                self.client, item, micloud_keys=self.service._micloud_key_map(account), **kwargs,
-            )
-        else:
-            result = download_and_decrypt_item(
-                self.client, item, is_shared=metadata["isShared"],
-                gallery_keys=self.service._gallery_key_map(account), **kwargs,
-            )
-        if isinstance(result, dict):
-            if result.get("status") != "downloaded" or ("path" in result and Path(result["path"]) != staged_path):
-                raise RebuildError("staged media download did not write expected target")
-            return int(result["fileSize"]), str(result["sha1"]).lower()
-        return None
-
     def fetch(self, entry, *, metadata, cancel):
         if entry.item_id not in self.items:
             return self._sidecar(metadata["anchor"], metadata)
@@ -222,6 +188,10 @@ class _MediaSource:
         # Reuse the sync downloader's block verification, speed limit and streamed
         # decryption. Never use system /tmp or the destination as scratch space.
         sandbox = self.service.sandbox
+        # KSS merges blocks into the raw file, then the planner streams that
+        # file to its verified destination staging file. At either peak two
+        # complete copies may coexist (apart from the existing user files).
+        sandbox.assert_pool_space_available(2 * entry.size)
         base = sandbox.ensure_pool_staging_dir("micloudbackup/rebuild")
         with tempfile.TemporaryDirectory(prefix="media-", dir=base) as tmp:
             kwargs = dict(sandbox=sandbox, dest_dir=Path(tmp), final_filename="raw",
@@ -237,15 +207,13 @@ class _MediaSource:
             with result["path"].open("rb") as stream:
                 yield stream
 
-    def prepare(self, entry, path, *, metadata, cancel) -> bool:
-        modified = False
+    def prepare(self, entry, path, *, metadata, cancel):
         if entry.item_id in self.items:
             if self.recorder and self.task.get("audioTagBackfillMp3") and entry.rel_path.lower().endswith(".mp3"):
-                modified, _, _ = backfill_mp3_id3v23_file(path, path.parent, self.items[entry.item_id])
+                backfill_mp3_id3v23_file(path, path.parent, self.items[entry.item_id])
             elif not self.recorder and self.task.get("exifBackfillJpeg"):
-                modified, _, _ = backfill_gallery_jpeg(path, entry.rel_path, metadata["mimeType"], metadata["dateTakenMs"], entry.size)
+                backfill_gallery_jpeg(path, entry.rel_path, metadata["mimeType"], metadata["dateTakenMs"], entry.size)
         apply_media_timestamp(path, metadata["dateTakenMs"])
-        return bool(modified)
 
 
 def build_source(service, task, *, drive_segments, evidence, cancel, progress=None):

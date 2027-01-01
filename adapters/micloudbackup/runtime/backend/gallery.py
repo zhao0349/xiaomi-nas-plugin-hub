@@ -992,7 +992,7 @@ def download_and_decrypt_kss_file(
     reused_blocks = 0
     keep_verified_parts = False
 
-    def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path, dl_path: Path) -> tuple[int, int, str]:
+    def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path, dl_path: Path) -> tuple[int, int]:
         nonlocal reused_blocks
         _assert_safe_staging_path(out_path)
         _assert_safe_staging_path(dl_path)
@@ -1014,7 +1014,7 @@ def download_and_decrypt_kss_file(
                         reused_blocks += 1
                     if on_bytes is not None and sz > 0:
                         on_bytes(sz)
-                    return sz, 0, blk_expected_sha1
+                    return sz, 0
                 out_path.unlink(missing_ok=True)
             except TaskCancelledError:
                 raise
@@ -1078,13 +1078,12 @@ def download_and_decrypt_kss_file(
                 finally:
                     if aes is not None:
                         aes.close()
-                blk_sha1 = h_blk.hexdigest().lower()
-                if blk_expected_sha1 and blk_sha1 != blk_expected_sha1:
+                if blk_expected_sha1 and h_blk.hexdigest().lower() != blk_expected_sha1:
                     raise MiCloudError("BLOCK_SHA1_MISMATCH", f"第 {idx} 个分块明文 SHA-1 校验失败", 502)
                 _assert_safe_staging_path(dl_path)
                 _assert_safe_staging_path(out_path)
                 os.replace(dl_path, out_path)
-                return written, written, blk_sha1
+                return written, written
             except (TaskCancelledError, E2eeError, _BlockAbortedError):
                 try:
                     if not dl_path.is_symlink() and dl_path.exists():
@@ -1115,12 +1114,9 @@ def download_and_decrypt_kss_file(
     try:
         total_bytes = 0
         network_bytes = 0
-        single_block_sha1 = ""
         workers = min(2, len(blocks))
         if workers == 1:
-            total_bytes, network_bytes, single_block_sha1 = _download_one_block(
-                0, blocks[0], block_paths[0], dl_paths[0],
-            )
+            total_bytes, network_bytes = _download_one_block(0, blocks[0], block_paths[0], dl_paths[0])
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [
@@ -1129,7 +1125,7 @@ def download_and_decrypt_kss_file(
                 ]
                 try:
                     for fut in concurrent.futures.as_completed(futs):
-                        blk_total, blk_net, _ = fut.result()
+                        blk_total, blk_net = fut.result()
                         total_bytes += blk_total
                         network_bytes += blk_net
                 except BaseException:
@@ -1138,36 +1134,23 @@ def download_and_decrypt_kss_file(
                         f.cancel()
                     raise
 
-        if len(blocks) == 1:
-            # Single-block fast path: reuse the verified block SHA-1 and rename directly.
-            full_sha1 = single_block_sha1
-            if clean_expected_sha1 and full_sha1 != clean_expected_sha1:
-                keep_verified_parts = False
-                raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
-            _check_cancelled(cancel_event)
-            _assert_safe_staging_path(block_paths[0])
-            _assert_safe_staging_path(merged_tmp)
-            os.replace(block_paths[0], merged_tmp)
-        else:
-            # Merge blocks sequentially and verify full-file plaintext SHA-1.
-            # All .part files remain on disk during merge, so verify remaining pool space for merged_tmp.
-            sandbox.assert_pool_space_available(total_bytes)
-            h_full = hashlib.sha1()
-            with _open_staging_write(merged_tmp) as wf:
-                for bp in block_paths:
-                    _assert_safe_staging_path(bp)
-                    with bp.open("rb") as rf:
-                        while True:
-                            _check_cancelled(cancel_event)
-                            buf = rf.read(CHUNK_SIZE)
-                            if not buf:
-                                break
-                            h_full.update(buf)
-                            wf.write(buf)
-            full_sha1 = h_full.hexdigest().lower()
-            if clean_expected_sha1 and full_sha1 != clean_expected_sha1:
-                keep_verified_parts = False
-                raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
+        # Merge blocks sequentially and verify full-file plaintext SHA-1
+        h_full = hashlib.sha1()
+        with _open_staging_write(merged_tmp) as wf:
+            for bp in block_paths:
+                _assert_safe_staging_path(bp)
+                with bp.open("rb") as rf:
+                    while True:
+                        _check_cancelled(cancel_event)
+                        buf = rf.read(CHUNK_SIZE)
+                        if not buf:
+                            break
+                        h_full.update(buf)
+                        wf.write(buf)
+        full_sha1 = h_full.hexdigest().lower()
+        if clean_expected_sha1 and full_sha1 != clean_expected_sha1:
+            keep_verified_parts = False
+            raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
 
         bytes_modified = False
         disk_sha1 = full_sha1
