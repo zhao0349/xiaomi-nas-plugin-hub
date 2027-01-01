@@ -159,13 +159,21 @@ def _rebuild_row_rel(scope: RebuildLedgerScope, album_id: str, path: str,
     return path
 
 
+_TEST_FAST_SQLITE_ENV = "MICLOUDBACKUP_TEST_FAST_SQLITE"
+
+
 class AccountLedger:
     """Thread-safe SQLite ledger storing sync cursors, synced items, failures, and run history."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, _test_fast_sqlite: bool | None = None) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._fast_sqlite = (
+            os.environ.get(_TEST_FAST_SQLITE_ENV) == "1"
+            if _test_fast_sqlite is None
+            else bool(_test_fast_sqlite)
+        )
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -179,7 +187,7 @@ class AccountLedger:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=DELETE;")
-            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA synchronous=OFF;" if self._fast_sqlite else "PRAGMA synchronous=NORMAL;")
             cur.execute("PRAGMA busy_timeout=5000;")
             cur.executescript(
                 """

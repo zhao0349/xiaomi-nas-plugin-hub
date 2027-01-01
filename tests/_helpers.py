@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import http.client
 import json
+import shutil
 import socket
 import tempfile
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 from socketserver import BaseServer
@@ -40,6 +43,43 @@ def full_catalog_fixture() -> tuple[Path, Path, Path]:
     build_catalog(catalog, signing_key, create_key=True, allow_missing_rclone=True,
                   allow_missing_mibee_nvr=True, allow_missing_songloft=True)
     return catalog, catalog / "repository-public.pem", signing_key
+
+
+@cache
+def full_declarative_catalog_fixture(release_tag: str | None = "plugins-v2") -> tuple[Path, Path, Path]:
+    """Build the read-only offline declarative catalog once per test process, sharing full_catalog_fixture()'s key."""
+    from hub.manifest import MANIFEST_FORMAT_DECLARATIVE
+    from scripts.build_catalog import build_catalog
+
+    _, _, signing_key = full_catalog_fixture()
+    temp = tempfile.TemporaryDirectory()
+    atexit.register(temp.cleanup)
+    base = Path(temp.name)
+    catalog = base / "catalog-declarative"
+    build_catalog(
+        catalog,
+        signing_key,
+        create_key=False,
+        release_tag=release_tag,
+        allow_missing_rclone=True,
+        allow_missing_mibee_nvr=True,
+        allow_missing_songloft=True,
+        manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+    )
+    return catalog, catalog / "repository-public.pem", signing_key
+
+
+def copy_catalog_fixture(src: Path, dest: Path) -> Path:
+    """Copy a cached read-only catalog directory into an isolated writable directory before tampering."""
+    shutil.copytree(src, dest)
+    return dest
+
+
+@contextlib.contextmanager
+def isolated_catalog_copy(src: Path) -> Iterator[Path]:
+    """Yield a writable copy of a cached catalog directory inside a temporary directory."""
+    with tempfile.TemporaryDirectory() as tmp:
+        yield copy_catalog_fixture(src, Path(tmp) / "catalog")
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
