@@ -47,24 +47,6 @@ export function parseJsonSafe<T = Record<string, unknown>>(raw: string): T {
   }
 }
 
-export function delayWithAbort(ms: number, signal?: AbortSignal): Promise<'elapsed' | 'aborted'> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve('aborted');
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve('aborted');
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve('elapsed');
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export type DemoCreateSubfolderValidation =
   | { ok: true; nextPath: string }
   | { ok: false; response: Response };
