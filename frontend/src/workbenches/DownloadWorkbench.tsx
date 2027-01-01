@@ -101,21 +101,26 @@ export function resolveDownloadEngineHeaderText(
   engineSnapshot: DownloadManagedEngineSnapshot | null,
   engineError: string | null,
 ): string {
+  const hasEngineError = Boolean(engineError?.trim());
   if (!engineSnapshot) {
-    return engineError
+    return hasEngineError
       ? '受管下载引擎 · 探测失败'
       : '受管下载引擎 · 正在探测本地容器与网络环境';
   }
+  let statusSummary: string;
   if (engineSnapshot.managedEngine.status === 'external_conflict') {
-    return `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`;
+    statusSummary = `检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`;
+  } else if (engineSnapshot.managedEngine.running) {
+    statusSummary = `运行中（${engineSnapshot.managedEngine.loopbackBind}）`;
+  } else if (engineSnapshot.managedEngine.exists) {
+    statusSummary = `已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
+  } else {
+    statusSummary = '尚未部署受管容器';
   }
-  if (engineSnapshot.managedEngine.running) {
-    return `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`;
+  if (hasEngineError) {
+    return `受管下载引擎 · 本次探测失败；上次状态：${statusSummary}`;
   }
-  if (engineSnapshot.managedEngine.exists) {
-    return `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
-  }
-  return '受管下载引擎 · 尚未部署受管容器';
+  return `受管下载引擎 · ${statusSummary}`;
 }
 
 export function resolveDownloadSummaryError(

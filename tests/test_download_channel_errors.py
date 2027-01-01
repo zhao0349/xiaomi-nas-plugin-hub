@@ -453,6 +453,83 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
 
         self._with_env(run)
 
+    def test_engine_refresh_200_503_200_marks_stale_snapshot_and_recovers(self) -> None:
+        def run(proxy: _ChannelProxyServer, cdp: CDPClient, wait_until: Any, navigate: Any) -> None:
+            for provider_id, expected_bind, expected_limit in (
+                ("qbittorrent", "127.0.0.1:18080", "80 MiB/s"),
+                ("motrix", "127.0.0.1:16800", "120 MiB/s"),
+            ):
+                with self.subTest(provider=provider_id):
+                    url = f"http://127.0.0.1:{proxy.server_port}/plugin/u10001/{provider_id}/"
+                    # Step 1: initial 200 (both tasks and engine healthy)
+                    proxy.faults.clear()
+                    navigate(url)
+                    wait_until(
+                        f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
+                        "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]')) "
+                        "&& document.querySelectorAll('[data-testid^=\"download-task-card-\"]').length >= 1 "
+                        "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
+                    )
+                    initial_heading = cdp.eval_js(
+                        "document.querySelector('[data-testid=\"download-managed-engine-panel\"] h3')?.textContent?.trim() || ''",
+                    )
+                    self.assertEqual(initial_heading, f"受管下载引擎 · 运行中（{expected_bind}）")
+
+                    # Step 2: keep /api/status 200, flip /api/engine/status to 503, click「刷新状态」
+                    proxy.faults["/api/engine/status"] = 503
+                    cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
+                    wait_until(
+                        f"Boolean(document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]')) "
+                        "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
+                    )
+                    degraded = cdp.eval_js(
+                        f"""(() => {{
+                            const banner = document.querySelector('[data-testid="download-error-banner-{provider_id}"]');
+                            const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            return {{
+                                bannerRole: banner?.getAttribute('role') || '',
+                                bannerText: banner?.textContent?.trim() || '',
+                                engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
+                                taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
+                                limitText: document.querySelector('[data-testid="download-limit-value"]')?.textContent?.trim() || '',
+                            }};
+                        }})()""",
+                    )
+                    self.assertEqual(degraded["bannerRole"], "alert")
+                    self.assertIn("503", degraded["bannerText"])
+                    self.assertEqual(
+                        degraded["engineHeading"],
+                        f"受管下载引擎 · 本次探测失败；上次状态：运行中（{expected_bind}）",
+                    )
+                    self.assertTrue(degraded["hasEngineChip"])
+                    self.assertGreaterEqual(degraded["taskCards"], 1)
+                    self.assertEqual(degraded["limitText"], expected_limit)
+
+                    # Step 3: restore /api/engine/status to 200, click「刷新状态」-> stale marker clears
+                    proxy.faults.clear()
+                    cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
+                    wait_until(
+                        f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
+                        "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
+                    )
+                    recovered = cdp.eval_js(
+                        """(() => {
+                            const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            return {
+                                engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
+                                taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
+                            };
+                        })()""",
+                    )
+                    self.assertEqual(recovered["engineHeading"], f"受管下载引擎 · 运行中（{expected_bind}）")
+                    self.assertNotIn("本次探测失败", recovered["engineHeading"])
+                    self.assertTrue(recovered["hasEngineChip"])
+                    self.assertGreaterEqual(recovered["taskCards"], 1)
+
+        self._with_env(run)
+
 
 if __name__ == "__main__":
     unittest.main()

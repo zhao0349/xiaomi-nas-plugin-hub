@@ -140,9 +140,13 @@ describe('DownloadWorkbench engine header state machine', () => {
       resolveDownloadEngineHeaderText(sampleRunningEngine, null),
       '受管下载引擎 · 运行中（127.0.0.1:18080）',
     );
-    // Preserves previously loaded engine state during subsequent refresh error
+    // Marks previously loaded engine snapshot as stale during subsequent refresh error, then clears on recovery
     assert.equal(
       resolveDownloadEngineHeaderText(sampleRunningEngine, 'HTTP 503'),
+      '受管下载引擎 · 本次探测失败；上次状态：运行中（127.0.0.1:18080）',
+    );
+    assert.equal(
+      resolveDownloadEngineHeaderText(sampleRunningEngine, null),
       '受管下载引擎 · 运行中（127.0.0.1:18080）',
     );
   });
