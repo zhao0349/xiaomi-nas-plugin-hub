@@ -134,6 +134,61 @@ class NotificationCenterTests(unittest.TestCase):
                 }
             )
 
+    def test_terminal_recovery_action_validation(self) -> None:
+        center = NotificationCenter()
+
+        failed = center.upsert_hub_notification(
+            {
+                "id": "hub:batch-update:b-fail",
+                "title": "批量更新完成（成功 1，失败 1）",
+                "status": "failed",
+                "actionKind": "hub_open_update_center",
+                "actionTarget": "b-fail",
+            }
+        )
+        self.assertEqual(failed["actionKind"], "hub_open_update_center")
+        self.assertEqual(failed["actionTarget"], "b-fail")
+
+        interrupted = center.upsert_hub_notification(
+            {
+                "id": "hub:batch-update:b-int",
+                "title": "批量更新已中断",
+                "status": "interrupted",
+                "actionKind": "hub_open_update_center",
+                "actionTarget": "b-int",
+            }
+        )
+        self.assertEqual(interrupted["actionKind"], "hub_open_update_center")
+        self.assertEqual(interrupted["actionTarget"], "b-int")
+
+        # hub_open_update_center is stripped on active or succeeded notifications
+        for status in ("queued", "running", "succeeded"):
+            rec = center.upsert_hub_notification(
+                {
+                    "id": f"hub:batch-update:b-{status}",
+                    "title": "批量更新",
+                    "status": status,
+                    "actionKind": "hub_open_update_center",
+                    "actionTarget": f"b-{status}",
+                }
+            )
+            self.assertIsNone(rec["actionKind"])
+            self.assertIsNone(rec["actionTarget"])
+
+        # Cancel actions remain stripped on terminal failed/interrupted notifications
+        for status in ("failed", "interrupted", "succeeded"):
+            rec = center.upsert_hub_notification(
+                {
+                    "id": f"hub:batch-update:cancel-{status}",
+                    "title": "批量更新",
+                    "status": status,
+                    "actionKind": "hub_cancel_batch_update",
+                    "actionTarget": f"cancel-{status}",
+                }
+            )
+            self.assertIsNone(rec["actionKind"])
+            self.assertIsNone(rec["actionTarget"])
+
     def test_flash_safe_persistence_skips_progress_and_heartbeat_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "notifications-state.json"
