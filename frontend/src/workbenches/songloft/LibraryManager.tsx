@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
@@ -8,6 +8,10 @@ import {
   SegmentedControl,
   SegmentedTabPanel,
 } from '../../components/SegmentedControl';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../../lib/useFormValidation';
 import { post, read, useAction, useRead } from './client';
 import { ReorderList, type Move } from './ReorderList';
 import { isTrackRowActive, resolveTrackRowState } from './trackRowState';
@@ -116,6 +120,9 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
   const [chosen, setChosen] = useState<number[]>([]);
   const [source, setSource] = useState('');
   const { busy, error, run } = useAction();
+  const formRef = useRef<HTMLDivElement | null>(null);
+  const errorId = useId();
+  const validation = useFormValidation<'name'>();
   const adding = kind === 'create' || kind === 'add';
   const needsName = kind === 'create' || kind === 'rename';
   const restoring = kind === 'add' && list.isLibrary;
@@ -124,9 +131,23 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
   const titles = { create: '新建歌单', add: '添加歌曲', rename: '重命名歌单', delete: '删除歌单', remove: '移除歌曲' };
   const destructive = kind === 'delete' || kind === 'remove';
   const saveLabel = { create: '创建歌单', add: '添加', rename: '保存名称', delete: '删除歌单', remove: '移除歌曲' }[kind];
-  const enabled = (!needsName || name.trim()) && (!adding || addMode === 'empty' || (addMode === 'pick' ? chosen.length > 0 : !!source));
 
   function save() {
+    validation.setFieldErrors({}, null, false);
+    if (needsName && !name.trim()) {
+      const msg = '请输入歌单名称';
+      validation.setFieldErrors({ name: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
+      return;
+    }
+    if (adding && addMode === 'pick' && chosen.length === 0) {
+      validation.setFormError('请至少选择一首歌曲');
+      return;
+    }
+    if (adding && addMode === 'source' && !source) {
+      validation.setFormError('请先选择一个音乐源');
+      return;
+    }
     void run(async () => {
       let nextId: number | undefined;
       const selection = addMode === 'source' ? { sourcePath: source } : { songIds: chosen };
@@ -151,19 +172,28 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
     ...(kind === 'create' ? [{ id: 'empty', label: '空歌单' }] : []),
     { id: 'pick', label: restoring ? '选择歌曲' : '从曲库选歌' }, { id: 'source', label: '按音乐源添加' },
   ];
+  const activeError = validation.formError || error || null;
   return <HyperGlassModal isOpen modalId="sl-library-action" title={titles[kind]} closeDisabled={busy} onClose={onClose}
+    footerError={activeError}
+    footerErrorId={errorId}
     footer={<><button type="button" className="hg-btn" disabled={busy} onClick={onClose}>取消</button>
-      <button type="button" className={`hg-btn ${destructive ? 'hg-btn-danger' : 'hg-btn-primary'}`} disabled={busy || !enabled} onClick={save}>
+      <button type="button" className={`hg-btn ${destructive ? 'hg-btn-danger' : 'hg-btn-primary'}`} disabled={busy} onClick={save}>
         {busy ? '正在保存…' : saveLabel}</button></>}>
-    <div className="sl-library-dialog">
+    <div ref={formRef} className="sl-library-dialog">
       {needsName && <label className="sl-form sl-field">歌单名称<input className="hg-input" value={name} placeholder="输入歌单名称"
-        disabled={busy} onChange={e => setName(e.target.value)} /></label>}
+        disabled={busy}
+        {...validation.getFieldAriaProps('name', { errorId })}
+        onChange={e => {
+          setName(e.target.value);
+          validation.clearFieldError('name');
+        }} /></label>}
       {adding && <>
         <SegmentedControl role="tablist" idPrefix="sl-library-add" ariaLabel="添加歌曲的方式" options={modeOptions} value={addMode}
           onChange={id => {
             if (busy) return;
             const nextMode = id as AddMode;
             setAddMode(nextMode);
+            validation.setFormError(null);
             if (nextMode !== 'pick' && tracks.query) {
               tracks.search('');
             }
@@ -208,7 +238,6 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
       {kind === 'delete' && <p>删除歌单“{list.name}”？曲库中的歌曲和 NAS 上的文件会保留。</p>}
       {kind === 'remove' && <p>从“{list.name}”移除选中的 {removeIds.length} 首歌曲？
         {list.isLibrary && '这些歌曲也会从歌单中隐藏，可在曲库的“添加歌曲”中找回。'}NAS 上的文件会保留。</p>}
-      {error && <p className="hg-modal-danger-box" role="alert">{error}</p>}
     </div>
   </HyperGlassModal>;
 }
