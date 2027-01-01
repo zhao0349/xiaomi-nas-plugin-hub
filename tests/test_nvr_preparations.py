@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
 from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
 from hub.services.nvr_renditions import VOD_IDLE
@@ -43,7 +44,9 @@ class NvrPreparationTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.engine = RecordingIndex(self.root)
         self.addCleanup(self.engine.db.close)
-        self.media = NvrMedia(self.engine, self.engine.sandbox)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        self.media = NvrMedia(self.engine, self.engine.sandbox, notification_reporter=media_rep)
         self.addCleanup(self.media.close)
         self.directory = self.engine.directory / "cam"
         self.directory.mkdir()
@@ -498,7 +501,9 @@ class NvrPreparationFastPathTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.engine = RecordingIndex(self.root)
         self.addCleanup(self.engine.db.close)
-        self.media = NvrMedia(self.engine, self.engine.sandbox)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        self.media = NvrMedia(self.engine, self.engine.sandbox, notification_reporter=media_rep)
         self.addCleanup(self.media.close)
         cam_dir = self.engine.directory / "cam"
         cam_dir.mkdir()
@@ -685,7 +690,9 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                     self.media.serve(parallel_m3u8, f"/media/prepared/{parallel['jobId']}/index.m3u8", {})
 
                     # Compare against a fresh NvrMedia running serially (1 worker).
-                    serial_media = NvrMedia(self.engine, self.engine.sandbox)
+                    serial_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+                    self.addCleanup(serial_rep.close, 2.0)
+                    serial_media = NvrMedia(self.engine, self.engine.sandbox, notification_reporter=serial_rep)
                     self.addCleanup(serial_media.close)
                     with patch.object(
                         serial_media,

@@ -21,13 +21,23 @@ from hub.services.nvr_sqlite import make_sqlite_error
 
 
 class MissingRecordingCleanupTests(unittest.TestCase):
+    def _disabled_reporter(self) -> HubNotificationReporter:
+        rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(rep.close, 2.0)
+        return rep
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         work = Path(tmp.name)
         self.sandbox = DataPoolSandbox(work / "pool", "u100", require_ready=True)
         self.sandbox.data_root.mkdir(parents=True)
-        self.engine = ManagedNvrEngine(work / "state", self.sandbox, work / "unused")
+        self.engine = ManagedNvrEngine(
+            work / "state",
+            self.sandbox,
+            work / "unused",
+            notification_reporter=self._disabled_reporter(),
+        )
         self.addCleanup(self.engine.close)
         for name in ("Earlier", "Current"):
             library = self.sandbox.data_root / name
@@ -46,7 +56,11 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.cleanup = self.new_service()
 
     def new_service(self):
-        service = MissingRecordingCleanup(self.engine, self.sandbox)
+        service = MissingRecordingCleanup(
+            self.engine,
+            self.sandbox,
+            notification_reporter=self._disabled_reporter(),
+        )
         self.addCleanup(service.close)
         return service
 
@@ -129,7 +143,12 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         binary.chmod(0o755)
         binary.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({"humanArchive": 1}), encoding="utf-8")
-        engine = ManagedNvrEngine(work / "state", sandbox, binary)
+        engine = ManagedNvrEngine(
+            work / "state",
+            sandbox,
+            binary,
+            notification_reporter=self._disabled_reporter(),
+        )
         self.addCleanup(engine.close)
         engine.configure_storage({"recordingDir": sandbox.default_logical_root + "/clips",
                                   "retentionDays": 30, "diskThresholdPercent": 85})
@@ -168,8 +187,9 @@ class MissingRecordingCleanupTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        engine_rep = self._disabled_reporter()
         with patch.dict(os.environ, {"NVR_ENGINE_STATE": str(mounted_state)}):
-            engine = ManagedNvrEngine(real_state, sandbox, binary)
+            engine = ManagedNvrEngine(real_state, sandbox, binary, notification_reporter=engine_rep)
         self.addCleanup(engine.close)
         engine.sqlite_bridge.idle_ms = 200
         engine.configure_storage({
@@ -210,7 +230,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
                 ],
             )
 
-        media = NvrMedia(engine, sandbox)
+        media = NvrMedia(engine, sandbox, notification_reporter=self._disabled_reporter())
         self.addCleanup(media.close)
         # Timeline keyset pagination and bounds preserve nanosecond precision (no DATETIME munging).
         page1 = media.timeline({"cameraId": cam_id, "date": "2026-11-01", "limit": "1"})
@@ -223,7 +243,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.assertEqual(media.days({"cameraId": cam_id, "month": "2026-11"})["days"], ["2026-11-01"])
 
         # Missing cleanup writes triggers and archives missing recording through bridge.
-        cleanup = MissingRecordingCleanup(engine, sandbox)
+        cleanup = MissingRecordingCleanup(engine, sandbox, notification_reporter=self._disabled_reporter())
         self.addCleanup(cleanup.close)
         status = self.run_scan(cleanup)
         self.assertEqual((status["job"]["status"], status["job"]["removed"]), ("completed", 1))
@@ -459,6 +479,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         center1 = NotificationCenter()
         srv1 = InternalNotificationServer(("127.0.0.1", 0), center1)
         srv1.start()
+        self.addCleanup(srv1.stop)
         port1 = srv1.server_port
         rep1 = HubNotificationReporter(
             "nvr",
@@ -467,7 +488,9 @@ class MissingRecordingCleanupTests(unittest.TestCase):
             progress_min_interval_sec=0.0,
             retry_backoff_sec=(0.02, 0.02),
         )
+        self.addCleanup(rep1.close, 2.0)
         svc1 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep1)
+        self.addCleanup(svc1.close)
         svc1.batch_pause = 2.0
         started = svc1.start({"confirmed": True})
         job_id = started["job"]["id"]
@@ -512,7 +535,9 @@ class MissingRecordingCleanupTests(unittest.TestCase):
             tcp_address=("127.0.0.1", srv2.server_port),
             progress_min_interval_sec=0.0,
         )
+        self.addCleanup(rep3.close, 2.0)
         svc3 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep3)
+        self.addCleanup(svc3.close)
         svc3.batch_pause = 2.0
         started3 = svc3.start({"confirmed": True})
         self.assertTrue(rep3.flush(timeout=2.0))
@@ -522,7 +547,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["job"]["status"], "running")
 
     def test_nvr_media_forwards_notification_reporter(self):
-        rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        rep = self._disabled_reporter()
         media = NvrMedia(self.engine, self.sandbox, notification_reporter=rep)
         self.addCleanup(media.close)
         self.assertIs(media.missing_cleanup._notifier, rep)
