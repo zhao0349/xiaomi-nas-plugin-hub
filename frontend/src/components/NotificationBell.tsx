@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  formatNotificationRelativeTime,
   isNotificationActive,
   type NotificationItem,
 } from '../lib/notificationCenter';
@@ -21,7 +22,15 @@ const STATUS_BADGE_MAP: Record<
   interrupted: { label: '重启中断', pillClass: 'hg-pill-warn' },
 };
 
-export const NotificationBell: React.FC<{ className?: string }> = ({ className = '' }) => {
+export interface NotificationBellProps {
+  className?: string;
+  onOpenUpdateCenter?: (batchId?: string) => void;
+}
+
+export const NotificationBell: React.FC<NotificationBellProps> = ({
+  className = '',
+  onOpenUpdateCenter,
+}) => {
   const {
     notifications,
     summary,
@@ -40,6 +49,20 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState<boolean>(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!panelOpen) {
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [panelOpen]);
 
   useModalKeyboardFocus({
     layerId: 'notification-center-popover',
@@ -180,6 +203,12 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                   item.actionKind === 'hub_cancel_batch_update' &&
                   Boolean(item.actionTarget);
                 const canCancelAction = canCancelDownload || canCancelBatch;
+                const canOpenUpdateCenter =
+                  !active &&
+                  item.actionKind === 'hub_open_update_center' &&
+                  Boolean(item.actionTarget) &&
+                  Boolean(onOpenUpdateCenter);
+                const relTime = formatNotificationRelativeTime(item, nowMs);
                 const isConfirmingCancel =
                   canCancelAction && confirmCancelId === item.id;
                 const isCancellingThis = cancellingId === item.id;
@@ -222,6 +251,16 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                             {item.percent.toFixed(0)}%
                           </strong>
                         ) : null}
+                        {relTime ? (
+                          <time
+                            className="hg-notif-item-time"
+                            dateTime={relTime.dateTime}
+                            title={relTime.title}
+                            data-testid={`hg-notification-time-${item.id}`}
+                          >
+                            {relTime.label}
+                          </time>
+                        ) : null}
                       </div>
 
                       <div className="hg-notif-item-actions">
@@ -234,6 +273,19 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                             onClick={() => setConfirmCancelId(item.id)}
                           >
                             {canCancelBatch ? '取消剩余' : '取消'}
+                          </button>
+                        ) : null}
+                        {canOpenUpdateCenter ? (
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-primary hg-btn-sm"
+                            data-testid={`hg-notification-open-update-center-${item.id}`}
+                            onClick={() => {
+                              setPanelOpen(false);
+                              onOpenUpdateCenter?.(item.actionTarget ?? undefined);
+                            }}
+                          >
+                            前往重试
                           </button>
                         ) : null}
                         {!active ? (
