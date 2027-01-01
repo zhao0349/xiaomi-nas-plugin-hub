@@ -5493,6 +5493,64 @@ main.hg-main:focus:not(:focus-visible) {
   overflow-wrap: anywhere;
 }
 
+.hg-route-summary-head {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.hg-route-summary-label {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.hg-route-summary-pending {
+  color: var(--status-warn-text);
+}
+
+.hg-route-summary-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--status-warn-text);
+}
+
+.hg-route-summary-hint svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--status-warn-icon);
+}
+
+.hg-submit-inline-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hg-submit-inline-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--status-warn-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hg-submit-inline-hint svg {
+  flex-shrink: 0;
+  color: var(--status-warn-icon);
+}
+
 .hg-qr-quiet-box {
   width: 196px;
   height: 196px;
