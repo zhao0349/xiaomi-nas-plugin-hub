@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -7,14 +8,25 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
+  CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
   type CloudLogoutRecoveryActionType,
   type CloudSyncAccountProfile,
+  type CloudSyncConflictPolicy,
+  type CloudSyncDirection,
   type CloudSyncExceptionType,
+  type CloudSyncHistoryEntry,
+  type CloudSyncHistoryStatus,
+  type CloudSyncTaskHistoryResponse,
+  formatCloudSyncHistoryTimestamp,
+  normalizeCloudSyncTaskHistoryPayload,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
@@ -25,17 +37,20 @@ import {
   EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
   formatBackendUnavailableMessage,
+  formatCloudSyncBytes,
+  formatCloudSyncTaskRuleSummary,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  normalizeCloudSyncExtensions,
   openChangeAppIdFlow,
   openCloudLogoutModal,
+  parseCloudSyncRuleList,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
   WEBDAV_SCHEDULE_OPTIONS,
-  type WebdavDirection,
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 import { encodeQrMatrix } from '../lib/qrSvg';
@@ -95,6 +110,19 @@ interface LiveCloudTaskActionPayload {
   error?: string;
 }
 
+const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
+  transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
+  skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
+  conflicted: { label: '冲突副本', pillClass: 'hg-pill-warn' },
+  failed: { label: '失败', pillClass: 'hg-pill-danger' },
+};
+
+const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
+  upload: '上传',
+  download: '下载',
+  bidirectional: '双向',
+};
+
 function buildQrSvgPath(matrix: boolean[][]): string {
   const parts: string[] = [];
   for (let row = 0; row < matrix.length; row += 1) {
@@ -126,18 +154,36 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   providerId,
 }) => {
   const providerMeta = CLOUD_SYNC_PROVIDERS[providerId];
+  const confirmAction = useConfirmAction();
   const [state, setState] = useState<CloudSyncState>(() =>
     createInitialCloudSyncState(providerId),
   );
   const [guideExpanded, setGuideExpanded] = useState<boolean>(false);
   const [hadPreviousConnection, setHadPreviousConnection] = useState<boolean>(false);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [taskModalTriggerId, setTaskModalTriggerId] = useState<string>('cloudsync-open-new-task-btn');
   const [newTaskName, setNewTaskName] = useState<string>(`${providerMeta.providerName}增量同步`);
-  const [newTaskDirection, setNewTaskDirection] = useState<WebdavDirection>('upload');
+  const [newTaskDirection, setNewTaskDirection] = useState<CloudSyncDirection>('upload');
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
+  const [newTaskConflictPolicy, setNewTaskConflictPolicy] =
+    useState<CloudSyncConflictPolicy>('conflict_copy');
+  const [newTaskExcludeGlobs, setNewTaskExcludeGlobs] = useState<string>('');
+  const [newTaskExcludeExtensions, setNewTaskExcludeExtensions] = useState<string>('');
+  const [newTaskMaxFileSizeMb, setNewTaskMaxFileSizeMb] = useState<string>('0');
+  const [newTaskUploadLimitKbps, setNewTaskUploadLimitKbps] = useState<string>('0');
+  const [newTaskDownloadLimitKbps, setNewTaskDownloadLimitKbps] = useState<string>('0');
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const [historyModalTask, setHistoryModalTask] = useState<CloudSyncTask | null>(null);
+  const [historyModalTriggerId, setHistoryModalTriggerId] = useState<string>('');
+  const [historyEntries, setHistoryEntries] = useState<CloudSyncHistoryEntry[]>([]);
+  const [historyPage, setHistoryPage] = useState<number>(1);
+  const [historyTotal, setHistoryTotal] = useState<number>(0);
+  const [historyTotalPages, setHistoryTotalPages] = useState<number>(1);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -167,6 +213,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const qrPollSeqRef = useRef<number>(0);
   const dirBrowseControllerRef = useRef<AbortController | null>(null);
   const dirBrowseSeqRef = useRef<number>(0);
+  const historyControllerRef = useRef<AbortController | null>(null);
+  const historySeqRef = useRef<number>(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -176,6 +224,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       tasksControllerRef.current?.abort();
       qrPollControllerRef.current?.abort();
       dirBrowseControllerRef.current?.abort();
+      historyControllerRef.current?.abort();
     };
   }, []);
 
@@ -406,11 +455,25 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setGuideExpanded(false);
     setHadPreviousConnection(false);
     setNewTaskName(`${providerMeta.providerName}增量同步`);
+    setEditingTaskId(null);
+    setTaskModalTriggerId('cloudsync-open-new-task-btn');
     setNewTaskDirection('upload');
     setNewTaskNasPath('');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
+    setNewTaskConflictPolicy('conflict_copy');
+    setNewTaskExcludeGlobs('');
+    setNewTaskExcludeExtensions('');
+    setNewTaskMaxFileSizeMb('0');
+    setNewTaskUploadLimitKbps('0');
+    setNewTaskDownloadLimitKbps('0');
     setNewTaskError(null);
+    setHistoryModalTask(null);
+    setHistoryEntries([]);
+    setHistoryPage(1);
+    setHistoryTotal(0);
+    setHistoryTotalPages(1);
+    setHistoryError(null);
     setLogoutActionError(null);
     setNewTaskModalOpen(false);
     setFolderPickerOpen(false);
@@ -768,16 +831,116 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    setEditingTaskId(null);
     setNewTaskModalOpen(false);
   };
 
-  const handleCreateSyncTask = async () => {
+  const handleOpenCreateTaskModal = () => {
+    setEditingTaskId(null);
+    setTaskModalTriggerId('cloudsync-open-new-task-btn');
+    setNewTaskName(`${providerMeta.providerName}增量同步`);
+    setNewTaskDirection('upload');
+    setNewTaskNasPath((prev) => prev || nasDirectories[0] || '');
+    setNewTaskCloudPath('');
+    setNewTaskSchedule('6h');
+    setNewTaskConflictPolicy('conflict_copy');
+    setNewTaskExcludeGlobs('');
+    setNewTaskExcludeExtensions('');
+    setNewTaskMaxFileSizeMb('0');
+    setNewTaskUploadLimitKbps('0');
+    setNewTaskDownloadLimitKbps('0');
+    setNewTaskError(null);
+    setNewTaskModalOpen(true);
+  };
+
+  const handleOpenEditTaskModal = (task: CloudSyncTask) => {
+    setEditingTaskId(task.id);
+    setTaskModalTriggerId(`cloudsync-task-edit-${task.id}`);
+    setNewTaskName(task.name);
+    setNewTaskDirection(task.direction);
+    setNewTaskNasPath(task.nasPath);
+    setNewTaskCloudPath(task.cloudPath);
+    setNewTaskSchedule(task.schedule);
+    setNewTaskConflictPolicy(task.conflictPolicy ?? 'conflict_copy');
+    setNewTaskExcludeGlobs((task.filters?.excludeGlobs ?? []).join('\n'));
+    setNewTaskExcludeExtensions((task.filters?.excludeExtensions ?? []).join(', '));
+    const maxBytes = task.filters?.maxFileSizeBytes ?? 0;
+    setNewTaskMaxFileSizeMb(maxBytes > 0 ? String(Math.round((maxBytes / (1024 * 1024)) * 100) / 100) : '0');
+    setNewTaskUploadLimitKbps(String(task.uploadLimitKbps ?? 0));
+    setNewTaskDownloadLimitKbps(String(task.downloadLimitKbps ?? 0));
+    setNewTaskError(null);
+    setNewTaskModalOpen(true);
+  };
+
+  const fetchTaskHistory = useCallback(
+    async (taskId: string, page: number) => {
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        setHistoryError(formatBackendUnavailableMessage('读取传输历史'));
+        return;
+      }
+      historyControllerRef.current?.abort();
+      const controller = new AbortController();
+      historyControllerRef.current = controller;
+      const seq = ++historySeqRef.current;
+      setHistoryLoading(true);
+      setHistoryError(null);
+      try {
+        const qs = `?taskId=${encodeURIComponent(taskId)}&page=${page}&pageSize=20`;
+        const res = await workbenchApiGet<CloudSyncTaskHistoryResponse>(
+          ctx,
+          `/api/tasks/history${qs}`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || seq !== historySeqRef.current || !mountedRef.current) {
+          return;
+        }
+        const normalized = res.ok ? normalizeCloudSyncTaskHistoryPayload(res.data, page) : null;
+        if (!normalized) {
+          setHistoryError(res.error ?? '读取传输历史失败。');
+          return;
+        }
+        setHistoryEntries(normalized.entries);
+        setHistoryPage(normalized.page);
+        setHistoryTotal(normalized.total);
+        setHistoryTotalPages(normalized.totalPages);
+      } finally {
+        if (historyControllerRef.current === controller) {
+          historyControllerRef.current = null;
+        }
+        if (seq === historySeqRef.current && mountedRef.current) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [providerId],
+  );
+
+  const handleOpenHistoryModal = (task: CloudSyncTask) => {
+    setHistoryModalTask(task);
+    setHistoryModalTriggerId(`cloudsync-task-history-${task.id}`);
+    setHistoryEntries([]);
+    setHistoryPage(1);
+    setHistoryTotal(0);
+    setHistoryTotalPages(1);
+    setHistoryError(null);
+    void fetchTaskHistory(task.id, 1);
+  };
+
+  const handleCloseHistoryModal = () => {
+    historyControllerRef.current?.abort();
+    historyControllerRef.current = null;
+    setHistoryModalTask(null);
+    setHistoryError(null);
+  };
+
+  const handleSaveSyncTask = async () => {
     if (mutationBusy) {
       return;
     }
     setNewTaskError(null);
     if (!state.activeAccount) {
-      setNewTaskError('请先连接云盘账号后再创建同步任务。');
+      setNewTaskError('请先连接云盘账号后再保存同步任务。');
       return;
     }
     if (!newTaskName.trim()) {
@@ -788,31 +951,66 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       setNewTaskError('请完整填写 NAS 目录与网盘远端目录。');
       return;
     }
-    const ctx = resolveWorkbenchRuntimeContext(providerId);
-    if (!ctx) {
-      setNewTaskError(formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`));
+    const maxFileSizeMbNum = Number(newTaskMaxFileSizeMb.trim() || '0');
+    const uploadLimitNum = Number(newTaskUploadLimitKbps.trim() || '0');
+    const downloadLimitNum = Number(newTaskDownloadLimitKbps.trim() || '0');
+    if (
+      !Number.isFinite(maxFileSizeMbNum) ||
+      maxFileSizeMbNum < 0 ||
+      !Number.isFinite(uploadLimitNum) ||
+      uploadLimitNum < 0 ||
+      !Number.isFinite(downloadLimitNum) ||
+      downloadLimitNum < 0
+    ) {
+      setNewTaskError('单文件大小上限与限速数值须为大于等于 0 的有效数字（0 表示不限）。');
       return;
     }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNewTaskError(
+        formatBackendUnavailableMessage(
+          `${editingTaskId ? '更新' : '创建'}${providerMeta.providerName}同步任务`,
+        ),
+      );
+      return;
+    }
+    const filtersPayload = {
+      excludeGlobs: parseCloudSyncRuleList(newTaskExcludeGlobs),
+      excludeExtensions: normalizeCloudSyncExtensions(newTaskExcludeExtensions),
+      maxFileSizeBytes: Math.round(maxFileSizeMbNum * 1024 * 1024),
+    };
+    const commonPayload = {
+      name: newTaskName.trim(),
+      direction: newTaskDirection,
+      nasPath: newTaskNasPath.trim(),
+      cloudPath: newTaskCloudPath.trim(),
+      schedule: newTaskSchedule,
+      conflictPolicy: newTaskConflictPolicy,
+      filters: filtersPayload,
+      uploadLimitKbps: Math.round(uploadLimitNum),
+      downloadLimitKbps: Math.round(downloadLimitNum),
+      expectedAccountId: state.activeAccount.accountId,
+      expectedSessionEpoch: sessionEpoch,
+    };
     setMutationBusy(true);
     try {
-      const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks', {
-        name: newTaskName.trim(),
-        direction: newTaskDirection,
-        nasPath: newTaskNasPath.trim(),
-        cloudPath: newTaskCloudPath.trim(),
-        schedule: newTaskSchedule,
-        expectedAccountId: state.activeAccount.accountId,
-        expectedSessionEpoch: sessionEpoch,
-      });
+      const endpoint = editingTaskId ? '/api/tasks/update' : '/api/tasks';
+      const payload = editingTaskId ? { ...commonPayload, taskId: editingTaskId } : commonPayload;
+      const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, endpoint, payload);
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(res.error ?? `创建${providerMeta.providerName}同步任务失败。`);
+        setNewTaskError(
+          res.error ?? `${editingTaskId ? '更新' : '创建'}${providerMeta.providerName}同步任务失败。`,
+        );
         return;
       }
+      const savedName = newTaskName.trim();
+      const wasEditing = Boolean(editingTaskId);
       setNewTaskError(null);
+      setEditingTaskId(null);
       setNewTaskModalOpen(false);
       await fetchLiveTasks({ advanceStatusSeq: true });
-      toast(`已创建同步任务「${newTaskName.trim()}」`);
+      toast(wasEditing ? `已更新同步任务「${savedName}」` : `已创建同步任务「${savedName}」`);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -823,13 +1021,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const handleTaskAction = async (
     taskId: string,
     action: 'pause' | 'resume' | 'run_now' | 'delete',
-  ) => {
+  ): Promise<string | null> => {
     if (!state.activeAccount || mutationBusy) {
-      return;
+      return null;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      return;
+      return formatBackendUnavailableMessage('更新同步任务');
     }
     setMutationBusy(true);
     setActionError(null);
@@ -840,10 +1038,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         expectedAccountId: state.activeAccount.accountId,
         expectedSessionEpoch: sessionEpoch,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return null;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setActionError(res.error ?? '更新同步任务失败。');
-        return;
+        const errMsg = res.error ?? '更新同步任务失败。';
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveTasks({ advanceStatusSeq: true });
       const labelMap: Record<typeof action, string> = {
@@ -853,6 +1052,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         delete: '已删除同步任务',
       };
       toast(labelMap[action]);
+      return null;
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -1323,10 +1523,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 id="cloudsync-open-new-task-btn"
                 type="button"
                 className="hg-btn hg-btn-primary hg-btn-sm"
-                onClick={() => {
-                  setNewTaskError(null);
-                  setNewTaskModalOpen(true);
-                }}
+                onClick={handleOpenCreateTaskModal}
                 data-testid="cloudsync-open-new-task-btn"
               >
                 <HyperGlassIcon name="plus" size={14} />
@@ -1437,6 +1634,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 task.serverConfirmedCompleted,
                 task.status,
               );
+              const ruleChips = formatCloudSyncTaskRuleSummary(task);
               return (
                 <div
                   key={task.id}
@@ -1447,10 +1645,33 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     <div className="hg-dm-drive-title-group">
                       <span className="hg-dm-drive-dev">{task.name}</span>
                       <span className="hg-dm-drive-model hg-tabular-nums">
-                        {task.direction === 'upload'
-                          ? `NAS (${task.nasPath}) → ${providerMeta.providerName} (${task.cloudPath})`
-                          : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath})`}
+                        {task.direction === 'bidirectional'
+                          ? `NAS (${task.nasPath}) ⇄ ${providerMeta.providerName} (${task.cloudPath})`
+                          : task.direction === 'upload'
+                            ? `NAS (${task.nasPath}) → ${providerMeta.providerName} (${task.cloudPath})`
+                            : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath})`}
                       </span>
+                      {ruleChips.length > 0 ? (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            marginTop: 6,
+                          }}
+                          data-testid={`cloudsync-task-rules-${task.id}`}
+                        >
+                          {ruleChips.map((chip) => (
+                            <span
+                              key={chip}
+                              className="hg-status-chip hg-tabular-nums"
+                              style={{ fontSize: 11.5 }}
+                            >
+                              {chip}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       <span
@@ -1491,10 +1712,43 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                         {task.status === 'paused' ? '继续' : '暂停'}
                       </button>
                       <button
+                        id={`cloudsync-task-edit-${task.id}`}
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        disabled={mutationBusy}
+                        onClick={() => handleOpenEditTaskModal(task)}
+                        data-testid={`cloudsync-task-edit-${task.id}`}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        id={`cloudsync-task-history-${task.id}`}
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        disabled={mutationBusy}
+                        onClick={() => handleOpenHistoryModal(task)}
+                        data-testid={`cloudsync-task-history-${task.id}`}
+                      >
+                        历史
+                      </button>
+                      <button
+                        id={`cloudsync-task-delete-${task.id}`}
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                         disabled={mutationBusy}
-                        onClick={() => void handleTaskAction(task.id, 'delete')}
+                        onClick={() => {
+                          confirmAction.requestConfirm({
+                            modalId: `cloudsync-confirm-delete-task-modal-${providerId}`,
+                            title: '删除同步任务',
+                            subtitle: `${task.name} · ${task.nasPath}`,
+                            warning:
+                              '删除后将移除该云盘同步任务配置并停止后续定时调度；小米 NAS 存储池与云端网盘中已存在的文件会完整保留，不会被删除。',
+                            confirmLabel: '确认删除任务',
+                            busyLabel: '正在删除任务…',
+                            triggerElementId: `cloudsync-task-delete-${task.id}`,
+                            onConfirm: () => handleTaskAction(task.id, 'delete'),
+                          });
+                        }}
                         data-testid={`cloudsync-task-delete-${task.id}`}
                       >
                         删除
@@ -1644,16 +1898,20 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </div>
       </HyperGlassModal>
 
-      {/* New Cloud Sync Task Modal */}
+      {/* Create / Edit Cloud Sync Task Modal */}
       <HyperGlassModal
         isOpen={newTaskModalOpen}
         modalId={`cloudsync-new-task-modal-${providerId}`}
-        title={`新建${providerMeta.providerName}同步任务`}
+        title={
+          editingTaskId
+            ? `编辑${providerMeta.providerName}同步任务`
+            : `新建${providerMeta.providerName}同步任务`
+        }
         coveredByNestedModal={folderPickerOpen}
         closeDisabled={mutationBusy}
-        triggerElementId="cloudsync-open-new-task-btn"
+        triggerElementId={taskModalTriggerId}
         backdropTestId="cloudsync-new-task-modal"
-        closeAriaLabel="关闭新建同步任务弹窗"
+        closeAriaLabel={editingTaskId ? '关闭编辑同步任务弹窗' : '关闭新建同步任务弹窗'}
         closeButtonAutoFocus
         onClose={handleCloseNewTaskModal}
         footer={({ onRequestClose }) => (
@@ -1665,10 +1923,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               type="button"
               className="hg-btn hg-btn-primary"
               disabled={mutationBusy}
-              onClick={() => void handleCreateSyncTask()}
+              onClick={() => void handleSaveSyncTask()}
               data-testid="cloudsync-save-task-btn"
             >
-              {mutationBusy ? '正在保存…' : '保存任务'}
+              {mutationBusy ? '正在保存…' : editingTaskId ? '保存修改' : '保存任务'}
             </button>
           </>
         )}
@@ -1697,23 +1955,45 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 <SegmentedControl
                   role="radiogroup"
                   ariaLabel="云盘同步方向"
+                  layout="equal"
+                  wrapOnCompact
                   value={newTaskDirection}
                   onChange={(nextId) => {
-                    setNewTaskDirection(nextId as WebdavDirection);
+                    setNewTaskDirection(nextId as CloudSyncDirection);
                     setNewTaskError(null);
                   }}
                   options={[
                     {
                       id: 'upload',
-                      label: `NAS → ${providerMeta.providerName} · 上传`,
+                      label: '上传 (NAS→云)',
                     },
                     {
                       id: 'download',
-                      label: `${providerMeta.providerName} → NAS · 下载`,
+                      label: '下载 (云→NAS)',
+                    },
+                    {
+                      id: 'bidirectional',
+                      label: '双向 (NAS⇄云)',
                     },
                   ]}
                 />
               </div>
+
+              {newTaskDirection === 'bidirectional' ? (
+                <AdaptivePicker
+                  label="双向冲突策略"
+                  sheetTitle="选择双向同步冲突处理策略"
+                  variant="dual-line"
+                  options={CLOUD_SYNC_CONFLICT_POLICY_OPTIONS}
+                  value={newTaskConflictPolicy}
+                  disabled={mutationBusy}
+                  onChange={(nextPolicy) => {
+                    setNewTaskConflictPolicy(nextPolicy);
+                    setNewTaskError(null);
+                  }}
+                  testId="cloudsync-conflict-policy-picker"
+                />
+              ) : null}
 
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-nas-path">
@@ -1760,6 +2040,58 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </div>
               </div>
 
+              <TransferRouteSummary
+                directionLabel={
+                  newTaskDirection === 'upload'
+                    ? `NAS → ${providerMeta.providerName} · 上传`
+                    : newTaskDirection === 'bidirectional'
+                      ? `NAS ⇄ ${providerMeta.providerName} · 双向同步`
+                      : `${providerMeta.providerName} → NAS · 下载`
+                }
+                sourceLabel={newTaskDirection === 'bidirectional' ? '本地目录' : '来源'}
+                destinationLabel={newTaskDirection === 'bidirectional' ? '云端目录' : '目的地'}
+                source={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                    : newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                }
+                destination={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                    : newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                }
+                sourcePending={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? !newTaskNasPath.trim()
+                    : !newTaskCloudPath.trim()
+                }
+                destinationPending={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? !newTaskCloudPath.trim()
+                    : !newTaskNasPath.trim()
+                }
+                statusHint={
+                  !newTaskNasPath.trim()
+                    ? '请先选择 NAS 目录'
+                    : !newTaskCloudPath.trim()
+                      ? `请先填写${providerMeta.providerName}目录`
+                      : null
+                }
+                testId="cloudsync-route-summary"
+                directionTestId="cloudsync-summary-direction"
+                sourceTestId="cloudsync-summary-source"
+                destinationTestId="cloudsync-summary-destination"
+                statusHintTestId="cloudsync-route-summary-hint"
+              />
+
               <AdaptivePicker
                 label="运行计划"
                 sheetTitle="选择云同步运行计划"
@@ -1774,6 +2106,112 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 testId="cloudsync-schedule-picker"
               />
 
+              {/* File exclusion rules */}
+              <div>
+                <label className="hg-field-label" htmlFor="cloudsync-exclude-globs">
+                  排除路径 / Glob 规则（每行一条或逗号分隔）
+                </label>
+                <HyperGlassTextarea
+                  id="cloudsync-exclude-globs"
+                  variant="code"
+                  rows={3}
+                  disabled={mutationBusy}
+                  placeholder={'*.tmp\n.DS_Store\n@eaDir/**'}
+                  value={newTaskExcludeGlobs}
+                  onChange={(e) => {
+                    setNewTaskExcludeGlobs(e.target.value);
+                    setNewTaskError(null);
+                  }}
+                  data-testid="cloudsync-exclude-globs-input"
+                />
+              </div>
+
+              <div>
+                <label className="hg-field-label" htmlFor="cloudsync-exclude-extensions">
+                  排除扩展名（逗号分隔，如 .tmp, .log, .part）
+                </label>
+                <input
+                  id="cloudsync-exclude-extensions"
+                  type="text"
+                  className="hg-input hg-tabular-nums"
+                  disabled={mutationBusy}
+                  placeholder=".tmp, .log, .part"
+                  value={newTaskExcludeExtensions}
+                  onChange={(e) => {
+                    setNewTaskExcludeExtensions(e.target.value);
+                    setNewTaskError(null);
+                  }}
+                  data-testid="cloudsync-exclude-extensions-input"
+                />
+              </div>
+
+              {/* Size cap & bandwidth throttling */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <label className="hg-field-label" htmlFor="cloudsync-max-file-size-mb">
+                    单文件上限（0 不限）
+                  </label>
+                  <HyperGlassNumberInput
+                    id="cloudsync-max-file-size-mb"
+                    value={newTaskMaxFileSizeMb}
+                    onChange={(val) => {
+                      setNewTaskMaxFileSizeMb(val);
+                      setNewTaskError(null);
+                    }}
+                    min={0}
+                    step={50}
+                    unit="MB"
+                    stepperLabel="单文件上限"
+                    disabled={mutationBusy}
+                    data-testid="cloudsync-max-file-size-input"
+                  />
+                </div>
+                <div>
+                  <label className="hg-field-label" htmlFor="cloudsync-upload-limit-kbps">
+                    上传限速（0 不限）
+                  </label>
+                  <HyperGlassNumberInput
+                    id="cloudsync-upload-limit-kbps"
+                    value={newTaskUploadLimitKbps}
+                    onChange={(val) => {
+                      setNewTaskUploadLimitKbps(val);
+                      setNewTaskError(null);
+                    }}
+                    min={0}
+                    step={128}
+                    unit="KB/s"
+                    stepperLabel="上传限速"
+                    disabled={mutationBusy}
+                    data-testid="cloudsync-upload-limit-input"
+                  />
+                </div>
+                <div>
+                  <label className="hg-field-label" htmlFor="cloudsync-download-limit-kbps">
+                    下载限速（0 不限）
+                  </label>
+                  <HyperGlassNumberInput
+                    id="cloudsync-download-limit-kbps"
+                    value={newTaskDownloadLimitKbps}
+                    onChange={(val) => {
+                      setNewTaskDownloadLimitKbps(val);
+                      setNewTaskError(null);
+                    }}
+                    min={0}
+                    step={128}
+                    unit="KB/s"
+                    stepperLabel="下载限速"
+                    disabled={mutationBusy}
+                    data-testid="cloudsync-download-limit-input"
+                  />
+                </div>
+              </div>
+
               {newTaskError ? (
                 <div
                   className="hg-modal-danger-box"
@@ -1783,6 +2221,174 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   {newTaskError}
                 </div>
               ) : null}
+        </div>
+      </HyperGlassModal>
+
+      {/* Transfer History Modal */}
+      <HyperGlassModal
+        isOpen={Boolean(historyModalTask)}
+        modalId={`cloudsync-history-modal-${providerId}`}
+        title={historyModalTask ? `传输历史 · ${historyModalTask.name}` : '传输历史'}
+        triggerElementId={historyModalTriggerId || undefined}
+        backdropTestId="cloudsync-history-modal"
+        closeAriaLabel="关闭传输历史弹窗"
+        closeButtonAutoFocus
+        onClose={handleCloseHistoryModal}
+        footer={({ onRequestClose }) => (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              width: '100%',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={historyLoading || historyPage <= 1 || !historyModalTask}
+                onClick={() =>
+                  historyModalTask && void fetchTaskHistory(historyModalTask.id, historyPage - 1)
+                }
+                data-testid="cloudsync-history-prev-btn"
+              >
+                上一页
+              </button>
+              <span
+                className="hg-tabular-nums"
+                style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}
+                data-testid="cloudsync-history-page-info"
+              >
+                第 {historyPage} / {historyTotalPages} 页（共 {historyTotal} 条）
+              </span>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={historyLoading || historyPage >= historyTotalPages || !historyModalTask}
+                onClick={() =>
+                  historyModalTask && void fetchTaskHistory(historyModalTask.id, historyPage + 1)
+                }
+                data-testid="cloudsync-history-next-btn"
+              >
+                下一页
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={historyLoading || !historyModalTask}
+                onClick={() =>
+                  historyModalTask && void fetchTaskHistory(historyModalTask.id, historyPage)
+                }
+                data-testid="cloudsync-history-refresh-btn"
+              >
+                {historyLoading ? '加载中…' : '刷新'}
+              </button>
+              <button type="button" className="hg-btn hg-btn-primary hg-btn-sm" onClick={onRequestClose}>
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 10 }}>
+          {historyError ? (
+            <div className="hg-modal-danger-box" role="alert" data-testid="cloudsync-history-error">
+              {historyError}
+            </div>
+          ) : null}
+
+          {historyLoading && historyEntries.length === 0 ? (
+            <div className="hg-modal-info-box" style={{ textAlign: 'center', padding: '20px 16px' }}>
+              正在读取传输历史…
+            </div>
+          ) : historyEntries.length === 0 ? (
+            <div
+              className="hg-modal-info-box"
+              style={{ textAlign: 'center', padding: '20px 16px' }}
+              data-testid="cloudsync-history-empty"
+            >
+              暂无传输历史记录
+            </div>
+          ) : (
+            <div
+              className="hg-workbench-stack"
+              style={{ gap: 8 }}
+              data-testid="cloudsync-history-list"
+            >
+              {historyEntries.map((entry) => {
+                const statusMeta = HISTORY_STATUS_META[entry.status] ?? {
+                  label: entry.status,
+                  pillClass: 'hg-pill-system',
+                };
+                const dirLabel = HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
+                return (
+                  <div
+                    key={entry.id}
+                    className="hg-dm-drive-card"
+                    style={{ padding: '10px 12px' }}
+                    data-testid={`cloudsync-history-row-${entry.id}`}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <span
+                        className="hg-tabular-nums"
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 13,
+                          color: 'var(--text-primary)',
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
+                        {entry.path}
+                      </span>
+                      <span className={`hg-dm-status-pill ${statusMeta.pillClass}`}>
+                        {statusMeta.label}
+                      </span>
+                    </div>
+                    <div
+                      className="hg-tabular-nums"
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 12,
+                        marginTop: 4,
+                        fontSize: 12,
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <span>方向：{dirLabel}</span>
+                      <span>大小：{formatCloudSyncBytes(entry.bytes)}</span>
+                      <span>时间：{formatCloudSyncHistoryTimestamp(entry.timestamp)}</span>
+                    </div>
+                    {entry.reason ? (
+                      <div
+                        style={{
+                          marginTop: 4,
+                          fontSize: 12,
+                          color: 'var(--text-muted)',
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
+                        {entry.reason}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </HyperGlassModal>
 
@@ -1810,6 +2416,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };

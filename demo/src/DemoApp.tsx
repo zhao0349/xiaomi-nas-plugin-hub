@@ -4,7 +4,12 @@ import { DeviceManagerApp } from '../../frontend/src/DeviceManagerApp';
 import { ThemeProvider, ThemeSwitch } from '../../frontend/src/components/ThemeProvider';
 import { ToastBanner } from '../../frontend/src/components/ToastBanner';
 import { HyperGlassModal } from '../../frontend/src/components/HyperGlassModal';
-import { TOAST_AUTO_DISMISS_MS } from '../../frontend/src/lib/notificationCenter';
+import {
+  TOAST_AUTO_DISMISS_MS,
+  type GlobalToastHost,
+  type ToastOptions,
+  type ToastTone,
+} from '../../frontend/src/lib/notificationCenter';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
@@ -88,8 +93,13 @@ export const DemoApp: React.FC<DemoAppProps> = ({
       : false,
   );
   const manualCollapseRef = useRef(false);
-  const [fallbackToast, setFallbackToast] = useState<{ message: string | null; key: number }>({
+  const [fallbackToast, setFallbackToast] = useState<{
+    message: string | null;
+    tone: ToastTone;
+    key: number;
+  }>({
     message: null,
+    tone: 'info',
     key: 0,
   });
   const fallbackTimerRef = useRef<number | null>(null);
@@ -105,16 +115,17 @@ export const DemoApp: React.FC<DemoAppProps> = ({
   }, []);
 
   const dispatchUnifiedToast = useCallback(
-    (message: string) => {
+    (message: string, options?: ToastOptions) => {
       const clean = String(message ?? '').trim();
       if (!clean) {
         return;
       }
+      const tone: ToastTone = options?.tone ?? 'info';
       if (typeof window !== 'undefined') {
-        const globalToast = (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast;
+        const globalToast = (window as unknown as GlobalToastHost).__hgShowToast;
         if (typeof globalToast === 'function') {
           dismissFallbackToast();
-          globalToast(clean);
+          globalToast(clean, options);
           return;
         }
         if (fallbackTimerRef.current !== null) {
@@ -125,7 +136,7 @@ export const DemoApp: React.FC<DemoAppProps> = ({
           setFallbackToast((prev) => (prev.message === null ? prev : { ...prev, message: null }));
         }, TOAST_AUTO_DISMISS_MS);
       }
-      setFallbackToast((prev) => ({ message: clean, key: prev.key + 1 }));
+      setFallbackToast((prev) => ({ message: clean, tone, key: prev.key + 1 }));
     },
     [dismissFallbackToast],
   );
@@ -185,12 +196,8 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     if (!manualCollapseRef.current) {
       setCollapsed(mql.matches);
     }
-    if (typeof mql.addEventListener === 'function') {
-      mql.addEventListener('change', handleChange);
-      return () => mql.removeEventListener('change', handleChange);
-    }
-    mql.addListener(handleChange);
-    return () => mql.removeListener(handleChange);
+    mql.addEventListener('change', handleChange);
+    return () => mql.removeEventListener('change', handleChange);
   }, []);
 
   useEffect(() => {
@@ -462,6 +469,7 @@ export const DemoApp: React.FC<DemoAppProps> = ({
         <ToastBanner
           message={fallbackToast.message}
           toastKey={fallbackToast.key}
+          tone={fallbackToast.tone}
           onDismiss={dismissFallbackToast}
         />
       </div>
