@@ -19,6 +19,7 @@ import argparse
 import copy
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
 import sys
@@ -42,8 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
-from urllib.parse import parse_qs, unquote, urlparse
-from urllib.request import Request as _UrlRequest, urlopen as _url_open
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 _dm_resolved = Path(__file__).resolve()
 _dm_candidates = [_dm_resolved.parent / "_vendor"]
@@ -74,6 +75,7 @@ from hub.security import (
     ensure_private_dir as _hub_ensure_private_dir,
     extract_cookie_value as _extract_cookie_value,
     is_authorized_admin_dn,
+    is_forbidden_ssrf_ip as _is_forbidden_ssrf_ip,
     normalize_admin_users as _normalize_admin_users,
     prepare_unix_socket_path as _hub_prepare_unix_socket_path,
     read_regular_file_bytes as _hub_read_regular_file_bytes,
@@ -81,6 +83,7 @@ from hub.security import (
     reject_overloaded_http_request as _reject_overloaded_http_request,
     resolve_socket_gid,
     sigterm_shutdown_context as _sigterm_shutdown_context,
+    unwrap_ip_addresses as _unwrap_ip_addresses,
     validate_http_header_part as _validate_http_header_part,
 )
 
@@ -1384,45 +1387,160 @@ def _normalize_physical_disk_name(raw_device: Any) -> str:
     return cleaned
 
 
-def _validate_webhook_url(raw_url: Any, *, required: bool) -> str:
+_BLOCKED_WEBHOOK_METADATA_HOSTS = frozenset({
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+})
+
+_BLOCKED_WEBHOOK_METADATA_IPS = frozenset({
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+    ipaddress.ip_address("255.255.255.255"),
+})
+
+
+def _is_blocked_webhook_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    for ip in _unwrap_ip_addresses(addr):
+        if _is_forbidden_ssrf_ip(ip, allow_private=True) or ip in _BLOCKED_WEBHOOK_METADATA_IPS:
+            return True
+    return False
+
+
+def _resolve_and_validate_webhook_url(raw_url: Any, *, required: bool) -> tuple[str, str, int, str, str]:
+    """Validate an outbound webhook URL and resolve a safe dial IP.
+
+    Returns ``(normalized_url, scheme, port, hostname, target_ip)``.
+    Raises ``ValueError`` if the URL is malformed or resolves to a loopback,
+    link-local, unspecified, multicast, broadcast, or metadata target.
+    """
     if not isinstance(raw_url, str):
         raise ValueError("Field 'webhook.url' must be a string")
+    if len(raw_url) > WEBHOOK_URL_MAX_LEN or any(ord(c) < 32 or ord(c) == 127 for c in raw_url):
+        raise ValueError("Webhook URL contains invalid control characters or exceeds maximum length")
     cleaned = raw_url.strip()
     if not cleaned:
         if required:
             raise ValueError("启用 Webhook 时必须提供有效的 HTTP 或 HTTPS 地址")
-        return ""
-    if len(cleaned) > WEBHOOK_URL_MAX_LEN:
-        raise ValueError(f"Webhook URL length must be <= {WEBHOOK_URL_MAX_LEN}")
-    if any(ord(c) <= 32 or ord(c) == 127 for c in cleaned):
-        raise ValueError("Webhook URL contains invalid control or whitespace characters")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("Webhook URL scheme must be http or https")
-    if not parsed.hostname:
-        raise ValueError("Webhook URL must include a valid hostname")
-    if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        raise ValueError("Webhook URL port out of range")
-    return cleaned
+        return "", "", 0, "", ""
+    try:
+        parsed = urlsplit(cleaned)
+        port_val = parsed.port
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.fragment
+            or "#" in cleaned
+            or parsed.username is not None
+            or parsed.password is not None
+            or "\\" in cleaned
+            or any(c.isspace() for c in cleaned)
+            or "%" in parsed.hostname
+            or (port_val is not None and not (1 <= port_val <= 65535))
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Webhook 地址须为有效的 HTTP 或 HTTPS URL（不可包含内嵌凭据或片段）") from None
+
+    hostname = parsed.hostname.rstrip(".").lower()
+    if not hostname or hostname in _BLOCKED_WEBHOOK_METADATA_HOSTS or hostname.endswith(".localhost"):
+        raise ValueError("禁止向回环、链路本地或元数据地址发送 Webhook")
+
+    port = port_val or (443 if parsed.scheme == "https" else 80)
+    try:
+        addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ipaddress.ip_address(hostname)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            addresses = [ipaddress.ip_address(row[4][0]) for row in infos]
+        except (OSError, ValueError, UnicodeError):
+            raise ValueError("Webhook 主机名解析失败") from None
+
+    if not addresses:
+        raise ValueError("Webhook 主机名无可用地址")
+    for addr in addresses:
+        if _is_blocked_webhook_ip(addr):
+            raise ValueError("禁止向回环、链路本地或元数据地址发送 Webhook")
+
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    if port_val is not None:
+        authority = f"{authority}:{port_val}"
+    normalized = urlunsplit((parsed.scheme, authority, parsed.path or "/", parsed.query, ""))
+    return normalized, parsed.scheme, port, hostname, str(addresses[0])
+
+
+def _validate_webhook_url(raw_url: Any, *, required: bool) -> str:
+    normalized, _, _, _, _ = _resolve_and_validate_webhook_url(raw_url, required=required)
+    return normalized
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection dialing a pre-validated IP while preserving TLS SNI."""
+
+    def __init__(self, target_ip: str, port: int, server_hostname: str, timeout: float) -> None:
+        context = ssl.create_default_context()
+        super().__init__(target_ip, port=port, timeout=timeout, context=context)
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self.host, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+        except Exception:
+            sock.close()
+            raise
 
 
 def _default_webhook_sender(url: str, payload: dict[str, Any], timeout_sec: float = WEBHOOK_MAX_TIMEOUT_SEC) -> bool:
     bounded_timeout = max(0.5, min(WEBHOOK_MAX_TIMEOUT_SEC, float(timeout_sec)))
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    req = _UrlRequest(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "xiaomi-device-manager",
-        },
-    )
     try:
-        with _url_open(req, timeout=bounded_timeout) as resp:
-            return 200 <= int(getattr(resp, "status", 0) or 0) < 400
-    except Exception:
+        normalized, scheme, port, hostname, target_ip = _resolve_and_validate_webhook_url(url, required=True)
+    except ValueError:
         return False
+    if not normalized:
+        return False
+    parsed = urlsplit(normalized)
+    request_target = parsed.path or "/"
+    if parsed.query:
+        request_target = f"{request_target}?{parsed.query}"
+    host_header = f"[{hostname}]" if ":" in hostname else hostname
+    if (scheme == "http" and port != 80) or (scheme == "https" and port != 443):
+        host_header = f"{host_header}:{port}"
+
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    conn: http.client.HTTPConnection | None = None
+    try:
+        if scheme == "https":
+            conn = _PinnedHTTPSConnection(target_ip, port, hostname, timeout=bounded_timeout)
+        else:
+            conn = http.client.HTTPConnection(target_ip, port, timeout=bounded_timeout)
+        conn.request(
+            "POST",
+            request_target,
+            body=body,
+            headers={
+                "Host": host_header,
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Length": str(len(body)),
+                "User-Agent": "xiaomi-device-manager",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read(4096)
+        return 200 <= resp.status < 300
+    except (OSError, http.client.HTTPException, TimeoutError, ssl.SSLError, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _default_smart_schedule() -> dict[str, Any]:
