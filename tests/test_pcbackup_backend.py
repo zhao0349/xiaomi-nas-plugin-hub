@@ -2159,6 +2159,114 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual([v["sha256"] for v in job_idx["files"]["doc.txt"]], [sha_b, sha_a])
             self.assertEqual([v["sha256"] for v in shared_idx["files"]["doc.txt"]], [sha_b, sha_a])
 
+    def test_prune_versions_preserves_index_and_count_on_transient_stat_eio_and_converges_on_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            target_logical = "/nas/pool0/u10001/data/PruneEio"
+            host_root = pool_mount / "u10001" / "data" / "PruneEio"
+
+            jid = b.create_job(
+                pc_name="EioPC",
+                source_path=r"D:\Eio",
+                nas_target_path=target_logical,
+                retention_policy={"mode": "count", "maxVersions": 2},
+            )["id"]
+
+            def _sync(data: bytes) -> str:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "doc.txt", "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if "doc.txt" in plan["uploadPaths"]:
+                    b.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path="doc.txt",
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b.commit_incremental_sync(job_id=jid, session_id=sid)
+                return sha
+
+            sha_a = _sync(b"A")
+            sha_b = _sync(b"B2")
+            sha_c = _sync(b"C33")
+
+            vers_before = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual([v["sha256"] for v in vers_before], [sha_b, sha_a])
+            versions_dir = host_root / ".xiaomi-pcbackup-versions"
+            new_blob_path = versions_dir / f"{vers_before[0]['versionId']}.ver"
+            old_blob_path = versions_dir / f"{vers_before[1]['versionId']}.ver"
+            self.assertTrue(new_blob_path.is_file())
+            self.assertTrue(old_blob_path.is_file())
+
+            # Inject transient EIO on os.lstat for the oldest expired .ver blob
+            real_lstat = pcbackup_service.os.lstat
+
+            def _flaky_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if Path(path) == old_blob_path:
+                    raise OSError(errno.EIO, "transient I/O error")
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(pcbackup_service.os, "lstat", side_effect=_flaky_lstat):
+                res_eio = b.update_job_retention(
+                    job_id=jid,
+                    retention_policy={"mode": "count", "maxVersions": 1},
+                )
+
+            # Uncertain I/O error: prunedCount must be 0, old .ver and all index mappings preserved
+            self.assertEqual(res_eio["prunedCount"], 0)
+            self.assertEqual(res_eio["job"]["versionArchiveCount"], 2)
+            self.assertEqual(res_eio["job"]["versionArchiveBytes"], len(b"A") + len(b"B2"))
+            self.assertTrue(old_blob_path.is_file())
+            self.assertTrue(new_blob_path.is_file())
+            vers_after_eio = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual([v["sha256"] for v in vers_after_eio], [sha_b, sha_a])
+            srv_vers_eio = json.loads((state_dir / "manifests" / f"{jid}-versions.json").read_text(encoding="utf-8"))
+            job_idx_eio = json.loads((versions_dir / f"index-{jid}.json").read_text(encoding="utf-8"))
+            self.assertEqual([v["sha256"] for v in srv_vers_eio["doc.txt"]], [sha_b, sha_a])
+            self.assertEqual([v["sha256"] for v in job_idx_eio["files"]["doc.txt"]], [sha_b, sha_a])
+
+            # After I/O recovers, retry converges to 1 version and unlinks the old .ver
+            res_retry = b.update_job_retention(
+                job_id=jid,
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )
+            self.assertEqual(res_retry["prunedCount"], 1)
+            self.assertEqual(res_retry["job"]["versionArchiveCount"], 1)
+            self.assertEqual(res_retry["job"]["versionArchiveBytes"], len(b"B2"))
+            self.assertFalse(old_blob_path.exists())
+            self.assertTrue(new_blob_path.is_file())
+            vers_converged = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual([v["sha256"] for v in vers_converged], [sha_b])
+            srv_vers_done = json.loads((state_dir / "manifests" / f"{jid}-versions.json").read_text(encoding="utf-8"))
+            job_idx_done = json.loads((versions_dir / f"index-{jid}.json").read_text(encoding="utf-8"))
+            self.assertEqual([v["sha256"] for v in srv_vers_done["doc.txt"]], [sha_b])
+            self.assertEqual([v["sha256"] for v in job_idx_done["files"]["doc.txt"]], [sha_b])
+
+            # Explicit FileNotFoundError on an expired blob still removes stale mapping and counts pruned
+            b.update_job_retention(job_id=jid, retention_policy={"mode": "count", "maxVersions": 2})
+            _sync(b"D444")
+            vers_two = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual([v["sha256"] for v in vers_two], [sha_c, sha_b])
+            (versions_dir / f"{vers_two[1]['versionId']}.ver").unlink()
+            res_missing = b.update_job_retention(
+                job_id=jid,
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )
+            self.assertEqual(res_missing["prunedCount"], 1)
+            self.assertEqual(res_missing["job"]["versionArchiveCount"], 1)
+            vers_final = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual([v["sha256"] for v in vers_final], [sha_c])
+
     @staticmethod
     def _pair_test_device(
         backend: PcBackupBackend,

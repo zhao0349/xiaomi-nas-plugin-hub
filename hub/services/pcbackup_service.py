@@ -5494,24 +5494,32 @@ class PcBackupBackend:
             existing_list.append(dict(rec))
             existing_list.sort(key=self._version_sort_key, reverse=True)
 
-    def _unlink_version_blob_safe(self, versions_dir: Path | None, blob_name: str) -> None:
+    def _unlink_version_blob_safe(self, versions_dir: Path | None, blob_name: str) -> bool:
         if versions_dir is None or not blob_name.endswith(".ver"):
-            return
+            return False
         vid = blob_name[:-4]
         if not SAFE_VERSION_ID_RE.fullmatch(vid):
-            return
+            return False
         blob_path = versions_dir / blob_name
         try:
             st = os.lstat(blob_path)
+        except FileNotFoundError:
+            return True
         except OSError:
-            return
+            return False
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return
+            return False
         try:
             blob_path.resolve().relative_to(versions_dir.resolve())
-        except ValueError:
-            return
-        blob_path.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            return False
+        try:
+            blob_path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
 
     def _prune_versions_locked(self, job: dict[str, Any], host_target_root: Path) -> int:
         job_id = str(job["id"])
@@ -5537,11 +5545,20 @@ class PcBackupBackend:
             else:
                 kept = [e for e in entries if (_safe_int(e.get("archivedAt"), 0) or 0) >= cutoff_ts]
                 expired = [e for e in entries if (_safe_int(e.get("archivedAt"), 0) or 0) < cutoff_ts]
+            retained_expired: list[dict[str, Any]] = []
             for exp in expired:
-                self._unlink_version_blob_safe(versions_dir, str(exp.get("blobName") or ""))
-                pruned_count += 1
-            if kept:
-                versions_map[rel] = kept
+                removed = versions_dir is None or self._unlink_version_blob_safe(
+                    versions_dir, str(exp.get("blobName") or "")
+                )
+                if removed:
+                    pruned_count += 1
+                else:
+                    retained_expired.append(exp)
+            remaining = kept + retained_expired
+            if retained_expired:
+                remaining.sort(key=self._version_sort_key, reverse=True)
+            if remaining:
+                versions_map[rel] = remaining
             else:
                 versions_map.pop(rel, None)
         return pruned_count
