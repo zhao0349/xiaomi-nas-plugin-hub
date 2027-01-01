@@ -15,7 +15,9 @@ import {
 } from '../lib/pluginWorkbenches';
 import { NvrMediaSessionManager } from '../lib/nvrSession';
 import {
+  DEFAULT_NVR_ALERTS_CONFIG,
   formatStreamProbeSummary,
+  type NvrAlertsConfig,
   type NvrCameraItem,
   type NvrEngineState,
   type NvrLegacyShmState,
@@ -60,9 +62,11 @@ const EMPTY_LIVE_STATE: NvrStatePayload = {
     poolFreeBytes: null,
     recordingsBytes: null,
     retentionDays: 30,
+    maxArchiveGb: null,
     diskThresholdPercent: 85,
     diskThresholdNotice: '录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。',
   },
+  alerts: DEFAULT_NVR_ALERTS_CONFIG,
   cameras: [],
   capabilities: {
     hasFfmpeg: false,
@@ -593,6 +597,12 @@ export const NvrWorkbench: React.FC = () => {
                             <span>{formatStreamProbeSummary(cam.probed?.sub)}</span>
                           </div>
                         ) : null}
+                        {typeof cam.retentionDays === 'number' && cam.retentionDays >= 1 ? (
+                          <div data-testid={`nvr-camera-retention-${cam.id}`}>
+                            <strong>保留周期：</strong>
+                            <span>独立保留 {cam.retentionDays} 天（覆盖全局 {state.storage.retentionDays} 天）</span>
+                          </div>
+                        ) : null}
                         {cam.probed?.error ? (
                           <p className="hg-field-hint is-warn">探测提示：{cam.probed.error}</p>
                         ) : null}
@@ -691,6 +701,9 @@ export const NvrWorkbench: React.FC = () => {
             }}
             onEngineUpdated={(nextEngine: NvrEngineState) => {
               applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
+            }}
+            onAlertsSaved={(nextAlerts: NvrAlertsConfig) => {
+              applyStateMutation((prev) => ({ ...prev, alerts: nextAlerts }));
             }}
           />
         ) : null}

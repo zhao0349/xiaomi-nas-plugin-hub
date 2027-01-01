@@ -19,6 +19,10 @@ export class DockerMock implements DemoEndpointHandler {
   private volumes: DockerVolumeItem[] = [];
   private networks: DockerNetworkItem[] = [];
   private composeStacks: DockerComposeStackItem[] = [];
+  private composeStackFiles: Record<
+    string,
+    { yaml: string; env: Record<string, string>; updatedAt: number }
+  > = {};
   private composeEngine!: DockerComposeEngineStatus;
   private hostPrivilege!: DockerHostPrivilegeStatus;
   private pendingChallengeNonce = '';
@@ -85,6 +89,7 @@ export class DockerMock implements DemoEndpointHandler {
         cpuPercent: 6.4,
         memoryText: '1.24 GB',
         restartPolicy: 'unless-stopped',
+        composeProject: 'media-stack',
       },
       {
         id: 'c-watchtower',
@@ -212,10 +217,47 @@ export class DockerMock implements DemoEndpointHandler {
         protectedReason: '',
       },
     ];
-    this.composeStacks = [
-      { name: 'media-stack', updatedAt: Date.now() - 86_400_000 },
-      { name: 'home-automation', updatedAt: Date.now() - 172_800_000 },
-    ];
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.composeStackFiles = {
+      'media-stack': {
+        yaml: [
+          'services:',
+          '  immich-server:',
+          '    image: ghcr.io/immich-app/immich-server:release',
+          '    ports:',
+          '      - "${IMMICH_PORT:-2283}:3001"',
+          '    environment:',
+          '      TZ: "${TZ:-Asia/Shanghai}"',
+          '      DB_PASSWORD: "${DB_PASSWORD}"',
+          '    volumes:',
+          '      - /nas/pool0/docker/immich:/usr/src/app/upload',
+          '    restart: unless-stopped',
+        ].join('\n'),
+        env: {
+          IMMICH_PORT: '2283',
+          TZ: 'Asia/Shanghai',
+          DB_PASSWORD: 'demo-immich-secret-password',
+        },
+        updatedAt: nowSec - 86_400,
+      },
+      'home-automation': {
+        yaml: [
+          'services:',
+          '  homeassistant:',
+          '    image: ghcr.io/home-assistant/home-assistant:stable',
+          '    ports:',
+          '      - "${HA_PORT:-8123}:8123"',
+          '    volumes:',
+          '      - /nas/pool0/docker/homeassistant:/config',
+          '    restart: unless-stopped',
+        ].join('\n'),
+        env: {
+          HA_PORT: '8123',
+        },
+        updatedAt: nowSec - 172_800,
+      },
+    };
+    this.composeStacks = this.buildComposeStackSummaries();
     this.composeEngine = {
       available: true,
       source: 'managed_binary',
@@ -278,7 +320,72 @@ export class DockerMock implements DemoEndpointHandler {
     return { ...this.hostPrivilege };
   }
 
+  private isSecretEnvKey(key: string): boolean {
+    return /(?:PASS(?:WORD)?|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL)/i.test(key);
+  }
+
+  private countServicesInYaml(yaml: string): number {
+    const lines = yaml.split('\n');
+    let inServices = false;
+    let count = 0;
+    for (const line of lines) {
+      if (/^services:\s*$/.test(line)) {
+        inServices = true;
+        continue;
+      }
+      if (inServices) {
+        if (/^\S/.test(line) && !line.trim().startsWith('#')) {
+          break;
+        }
+        if (/^ {2}[A-Za-z0-9._-]+:\s*$/.test(line)) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }
+
+  private buildComposeStackSummaries(): DockerComposeStackItem[] {
+    return Object.entries(this.composeStackFiles)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .map(([name, meta]) => {
+        const linked = this.containers.filter((c) => c.composeProject === name);
+        const runningCount = linked.filter(
+          (c) => c.state === 'running' || c.state === 'restarting',
+        ).length;
+        const totalCount = linked.length;
+        const status: DockerComposeStackItem['status'] =
+          totalCount === 0
+            ? 'empty'
+            : runningCount === totalCount
+              ? 'running'
+              : runningCount > 0
+                ? 'partial'
+                : 'stopped';
+        const envCount = Object.keys(meta.env).length;
+        return {
+          name,
+          updatedAt: meta.updatedAt,
+          status,
+          serviceCount: this.countServicesInYaml(meta.yaml),
+          runningCount,
+          totalCount,
+          hasEnv: envCount > 0,
+          envCount,
+          containers: linked.map((c) => ({
+            id: c.id,
+            name: c.name,
+            image: c.image,
+            state: c.state,
+            statusText: c.statusText,
+            ports: c.ports,
+          })),
+        };
+      });
+  }
+
   private overviewPayload() {
+    this.composeStacks = this.buildComposeStackSummaries();
     return {
       ok: true,
       containers: this.containers,
@@ -318,6 +425,36 @@ export class DockerMock implements DemoEndpointHandler {
     if (p === '/api/compose/engine' && req.method === 'GET') {
       return jsonResponse({ ok: true, composeEngine: this.composeEngine });
     }
+    if (p === '/api/compose/stack' && req.method === 'GET') {
+      const name = String(req.searchParams.get('name') ?? '').trim().toLowerCase();
+      const revealRaw = String(req.searchParams.get('reveal') ?? '').trim().toLowerCase();
+      const reveal = revealRaw === '1' || revealRaw === 'true';
+      const stack = this.composeStackFiles[name];
+      if (!stack) {
+        return errorResponse(`未找到编排栈 ${name}`, 404, { errorCode: 'COMPOSE_STACK_NOT_FOUND' });
+      }
+      const envEntries = Object.entries(stack.env).map(([key, value]) => {
+        const secret = this.isSecretEnvKey(key);
+        const masked = secret && !reveal;
+        return {
+          key,
+          value: masked ? '' : value,
+          secret,
+          masked,
+        };
+      });
+      const summary = this.buildComposeStackSummaries().find((s) => s.name === name);
+      return jsonResponse({
+        ok: true,
+        stack: summary ?? { name, updatedAt: stack.updatedAt },
+        yaml: stack.yaml,
+        hasSourceYaml: true,
+        env: envEntries,
+        envRevealed: reveal,
+        pendingUpdate: false,
+        candidateYaml: undefined,
+      });
+    }
     if (p === '/api/host-privilege' && req.method === 'GET') {
       return jsonResponse({ ok: true, hostPrivilege: this.liveHostPrivilege() });
     }
@@ -334,21 +471,60 @@ export class DockerMock implements DemoEndpointHandler {
       if (!Number.isSafeInteger(parsedTail)) {
         return errorResponse('tail 参数必须为整数', 400, { errorCode: 'INVALID_TAIL' });
       }
+      const rawTimestamps = (req.searchParams.get('timestamps') ?? '').trim();
+      let includeTimestamps = false;
+      if (rawTimestamps) {
+        const lowerTs = rawTimestamps.toLowerCase();
+        if (lowerTs === '1' || lowerTs === 'true') {
+          includeTimestamps = true;
+        } else if (lowerTs === '0' || lowerTs === 'false') {
+          includeTimestamps = false;
+        } else {
+          return errorResponse('timestamps 参数仅允许 0 / 1 / true / false', 400, {
+            errorCode: 'INVALID_TIMESTAMPS',
+          });
+        }
+      }
+      const rawSince = (req.searchParams.get('since') ?? '').trim();
+      if (rawSince) {
+        const validSince =
+          !rawSince.startsWith('-') &&
+          rawSince.length <= 64 &&
+          (/^\d{1,12}(?:\.\d{1,9})?$/.test(rawSince) ||
+            /^(?:\d+(?:ms|s|m|h))+$/.test(rawSince) ||
+            /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$/.test(rawSince));
+        if (!validSince) {
+          return errorResponse('since 参数格式无效', 400, { errorCode: 'INVALID_SINCE' });
+        }
+      }
       const boundedTail = Math.max(1, Math.min(500, parsedTail));
       const c = this.containers.find((x) => x.id === cid || x.name === cid) ?? this.containers[0];
-      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-      const lines: string[] = [];
-      for (let idx = 1; idx <= 496; idx += 1) {
-        lines.push(`[${now}] INFO  [${c.name}] Heartbeat tick #${String(idx).padStart(3, '0')}`);
+      const fetchedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const now = fetchedAt.slice(0, 19).replace('T', ' ');
+      const formatLine = (body: string) => (includeTimestamps ? `${fetchedAt} ${body}` : body);
+      let selectedLines: string[];
+      if (rawSince) {
+        selectedLines = [
+          formatLine(`[${now}] INFO  [${c.name}] Incremental follow tick (${fetchedAt})`),
+        ];
+      } else {
+        const lines: string[] = [];
+        for (let idx = 1; idx <= 496; idx += 1) {
+          lines.push(formatLine(`[${now}] INFO  [${c.name}] Heartbeat tick #${String(idx).padStart(3, '0')}`));
+        }
+        lines.push(formatLine(`[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}`));
+        lines.push(formatLine(`[${now}] INFO  Bound ports: ${c.ports}`));
+        lines.push(formatLine(`[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}`));
+        lines.push(formatLine(`[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`));
+        selectedLines = lines.slice(-boundedTail);
       }
-      lines.push(`[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}`);
-      lines.push(`[${now}] INFO  Bound ports: ${c.ports}`);
-      lines.push(`[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}`);
-      lines.push(`[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`);
+      const combined = selectedLines.join('\n');
       return jsonResponse({
         ok: true,
         containerId: c.id,
-        logs: lines.slice(-boundedTail).join('\n'),
+        logs: combined.slice(-65536),
+        truncated: combined.length > 65536,
+        fetchedAt,
       });
     }
     if (p === '/api/containers/restart-policy' && req.method === 'POST') {
@@ -548,17 +724,165 @@ export class DockerMock implements DemoEndpointHandler {
       });
     }
     if (p === '/api/compose/up' && req.method === 'POST') {
-      const body = req.bodyJson<{ stackName?: string }>();
+      const body = req.bodyJson<{
+        stackName?: string;
+        yaml?: string;
+        env?:
+          | Record<string, string>
+          | Array<{ key?: string; value?: string; keepExisting?: boolean }>;
+      }>();
       const stackName = String(body.stackName || 'media-stack').trim().toLowerCase();
-      if (!this.composeStacks.some((s) => s.name === stackName)) {
-        this.composeStacks.unshift({ name: stackName, updatedAt: Date.now() });
+      const existing = this.composeStackFiles[stackName];
+      const nextEnv: Record<string, string> = {};
+      if (Array.isArray(body.env)) {
+        for (const item of body.env) {
+          const k = String(item.key ?? '').trim();
+          if (!k) continue;
+          if (item.keepExisting && existing && Object.prototype.hasOwnProperty.call(existing.env, k)) {
+            nextEnv[k] = existing.env[k];
+          } else {
+            nextEnv[k] = String(item.value ?? '');
+          }
+        }
+      } else if (body.env && typeof body.env === 'object') {
+        for (const [k, v] of Object.entries(body.env)) {
+          if (k.trim()) nextEnv[k.trim()] = String(v ?? '');
+        }
+      } else if (existing) {
+        Object.assign(nextEnv, existing.env);
       }
+      const nextYaml = String(body.yaml ?? existing?.yaml ?? 'services:\n  app:\n    image: nginx:alpine\n');
+      this.composeStackFiles[stackName] = {
+        yaml: nextYaml,
+        env: nextEnv,
+        updatedAt: Math.floor(Date.now() / 1000),
+      };
+      const existingStackContainers = this.containers.filter((c) => c.composeProject === stackName);
+      if (existingStackContainers.length > 0) {
+        for (const c of existingStackContainers) {
+          c.state = 'running';
+          c.statusText = '运行中 · 刚刚部署';
+          c.cpuPercent = c.cpuPercent || 3.2;
+        }
+      } else {
+        const serviceNames: string[] = [];
+        let inServices = false;
+        for (const line of nextYaml.split('\n')) {
+          if (/^services:\s*$/.test(line)) {
+            inServices = true;
+            continue;
+          }
+          if (inServices) {
+            if (/^\S/.test(line) && !line.trim().startsWith('#')) {
+              break;
+            }
+            const m = /^ {2}([A-Za-z0-9._-]+):\s*$/.exec(line);
+            if (m) {
+              serviceNames.push(m[1]);
+            }
+          }
+        }
+        const servicesToCreate = serviceNames.length > 0 ? serviceNames : ['app'];
+        for (const svc of servicesToCreate) {
+          const imageMatch = nextYaml.match(new RegExp(`${svc}:[\\s\\S]*?image:\\s*([^\\s#]+)`));
+          this.containers.push({
+            id: `c-${stackName}-${svc}`,
+            name: `${stackName}-${svc}-1`,
+            image: imageMatch?.[1] || 'nginx:alpine',
+            state: 'running',
+            statusText: '运行中 · 刚刚部署',
+            ports: '无端口映射',
+            cpuPercent: 2.1,
+            memoryText: '96 MB',
+            restartPolicy: 'unless-stopped',
+            composeProject: stackName,
+          });
+        }
+      }
+      this.composeStacks = this.buildComposeStackSummaries();
       this.notifyOpSucceeded(
         `部署 Compose 栈 ${stackName}`,
         `已验证并部署 Compose 编排栈：${stackName}`,
         'docker-compose-up-operation-card',
       );
-      return jsonResponse({ ok: true, accepted: false, stackName });
+      return jsonResponse({ ok: true, accepted: false, stackName, composeStacks: this.composeStacks });
+    }
+    if (p === '/api/compose/action' && req.method === 'POST') {
+      const body = req.bodyJson<{ stackName?: string; action?: string }>();
+      const stackName = String(body.stackName ?? '').trim().toLowerCase();
+      const action = String(body.action ?? '').trim().toLowerCase();
+      if (!this.composeStackFiles[stackName]) {
+        return errorResponse(`未找到编排栈 ${stackName}`, 404, { errorCode: 'COMPOSE_STACK_NOT_FOUND' });
+      }
+      if (action !== 'start' && action !== 'stop' && action !== 'restart') {
+        return errorResponse('不支持的 Compose 操作', 400, { errorCode: 'INVALID_COMPOSE_ACTION' });
+      }
+      for (const c of this.containers) {
+        if (c.composeProject === stackName) {
+          const isRunning = action === 'start' || action === 'restart';
+          c.state = isRunning ? 'running' : 'exited';
+          c.statusText =
+            action === 'restart'
+              ? '运行中 · 刚刚重启'
+              : isRunning
+                ? '运行中 · 刚刚启动'
+                : '已停止 · 刚刚停止';
+          c.cpuPercent = isRunning ? 4.2 : 0;
+        }
+      }
+      this.composeStacks = this.buildComposeStackSummaries();
+      return jsonResponse({
+        ok: true,
+        stackName,
+        action,
+        composeStacks: this.composeStacks,
+        containers: this.containers,
+      });
+    }
+    if (p === '/api/compose/pull' && req.method === 'POST') {
+      const body = req.bodyJson<{ stackName?: string }>();
+      const stackName = String(body.stackName ?? '').trim().toLowerCase();
+      if (!this.composeStackFiles[stackName]) {
+        return errorResponse(`未找到编排栈 ${stackName}`, 404, { errorCode: 'COMPOSE_STACK_NOT_FOUND' });
+      }
+      for (const c of this.containers) {
+        if (c.composeProject === stackName) {
+          c.state = 'running';
+          c.statusText = '运行中 · 已拉取最新镜像并重建';
+        }
+      }
+      this.composeStackFiles[stackName].updatedAt = Math.floor(Date.now() / 1000);
+      this.composeStacks = this.buildComposeStackSummaries();
+      this.notifyOpSucceeded(
+        `拉取并更新 Compose 栈 ${stackName}`,
+        `已拉取镜像并安全重建 Compose 编排栈：${stackName}`,
+        'docker-compose-pull-operation-card',
+      );
+      return jsonResponse({ ok: true, accepted: false, stackName, composeStacks: this.composeStacks });
+    }
+    if (p === '/api/compose/down' && req.method === 'POST') {
+      const body = req.bodyJson<{ stackName?: string; removeConfig?: boolean }>();
+      const stackName = String(body.stackName ?? '').trim().toLowerCase();
+      if (!this.composeStackFiles[stackName]) {
+        return errorResponse(`未找到编排栈 ${stackName}`, 404, { errorCode: 'COMPOSE_STACK_NOT_FOUND' });
+      }
+      this.containers = this.containers.filter((c) => c.composeProject !== stackName);
+      if (body.removeConfig) {
+        delete this.composeStackFiles[stackName];
+      }
+      this.composeStacks = this.buildComposeStackSummaries();
+      this.notifyOpSucceeded(
+        `清理 Compose 栈 ${stackName}`,
+        `已移除 Compose 编排栈 ${stackName} 的容器与网络（持久化数据卷已保留）`,
+        'docker-compose-down-operation-card',
+      );
+      return jsonResponse({
+        ok: true,
+        accepted: false,
+        stackName,
+        removedConfig: Boolean(body.removeConfig),
+        composeStacks: this.composeStacks,
+      });
     }
     if (p === '/api/compose/engine/install' && req.method === 'POST') {
       this.composeEngine = {
