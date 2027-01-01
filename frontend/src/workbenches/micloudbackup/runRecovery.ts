@@ -96,3 +96,13 @@ export function computeLocateTaskFilterUpdates(
     (task.taskType || 'gallery') !== ctx.taskTypeFilter;
   return { clearAccountFilter, clearTaskTypeFilter };
 }
+
+export function resolveVerifyModalTriggerElementId(
+  sourceRunId: string | null | undefined,
+  actionSubmitted: boolean,
+): string | undefined {
+  if (!sourceRunId) return undefined;
+  return actionSubmitted
+    ? `mcb-run-locate-btn-${sourceRunId}`
+    : `mcb-run-verify-btn-${sourceRunId}`;
+}

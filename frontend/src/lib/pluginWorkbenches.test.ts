@@ -5108,6 +5108,123 @@ test('restoreFailedModalFallbackFocus falls back to same-row locate button when 
   }
 });
 
+test('resolveVerifyModalTriggerElementId prefers stable locate button after runs-sourced submit so delayed refresh unmount keeps focus off BODY', async () => {
+  const { resolveVerifyModalTriggerElementId } = await import('../workbenches/micloudbackup/runRecovery');
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  assert.equal(resolveVerifyModalTriggerElementId(null, false), undefined);
+  assert.equal(resolveVerifyModalTriggerElementId(null, true), undefined);
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', false),
+    'mcb-run-verify-btn-run_demo_4',
+  );
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', true),
+    'mcb-run-locate-btn-run_demo_4',
+  );
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let verifyMounted = true;
+    const verifyBtn = {
+      id: 'mcb-run-verify-btn-run_demo_4',
+      get isConnected() {
+        return verifyMounted;
+      },
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = verifyBtn;
+      },
+    };
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const otherBtn = {
+      id: 'mcb-refresh-btn',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = otherBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '#mcb-run-verify-btn-run_demo_4:not(:disabled)') {
+          return verifyMounted ? verifyBtn : null;
+        }
+        if (
+          selector === '#mcb-run-locate-btn-run_demo_4:not(:disabled)' ||
+          selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)'
+        ) {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // Closing without submitting restores to the original verify button while it is still mounted.
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', false),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, verifyBtn);
+
+    // Closing after submitting repair while refreshState(true) is still in-flight (verifyBtn still mounted)
+    // lands directly on the stable locate button, so delayed refresh unmounting verifyBtn never drops focus to BODY.
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // Simulate delayed refreshState(true) completing and unmounting verifyBtn.
+    verifyMounted = false;
+    if (fakeDoc.activeElement === verifyBtn) {
+      fakeDoc.activeElement = body;
+    }
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // If the user actively moved focus elsewhere, fallback recovery does not steal focus.
+    fakeDoc.activeElement = otherBtn;
+    restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+      runId: 'run_demo_4',
+      triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+    });
+    assert.equal(fakeDoc.activeElement, otherBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
 test('isDownloadEngineHealthy collapses only when running, sufficient disk, no redeploy needed, no external conflict, and idle', () => {
   const healthy = normalizeDownloadEngineStatusPayload(
     {
