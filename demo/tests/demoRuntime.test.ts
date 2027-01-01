@@ -858,12 +858,23 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
 
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
-  ).json()) as { ok: boolean; containerId: string; logs: string };
+  ).json()) as { ok: boolean; containerId: string; logs: string; truncated: boolean; fetchedAt: string };
   assert.equal(dkLogs100.ok, true);
   assert.equal(dkLogs100.containerId, 'c-jellyfin');
   assert.equal(dkLogs100.logs.split('\n').length, 100);
+  assert.equal(dkLogs100.truncated, false);
+  assert.match(dkLogs100.fetchedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(dkLogs100.logs.includes('jellyfin-hw'));
   assert.ok(dkLogs100.logs.includes('Healthcheck passing'));
+
+  const dkLogsTsSince = (await (
+    await router.handleFetch(
+      `/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100&timestamps=1&since=${encodeURIComponent(dkLogs100.fetchedAt)}`,
+    )
+  ).json()) as { ok: boolean; logs: string; truncated: boolean; fetchedAt: string };
+  assert.equal(dkLogsTsSince.ok, true);
+  assert.ok(dkLogsTsSince.logs.includes('Incremental follow tick'));
+  assert.match(dkLogsTsSince.logs, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z /);
 
   const dkLogs500 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=500')
@@ -874,6 +885,14 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const dkLogsBad = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=abc');
   assert.equal(dkLogsBad.status, 400);
   assert.equal(((await dkLogsBad.json()) as { errorCode?: string }).errorCode, 'INVALID_TAIL');
+
+  const dkLogsBadTs = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&timestamps=maybe');
+  assert.equal(dkLogsBadTs.status, 400);
+  assert.equal(((await dkLogsBadTs.json()) as { errorCode?: string }).errorCode, 'INVALID_TIMESTAMPS');
+
+  const dkLogsBadSince = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&since=--follow');
+  assert.equal(dkLogsBadSince.status, 400);
+  assert.equal(((await dkLogsBadSince.json()) as { errorCode?: string }).errorCode, 'INVALID_SINCE');
 
   const dkRemoveImg = (await (
     await router.handleFetch('/demo/dockerctl/api/images/remove', {
@@ -3581,4 +3600,134 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.failedCount, 0);
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
+});
+
+test('NVR demo mock supports ONVIF LAN discovery, bounded RFC1918 range validation, and Profile S resolution', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/cameras/';
+
+  // LAN auto-discovery marks already-added camera 192.168.31.120.
+  const lanRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'lan' }),
+  });
+  assert.equal(lanRes.status, 200);
+  const lanData = await lanRes.json();
+  assert.equal(lanData.ok, true);
+  assert.ok(Array.isArray(lanData.devices) && lanData.devices.length >= 2);
+  const existingCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.120');
+  const newCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.126');
+  assert.equal(existingCam?.alreadyAdded, true);
+  assert.equal(newCam?.alreadyAdded, false);
+
+  // Invalid, public, loopback, and oversized IP ranges return 400 or 403.
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '8.8.8.0/28' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '127.0.0.1-127.0.0.5' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.0.0/22' }) })).status,
+    400,
+  );
+
+  // Valid RFC1918 range succeeds.
+  const rangeRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.31.120-130' }),
+  });
+  assert.equal(rangeRes.status, 200);
+  assert.equal((await rangeRes.json()).scannedHosts, 11);
+
+  // Auth failure returns 401 ONVIF_AUTH_FAILED.
+  const authFailRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'wrong' }),
+  });
+  assert.equal(authFailRes.status, 401);
+  assert.equal((await authFailRes.json()).errorCode, 'ONVIF_AUTH_FAILED');
+
+  // Valid resolve returns clean main and sub RTSP URLs.
+  const resolveRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'secret' }),
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json();
+  assert.equal(resolved.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(resolved.subUrl, 'rtsp://192.168.31.126:554/stream2');
+});
+
+test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera retentionDays, and motionEvents', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/';
+
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  assert.equal(stateResp.ok, true);
+  assert.equal(stateResp.storage.maxArchiveGb, 500);
+  assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
+  const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
+  assert.equal(living.retentionDays, 14);
+
+  // Webhook validation rejects loopback and cloud metadata URLs.
+  const badLoopback = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://127.0.0.1:8080/hook' }),
+  });
+  assert.equal(badLoopback.status, 400);
+
+  const badMeta = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert.equal(badMeta.status, 400);
+
+  // Valid HTTPS webhook and cooldown persist.
+  const goodAlerts = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      engineExit: true,
+      cameraOffline: true,
+      motionDetected: true,
+      storageQuota: true,
+      cooldownMinutes: 10,
+      webhookUrl: 'https://hooks.example.com/nvr',
+    }),
+  });
+  assert.equal(goodAlerts.status, 200);
+  const goodBody = await goodAlerts.json();
+  assert.equal(goodBody.alerts.webhookUrl, 'https://hooks.example.com/nvr');
+  assert.equal(goodBody.alerts.cooldownMinutes, 10);
+
+  // Storage config updates maxArchiveGb.
+  const storageResp = await (
+    await router.handleFetch(base + 'storage/config', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        recordingDir: stateResp.storage.recordingDir,
+        retentionDays: 21,
+        diskThresholdPercent: 85,
+        maxArchiveGb: 300,
+      }),
+    })
+  ).json();
+  assert.equal(storageResp.storage.maxArchiveGb, 300);
+
+  // Coverage returns motionEvents for motion-mode camera cam-living.
+  const covResp = await (
+    await router.handleFetch(
+      `${base}recordings/coverage?cameraId=cam-living&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z`,
+    )
+  ).json();
+  assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
+  assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
 });
