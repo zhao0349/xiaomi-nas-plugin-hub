@@ -283,21 +283,18 @@ jobs:
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_TOTAL: ${{ matrix.total }}
         run: |
-          python3 -X utf8 - <<'PY'
+          cat > "$RUNNER_TEMP/run_unittest_shard.py" <<'PY'
           import os
-          import subprocess
           import sys
           import unittest
           from pathlib import Path
 
-          shard_index = int(os.environ["SHARD_INDEX"])
-          shard_total = int(os.environ["SHARD_TOTAL"])
-          excluded_modules = {"test_frontend_build_gate", "tests.test_frontend_build_gate"}
+          EXCLUDED_MODULES = {"test_frontend_build_gate", "tests.test_frontend_build_gate"}
 
           # Approximate duration weights (seconds) for the slowest modules so
           # greedy LPT sharding balances wall-clock runtime across runners.
           # Unlisted/new modules automatically fall back to test-case count.
-          slow_module_weights = {
+          SLOW_MODULE_WEIGHTS = {
               "test_micloudbackup_backend": 90,
               "test_micloudbackup_rebuild_structured": 67,
               "test_hub_installer": 51,
@@ -310,6 +307,7 @@ jobs:
               "test_update_catalog_mirrors": 22,
           }
 
+
           def iter_tests(suite):
               for item in suite:
                   if isinstance(item, unittest.TestSuite):
@@ -317,69 +315,102 @@ jobs:
                   else:
                       yield item
 
-          discovered = unittest.TestLoader().discover("tests")
-          module_counts = {}
-          failed_loads = []
-          excluded_count = 0
-          for test in iter_tests(discovered):
+
+          def group_key(test):
               mod = test.__class__.__module__
               if mod == "unittest.loader":
-                  failed_loads.append(test)
-                  continue
-              if mod in excluded_modules:
-                  excluded_count += 1
-                  continue
-              module_counts[mod] = module_counts.get(mod, 0) + 1
+                  return f"__loader__:{test.id()}"
+              if mod == "unittest.case":
+                  return f"__case__:{test.id()}"
+              return mod
 
-          if failed_loads:
-              unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(failed_loads))
-              raise SystemExit(1)
 
-          if excluded_count == 0:
-              raise SystemExit(
-                  "Expected test_frontend_build_gate to be discovered under tests/ "
-                  "(it runs separately in verify-frontend)."
+          def main() -> int:
+              shard_index = int(os.environ["SHARD_INDEX"])
+              shard_total = int(os.environ["SHARD_TOTAL"])
+              start_dir = os.environ.get("UNITTEST_START_DIR", "tests")
+
+              cwd = str(Path.cwd().resolve())
+              if cwd not in sys.path:
+                  sys.path.insert(0, cwd)
+
+              discovered = unittest.TestLoader().discover(start_dir)
+              groups = {}
+              discovered_ids = []
+              excluded_count = 0
+              for test in iter_tests(discovered):
+                  mod = test.__class__.__module__
+                  if mod in EXCLUDED_MODULES:
+                      excluded_count += 1
+                      continue
+                  key = group_key(test)
+                  groups.setdefault(key, []).append(test)
+                  discovered_ids.append(test.id())
+
+              if excluded_count == 0 and start_dir == "tests":
+                  raise SystemExit(
+                      "Expected test_frontend_build_gate to be discovered under tests/ "
+                      "(it runs separately in verify-frontend)."
+                  )
+
+              if not groups:
+                  raise SystemExit(f"Discovered 0 test groups under {start_dir!r}.")
+
+              def group_weight(name: str) -> int:
+                  return SLOW_MODULE_WEIGHTS.get(name, max(len(groups[name]) // 2, 1))
+
+              buckets = [[] for _ in range(shard_total)]
+              loads = [0] * shard_total
+              # Account for Ruff install + lint overhead on shard 1.
+              loads[0] = 15
+              for name in sorted(groups, key=lambda key: (-group_weight(key), key)):
+                  target = min(range(shard_total), key=lambda idx: (loads[idx], idx))
+                  buckets[target].append(name)
+                  loads[target] += group_weight(name)
+
+              partitioned_ids = [
+                  test.id()
+                  for bucket in buckets
+                  for name in bucket
+                  for test in groups[name]
+              ]
+              if sorted(partitioned_ids) != sorted(discovered_ids):
+                  raise SystemExit(
+                      "Shard partition ID mismatch: "
+                      f"partitioned {len(partitioned_ids)} vs discovered {len(discovered_ids)}"
+                  )
+
+              selected_groups = buckets[shard_index - 1]
+              if not selected_groups:
+                  if start_dir == "tests":
+                      raise SystemExit(
+                          f"Shard {shard_index}/{shard_total} selected 0 test groups from {len(groups)} discovered groups."
+                      )
+                  print(
+                      f"Shard {shard_index}/{shard_total} has 0 assigned groups "
+                      f"({len(groups)} total discovered groups).",
+                      flush=True,
+                  )
+                  return 0
+
+              selected_tests = [test for name in selected_groups for test in groups[name]]
+              print(
+                  f"Running shard {shard_index}/{shard_total} "
+                  f"({len(selected_groups)}/{len(groups)} groups, {len(selected_tests)}/{len(discovered_ids)} tests, "
+                  f"excluded {excluded_count} frontend gate tests): {', '.join(selected_groups)}",
+                  flush=True,
               )
 
-          def module_weight(name: str) -> int:
-              return slow_module_weights.get(name, max(module_counts[name] // 2, 1))
-
-          buckets = [[] for _ in range(shard_total)]
-          loads = [0] * shard_total
-          # Account for Ruff install + lint overhead on shard 1.
-          loads[0] = 15
-          for name in sorted(module_counts, key=lambda m: (-module_weight(m), m)):
-              target = min(range(shard_total), key=lambda idx: (loads[idx], idx))
-              buckets[target].append(name)
-              loads[target] += module_weight(name)
-
-          selected = buckets[shard_index - 1]
-          if not selected:
-              raise SystemExit(
-                  f"Shard {shard_index}/{shard_total} selected 0 test modules from {len(module_counts)} discovered modules."
+              result = unittest.TextTestRunner(verbosity=2).run(
+                  unittest.TestSuite(selected_tests)
               )
+              return 0 if result.wasSuccessful() else 1
 
-          selected_tests = sum(module_counts[name] for name in selected)
-          total_tests = sum(module_counts.values())
-          print(
-              f"Running shard {shard_index}/{shard_total} "
-              f"({len(selected)}/{len(module_counts)} modules, {selected_tests}/{total_tests} tests, "
-              f"excluded {excluded_count} frontend gate tests): {', '.join(selected)}",
-              flush=True,
-          )
 
-          env = dict(os.environ)
-          search_paths = [str(Path.cwd().resolve()), str(Path("tests").resolve())]
-          if env.get("PYTHONPATH"):
-              search_paths.append(env["PYTHONPATH"])
-          env["PYTHONPATH"] = os.pathsep.join(search_paths)
-          raise SystemExit(
-              subprocess.run(
-                  [sys.executable, "-X", "utf8", "-m", "unittest", "-v", *selected],
-                  env=env,
-              ).returncode
-          )
+          if __name__ == "__main__":
+              raise SystemExit(main())
           PY
+          python3 -X utf8 "$RUNNER_TEMP/run_unittest_shard.py"
 
   verify-frontend:
     name: Frontend Typecheck, Unit Tests & Bundle Gate
