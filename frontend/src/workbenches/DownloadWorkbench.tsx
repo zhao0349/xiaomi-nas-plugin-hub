@@ -100,10 +100,9 @@ interface LiveDownloadActionPayload {
 export function resolveDownloadEngineHeaderText(
   engineSnapshot: DownloadManagedEngineSnapshot | null,
   engineError: string | null,
-  loadError: string | null,
 ): string {
   if (!engineSnapshot) {
-    return engineError || loadError
+    return engineError
       ? '受管下载引擎 · 探测失败'
       : '受管下载引擎 · 正在探测本地容器与网络环境';
   }
@@ -117,6 +116,18 @@ export function resolveDownloadEngineHeaderText(
     return `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
   }
   return '受管下载引擎 · 尚未部署受管容器';
+}
+
+export function resolveDownloadSummaryError(
+  loadError: string | null,
+  engineError: string | null,
+): string | null {
+  const taskErr = loadError?.trim() || null;
+  const engErr = engineError?.trim() || null;
+  if (taskErr && engErr) {
+    return taskErr === engErr ? taskErr : `${taskErr}；${engErr}`;
+  }
+  return taskErr ?? engErr;
 }
 
 export interface DownloadWorkbenchProps {
@@ -237,6 +248,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
         setOperations(nextOps);
       };
+      const isStale = () =>
+        request.signal.aborted || !mountedRef.current || statusRequestRef.current !== request;
       const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
         signal: request.signal,
       });
@@ -244,69 +257,91 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         timeoutMs: 8000,
         signal: request.signal,
       });
-      const res = await statusPromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        request.abort();
-        return false;
-      }
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        request.abort();
-        const errMsg = res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`;
-        setLoadError(errMsg);
-        setEngineError(errMsg);
-        setLoadStatus('error');
-        setNotice(errMsg);
-        return false;
-      }
-      setLoadError(null);
-      const payload = res.data;
-      const dirs = Array.isArray(payload.directories)
-        ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-        : [];
-      if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
-        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+      const handleStatus = async (): Promise<boolean> => {
+        const res = await statusPromise;
+        if (isStale()) {
+          return false;
         }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          const errMsg = res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`;
+          setLoadError(errMsg);
+          setNotice(errMsg);
+          return false;
         }
-      }
-      setPoolReady(Boolean(payload.poolReady));
-      setNasDirectories(dirs);
-      setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
-      setLiveLoaded(true);
-      if (taskChange === taskChangeRef.current) {
-        applyOperations(payload.operations);
-      }
-      const engRes = await enginePromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        return false;
-      }
-      if (engRes.ok && engRes.data) {
+        setLoadError(null);
+        const payload = res.data;
+        const dirs = Array.isArray(payload.directories)
+          ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
         if (taskChange === taskChangeRef.current) {
-          applyOperations(engRes.data.operations);
+          setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
+            setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+          }
+          if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
+            setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+          }
         }
-        const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
-        if (normalizedEng) {
-          setEngineSnapshot(normalizedEng);
-          setEngineError(null);
-          setLoadStatus('ready');
-          setEngineImageInput((prev) =>
-            prev.trim()
-              ? prev
-              : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
-          );
-        } else {
+        setPoolReady(Boolean(payload.poolReady));
+        setNasDirectories(dirs);
+        setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+        setLiveLoaded(true);
+        if (taskChange === taskChangeRef.current) {
+          applyOperations(payload.operations);
+        }
+        return true;
+      };
+      const handleEngine = async (): Promise<boolean> => {
+        const engRes = await enginePromise;
+        if (isStale()) {
+          return false;
+        }
+        if (engRes.ok && engRes.data) {
+          if (taskChange === taskChangeRef.current) {
+            applyOperations(engRes.data.operations);
+          }
+          const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+          if (normalizedEng) {
+            setEngineSnapshot(normalizedEng);
+            setEngineError(null);
+            setEngineImageInput((prev) =>
+              prev.trim()
+                ? prev
+                : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+            );
+            return true;
+          }
           setEngineError('受管下载引擎状态返回格式异常。');
-          setLoadStatus('error');
+          return false;
         }
-      } else {
         setEngineError(engRes.error ?? '探测受管下载引擎状态失败。');
-        setLoadStatus('error');
+        return false;
+      };
+      const [statusSettled, engineSettled] = await Promise.allSettled([
+        handleStatus(),
+        handleEngine(),
+      ]);
+      if (isStale()) {
+        return false;
       }
-      return true;
+      if (statusSettled.status === 'rejected') {
+        const errMsg =
+          (statusSettled.reason instanceof Error && statusSettled.reason.message) ||
+          `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`;
+        setLoadError(errMsg);
+        setNotice(errMsg);
+      }
+      if (engineSettled.status === 'rejected') {
+        const errMsg =
+          (engineSettled.reason instanceof Error && engineSettled.reason.message) ||
+          '探测受管下载引擎状态失败。';
+        setEngineError(errMsg);
+      }
+      const statusOk = statusSettled.status === 'fulfilled' && statusSettled.value;
+      const engineOk = engineSettled.status === 'fulfilled' && engineSettled.value;
+      setLoadStatus(statusOk && engineOk ? 'ready' : 'error');
+      return statusOk;
     } finally {
       if (statusRequestRef.current === request) {
         statusRequestRef.current = null;
@@ -519,6 +554,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         setPoolReady(Boolean(payload.poolReady));
         setLiveLoaded(true);
+        setLoadError(null);
         return hasActiveDownloadTasks(nextTasks);
       }
       return true;
@@ -585,6 +621,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
           setEngineSnapshot(nextSnap);
+          setEngineError(null);
         }
       }
       scheduleNotificationRefresh();
@@ -618,6 +655,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
           setEngineSnapshot(nextSnap);
+          setEngineError(null);
         }
       }
       await fetchLiveStatus();
@@ -650,6 +688,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
           setEngineSnapshot(nextSnap);
+          setEngineError(null);
         }
       }
       await fetchLiveStatus();
@@ -999,16 +1038,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   };
 
+  const summaryError = resolveDownloadSummaryError(loadError, engineError);
+
   return (
     <div
       className="hg-workbench-stack"
       data-testid={`download-workbench-${providerId}`}
       data-load-status={loadStatus}
     >
-      {(loadError || engineError) ? (
+      {summaryError ? (
         <WorkbenchErrorState
           variant="inline"
-          message={loadError || engineError || `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`}
+          message={summaryError}
           onRetry={() => void fetchLiveStatus()}
           retrying={loadingStatus}
           testId={`download-error-banner-${providerId}`}
@@ -1071,7 +1112,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           <div className="hg-wb-toolbar">
             <div>
               <h3 className="hg-dm-panel-title">
-                {resolveDownloadEngineHeaderText(engineSnapshot, engineError, loadError)}
+                {resolveDownloadEngineHeaderText(engineSnapshot, engineError)}
               </h3>
               {engineSnapshot ? (
                 <div

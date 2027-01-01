@@ -14,6 +14,7 @@ import {
 import {
   DownloadWorkbench,
   resolveDownloadEngineHeaderText,
+  resolveDownloadSummaryError,
 } from '../workbenches/DownloadWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
@@ -126,28 +127,35 @@ describe('DownloadWorkbench engine header state machine', () => {
   );
   assert.ok(sampleRunningEngine);
 
-  it('transitions cleanly across loading, error, and ready states', () => {
+  it('transitions cleanly across loading, error, and ready states based only on engine channel', () => {
     assert.equal(
-      resolveDownloadEngineHeaderText(null, null, null),
+      resolveDownloadEngineHeaderText(null, null),
       '受管下载引擎 · 正在探测本地容器与网络环境',
     );
     assert.equal(
-      resolveDownloadEngineHeaderText(null, 'HTTP 500', null),
+      resolveDownloadEngineHeaderText(null, 'HTTP 503'),
       '受管下载引擎 · 探测失败',
     );
     assert.equal(
-      resolveDownloadEngineHeaderText(null, null, 'HTTP 500'),
-      '受管下载引擎 · 探测失败',
-    );
-    assert.equal(
-      resolveDownloadEngineHeaderText(sampleRunningEngine, null, null),
+      resolveDownloadEngineHeaderText(sampleRunningEngine, null),
       '受管下载引擎 · 运行中（127.0.0.1:18080）',
     );
     // Preserves previously loaded engine state during subsequent refresh error
     assert.equal(
-      resolveDownloadEngineHeaderText(sampleRunningEngine, 'HTTP 500', 'HTTP 500'),
+      resolveDownloadEngineHeaderText(sampleRunningEngine, 'HTTP 503'),
       '受管下载引擎 · 运行中（127.0.0.1:18080）',
     );
+  });
+
+  it('aggregates independent task and engine channel errors for the top summary banner', () => {
+    assert.equal(resolveDownloadSummaryError(null, null), null);
+    assert.equal(resolveDownloadSummaryError('任务列表 503', null), '任务列表 503');
+    assert.equal(resolveDownloadSummaryError(null, '引擎探测 503'), '引擎探测 503');
+    assert.equal(
+      resolveDownloadSummaryError('任务列表 503', '引擎探测 500'),
+      '任务列表 503；引擎探测 500',
+    );
+    assert.equal(resolveDownloadSummaryError('HTTP 503', 'HTTP 503'), 'HTTP 503');
   });
 
   it('exposes data-load-status="loading" on initial SSR render', () => {
