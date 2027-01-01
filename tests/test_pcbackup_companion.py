@@ -1119,6 +1119,92 @@ class PcBackupCompanionTest(unittest.TestCase):
                 finally:
                     ctrl.close()
 
+    def test_full_verify_old_backend_unexpected_fields_fails_with_upgrade_hint(self) -> None:
+        """Old NAS backends reject fullVerify with 400 UNEXPECTED_FIELDS; fail explicitly without silent downgrade."""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with start_live_tls_nas(work) as nas:
+                auth = nas["admin_login"]()
+                pair_doc = nas["admin_post"](
+                    "/api/companion/pairings",
+                    {"nasUrl": nas["hub_base"], "label": "OldBackendPC"},
+                    auth,
+                )
+                src = work / "pc-old-backend"
+                src.mkdir(parents=True)
+                (src / "doc.txt").write_bytes(b"hello-world")
+
+                ctrl = CompanionController(
+                    data_dir=work / "comp-old-backend",
+                    chunk_size_bytes=32 * 1024,
+                    batch_file_limit=10,
+                    retry_delays=(0.01,),
+                )
+                try:
+                    snap = ctrl.pair_with_bundle(pair_doc["pairingBundle"], device_name="WinOldBackend")
+                    sid = ctrl.authorize_directory(src, label="Docs")["sourceId"]
+                    ctrl.refresh_from_nas()
+                    jid = nas["admin_post"](
+                        "/api/jobs",
+                        {
+                            "deviceId": snap["deviceId"],
+                            "sourceId": sid,
+                            "nasTargetPath": "/nas/pool0/u10001/data/OldBackendSync",
+                            "schedule": "6h",
+                        },
+                        auth,
+                    )["job"]["id"]
+
+                    plan_payloads: list[dict[str, Any]] = []
+                    orig_req = PinnedNasClient._request_json
+
+                    def _old_backend_request_json(
+                        self_c: PinnedNasClient,
+                        method: str,
+                        subpath: str,
+                        *,
+                        payload: dict[str, Any] | None = None,
+                        include_bearer: bool = True,
+                        timeout: float | None = None,
+                    ) -> dict[str, Any]:
+                        if subpath == "/api/jobs/plan" and payload is not None:
+                            plan_payloads.append(dict(payload))
+                            if "fullVerify" in payload:
+                                raise NasApiError(
+                                    status=400,
+                                    error_code="UNEXPECTED_FIELDS",
+                                    message="请求包含未授权字段: fullVerify",
+                                )
+                        return orig_req(
+                            self_c,
+                            method,
+                            subpath,
+                            payload=payload,
+                            include_bearer=include_bearer,
+                            timeout=timeout,
+                        )
+
+                    with mock.patch.object(PinnedNasClient, "_request_json", _old_backend_request_json):
+                        res_full = ctrl.run_sync_cycle(target_job_id=jid, full_verify=True, force=True)
+                    self.assertEqual(len(res_full), 1)
+                    self.assertEqual(res_full[0]["phase"], "failed")
+                    self.assertEqual(res_full[0]["errorCode"], "UNEXPECTED_FIELDS")
+                    self.assertIn("升级", res_full[0]["error"])
+                    self.assertIn("fullVerify", res_full[0]["error"])
+                    # Must not silently downgrade and retry without fullVerify.
+                    self.assertEqual(len(plan_payloads), 1)
+                    self.assertIs(plan_payloads[0].get("fullVerify"), True)
+
+                    # Normal sync remains backward-compatible with older backends (omits fullVerify).
+                    plan_payloads.clear()
+                    with mock.patch.object(PinnedNasClient, "_request_json", _old_backend_request_json):
+                        res_normal = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res_normal[0]["phase"], "completed")
+                    self.assertEqual(len(plan_payloads), 1)
+                    self.assertNotIn("fullVerify", plan_payloads[0])
+                finally:
+                    ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

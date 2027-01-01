@@ -1065,6 +1065,8 @@ def page_request(
         '/api/containers/upgrade/recover',
     ):
         upstream_timeout = 75
+    elif app_id == 'pcbackup' and method == 'POST' and subpath == '/api/jobs/plan':
+        upstream_timeout = 300
     else:
         upstream_timeout = 60
     connection = UnixConnection('localhost', timeout=upstream_timeout, socket_path=socket_path)
