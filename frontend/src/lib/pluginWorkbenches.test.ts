@@ -197,6 +197,7 @@ import {
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
+  normalizeDockerComposeStackDetail,
   normalizeDockerOverviewPayload,
   normalizeDockerVolumesPayload,
   normalizeDownloadEngineStatusPayload,
@@ -2331,6 +2332,68 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
   assert.ok(html.includes('data-testid="docker-managed-badge-xiaomi-hub-qbittorrent"'));
   assert.ok(html.includes('data-testid="docker-compose-badge-immich-web"'));
+  // Compose container should expose an enabled "管理栈" navigation button instead of a disabled upgrade button
+  assert.match(
+    html,
+    /<button(?![^>]*\bdisabled\b)[^>]*data-testid="docker-upgrade-btn-immich-web"[^>]*>.*?<span>管理栈<\/span><\/button>/,
+  );
+
+  // Enriched composeStacks & GET /api/compose/stack detail normalizer
+  const enrichedOverview = normalizeDockerOverviewPayload({
+    containers: [],
+    composeStacks: [
+      {
+        name: 'media-stack',
+        updatedAt: 1762600000,
+        status: 'partial',
+        serviceCount: 2,
+        runningCount: 1,
+        totalCount: 2,
+        hasEnv: true,
+        envCount: 3,
+        containers: [
+          { id: 'c1', name: 'media-stack-web-1', image: 'nginx:alpine', state: 'running', statusText: 'Up 1h' },
+          { id: 'c2', name: 'media-stack-db-1', image: 'postgres:16', state: 'exited', statusText: 'Exited' },
+        ],
+      },
+    ],
+  });
+  assert.ok(enrichedOverview);
+  assert.equal(enrichedOverview.composeStacks[0].status, 'partial');
+  assert.equal(enrichedOverview.composeStacks[0].serviceCount, 2);
+  assert.equal(enrichedOverview.composeStacks[0].runningCount, 1);
+  assert.equal(enrichedOverview.composeStacks[0].totalCount, 2);
+  assert.equal(enrichedOverview.composeStacks[0].hasEnv, true);
+  assert.equal(enrichedOverview.composeStacks[0].envCount, 3);
+  assert.equal(enrichedOverview.composeStacks[0].containers?.length, 2);
+
+  const stackDetail = normalizeDockerComposeStackDetail({
+    stack: { name: 'media-stack', updatedAt: 1762600000, status: 'running', serviceCount: 1, runningCount: 1, totalCount: 1, hasEnv: true, envCount: 2 },
+    yaml: 'services:\n  app:\n    image: nginx:alpine\n',
+    hasSourceYaml: true,
+    env: [
+      { key: 'APP_PORT', value: '8080', secret: false, masked: false },
+      { key: 'DB_PASSWORD', value: '', secret: true, masked: true },
+    ],
+    pendingUpdate: false,
+  });
+  assert.ok(stackDetail);
+  assert.equal(stackDetail.stack.name, 'media-stack');
+  assert.equal(stackDetail.env.length, 2);
+  assert.equal(stackDetail.env[1].secret, true);
+  assert.equal(stackDetail.env[1].masked, true);
+
+  const pullConfirm = parseHostPrivilegeConfirmPayload(
+    {
+      errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED',
+      actionKind: 'compose_pull',
+      warning: '宿主级权限二次确认',
+      findings: [{ category: 'host_network', title: '宿主机网络', items: ['web: network_mode: host'] }],
+    },
+    'compose_pull',
+  );
+  assert.ok(pullConfirm);
+  assert.equal(pullConfirm.actionKind, 'compose_pull');
 
   // Container remove eligibility & protected restart SSR button states
   assert.deepEqual(
