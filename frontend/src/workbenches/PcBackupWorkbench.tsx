@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -156,6 +161,7 @@ export const PcBackupWorkbench: React.FC = () => {
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
   const mountedRef = useRef<boolean>(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const statusSeqRef = useRef<number>(0);
   const statusControllerRef = useRef<AbortController | null>(null);
   const jobsControllerRef = useRef<AbortController | null>(null);
@@ -604,12 +610,20 @@ export const PcBackupWorkbench: React.FC = () => {
     if (!deleteTargetJob || mutationBusy) {
       return;
     }
+    const targetJob = deleteTargetJob;
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(jobs, targetJob.id).map((id) => `pcbackup-delete-${id}`),
+      'pcbackup-create-job-btn',
+      'pcbackup-choose-nas-btn',
+    ];
     setDeleteJobError(null);
-    const ok = await handleJobAction(deleteTargetJob.id, 'delete', {
+    const ok = await handleJobAction(targetJob.id, 'delete', {
       inlineError: setDeleteJobError,
     });
     if (ok && mountedRef.current) {
       setDeleteTargetJob(null);
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -668,7 +682,7 @@ export const PcBackupWorkbench: React.FC = () => {
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="pcbackup-workbench">
+    <div ref={containerRef} className="hg-workbench-stack" data-testid="pcbackup-workbench">
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-action-error">
           {actionError}
@@ -948,6 +962,7 @@ export const PcBackupWorkbench: React.FC = () => {
             />
           </div>
           <button
+            id="pcbackup-create-job-btn"
             type="button"
             className="hg-btn hg-btn-primary"
             disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}

@@ -7,6 +7,10 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { ConfirmActionModal } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -159,6 +163,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const dirBrowseControllerRef = useRef<AbortController | null>(null);
   const dirBrowseSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const taskChangeRef = useRef(0);
   const beginMutation = () => {
     taskChangeRef.current++;
@@ -590,6 +595,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
+    const originEl = getActiveElementInRoot(containerRef.current);
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       setUninstallModalError(formatBackendUnavailableMessage(actionLabel));
@@ -621,6 +627,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         return;
       }
       setUninstallModalOpen(false);
+      scheduleFocusAfterRemoval(
+        containerRef.current,
+        ['download-engine-deploy-btn', 'download-nat-open-modal-btn'],
+        originEl,
+      );
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
     } finally {
       if (mountedRef.current) {
@@ -970,7 +981,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
+    <div ref={containerRef} className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
       {/* Top Overview & Global Speed Stepper Controls */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -1074,6 +1085,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
             <div className="hg-wb-actions">
               <button
+                id="download-engine-deploy-btn"
                 type="button"
                 className="hg-btn hg-btn-primary"
                 disabled={

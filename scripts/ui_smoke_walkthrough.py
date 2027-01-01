@@ -1421,6 +1421,26 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             })()""", 10.0)
             webdav_auto_completion_ok = bool(wd_running and wd_finished)
 
+            # Pure Mock UI flow regression: referenced connection -> 409 kept in modal -> cancel (0 changes);
+            # delete task & connection -> row removed & keyboard focus stays in list area.
+            wd_conn_del_btn_id = cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.id || ''")
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-delete-conn-modal\"]'))", 5.0)
+            wd_conn_copy_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="webdav-delete-conn-modal"]');const txt=dlg?.textContent||'';return txt.includes('若有传输任务引用该连接，请先删除关联任务；删除连接不会删除 NAS 或远端现有文件。') && !txt.includes('依赖该连接的传输任务将无法继续同步');})()"""))
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-delete-conn-confirm-btn\"]')?.click()")
+            wd_conn_in_use_ok = wait_u("""(()=>{const dlg=document.querySelector('[data-testid="webdav-delete-conn-modal"]');const err=dlg?.querySelector('[data-testid="webdav-delete-conn-error"]');return Boolean(dlg && err?.getAttribute('role')==='alert' && (err.textContent||'').includes('先删除关联任务'));})()""", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-delete-conn-cancel-btn\"]')?.click()")
+            wd_conn_cancel_ok = wait_u(f"Boolean(!document.querySelector('[data-testid=\"webdav-delete-conn-modal\"]') && document.getElementById({json.dumps(wd_conn_del_btn_id)}) && document.activeElement?.id === {json.dumps(wd_conn_del_btn_id)})", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-task-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-delete-task-modal\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-delete-task-confirm-btn\"]')?.click()")
+            wd_task_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"webdav-delete-task-modal\"]') && !document.querySelector('[data-testid^=\"webdav-task-row-\"]') && document.activeElement?.id === 'webdav-open-task-modal-btn')", 6.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-delete-conn-modal\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-delete-conn-confirm-btn\"]')?.click()")
+            wd_conn_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"webdav-delete-conn-modal\"]') && !document.querySelector('[data-testid^=\"webdav-delete-conn-\"]') && document.activeElement?.id === 'webdav-open-conn-modal-btn')", 6.0)
+            webdav_confirm_delete_ok = bool(wd_conn_copy_ok and wd_conn_in_use_ok and wd_conn_cancel_ok and wd_task_del_focus_ok and wd_conn_del_focus_ok)
+
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
             wait_for_brand_logo()
@@ -1627,6 +1647,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
                 "webdavEditConnVerified": webdav_edit_conn_ok,
                 "webdavAutoCompletionVerified": webdav_auto_completion_ok,
+                "webdavConfirmDeleteVerified": webdav_confirm_delete_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
                 "nvrWorkbenchVerified": nvr_workbench_ok,
                 "pluginBrandIconsVerified": plugin_brand_icons_ok,
@@ -1686,6 +1707,7 @@ def main() -> int:
         "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
         "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
+        "webdavConfirmDeleteVerified": summary["webdavConfirmDeleteVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "nvrWorkbenchVerified": summary["nvrWorkbenchVerified"],
         "pluginBrandIconsVerified": summary["pluginBrandIconsVerified"],
@@ -1725,6 +1747,7 @@ def main() -> int:
         summary["dockerVolumesNetworksVerified"],
         summary["webdavEditConnVerified"],
         summary["webdavAutoCompletionVerified"],
+        summary["webdavConfirmDeleteVerified"],
         summary["downloadErrorStateVerified"],
         summary["nvrWorkbenchVerified"],
         summary["pluginBrandIconsVerified"],

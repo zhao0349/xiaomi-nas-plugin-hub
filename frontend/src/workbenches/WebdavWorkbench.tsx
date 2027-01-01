@@ -7,6 +7,11 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { ConfirmActionModal } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
 import {
@@ -116,6 +121,7 @@ export const WebdavWorkbench: React.FC = () => {
   const remoteConnection = useRef<WebdavConnection | null>(null);
   const statusRequest = useRef(0);
   const mountedRef = useRef(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const statusControllerRef = useRef<AbortController | null>(null);
   const tasksControllerRef = useRef<AbortController | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
@@ -542,12 +548,21 @@ export const WebdavWorkbench: React.FC = () => {
     if (!deleteTargetConn || mutationBusy) {
       return;
     }
+    const targetConn = deleteTargetConn;
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(availableConnections, targetConn.id).map(
+        (id) => `webdav-delete-conn-${id}`,
+      ),
+      'webdav-open-conn-modal-btn',
+    ];
     setDeleteConnError(null);
-    const ok = await handleDeleteConnection(deleteTargetConn.id, deleteTargetConn.name, {
+    const ok = await handleDeleteConnection(targetConn.id, targetConn.name, {
       inlineError: setDeleteConnError,
     });
     if (ok && mountedRef.current) {
       setDeleteTargetConn(null);
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -594,12 +609,19 @@ export const WebdavWorkbench: React.FC = () => {
     if (!deleteTargetTask || mutationBusy) {
       return;
     }
+    const targetTask = deleteTargetTask;
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(savedTasks, targetTask.id).map((id) => `webdav-delete-task-${id}`),
+      'webdav-open-task-modal-btn',
+    ];
     setDeleteTaskError(null);
-    const ok = await handleTaskAction(deleteTargetTask.id, 'delete', deleteTargetTask.name, {
+    const ok = await handleTaskAction(targetTask.id, 'delete', targetTask.name, {
       inlineError: setDeleteTaskError,
     });
     if (ok && mountedRef.current) {
       setDeleteTargetTask(null);
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -696,7 +718,7 @@ export const WebdavWorkbench: React.FC = () => {
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="webdav-workbench">
+    <div ref={containerRef} className="hg-workbench-stack" data-testid="webdav-workbench">
       <SegmentedControl
         role="tablist"
         idPrefix="webdav-workbench"
@@ -1336,7 +1358,7 @@ export const WebdavWorkbench: React.FC = () => {
         modalId="webdav-delete-conn-modal"
         title="删除远程 WebDAV 连接"
         subtitle={deleteTargetConn?.name}
-        impactSummary="删除后将移除该远程连接及已保存的认证信息，依赖该连接的传输任务将无法继续同步；NAS 本地与远程网盘中已存在的文件不会被删除。"
+        impactSummary="删除后将移除该远程连接及已保存的认证信息。若有传输任务引用该连接，请先删除关联任务；删除连接不会删除 NAS 或远端现有文件。"
         impactTone="danger"
         errorMessage={deleteConnError}
         confirmLabel="确认删除连接"

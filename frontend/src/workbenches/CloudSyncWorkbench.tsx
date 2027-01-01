@@ -2,6 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal } from '../components/ConfirmActionModal';
 import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
+import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
@@ -157,6 +162,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
 
   const mountedRef = useRef<boolean>(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const pollInFlightRef = useRef<boolean>(false);
   const statusControllerRef = useRef<AbortController | null>(null);
   const statusSeqRef = useRef<number>(0);
@@ -877,12 +883,21 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (!deleteTargetTask || mutationBusy) {
       return;
     }
+    const targetTask = deleteTargetTask;
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(activeTasks, targetTask.id).map(
+        (id) => `cloudsync-task-delete-${providerId}-${id}`,
+      ),
+      'cloudsync-open-new-task-btn',
+    ];
     setDeleteModalError(null);
-    const ok = await handleTaskAction(deleteTargetTask.id, 'delete', {
+    const ok = await handleTaskAction(targetTask.id, 'delete', {
       inlineError: setDeleteModalError,
     });
     if (ok && mountedRef.current) {
       setDeleteTargetTask(null);
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -953,7 +968,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
+    <div ref={containerRef} className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="cloudsync-action-error">
           {actionError}
