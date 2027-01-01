@@ -3000,6 +3000,315 @@ class DownloadBackendTest(unittest.TestCase):
                 srv.server_close()
                 backend.close()
 
+    @staticmethod
+    def _bencode_for_test(value: Any) -> bytes:
+        if isinstance(value, bool):
+            raise TypeError("bencode does not support bool")
+        if isinstance(value, int):
+            return f"i{value}e".encode("ascii")
+        if isinstance(value, bytes):
+            return str(len(value)).encode("ascii") + b":" + value
+        if isinstance(value, list):
+            return b"l" + b"".join(DownloadBackendTest._bencode_for_test(item) for item in value) + b"e"
+        if isinstance(value, dict):
+            parts = [b"d"]
+            for k in sorted(value.keys()):
+                parts.append(DownloadBackendTest._bencode_for_test(k))
+                parts.append(DownloadBackendTest._bencode_for_test(value[k]))
+            parts.append(b"e")
+            return b"".join(parts)
+        raise TypeError(f"unsupported bencode type: {type(value)!r}")
+
+    @classmethod
+    def _make_custom_torrent(cls, extra_fields: dict[bytes, Any], name: str = "sample.iso") -> bytes:
+        payload: dict[bytes, Any] = {
+            b"info": {
+                b"length": 1024,
+                b"name": name.encode("utf-8"),
+                b"piece length": 16384,
+                b"pieces": b"01234567890123456789",
+            },
+            **extra_fields,
+        }
+        return cls._bencode_for_test(payload)
+
+    def test_torrent_embedded_endpoints_ssrf_and_malformed_validation(self) -> None:
+        # 1. Unit tests on _parse_torrent_metadata for blocked internal targets across all 5 fields
+        blocked_cases: list[tuple[str, dict[bytes, Any], set[str]]] = [
+            ("announce_loopback", {b"announce": b"http://127.0.0.1:18125/ssrf-announce"}, {"SSRF_INTERNAL_ADDRESS_DENIED"}),
+            ("announce_metadata", {b"announce": b"http://169.254.169.254/latest/meta-data/"}, {"SSRF_INTERNAL_ADDRESS_DENIED"}),
+            ("announce_rfc1918_10", {b"announce": b"udp://10.0.0.1:6969/announce"}, {"SSRF_INTERNAL_ADDRESS_DENIED"}),
+            ("announce_rfc1918_172", {b"announce": b"http://172.16.0.1:8080/announce"}, {"SSRF_INTERNAL_ADDRESS_DENIED"}),
+            ("announce_rfc1918_192", {b"announce": b"http://192.168.31.1/announce"}, {"SSRF_INTERNAL_ADDRESS_DENIED"}),
+            ("announce_localhost", {b"announce": b"http://localhost:8080/announce"}, {"SSRF_INTERNAL_HOST_DENIED"}),
+            ("announce_scheme_file", {b"announce": b"file:///etc/passwd"}, {"UNSUPPORTED_DOWNLOAD_SCHEME"}),
+            (
+                "announce_list_loopback_and_metadata",
+                {
+                    b"announce-list": [
+                        [b"https://93.184.216.34/announce"],
+                        [b"http://169.254.169.254/latest/meta-data/"],
+                    ]
+                },
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "announce_list_localhost",
+                {b"announce-list": [[b"ws://localhost:9000/announce"]]},
+                {"SSRF_INTERNAL_HOST_DENIED"},
+            ),
+            (
+                "url_list_single_bytes_loopback",
+                {b"url-list": b"http://127.0.0.1:18125/ssrf-webseed"},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "url_list_single_bytes_localhost",
+                {b"url-list": b"http://localhost/seed.iso"},
+                {"SSRF_INTERNAL_HOST_DENIED"},
+            ),
+            (
+                "url_list_list_rfc1918",
+                {b"url-list": [b"https://93.184.216.34/ok.iso", b"http://192.168.1.50/lan.iso"]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "url_list_udp_disallowed",
+                {b"url-list": [b"udp://93.184.216.34:6969/seed"]},
+                {"UNSUPPORTED_DOWNLOAD_SCHEME"},
+            ),
+            (
+                "httpseeds_metadata",
+                {b"httpseeds": [b"http://169.254.169.254/ssrf-httpseed"]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "httpseeds_localhost",
+                {b"httpseeds": [b"http://localhost:8000/seed"]},
+                {"SSRF_INTERNAL_HOST_DENIED"},
+            ),
+            (
+                "nodes_loopback_v4",
+                {b"nodes": [[b"127.0.0.1", 6881]]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "nodes_loopback_v6",
+                {b"nodes": [[b"::1", 6881]]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "nodes_metadata",
+                {b"nodes": [[b"169.254.169.254", 80]]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "nodes_rfc1918",
+                {b"nodes": [[b"10.0.0.5", 6881]]},
+                {"SSRF_INTERNAL_ADDRESS_DENIED"},
+            ),
+            (
+                "nodes_localhost",
+                {b"nodes": [[b"localhost", 6881]]},
+                {"SSRF_INTERNAL_HOST_DENIED"},
+            ),
+        ]
+        for label, fields, expected_codes in blocked_cases:
+            with self.subTest(blocked=label):
+                raw = self._make_custom_torrent(fields)
+                with self.assertRaises(SecurityBoundaryError) as ctx:
+                    dl_mod._parse_torrent_metadata(raw)
+                self.assertIn(ctx.exception.code, expected_codes, label)
+
+        # 2. Malformed types, invalid UTF-8, control characters, duplicate keys, and endpoint cap
+        malformed_cases: list[tuple[str, bytes]] = [
+            ("announce_wrong_type", self._make_custom_torrent({b"announce": 123})),
+            ("announce_invalid_utf8", self._make_custom_torrent({b"announce": b"http://93.184.216.34/\xff"})),
+            ("announce_control_char", self._make_custom_torrent({b"announce": b"http://93.184.216.34/ann\r\n"})),
+            ("announce_list_not_list", self._make_custom_torrent({b"announce-list": b"http://93.184.216.34/ann"})),
+            ("announce_list_tier_not_list", self._make_custom_torrent({b"announce-list": [b"http://93.184.216.34/ann"]})),
+            ("url_list_wrong_type", self._make_custom_torrent({b"url-list": 42})),
+            ("httpseeds_not_list", self._make_custom_torrent({b"httpseeds": b"http://93.184.216.34/seed"})),
+            ("nodes_not_list", self._make_custom_torrent({b"nodes": b"1.1.1.1"})),
+            ("nodes_bad_tuple_len", self._make_custom_torrent({b"nodes": [[b"1.1.1.1"]]})),
+            ("nodes_bad_port_zero", self._make_custom_torrent({b"nodes": [[b"1.1.1.1", 0]]})),
+            ("nodes_bad_port_high", self._make_custom_torrent({b"nodes": [[b"1.1.1.1", 70000]]})),
+            ("nodes_bad_port_type", self._make_custom_torrent({b"nodes": [[b"1.1.1.1", b"6881"]]})),
+            ("nodes_host_path_smuggle", self._make_custom_torrent({b"nodes": [[b"1.1.1.1/foo", 6881]]})),
+            (
+                "too_many_endpoints",
+                self._make_custom_torrent(
+                    {
+                        b"announce-list": [
+                            [f"http://93.184.216.34/{i}".encode("ascii")]
+                            for i in range(dl_mod.MAX_TORRENT_EMBEDDED_ENDPOINTS + 1)
+                        ]
+                    }
+                ),
+            ),
+            (
+                "duplicate_top_level_key",
+                b"d8:announce27:http://127.0.0.1:18125/ssrf8:announce24:http://93.184.216.34/ok4:info"
+                + self._bencode_for_test(
+                    {b"length": 1, b"name": b"dup", b"piece length": 16384, b"pieces": b"01234567890123456789"}
+                )
+                + b"e",
+            ),
+        ]
+        for label, raw in malformed_cases:
+            with self.subTest(malformed=label):
+                with self.assertRaises(SecurityBoundaryError) as ctx:
+                    dl_mod._parse_torrent_metadata(raw)
+                self.assertEqual(ctx.exception.code, "INVALID_TORRENT_FILE", label)
+
+        # 3. DNS resolution blocks private IP targets when resolve_dns=True
+        dns_torrent = self._make_custom_torrent({b"announce": b"http://rebind.example.test/announce"})
+        with mock.patch.object(
+            dl_mod.socket,
+            "getaddrinfo",
+            return_value=[(dl_mod.socket.AF_INET, dl_mod.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+        ):
+            with self.assertRaises(SecurityBoundaryError) as ctx_dns:
+                dl_mod._parse_torrent_metadata(dns_torrent, resolve_dns=True)
+            self.assertEqual(ctx_dns.exception.code, "SSRF_INTERNAL_ADDRESS_DENIED")
+
+        # 4. Valid control cases: public trackers/webseeds/nodes, single-bytes url-list, DHT-only, empty strings
+        valid_cases: list[tuple[str, dict[bytes, Any]]] = [
+            (
+                "full_public_endpoints",
+                {
+                    b"announce": b"https://93.184.216.34/announce",
+                    b"announce-list": [
+                        [b"udp://93.184.216.34:6969/announce", b"wss://93.184.216.34/announce"],
+                        [b"ws://1.1.1.1:8000/announce"],
+                    ],
+                    b"url-list": [b"https://93.184.216.34/files/"],
+                    b"httpseeds": [b"http://93.184.216.34/seed.php"],
+                    b"nodes": [[b"1.1.1.1", 6881]],
+                },
+            ),
+            ("url_list_single_bytes_public", {b"url-list": b"https://93.184.216.34/direct.iso"}),
+            ("dht_only_no_announce", {}),
+            ("empty_string_entries_safe", {b"announce": b"", b"url-list": b""}),
+        ]
+        for label, fields in valid_cases:
+            with self.subTest(valid=label):
+                raw = self._make_custom_torrent(fields, name=f"{label}.iso")
+                info_hash, embedded = dl_mod._parse_torrent_metadata(raw, resolve_dns=True)
+                self.assertIsNotNone(info_hash)
+                self.assertEqual(embedded, f"{label}.iso")
+
+        # 5. End-to-end HTTP POST /api/tasks/torrent for both qbittorrent and motrix
+        probe_torrent = self._make_custom_torrent(
+            {
+                b"announce": b"http://127.0.0.1:18125/ssrf-announce",
+                b"announce-list": [
+                    [b"http://127.0.0.1:18125/ssrf-announce-list"],
+                    [b"http://169.254.169.254/latest/meta-data/"],
+                ],
+                b"url-list": [b"http://127.0.0.1:18125/ssrf-webseed"],
+                b"httpseeds": [b"http://169.254.169.254/ssrf-httpseed"],
+                b"nodes": [[b"127.0.0.1", 6881]],
+            },
+            name="ssrf-probe",
+        )
+        localhost_node_torrent = self._make_custom_torrent(
+            {b"nodes": [[b"localhost", 6881]]},
+            name="localhost-node-probe",
+        )
+        public_torrent = self._make_custom_torrent(
+            {
+                b"announce": b"https://93.184.216.34/announce",
+                b"url-list": b"https://93.184.216.34/ubuntu.iso",
+                b"nodes": [[b"1.1.1.1", 6881]],
+            },
+            name="public-ubuntu.iso",
+        )
+
+        for provider_id in ("qbittorrent", "motrix"):
+            with self.subTest(http_provider=provider_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                pool_mount.mkdir(parents=True, exist_ok=True)
+                driver = StubDownloadDriver()
+                backend = self._make_backend(
+                    provider_id=provider_id,
+                    state_dir=root / "dl-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=driver,
+                )
+                ui_dir = root / "dl-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text(
+                    '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                    encoding="utf-8",
+                )
+                srv = DownloadHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    trusted_proxy=True,
+                )
+                start_test_server(srv)
+                try:
+                    base, _, post_h = _bootstrap_http_tokens(srv.server_address[1], provider_id)
+                    # Reject malicious torrent with 0 calls to driver.add_torrent
+                    st_bad, body_bad = _http_req(
+                        f"{base}/api/tasks/torrent",
+                        post_h,
+                        {
+                            "savePath": "/nas/pool0/u10001/data/downloads",
+                            "torrents": [
+                                {
+                                    "filename": "probe.torrent",
+                                    "contentBase64": base64.b64encode(probe_torrent).decode("ascii"),
+                                },
+                                {
+                                    "filename": "localhost.torrent",
+                                    "contentBase64": base64.b64encode(localhost_node_torrent).decode("ascii"),
+                                },
+                            ],
+                        },
+                    )
+                    self.assertEqual(st_bad, 200)
+                    self.assertEqual(body_bad["createdCount"], 0)
+                    self.assertEqual(body_bad["failedCount"], 2)
+                    self.assertEqual(body_bad["results"][0]["errorCode"], "SSRF_INTERNAL_ADDRESS_DENIED")
+                    self.assertEqual(body_bad["results"][1]["errorCode"], "SSRF_INTERNAL_HOST_DENIED")
+                    self.assertEqual(len(driver.added_torrents), 0)
+
+                    # Valid public-tracker torrent succeeds alongside a blocked item
+                    st_mix, body_mix = _http_req(
+                        f"{base}/api/tasks/torrent",
+                        post_h,
+                        {
+                            "savePath": "/nas/pool0/u10001/data/downloads",
+                            "torrents": [
+                                {
+                                    "filename": "probe.torrent",
+                                    "contentBase64": base64.b64encode(probe_torrent).decode("ascii"),
+                                },
+                                {
+                                    "filename": "public.torrent",
+                                    "contentBase64": base64.b64encode(public_torrent).decode("ascii"),
+                                },
+                            ],
+                        },
+                    )
+                    self.assertEqual(st_mix, 200)
+                    self.assertEqual(body_mix["createdCount"], 1)
+                    self.assertEqual(body_mix["failedCount"], 1)
+                    self.assertEqual(body_mix["results"][0]["errorCode"], "SSRF_INTERNAL_ADDRESS_DENIED")
+                    self.assertTrue(body_mix["results"][1]["ok"])
+                    self.assertEqual(body_mix["tasks"][0]["name"], "public-ubuntu.iso")
+                    self.assertEqual(len(driver.added_torrents), 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    backend.close()
+
     def test_weekly_speed_schedule_transitions_and_restart_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
