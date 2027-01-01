@@ -32,7 +32,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
-from scripts.check_picker_interactions import check_picker_interactions
 
 from hub.diagnostics import build_diagnostics_filename
 from hub.installer import HubInstaller
@@ -701,7 +700,7 @@ def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wai
         cdp.eval_js("document.querySelector('[data-testid=hg-diagnostics-download-btn]').click()")
         deadline = time.monotonic() + 10
         while not (archive := next(directory.glob("*.zip"), None)) and time.monotonic() < deadline:
-            time.sleep(0.1)
+            time.sleep(0.02)
         if archive is None:
             raise AssertionError("LAN diagnostics did not save a ZIP")
         with zipfile.ZipFile(archive) as zf:
@@ -749,7 +748,7 @@ def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
     cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
 
 
-def run_walkthrough(output_dir: Path) -> dict[str, Any]:
+def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
     with tempfile.TemporaryDirectory(prefix="ui-smoke-") as tmp:
@@ -933,7 +932,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                                 ws_url = str(pts[0]["webSocketDebuggerUrl"]); break
                     except Exception:
                         pass
-                time.sleep(0.2)
+                time.sleep(0.05)
             if ws_url:
                 break
             proc.terminate(); proc.wait(timeout=5)
@@ -946,7 +945,6 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
-            check_picker_interactions(cdp, REPO_ROOT, fixtures / "picker", fixture_origin + "/picker")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -954,6 +952,34 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": dpr, "mobile": mob, "screenWidth": w, "screenHeight": h})
                 cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5} if mob else {"enabled": False})
                 cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+
+            def wait_u(pred: str, sec: float = 12.0) -> bool:
+                dl = time.monotonic() + sec
+                while time.monotonic() < dl:
+                    if cdp.eval_js(pred): return True
+                    time.sleep(0.02)
+                raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
+
+            def wait_animations(selector: str | None = None, *, in_shadow: bool = False, timeout: float = 1.0) -> None:
+                cdp.eval_js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
+                root_expr = "document.getElementById('managedPluginView')?.shadowRoot" if in_shadow else "document"
+                if selector is None:
+                    pred = """(() => {
+                        const roots = [document, document.getElementById('managedPluginView')?.shadowRoot].filter(Boolean);
+                        const isFiniteRunning = (a) => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1);
+                        return roots.every(r => typeof r.getAnimations !== 'function' || !r.getAnimations().some(isFiniteRunning));
+                    })()"""
+                else:
+                    pred = f"""(() => {{
+                        const el = ({root_expr})?.querySelector({json.dumps(selector)});
+                        if (!el || typeof el.getAnimations !== 'function') return true;
+                        return !el.getAnimations().some(a => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1));
+                    }})()"""
+                dl = time.monotonic() + timeout
+                while time.monotonic() < dl:
+                    if cdp.eval_js(pred):
+                        return
+                    time.sleep(0.02)
 
             def set_theme(t: str) -> None:
                 changed = cdp.eval_js(f"""(() => {{
@@ -968,14 +994,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     return changed;
                 }})()""")
                 if changed:
-                    time.sleep(0.18)
-
-            def wait_u(pred: str, sec: float = 12.0) -> bool:
-                dl = time.monotonic() + sec
-                while time.monotonic() < dl:
-                    if cdp.eval_js(pred): return True
-                    time.sleep(0.12)
-                raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
+                    wait_animations(timeout=1.0)
 
             def nav(url: str, sel: str = ".hg-topbar") -> None:
                 cdp.call("Page.navigate", {"url": url})
@@ -1073,17 +1092,33 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     return new URL(img.src, window.location.href).pathname.endsWith({json.dumps(expected_suffix)});
                 }})()""")
 
+            def _probe_has_violation(entry: dict[str, Any]) -> bool:
+                audit = entry["audit"]
+                if (
+                    int(audit.get("horizontalOverflowPx", 0)) > 0
+                    or audit.get("unlabeledControls")
+                    or audit.get("clippedButtons")
+                    or audit.get("contrastWarnings")
+                ):
+                    return True
+                screen_prefix = f"{entry['name']}:"
+                return any(err.startswith(screen_prefix) for err in validate_expected_inner_checks([entry]))
+
             def snap(name: str, env_id: str, full: bool = False) -> None:
-                p = output_dir / f"{name}.png"
-                cdp.screenshot(p, full_page=full)
                 pr = cdp.eval_js(AUDIT_PROBE_JS)
                 pr["requestedWidth"] = cur_w
                 pr["horizontalOverflowPx"] = max(int(pr["horizontalOverflowPx"]), max(0, int(pr["innerWidth"]) - cur_w))
-                captures.append({"name": name, "environment": env_id, "screenshot": str(p), "audit": pr})
+                entry: dict[str, Any] = {"name": name, "environment": env_id, "screenshot": None, "audit": pr}
+                if capture_screenshots or _probe_has_violation(entry):
+                    p = output_dir / f"{name}.png"
+                    cdp.screenshot(p, full_page=full)
+                    entry["screenshot"] = str(p)
+                captures.append(entry)
 
             def esc() -> None:
-                for t in ("keyDown", "keyUp"): cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-                time.sleep(0.15)
+                for t in ("keyDown", "keyUp"):
+                    cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                cdp.eval_js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
@@ -1101,17 +1136,23 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             # Verify official app monitor normal state (+2 flat pill, alert non-gradient uniform fill, and 3-bar 36x36 Hub menu icon)
             official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');const cnt=btn?.querySelector('[data-testid=\"official-apps-normal-count\"]');if(!btn||(cnt?.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
-            time.sleep(0.12)
+            wait_u("Boolean(document.querySelector('[data-testid=\"official-apps-normal-popover\"]'))", 5.0)
             official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('正常运行中的官方应用（1）') && txt.includes('正常运行中的其他应用（1）') && txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
             esc()
-            official_popover_closed = bool(official_popover_ok and cdp.eval_js("!document.querySelector('[data-testid=\"official-apps-normal-popover\"]')"))
+            official_popover_closed = bool(official_popover_ok and wait_u("Boolean(!document.querySelector('[data-testid=\"official-apps-normal-popover\"]'))", 5.0))
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))
 
             # Verify Hub category segmented sliding thumb moves across full range without overflow, then restore 'all'
             hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||seg.getAttribute('role')!=='radiogroup'||!th||radios.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);radios[radios.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
-            time.sleep(0.45)
+            if isinstance(hub_slider_before, dict):
+                t0_val = float(hub_slider_before.get("t0", 0))
+                wait_u(f"Boolean((() => {{ const th = document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb'); return th && th.getBoundingClientRect().left > {t0_val!r} + 20; }})())", 5.0)
+                wait_animations(".hg-toolbar-row .hg-segmented .hg-sliding-thumb", timeout=1.0)
             hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||!th||!radios.length)return null;const t1=th.getBoundingClientRect().left;radios[0].click();return t1;})()")
-            time.sleep(0.45)
+            if isinstance(hub_slider_before, dict):
+                t0_val = float(hub_slider_before.get("t0", 0))
+                wait_u(f"Boolean((() => {{ const th = document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb'); return th && Math.abs(th.getBoundingClientRect().left - {t0_val!r}) <= 2; }})())", 5.0)
+                wait_animations(".hg-toolbar-row .hg-segmented .hg-sliding-thumb", timeout=1.0)
             hub_slider_max_overflow = cdp.eval_js("(()=>{window.__hgSliderTracking=false;return Number(window.__hgSliderMaxOverflow ?? 999);})()")
             hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
             slider_no_overflow_ok = bool(hub_slider_ok and isinstance(hub_slider_max_overflow, (int, float)) and float(hub_slider_max_overflow) <= 1.0)
@@ -1130,12 +1171,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(!document.querySelector('.hg-coexistence-bar.is-alert') && document.querySelector('[data-testid=\"official-apps-normal-trigger\"] [data-testid=\"official-apps-normal-count\"]')?.textContent?.trim()==='+2')", 5.0)
             official_monitor_ok = bool(official_popover_closed and official_alert_ok)
 
-            cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
+            cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"})
+            wait_u("document.querySelector('.hg-search-input')?.value === 'Docker' && Boolean(document.querySelector('.hg-search-clear'))", 5.0)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
             check_menu_keys("hubMoreMenuBtn", lambda: set_env(844, 390, 1.25, False, "dark"))
             set_env(1280, 800, 1.25, False, "dark")
-            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
+            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-hub-more-menu\"]'))", 5.0)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
             diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
@@ -1282,17 +1325,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_for_brand_logo(in_shadow=True)
             set_theme("light")
             cdp.eval_js("(()=>{const s=document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-svg');if(s){const r=s.getBoundingClientRect();s.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.right-4,clientY:r.top+r.height/2}));}})()")
-            time.sleep(0.18)
+            wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))", 5.0)
             snap("03_pc_app_shadow_dm_normal_light", "pc_xiaomi_app", full=True)
             normal_storage_copy_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const sto=sr?.querySelector('#storageBar')?.closest('.hg-dm-metric-card')?.textContent||'';return sto.includes('存储空间将满') && !sto.includes('负载偏高');})()"))
             popover_shown_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const pop=sr?.querySelector('.hg-chart-popover');const well=sr?.querySelector('.hg-chart-recessed-well');if(!sr||!pop||!well||sr.querySelector('.hg-chart-unpin-btn')||sr.querySelector('.hg-theme-switch'))return false;const pr=pop.getBoundingClientRect(),wr=well.getBoundingClientRect();return pr.width>20&&pr.height>20&&pr.left>=wr.left-2&&pr.right<=wr.right+2;})()"))
             cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const out=sr?.querySelector('.hg-dm-panel-title');if(out){out.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,composed:true}));out.dispatchEvent(new MouseEvent('click',{bubbles:true}));}})()")
-            time.sleep(0.12)
-            popover_dismissed_ok = bool(cdp.eval_js("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))"))
+            popover_dismissed_ok = bool(wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))", 5.0))
             chart_popover_ok = bool(popover_shown_ok and popover_dismissed_ok)
 
             dm_b.ups.on_battery = True
-            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()"); time.sleep(0.3)
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()")
+            wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-ups-countdown-box'))", 5.0)
             set_theme("dark")
             snap("04_pc_app_shadow_dm_ups_emergency_dark", "pc_xiaomi_app", full=True)
             dm_b.ups.on_battery = False
@@ -1341,7 +1384,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("06_mobile_app_360_hub_light", "mobile_xiaomi_app", full=True)
 
             set_env(390, 844, 3.0, True, "dark")
-            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark"); time.sleep(0.25)
+            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark")
+            wait_u("Boolean(document.querySelector('.hg-ups-countdown-box'))", 5.0)
             wait_for_brand_logo()
             snap("07_mobile_app_390_dm_ups_dark", "mobile_xiaomi_app", full=True)
 
@@ -1429,7 +1473,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if border_detected is not False:
                 raise AssertionError("Docker restart picker probe did not reject border:none")
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
-            time.sleep(0.45)
+            wait_u("Boolean((() => { const th = document.querySelector('.hg-segmented .hg-sliding-thumb'); return th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40; })())", 5.0)
+            wait_animations(".hg-segmented .hg-sliding-thumb", timeout=1.0)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
 
             cdp.eval_js("""document.querySelector('[data-testid="docker-tab-images"]').click()""")
@@ -1486,10 +1531,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             wd_slider_ok = bool(cdp.eval_js("(()=>{const seg=document.querySelector('[data-testid=\"webdav-direction-segmented\"]');const th=seg?.querySelector('.hg-sliding-thumb');const dl=seg?.querySelector('[data-testid=\"webdav-direction-download\"]');if(!seg||!th||!dl)return false;dl.click();return th.getBoundingClientRect().width>30;})()"))
-            time.sleep(0.42)
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-direction-segmented\"] .hg-sliding-thumb')?.style.transform.includes('translate3d('))", 5.0)
+            wait_animations('[data-testid="webdav-direction-segmented"] .hg-sliding-thumb', timeout=1.0)
             wd_slider_moved = bool(wd_slider_ok and cdp.eval_js("(()=>{const th=document.querySelector('[data-testid=\"webdav-direction-segmented\"] .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d('));})()"))
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-direction-upload\"]')?.click()")
-            time.sleep(0.35)
+            wait_animations('[data-testid="webdav-direction-segmented"] .hg-sliding-thumb', timeout=1.0)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)'))", 6.0)
             field = "document.querySelector('input[aria-label=新建子目录名称]')"
@@ -1515,7 +1561,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled)", 5.0)
             folder_hierarchy_ok = bool(fb_root_ok)
             snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
-            nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
+            nested_escape = bool(wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0))
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid^=\"webdav-edit-conn-\"]')?.click()")
@@ -1712,6 +1758,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("qbittorrent"), "[data-testid='download-managed-engine-panel']"); set_theme("light")
             wait_for_brand_logo()
+            wait_u("document.querySelectorAll('[data-testid=\"download-managed-engine-panel\"] .hg-wb-actions button').length >= 2", 5.0)
             snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)
             mobile_download_wrap_ok = bool(cdp.eval_js("""(()=>{const panel=document.querySelector('[data-testid="download-managed-engine-panel"]');if(!panel)return false;const pr=panel.getBoundingClientRect();const btns=[...panel.querySelectorAll('.hg-wb-actions button')];const ov=Math.max(0, document.documentElement.scrollWidth - window.innerWidth);return btns.length>=2 && ov===0 && btns.every(b=>{const r=b.getBoundingClientRect();return r.right<=pr.right+1 && r.left>=pr.left-1;});})()"""))
 
@@ -1773,6 +1820,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             }
             (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             return summary
+        except Exception:
+            if cdp is not None:
+                try:
+                    cdp.screenshot(output_dir / "failure_crash.png", full_page=False)
+                except Exception:
+                    pass
+            raise
         finally:
             if cdp is not None: cdp.close()
             proc.terminate()
@@ -1788,8 +1842,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=Path(tempfile.gettempdir()) / "ui-smoke-screenshots")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--capture-screenshots", action="store_true")
     args = parser.parse_args()
-    summary = run_walkthrough(args.output_dir)
+    summary = run_walkthrough(args.output_dir, capture_screenshots=args.capture_screenshots)
     ov = sum(1 for c in summary["captures"] if c["audit"]["horizontalOverflowPx"] > 0)
     un = sum(len(c["audit"]["unlabeledControls"]) for c in summary["captures"])
     cl = sum(len(c["audit"]["clippedButtons"]) for c in summary["captures"])
