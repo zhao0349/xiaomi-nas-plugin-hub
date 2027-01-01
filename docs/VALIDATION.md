@@ -10,30 +10,31 @@
 
 在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下。同时，改动命中 `frontend/**`、`demo/**` 或演示站图标资源时，会一并触发 [Demo Pages 工作流](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段执行 `npm run typecheck:demo`、`npm run build:demo` 与 `npm run test:demo`，并在合入 `main` 后自动构建发布在线演示站与离线体验包：
 
-| 触发与变更范围 | Linux 单测与离线目录 E2E | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
-| --- | --- | --- | --- |
-| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 |
-| PR 或 `main` 推送，改动仅涉及非 UI 且非 Windows 路径（如 `adapters/songloft/`、镜像/发版脚本、`plugin_sdk/` 或其他后端单测） | 完整运行 | 跳过 | 跳过 |
-| PR 或 `main` 推送，改动涉及前端、构建配置、图标、`hub/`（仅 `hub/web/` 或非 PC 备份插件服务）、其他 `adapters/`（含仅重生成的 `adapters/pcbackup/ui/styles.css`）或浏览器走查脚本 | 完整运行 | 完整运行 | 跳过 |
-| PR 或 `main` 推送，改动命中伴侣源码/打包依赖（`companion/`）、PC 备份适配器本体及 `adapters/pcbackup/ui/index.html`、`hub/services/pcbackup_service.py`、共享 Hub 核心（`hub/` 顶层模块）、相关打包/测试夹具、`LICENSE` / `.gitattributes` / `.github/release-signing.pub` 或 `.github/workflows/ci.yml` | 完整运行 | 按上行 UI 规则判定 | 完整运行 |
-| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 |
+| 触发与变更范围 | Linux Python 单测与离线目录 E2E | Linux 前端构建门禁（Node / npm） | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
+| --- | --- | --- | --- | --- |
+| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 | 跳过 |
+| PR，改动仅涉及非 UI 路径（如 `hub/cli.py`、`hub/services/xiaomi_*.py`、`adapters/songloft/`、`adapters/micloudbackup/`（不含 `styles.css`）、`adapters/*/spec.json`、`adapters/hub-restore/`、`companion/`、`plugin_sdk/`、非走查脚本或纯 Python 单测） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
+| PR，改动涉及离线走查依赖的业务后端或适配器资产（`hub/` 除 `cli.py` / `xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、`adapters/*/assets/`、走查脚本等） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
+| PR，改动涉及前端源码/构建产物/配置或 Vite 图标源（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`adapters/motrix/assets/motrix.png`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行（全部 7 项） | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
+| 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
+| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 通过正向路径清单分别判定是否需要执行 Windows 伴侣验证与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定），`main` 推送与 PR 共用同一套路径分类逻辑：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
+[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含 `adapters/pcbackup/ui/`）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/micloudbackup/ui/styles.css`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
 Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
 
-- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`。
-- `verify-frontend`：独立安装前端依赖并运行 `tests/test_frontend_build_gate.py`，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
-- `verify-ui-smoke`：仅在变更命中 UI 巡检范围或强制全量运行时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
+- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`；当 `frontend_needed=false` 且非强制全量导致 `verify-frontend` 跳过时，分片 1 会以 `SKIP_FRONTEND_BUILD_GATE=1` 单独运行 `tests.test_frontend_build_gate`，确保 5 项纯 Python 静态闭包、CSP、样式与走查断言检查常驻执行而不重复运行。
+- `verify-frontend`：仅在变更命中前端构建门禁范围（或非纯文档的 `main` 推送、强制全量运行）时触发，独立安装前端依赖并运行 `tests/test_frontend_build_gate.py` 全部 7 项用例，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
+- `verify-ui-smoke`：仅在变更命中 UI 巡检范围（或非纯文档的 `main` 推送、强制全量运行）时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
 - `verify-e2e`：以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
 
 Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 如果本地容器禁止创建 Unix Socket，代理、安装后的跨进程通信以及部分测试启动器将无法运行。应在支持套接字的 Linux CI 中补验，不必因此占用 NAS；反过来，Linux 用例和 Windows 测试替身也不能代替 Windows 原生伴侣验证。
 
-并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E`（由轻量汇总门禁作业 `verify` 承担）与 `Windows Companion PyInstaller Build & .exe E2E` 原名；`verify` 以 `always()` 监听 `changes` 与四个并行 Linux 子作业结果，在路径分类失败、任一必跑子作业未成功或运行被取消时都会失败阻断（仅在文档类变更被范围判断明确许可时才跳过整组验证；非 UI 变更跳过 `verify-ui-smoke` 时，其余子作业全部成功即通过）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
+并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E`（由轻量汇总门禁作业 `verify` 承担）与 `Windows Companion PyInstaller Build & .exe E2E` 原名；`verify` 以 `always()` 监听 `changes` 与四个并行 Linux 子作业结果，在路径分类失败、任一必跑子作业未成功或运行被取消时都会失败阻断（仅在文档类变更被范围判断明确许可时才跳过整组验证；非前端或非 UI 变更按路径规则跳过 `verify-frontend` / `verify-ui-smoke` 时，其余必跑子作业全部成功即通过）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 
-缓存方面，`verify-frontend` 与 `verify-ui-smoke` 的 npm 下载缓存以 `package-lock.json` 定位，`verify-python`、`verify-e2e` 与 `windows-companion-e2e` 的 pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。
+缓存方面，`verify-frontend` 与 `verify-ui-smoke` 的 npm 下载缓存以 `package-lock.json` 定位，`verify-ui-smoke` 另缓存 Noto CJK 字体并在缓存命中失败时回退至系统安装；`verify-python` 分片 1 的 pip 缓存以 `companion/pcbackup/requirements-build.txt` 与 `.github/requirements-lint.txt` 定位（仅分片 1 安装并运行 Ruff，其余分片仅安装 Pillow），`verify-e2e` 与 `windows-companion-e2e` 的 pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。
 
 ### SDK 版本与发行检查
 
@@ -66,6 +67,7 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
 | 摄像头录像（nvr） | 签名安装、带音轨 RTSP 合成流预录与延时停录封口解码；局域网面板与 Windows 官方客户端已验证录像回放与下载，实体手机已验证历史时间选择、回放、蜂窝网络下载保存、切网恢复及媒体会话到期续签（详见 [NVR 契约](NVR_API_CONTRACT.md)）。 | 真实监控现场的长期运动检测误报率仍待标注。 |
 | 小爱点歌台（songloft） | RP05 已验证旧曲库迁移、多音乐源扫描、默认排除视频，以及歌单排序在引擎重启后保留。L06A 通过小米云音乐接口及原生 DLNA 播放本地歌曲时，支持播放中前后定位。暂停拖动时由 NAS 记录续播位置，音箱保持暂停，点继续后从最后一次选定的位置起播。默认云配置下，音箱保留整曲时长，点歌台可读回音箱的实际位置。两种路径交付的 5.1 FLAC 立体声混音与原曲标准混音逐样本一致。同一台单音箱 L06A 在小米云与 DLNA 间切换时，仅查看另一侧标签页不打断当前播放，状态区会提示对方正在播放的曲目并支持跳转查看；另一侧正在播放时发起点播会先返回确认拦截，确认接管后退出旧队列并消除空闲云端误报，另一侧处于暂停态时起播会静默交接。点歌服务禁用外网且未绑定账号时，可扫描曲库、发现音箱，关闭控制页面后仍能连播。 | 云端整曲定位的型号、媒体和设置范围见[小爱点歌台说明](../adapters/songloft/README.md#小米云)。DLNA 需音箱已配网并开启该功能，且局域网持续可用。跨模式队列交接依赖小米云提供的音箱硬件地址及 NAS 同局域网邻居表匹配，跨路由环境及多音箱组不做猜测性匹配。整户断网、其他音箱型号、其他需转码的格式及整机重启恢复待验。 |
 | PC 增量备份与 Windows 伴侣（pcbackup） | 工作台随包签名清单下载正式便携包并验签、SmartScreen 首次启动、协议注册与网页冷启动/托盘唤回、注销重登后登录自启；多目录配对、首次同步、重复扫描零传输、增量与断点续传、中文及空格路径在 Windows 与 SMB 逐字节一致；上传期间 Windows SMB 默认视图与小米 Windows 客户端默认列表均不显示暂存目录，SMB 强制显示隐藏项可见目录名但列举内容被拒绝，提交后清理。 | 上传期间小米手机文件列表的显示表现仍待实测；从网页协议唤回已运行伴侣窗口待顺带复核。 |
+| 小米云备份（micloudbackup） | RP05 签名安装与无损升级，以及小米账号短信与设备六位码登录已验证。 | 账号密码登录的设备推送确认、图形验证码交互、全部七类真实云端备份任务（相册、录音、云盘、笔记、通讯录、短信、通话记录，含无显式结束标志的短信空页哨兵及多页边界）、MiPush 实时触发及整机重启恢复仍待 RP05 与真实账号实机验证（七类任务与校验补拉当前由离线测试覆盖）。原位重建在已发布的 `1.0.0` 中未提供工作台入口；当前源码已接入工作台，真实账号与 RP05 验收另待补测（详见 [小米云备份契约](MICLOUDBACKUP_API_CONTRACT.md) 与 [重建说明](MICLOUDBACKUP_REBUILD.md)）。 |
 
 ---
 

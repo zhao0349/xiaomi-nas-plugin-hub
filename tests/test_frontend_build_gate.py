@@ -45,6 +45,14 @@ def _comma_pseudo_lines(css: str) -> list[int]:
     return sorted(lines)
 
 
+def _skip_frontend_build_gate() -> bool:
+    return os.environ.get("SKIP_FRONTEND_BUILD_GATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -61,6 +69,8 @@ def _build_node_env() -> dict[str, str]:
 
 class FrontendBuildGateTest(unittest.TestCase):
     def test_frontend_typecheck_unit_tests_and_bundle_freshness(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/npm frontend build gate")
         env = _build_node_env()
         npm_bin = shutil.which("npm", path=env.get("PATH"))
         self.assertIsNotNone(npm_bin, "npm must be available in CI/test environment")
@@ -144,6 +154,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             )
 
     def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node frontend unit test discovery")
         package_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         test_unit_script = package_json.get("scripts", {}).get("test:unit", "")
         self.assertEqual(
