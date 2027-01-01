@@ -11,10 +11,6 @@ export type NvrDownloadMode = 'original' | 'compat_aac';
 
 export const NVR_LIVE_QUALITY_STORAGE_KEY = 'xiaomi_nas_nvr_live_quality';
 
-export function isNvrQualityMode(val: unknown): val is NvrQualityMode {
-  return val === 'auto' || val === 'main' || val === 'sub';
-}
-
 export function readStoredNvrLiveQuality(
   storage?: Pick<Storage, 'getItem'> | null,
 ): NvrQualityMode {
@@ -293,14 +289,6 @@ export interface NvrLiveStreamPlan {
   fallbackNotice: string | null;
 }
 
-export interface NvrPlaybackSourcePlan {
-  kind: 'hls' | 'mp4';
-  relativeUrl: string;
-  fallbackRelativeUrl: string | null;
-  isTranscodedAudio: boolean;
-  hasAudio: boolean;
-}
-
 export interface NvrCameraDraft {
   id?: string;
   name: string;
@@ -433,11 +421,6 @@ export function isG711AudioCodec(codec: string | null | undefined): boolean {
 export function isHevcVideoCodec(codec: string | null | undefined): boolean {
   const norm = String(codec ?? '').trim().toLowerCase();
   return norm === 'hevc' || norm === 'h265' || norm === 'h.265';
-}
-
-export function isH264VideoCodec(codec: string | null | undefined): boolean {
-  const norm = String(codec ?? '').trim().toLowerCase();
-  return norm === 'h264' || norm === 'avc' || norm === 'h.264';
 }
 
 export function detectBrowserHevcSupport(): boolean {
@@ -732,72 +715,6 @@ export function resolveLiveSettingsHints(options: {
   return { qualityHint, audioHint, transportHint };
 }
 
-export function resolvePlaybackSegmentSource(
-  segment: NvrTimelineSegment,
-  preferAudio: boolean = true,
-): NvrPlaybackSourcePlan {
-  const hasAudio = Boolean(segment.audioCodec);
-  if (preferAudio && hasAudio && isG711AudioCodec(segment.audioCodec) && segment.aacHlsUrl) {
-    return {
-      kind: 'hls',
-      relativeUrl: segment.aacHlsUrl,
-      fallbackRelativeUrl: segment.playUrl || null,
-      isTranscodedAudio: true,
-      hasAudio: true,
-    };
-  }
-  return {
-    kind: 'mp4',
-    relativeUrl: segment.playUrl,
-    fallbackRelativeUrl: null,
-    isTranscodedAudio: false,
-    hasAudio,
-  };
-}
-
-export function findSegmentAtDaySeconds(
-  segments: readonly NvrTimelineSegment[],
-  dayStartMs: number,
-  targetSec: number,
-): { segment: NvrTimelineSegment; offsetSec: number } | null {
-  if (!segments.length || !Number.isFinite(dayStartMs) || !Number.isFinite(targetSec)) {
-    return null;
-  }
-  const targetMs = dayStartMs + Math.max(0, Math.min(86400, targetSec)) * 1000;
-  for (const seg of segments) {
-    const startMs = Date.parse(seg.startTime);
-    const endMs = Date.parse(seg.endTime);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
-      continue;
-    }
-    if (targetMs >= startMs && targetMs <= endMs) {
-      return {
-        segment: seg,
-        offsetSec: Math.max(0, (targetMs - startMs) / 1000),
-      };
-    }
-  }
-  // If landed in a gap, advance to the nearest segment starting after targetMs.
-  for (const seg of segments) {
-    const startMs = Date.parse(seg.startTime);
-    if (Number.isFinite(startMs) && startMs >= targetMs) {
-      return { segment: seg, offsetSec: 0 };
-    }
-  }
-  return null;
-}
-
-export function findNextSegmentAfter(
-  segments: readonly NvrTimelineSegment[],
-  currentSegmentId: string,
-): NvrTimelineSegment | null {
-  const idx = segments.findIndex((seg) => seg.id === currentSegmentId);
-  if (idx < 0 || idx + 1 >= segments.length) {
-    return null;
-  }
-  return segments[idx + 1] ?? null;
-}
-
 export function formatDurationHms(rawSec: number): string {
   const sec = Math.max(0, Math.floor(Number.isFinite(rawSec) ? rawSec : 0));
   const h = Math.floor(sec / 3600);
@@ -923,10 +840,6 @@ export function extractLocalCalendarDate(dateObj: Date = new Date()): string {
   const m = String(dateObj.getMonth() + 1).padStart(2, '0');
   const d = String(dateObj.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
-}
-
-export function extractLocalCalendarMonth(dateStr: string): string {
-  return /^\d{4}-\d{2}/.test(dateStr) ? dateStr.slice(0, 7) : extractLocalCalendarDate().slice(0, 7);
 }
 
 /** Resolve an exact local time, or the first instant of a calendar day for playback. */

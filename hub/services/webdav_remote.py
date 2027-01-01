@@ -15,7 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json, read_private_json
 
