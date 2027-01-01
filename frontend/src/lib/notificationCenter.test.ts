@@ -6,6 +6,7 @@ import { ToastBanner } from '../components/ToastBanner.tsx';
 import {
   NotificationSyncController,
   bindGlobalToastHandler,
+  formatNotificationRelativeTime,
   formatNotificationTransitionAnnouncement,
   mergeNotificationItem,
   normalizeNotificationItem,
@@ -93,6 +94,106 @@ test('normalizeNotificationItem clamps progress and strips cancel actions when t
   assert.ok(done);
   assert.equal(done.actionKind, null);
   assert.equal(done.actionTarget, null);
+
+  // Terminal recovery action hub_open_update_center is preserved on failed/interrupted only
+  const failedBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b1',
+    ownerPluginId: 'hub',
+    title: '批量更新完成（成功 1，失败 1）',
+    status: 'failed',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b1',
+  });
+  assert.ok(failedBatch);
+  assert.equal(failedBatch.actionKind, 'hub_open_update_center');
+  assert.equal(failedBatch.actionTarget, 'b1');
+
+  const interruptedBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b2',
+    ownerPluginId: 'hub',
+    title: '批量更新已中断',
+    status: 'interrupted',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b2',
+  });
+  assert.ok(interruptedBatch);
+  assert.equal(interruptedBatch.actionKind, 'hub_open_update_center');
+  assert.equal(interruptedBatch.actionTarget, 'b2');
+
+  const succeededBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b3',
+    ownerPluginId: 'hub',
+    title: '批量更新已完成',
+    status: 'succeeded',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b3',
+  });
+  assert.ok(succeededBatch);
+  assert.equal(succeededBatch.actionKind, null);
+  assert.equal(succeededBatch.actionTarget, null);
+
+  const runningBatch = normalizeNotificationItem({
+    id: 'hub:batch-update:b4',
+    ownerPluginId: 'hub',
+    title: '批量更新中',
+    status: 'running',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b4',
+  });
+  assert.ok(runningBatch);
+  assert.equal(runningBatch.actionKind, null);
+  assert.equal(runningBatch.actionTarget, null);
+});
+
+test('formatNotificationRelativeTime handles precedence, buckets, and missing timestamps', () => {
+  const baseNow = Date.UTC(2026, 4, 10, 12, 0, 0);
+
+  assert.equal(
+    formatNotificationRelativeTime(
+      { createdAtMs: 0, updatedAtMs: 0, finishedAtMs: null },
+      baseNow,
+    ),
+    null,
+  );
+
+  // finishedAtMs takes precedence over updatedAtMs and createdAtMs
+  const justNow = formatNotificationRelativeTime(
+    {
+      createdAtMs: baseNow - 3_600_000,
+      updatedAtMs: baseNow - 600_000,
+      finishedAtMs: baseNow - 20_000,
+    },
+    baseNow,
+  );
+  assert.ok(justNow);
+  assert.equal(justNow.label, '刚刚');
+  assert.equal(justNow.dateTime, new Date(baseNow - 20_000).toISOString());
+  assert.match(justNow.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+  const minsAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 3_600_000, updatedAtMs: baseNow - 5 * 60_000, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(minsAgo?.label, '5 分钟前');
+
+  const hoursAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 3 * 3_600_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(hoursAgo?.label, '3 小时前');
+
+  const daysAgo = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 2 * 86_400_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.equal(daysAgo?.label, '2 天前');
+
+  const older = formatNotificationRelativeTime(
+    { createdAtMs: baseNow - 10 * 86_400_000, updatedAtMs: 0, finishedAtMs: null },
+    baseNow,
+  );
+  assert.ok(older);
+  assert.match(older.label, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 });
 
 test('sortNotifications orders active first then newest updatedAtMs', () => {
