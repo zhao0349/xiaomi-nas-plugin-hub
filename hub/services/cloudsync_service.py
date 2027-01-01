@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import contextlib
 import copy
 import email.utils
 import errno
+import fnmatch
 import hashlib
 import hmac
 import http.client
@@ -48,9 +50,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from http import HTTPStatus
-from pathlib import Path
-from typing import Any, BinaryIO, Protocol
 from collections.abc import Callable, Iterator
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, Protocol
 
 from ..security import (
     DataPoolSandbox,
@@ -94,7 +96,8 @@ def _cs_log(
 
 
 VALID_PROVIDERS = ("115sync", "aliyundrivesync")
-VALID_DIRECTIONS = ("upload", "download")
+VALID_DIRECTIONS = ("upload", "download", "bidirectional")
+VALID_CONFLICT_POLICIES = ("conflict_copy", "prefer_local", "prefer_remote")
 VALID_SCHEDULES = ("manual", "15m", "1h", "6h", "24h")
 SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
     "15m": 900,
@@ -103,10 +106,17 @@ SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
     "24h": 86400,
 }
 TRANSFER_CHUNK_BYTES = 65536
+MIN_THROTTLED_CHUNK_BYTES = 4096
 PROGRESS_PERSIST_INTERVAL_BYTES = 4 * 1024 * 1024
 PROGRESS_PERSIST_INTERVAL_SEC = 2.0
 MAX_UPLOAD_STATE_JSON_BYTES = 16 * 1024 * 1024
 MAX_BACKEND_STATE_JSON_BYTES = 16 * 1024 * 1024
+MAX_TRANSFER_HISTORY_ENTRIES = 500
+MAX_TRANSFER_HISTORY_JSON_BYTES = min(512 * 1024, MAX_BACKEND_STATE_JSON_BYTES)
+MAX_FILTER_RULES = 64
+MAX_FILTER_PATTERN_LEN = 256
+MAX_FILE_SIZE_LIMIT_BYTES = 100 * 1024 * 1024 * 1024 * 1024  # 100 TiB
+MAX_RATE_LIMIT_KBPS = 10 * 1024 * 1024  # 10 GB/s
 TRANSFER_LEDGER_SHARD_COUNT = 16
 TRANSFER_LEDGER_JOURNAL_KEY = "__ledger_journal__"
 TRANSFER_LEDGER_JOURNAL_FLUSH_ENTRIES = 64
@@ -116,6 +126,264 @@ TRANSFER_LEDGER_COMPACT_MAX_BYTES = 2 * 1024 * 1024
 TRANSFER_LEDGER_COMPACT_MAX_ENTRIES = 4096
 APP_ID_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$")
 SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{1,127}$")
+VALID_HISTORY_STATUSES = ("transferred", "skipped", "conflicted", "failed")
+
+
+def _default_task_filters() -> dict[str, Any]:
+    return {
+        "excludeGlobs": [],
+        "excludeExtensions": [],
+        "maxFileSizeBytes": 0,
+    }
+
+
+def _normalize_task_filters(raw_filters: Any) -> dict[str, Any]:
+    if raw_filters is None:
+        return _default_task_filters()
+    if not isinstance(raw_filters, dict):
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            "过滤规则 filters 必须为 JSON 对象",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    allowed = {"excludeGlobs", "excludeExtensions", "maxFileSizeBytes", "maxFileSizeMb"}
+    unknown = sorted(k for k in raw_filters.keys() if k not in allowed)
+    if unknown:
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            f"过滤规则包含未知字段: {', '.join(unknown)}",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    raw_globs = raw_filters.get("excludeGlobs", [])
+    if raw_globs is None:
+        raw_globs = []
+    if not isinstance(raw_globs, list):
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            "excludeGlobs 必须为字符串数组",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    globs: list[str] = []
+    seen_globs: set[str] = set()
+    for item in raw_globs:
+        if not isinstance(item, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                "通配符过滤规则必须为不含控制字符的字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_FILTER_PATTERN_LEN:
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                f"单条通配符规则长度不得超过 {MAX_FILTER_PATTERN_LEN} 字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if cleaned not in seen_globs:
+            seen_globs.add(cleaned)
+            globs.append(cleaned)
+    if len(globs) > MAX_FILTER_RULES:
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            f"通配符过滤规则数量不得超过 {MAX_FILTER_RULES} 条",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    raw_exts = raw_filters.get("excludeExtensions", [])
+    if raw_exts is None:
+        raw_exts = []
+    if not isinstance(raw_exts, list):
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            "excludeExtensions 必须为字符串数组",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    exts: list[str] = []
+    seen_exts: set[str] = set()
+    for item in raw_exts:
+        if not isinstance(item, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                "扩展名过滤规则必须为不含控制字符的字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned = item.strip().lower()
+        if not cleaned:
+            continue
+        cleaned = cleaned.lstrip("*")
+        if not cleaned.startswith("."):
+            cleaned = f".{cleaned}"
+        if (
+            len(cleaned) < 2
+            or len(cleaned) > 32
+            or "/" in cleaned
+            or "\\" in cleaned
+            or " " in cleaned
+            or cleaned == ".."
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                f"扩展名过滤规则格式非法: {item!r}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if cleaned not in seen_exts:
+            seen_exts.add(cleaned)
+            exts.append(cleaned)
+    if len(exts) > MAX_FILTER_RULES:
+        raise SecurityBoundaryError(
+            "INVALID_FILTERS",
+            f"扩展名过滤规则数量不得超过 {MAX_FILTER_RULES} 条",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    max_bytes = 0
+    if "maxFileSizeBytes" in raw_filters and raw_filters["maxFileSizeBytes"] is not None:
+        raw_max_b = raw_filters["maxFileSizeBytes"]
+        if type(raw_max_b) is not int or raw_max_b < 0 or raw_max_b > MAX_FILE_SIZE_LIMIT_BYTES:
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                "maxFileSizeBytes 必须为非负整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        max_bytes = raw_max_b
+    elif "maxFileSizeMb" in raw_filters and raw_filters["maxFileSizeMb"] is not None:
+        raw_max_mb = raw_filters["maxFileSizeMb"]
+        if type(raw_max_mb) is not int or raw_max_mb < 0 or raw_max_mb * 1024 * 1024 > MAX_FILE_SIZE_LIMIT_BYTES:
+            raise SecurityBoundaryError(
+                "INVALID_FILTERS",
+                "maxFileSizeMb 必须为非负整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        max_bytes = raw_max_mb * 1024 * 1024
+
+    return {
+        "excludeGlobs": globs,
+        "excludeExtensions": exts,
+        "maxFileSizeBytes": max_bytes,
+    }
+
+
+def _normalize_rate_limit_kbps(raw_value: Any, *, field_name: str) -> int:
+    if raw_value is None:
+        return 0
+    if type(raw_value) is not int or raw_value < 0 or raw_value > MAX_RATE_LIMIT_KBPS:
+        raise SecurityBoundaryError(
+            "INVALID_RATE_LIMIT",
+            f"字段 {field_name} 必须为 0 到 {MAX_RATE_LIMIT_KBPS} 之间的整数（0 表示不限速）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return raw_value
+
+
+def _normalize_conflict_policy(raw_value: Any) -> str:
+    if raw_value is None or raw_value == "":
+        return "conflict_copy"
+    if not isinstance(raw_value, str) or raw_value not in VALID_CONFLICT_POLICIES:
+        raise SecurityBoundaryError(
+            "INVALID_CONFLICT_POLICY",
+            f"冲突策略仅支持 {', '.join(VALID_CONFLICT_POLICIES)}",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return raw_value
+
+
+def _match_exclusion_reason(
+    rel_posix: str,
+    file_size: int,
+    filters: dict[str, Any] | None,
+) -> str | None:
+    if not isinstance(filters, dict):
+        return None
+    norm_rel = rel_posix.lstrip("/")
+    p = PurePosixPath(norm_rel)
+    leaf = p.name
+    max_bytes = int(filters.get("maxFileSizeBytes") or 0)
+    if max_bytes > 0 and int(file_size) > max_bytes:
+        return f"超过单文件大小上限 ({int(file_size)} B > {max_bytes} B)"
+    exts = filters.get("excludeExtensions") or []
+    if exts:
+        leaf_lower = leaf.lower()
+        for ext in exts:
+            if isinstance(ext, str) and ext and leaf_lower.endswith(ext.lower()):
+                return f"匹配排除扩展名 ({ext})"
+    globs = filters.get("excludeGlobs") or []
+    for pat in globs:
+        if not isinstance(pat, str) or not pat:
+            continue
+        if fnmatch.fnmatch(norm_rel, pat) or fnmatch.fnmatch(leaf, pat):
+            return f"匹配排除通配符 ({pat})"
+        if "/" in pat:
+            try:
+                if p.match(pat):
+                    return f"匹配排除通配符 ({pat})"
+            except ValueError:
+                pass
+            if pat.endswith("/**"):
+                prefix = pat[:-3].rstrip("/")
+                if prefix and (norm_rel == prefix or norm_rel.startswith(prefix + "/")):
+                    return f"匹配排除通配符 ({pat})"
+    return None
+
+
+def _build_conflict_copy_rel_path(
+    rel_posix: str,
+    timestamp_str: str,
+    side_label: str,
+    existing_paths: set[str],
+) -> str:
+    p = PurePosixPath(rel_posix)
+    parent = p.parent.as_posix()
+    stem = p.stem if p.suffix else p.name
+    suffix = p.suffix
+    base_name = f"{stem}.conflict-{timestamp_str}-{side_label}{suffix}"
+    candidate = f"{parent}/{base_name}" if parent and parent != "." else base_name
+    counter = 2
+    while candidate in existing_paths:
+        numbered = f"{stem}.conflict-{timestamp_str}-{side_label}-{counter}{suffix}"
+        candidate = f"{parent}/{numbered}" if parent and parent != "." else numbered
+        counter += 1
+    existing_paths.add(candidate)
+    return candidate
+
+
+class _BandwidthPacer:
+    """Monotonic leaky-bucket bandwidth pacer (KB/s, 0 = unlimited) that never blocks pause/abort."""
+
+    def __init__(self, limit_kbps: int = 0) -> None:
+        self._limit_kbps = max(0, int(limit_kbps))
+        self._lock = threading.Lock()
+        self._next_allowed_mono: float = 0.0
+
+    @property
+    def limit_kbps(self) -> int:
+        return self._limit_kbps
+
+    def recommended_chunk_bytes(self) -> int:
+        if self._limit_kbps <= 0:
+            return TRANSFER_CHUNK_BYTES
+        quarter_sec_bytes = (self._limit_kbps * 1024) // 4
+        return max(MIN_THROTTLED_CHUNK_BYTES, min(TRANSFER_CHUNK_BYTES, quarter_sec_bytes))
+
+    def pace(self, num_bytes: int, *, is_live: Callable[[], bool] | None = None) -> None:
+        if self._limit_kbps <= 0 or num_bytes <= 0:
+            return
+        rate_bps = float(self._limit_kbps) * 1024.0
+        delay_sec = float(num_bytes) / rate_bps
+        with self._lock:
+            now = time.monotonic()
+            base = now if self._next_allowed_mono <= now else self._next_allowed_mono
+            target = base + delay_sec
+            self._next_allowed_mono = target
+        while True:
+            if is_live is not None and not is_live():
+                raise _TransferJobAborted()
+            remaining = target - time.monotonic()
+            if remaining <= 0.0:
+                return
+            time.sleep(min(0.05, remaining))
 
 
 def _encode_bounded_private_json(payload: Any, *, max_bytes: int) -> bytes:
@@ -570,12 +838,79 @@ class TransferIoGuard:
     artifacts after an account has been fenced off.
     """
 
-    def __init__(self, *, max_state_bytes: int = MAX_UPLOAD_STATE_JSON_BYTES) -> None:
+    def __init__(
+        self,
+        *,
+        max_state_bytes: int = MAX_UPLOAD_STATE_JSON_BYTES,
+        filters: dict[str, Any] | None = None,
+        upload_limit_kbps: int = 0,
+        download_limit_kbps: int = 0,
+        conflict_policy: str = "conflict_copy",
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
         self.max_state_bytes = max(4096, int(max_state_bytes))
+        self.filters: dict[str, Any] = _normalize_task_filters(filters) if filters is not None else _default_task_filters()
+        self._upload_pacer = _BandwidthPacer(upload_limit_kbps)
+        self._download_pacer = _BandwidthPacer(download_limit_kbps)
+        self.conflict_policy: str = _normalize_conflict_policy(conflict_policy)
+        self.wall_clock = wall_clock
         self._active_ledger: _ShardedTransferLedger | None = None
         self._ledger_ref_lock = threading.Lock()
         self._allow_pausing_flush_local = threading.local()
         self._last_ledger_flush_failed = False
+
+    def match_exclusion(self, rel_posix: str, file_size: int) -> str | None:
+        return _match_exclusion_reason(rel_posix, file_size, self.filters)
+
+    def recommended_chunk_bytes(self, direction: str) -> int:
+        if direction == "upload":
+            return self._upload_pacer.recommended_chunk_bytes()
+        if direction == "download":
+            return self._download_pacer.recommended_chunk_bytes()
+        return TRANSFER_CHUNK_BYTES
+
+    def pace_upload(self, num_bytes: int) -> None:
+        self._upload_pacer.pace(num_bytes, is_live=self.is_live)
+
+    def pace_download(self, num_bytes: int) -> None:
+        self._download_pacer.pace(num_bytes, is_live=self.is_live)
+
+    def record_transfer_event(
+        self,
+        *,
+        path: str,
+        direction: str,
+        status: str,
+        bytes_count: int,
+        reason: str = "",
+    ) -> None:
+        """Record a per-file transfer history entry (no-op for standalone callers)."""
+
+    def read_baseline_ledger(
+        self,
+        *,
+        cloud_path: str,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Read bidirectional sync baseline snapshot ledger."""
+        return {}
+
+    def save_baseline_ledger(
+        self,
+        files_map: dict[str, dict[str, Any]],
+        *,
+        cloud_path: str,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> bool:
+        """Persist bidirectional sync baseline snapshot ledger."""
+        return self.is_live()
+
+    def clear_baseline_ledger(
+        self,
+        *,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> None:
+        """Clear bidirectional sync baseline snapshot ledger."""
 
     def is_ledger_flush_live(self) -> bool:
         return self.is_live()
@@ -1494,7 +1829,12 @@ INTERNAL_STAGING_DIR_NAMES = frozenset(
 )
 
 
-def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int, os.stat_result]]:
+def _collect_local_regular_files(
+    host_nas_dir: Path,
+    *,
+    filters: dict[str, Any] | None = None,
+    on_excluded: Callable[[str, int, str], None] | None = None,
+) -> list[tuple[str, Path, int, os.stat_result]]:
     try:
         raw_st = os.lstat(host_nas_dir)
     except FileNotFoundError as exc:
@@ -1571,7 +1911,13 @@ def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, in
             if stat.S_ISDIR(lst.st_mode):
                 _walk(child, rel_posix)
             elif stat.S_ISREG(lst.st_mode):
-                collected.append((rel_posix, child, int(lst.st_size), lst))
+                f_size = int(lst.st_size)
+                excl_reason = _match_exclusion_reason(rel_posix, f_size, filters)
+                if excl_reason is not None:
+                    if on_excluded is not None:
+                        on_excluded(rel_posix, f_size, excl_reason)
+                    continue
+                collected.append((rel_posix, child, f_size, lst))
 
     _walk(save_root, "")
     return collected
@@ -1586,8 +1932,18 @@ PROVIDER_USER_AGENT = "XiaomiNASPluginHub/1.0"
 class _BoundedFileSliceReader:
     """Streams `[start_offset, start_offset + length)` from a file in <= 64 KiB chunks with O(1) memory."""
 
-    def __init__(self, file_path: Path, start_offset: int, length: int, guard: TransferIoGuard | None = None, expected: os.stat_result | None = None) -> None:
+    def __init__(
+        self,
+        file_path: Path,
+        start_offset: int,
+        length: int,
+        guard: TransferIoGuard | None = None,
+        expected: os.stat_result | None = None,
+        *,
+        throttle: bool = True,
+    ) -> None:
         self._guard = guard
+        self._throttle = throttle
         self._fh = _open_regular_file_rb(file_path)
         self._expected = expected or os.fstat(self._fh.fileno())
         try:
@@ -1606,7 +1962,12 @@ class _BoundedFileSliceReader:
             raise _TransferJobAborted()
         if self._remaining <= 0:
             return b""
-        want = TRANSFER_CHUNK_BYTES if amt is None or amt < 0 else min(int(amt), TRANSFER_CHUNK_BYTES)
+        max_chunk = (
+            self._guard.recommended_chunk_bytes("upload")
+            if (self._throttle and self._guard is not None)
+            else TRANSFER_CHUNK_BYTES
+        )
+        want = max_chunk if amt is None or amt < 0 else min(int(amt), max_chunk)
         want = min(want, self._remaining)
         with self._guard.upload_read() if self._guard is not None else contextlib.nullcontext():
             chunk = self._fh.read(want)
@@ -1615,6 +1976,8 @@ class _BoundedFileSliceReader:
         self._remaining -= len(chunk)
         if self._remaining == 0:
             _require_same_file(os.fstat(self._fh.fileno()), self._expected)
+        if self._throttle and self._guard is not None:
+            self._guard.pace_upload(len(chunk))
         return chunk
 
     def close(self) -> None:
@@ -1654,7 +2017,7 @@ def _compute_range_sha1_upper(file_path: Path, start_inclusive: int, end_inclusi
         raise CloudProviderError("provider_error", "115 二次签名挑战区间非法")
     length = end_inclusive - start_inclusive + 1
     digest = hashlib.sha1()
-    with _BoundedFileSliceReader(file_path, start_inclusive, length, guard, expected) as reader:
+    with _BoundedFileSliceReader(file_path, start_inclusive, length, guard, expected, throttle=False) as reader:
         while True:
             buf = reader.read(TRANSFER_CHUNK_BYTES)
             if not buf:
@@ -2436,15 +2799,16 @@ def _stream_download_with_range_and_verify(
                         pass
 
                 chunk_deadline = time.monotonic() + timeout_sec
+                dl_chunk_size = guard.recommended_chunk_bytes("download")
                 while True:
                     if not guard.is_live():
                         pfh.flush()
                         return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
                     try:
                         chunk = (
-                            resp.read1(TRANSFER_CHUNK_BYTES)
+                            resp.read1(dl_chunk_size)
                             if hasattr(resp, "read1")
-                            else resp.read(TRANSFER_CHUNK_BYTES)
+                            else resp.read(dl_chunk_size)
                         )
                     except TimeoutError:
                         if sock_io is not None and hasattr(sock_io, "_timeout_occurred"):
@@ -2467,10 +2831,13 @@ def _stream_download_with_range_and_verify(
                     pfh.write(chunk)
                     pfh.flush()
                     cur_pos += len(chunk)
+                    guard.pace_download(len(chunk))
                     pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
                     if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
                         return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
                 pfh.flush()
+    except _TransferJobAborted:
+        return {"aborted": True, "offsetBytes": global_cursor + local_start}
     except (SecurityBoundaryError, CloudProviderError):
         raise
     except OSError as exc:
@@ -2835,11 +3202,31 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        only_rel_paths: set[str] | None = None,
+        finalize_progress: bool = True,
+        skip_exclusion_record: bool = False,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
-        local_entries = _collect_local_regular_files(host_nas_dir)
+
+        def _on_local_excluded(rel_p: str, f_sz: int, reason: str) -> None:
+            if not skip_exclusion_record:
+                guard.record_transfer_event(
+                    path=rel_p,
+                    direction="upload",
+                    status="skipped",
+                    bytes_count=f_sz,
+                    reason=reason,
+                )
+
+        local_entries = _collect_local_regular_files(
+            host_nas_dir,
+            filters=guard.filters,
+            on_excluded=_on_local_excluded,
+        )
+        if only_rel_paths is not None:
+            local_entries = [e for e in local_entries if e[0] in only_rel_paths]
         total_bytes = sum(sz for _, _, sz, _ in local_entries)
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
         if not guard.is_live():
@@ -3067,6 +3454,12 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                         active_partials.discard(rel_posix)
                         if not ledger_state.record_completed(rel_posix, rec_115):
                             return {"aborted": True, "offsetBytes": global_cursor}
+                        guard.record_transfer_event(
+                            path=rel_posix,
+                            direction="upload",
+                            status="transferred",
+                            bytes_count=file_size,
+                        )
                         global_cursor += file_size
                         pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
                         if not progress_callback(min(99, pct_rapid), global_cursor, False):
@@ -3131,6 +3524,12 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                         done_zero_meta,
                     ):
                         return {"aborted": True, "offsetBytes": global_cursor}
+                    guard.record_transfer_event(
+                        path=rel_posix,
+                        direction="upload",
+                        status="transferred",
+                        bytes_count=0,
+                    )
                     continue
 
                 if not upload_id:
@@ -3310,41 +3709,45 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                 active_partials.discard(rel_posix)
                 if not ledger_state.record_completed(rel_posix, done_meta_115):
                     return {"aborted": True, "offsetBytes": global_cursor}
+                guard.record_transfer_event(
+                    path=rel_posix,
+                    direction="upload",
+                    status="transferred",
+                    bytes_count=file_size,
+                )
                 global_cursor += file_size
 
             if not ledger_state.flush():
                 return {"aborted": True, "offsetBytes": total_bytes}
-            if not progress_callback(100, total_bytes, False):
-                return {"aborted": True, "offsetBytes": total_bytes}
-            if not guard.save_committed_upload_manifest(
-                completed_files,
-                cloud_path=cloud_path,
-                target_root_id=target_root_id,
-                upload_state_factory=upload_state_factory,
-            ):
-                return {"aborted": True, "offsetBytes": total_bytes}
-        guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-        progress_callback(100, total_bytes, True)
+            if finalize_progress:
+                if not progress_callback(100, total_bytes, False):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+            if only_rel_paths is None:
+                if not guard.save_committed_upload_manifest(
+                    completed_files,
+                    cloud_path=cloud_path,
+                    target_root_id=target_root_id,
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+        if only_rel_paths is None:
+            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+        if finalize_progress:
+            progress_callback(100, total_bytes, True)
         return {"completed": True, "transferredBytes": total_bytes}
 
-    def execute_download(
+    def list_remote_snapshot(
         self,
         *,
         access_token: str,
-        host_nas_dir: Path,
         cloud_path: str,
-        resume_offset_bytes: int,
-        partial_file_factory: Callable[[str], Path],
-        progress_callback: Callable[[int, int, bool], bool],
-        upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
-    ) -> dict[str, Any]:
+        ensure_root: bool = True,
+        skip_exclusion_record: bool = False,
+        excluded_paths: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], set[str]]:
         guard = io_guard or TransferIoGuard()
-        if not guard.is_live():
-            return {"aborted": True, "offsetBytes": resume_offset_bytes}
-        root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=False)
-        if not guard.is_live():
-            return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=ensure_root)
         remote_entries: list[dict[str, Any]] = []
         remote_folders: set[str] = set()
         seen_folder_ids: set[str] = {root_cid}
@@ -3386,13 +3789,30 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                     pc = str(item.get("pc") or "").strip()
                     if not pc:
                         raise CloudProviderError("provider_error", f"115 文件 ({rel_posix}) 缺少提取码 pc")
+                    f_size = max(0, _parse_provider_int(item.get("fs"), field_name="fs", default=0))
+                    excl_reason = guard.match_exclusion(rel_posix, f_size)
+                    if excl_reason is not None:
+                        if excluded_paths is not None:
+                            excluded_paths.add(rel_posix)
+                        if not skip_exclusion_record:
+                            guard.record_transfer_event(
+                                path=rel_posix,
+                                direction="download",
+                                status="skipped",
+                                bytes_count=f_size,
+                                reason=excl_reason,
+                            )
+                        continue
+                    mtime_sec = _safe_int(item.get("te") or item.get("tp") or item.get("t"), 0)
                     remote_entries.append(
                         {
                             "fid": fid,
+                            "remoteId": fid,
                             "pickCode": pc,
                             "relPosix": rel_posix,
-                            "size": max(0, _parse_provider_int(item.get("fs"), field_name="fs", default=0)),
+                            "size": f_size,
                             "sha1": str(item.get("sha1") or "").strip().lower(),
+                            "mtimeSec": max(0, mtime_sec),
                         }
                     )
                 else:
@@ -3402,15 +3822,48 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                     )
 
         _walk_115(root_cid, "")
+        return remote_entries, remote_folders
+
+    def execute_download(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None = None,
+        io_guard: TransferIoGuard | None = None,
+        only_rel_paths: set[str] | None = None,
+        dest_rel_overrides: dict[str, str] | None = None,
+        finalize_progress: bool = True,
+        skip_exclusion_record: bool = False,
+    ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        remote_entries, remote_folders = self.list_remote_snapshot(
+            access_token=access_token,
+            cloud_path=cloud_path,
+            io_guard=guard,
+            ensure_root=False,
+            skip_exclusion_record=skip_exclusion_record,
+        )
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        if only_rel_paths is not None:
+            remote_entries = [e for e in remote_entries if str(e["relPosix"]) in only_rel_paths]
         save_root = host_nas_dir.resolve()
-        _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
+        if only_rel_paths is None:
+            _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
-            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-            progress_callback(100, 0, True)
+            if only_rel_paths is None:
+                guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+            if finalize_progress:
+                progress_callback(100, 0, True)
             return {"completed": True, "transferredBytes": 0}
 
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
@@ -3450,10 +3903,11 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                 if not guard.is_live():
                     return {"aborted": True, "offsetBytes": global_cursor}
                 rel_posix = str(entry["relPosix"])
+                dest_rel = (dest_rel_overrides or {}).get(rel_posix, rel_posix)
                 entry_fid = str(entry["fid"])
                 f_size = int(entry["size"])
                 entry_sha1 = str(entry["sha1"] or "").lower()
-                dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
+                dest_file = _prepare_safe_dest_path(save_root, dest_rel, create_dirs=False)
 
                 done_rec = completed_files.get(rel_posix)
                 rec_sha1_115 = (
@@ -3546,7 +4000,7 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                     dl_url=dl_url,
                     dl_headers={"User-Agent": PROVIDER_USER_AGENT},
                     save_root=save_root,
-                    rel_posix=rel_posix,
+                    rel_posix=dest_rel,
                     dest_file=dest_file,
                     part_path=part_path,
                     expected_size=f_size,
@@ -3579,14 +4033,23 @@ class Open115TransferAdapter(_BaseOpenTransferAdapter):
                     },
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
+                guard.record_transfer_event(
+                    path=dest_rel,
+                    direction="download",
+                    status="transferred",
+                    bytes_count=f_size,
+                )
                 global_cursor += f_size
 
             if not dl_ledger_state.flush():
                 return {"aborted": True, "offsetBytes": total_bytes}
-            if not progress_callback(100, total_bytes, False):
-                return {"aborted": True, "offsetBytes": total_bytes}
-        guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-        progress_callback(100, total_bytes, True)
+            if finalize_progress:
+                if not progress_callback(100, total_bytes, False):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+        if only_rel_paths is None:
+            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+        if finalize_progress:
+            progress_callback(100, total_bytes, True)
         return {"completed": True, "transferredBytes": total_bytes}
 
 
@@ -3797,11 +4260,31 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        only_rel_paths: set[str] | None = None,
+        finalize_progress: bool = True,
+        skip_exclusion_record: bool = False,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
-        local_entries = _collect_local_regular_files(host_nas_dir)
+
+        def _on_local_excluded(rel_p: str, f_sz: int, reason: str) -> None:
+            if not skip_exclusion_record:
+                guard.record_transfer_event(
+                    path=rel_p,
+                    direction="upload",
+                    status="skipped",
+                    bytes_count=f_sz,
+                    reason=reason,
+                )
+
+        local_entries = _collect_local_regular_files(
+            host_nas_dir,
+            filters=guard.filters,
+            on_excluded=_on_local_excluded,
+        )
+        if only_rel_paths is not None:
+            local_entries = [e for e in local_entries if e[0] in only_rel_paths]
         total_bytes = sum(sz for _, _, sz, _ in local_entries)
         drive_id = self.get_default_drive_id(access_token)
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=True)
@@ -4037,6 +4520,12 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                             },
                         ):
                             return {"aborted": True, "offsetBytes": global_cursor}
+                        guard.record_transfer_event(
+                            path=rel_posix,
+                            direction="upload",
+                            status="transferred",
+                            bytes_count=file_size,
+                        )
                         global_cursor += file_size
                         pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
                         if not progress_callback(min(99, pct_rapid), global_cursor, False):
@@ -4180,47 +4669,67 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                     },
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
+                guard.record_transfer_event(
+                    path=rel_posix,
+                    direction="upload",
+                    status="transferred",
+                    bytes_count=file_size,
+                )
                 global_cursor += file_size
 
             if not ali_up_ledger.flush():
                 return {"aborted": True, "offsetBytes": total_bytes}
-            if not progress_callback(100, total_bytes, False):
-                return {"aborted": True, "offsetBytes": total_bytes}
-            if not guard.save_committed_upload_manifest(
-                completed_files,
-                cloud_path=cloud_path,
-                target_root_id=target_root_id,
-                upload_state_factory=upload_state_factory,
-            ):
-                return {"aborted": True, "offsetBytes": total_bytes}
-        guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-        progress_callback(100, total_bytes, True)
+            if finalize_progress:
+                if not progress_callback(100, total_bytes, False):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+            if only_rel_paths is None:
+                if not guard.save_committed_upload_manifest(
+                    completed_files,
+                    cloud_path=cloud_path,
+                    target_root_id=target_root_id,
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+        if only_rel_paths is None:
+            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+        if finalize_progress:
+            progress_callback(100, total_bytes, True)
         return {"completed": True, "transferredBytes": total_bytes}
 
-    def execute_download(
+    def list_remote_snapshot(
         self,
         *,
         access_token: str,
-        host_nas_dir: Path,
         cloud_path: str,
-        resume_offset_bytes: int,
-        partial_file_factory: Callable[[str], Path],
-        progress_callback: Callable[[int, int, bool], bool],
-        upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
-    ) -> dict[str, Any]:
+        ensure_root: bool = True,
+        skip_exclusion_record: bool = False,
+        excluded_paths: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], set[str], str]:
         guard = io_guard or TransferIoGuard()
-        if not guard.is_live():
-            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         drive_id = self.get_default_drive_id(access_token)
         if not guard.is_live():
-            return {"aborted": True, "offsetBytes": resume_offset_bytes}
-        root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=False)
-        if not guard.is_live():
-            return {"aborted": True, "offsetBytes": resume_offset_bytes}
+            return [], set(), drive_id
+        root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=ensure_root)
         remote_entries: list[dict[str, Any]] = []
         remote_folders: set[str] = set()
         seen_folder_ids: set[str] = {root_folder_id}
+
+        def _parse_iso_epoch(raw_ts: Any) -> int:
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+                return max(0, int(raw_ts))
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                s = raw_ts.strip()
+                if s.isdigit():
+                    return max(0, int(s))
+                try:
+                    import datetime as _dt
+
+                    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+                    return max(0, int(_dt.datetime.fromisoformat(iso).timestamp()))
+                except ValueError:
+                    return 0
+            return 0
 
         def _walk_alipan(folder_id: str, rel_prefix: str) -> None:
             marker: str | None = None
@@ -4277,12 +4786,29 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                     elif item_type == "file":
                         hash_name = str(item.get("content_hash_name") or "sha1").lower()
                         c_hash = str(item.get("content_hash") or "").strip().lower() if hash_name == "sha1" else ""
+                        f_size = max(0, _parse_provider_int(item.get("size"), field_name="size", default=0))
+                        excl_reason = guard.match_exclusion(rel_posix, f_size)
+                        if excl_reason is not None:
+                            if excluded_paths is not None:
+                                excluded_paths.add(rel_posix)
+                            if not skip_exclusion_record:
+                                guard.record_transfer_event(
+                                    path=rel_posix,
+                                    direction="download",
+                                    status="skipped",
+                                    bytes_count=f_size,
+                                    reason=excl_reason,
+                                )
+                            continue
+                        mtime_sec = _parse_iso_epoch(item.get("updated_at") or item.get("created_at"))
                         remote_entries.append(
                             {
                                 "fileId": fid,
+                                "remoteId": fid,
                                 "relPosix": rel_posix,
-                                "size": max(0, _parse_provider_int(item.get("size"), field_name="size", default=0)),
+                                "size": f_size,
                                 "sha1": c_hash,
+                                "mtimeSec": mtime_sec,
                             }
                         )
                     else:
@@ -4299,15 +4825,48 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                 marker = next_marker
 
         _walk_alipan(root_folder_id, "")
+        return remote_entries, remote_folders, drive_id
+
+    def execute_download(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None = None,
+        io_guard: TransferIoGuard | None = None,
+        only_rel_paths: set[str] | None = None,
+        dest_rel_overrides: dict[str, str] | None = None,
+        finalize_progress: bool = True,
+        skip_exclusion_record: bool = False,
+    ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        remote_entries, remote_folders, drive_id = self.list_remote_snapshot(
+            access_token=access_token,
+            cloud_path=cloud_path,
+            io_guard=guard,
+            ensure_root=False,
+            skip_exclusion_record=skip_exclusion_record,
+        )
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        if only_rel_paths is not None:
+            remote_entries = [e for e in remote_entries if str(e["relPosix"]) in only_rel_paths]
         save_root = host_nas_dir.resolve()
-        _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
+        if only_rel_paths is None:
+            _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
-            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-            progress_callback(100, 0, True)
+            if only_rel_paths is None:
+                guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+            if finalize_progress:
+                progress_callback(100, 0, True)
             return {"completed": True, "transferredBytes": 0}
 
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
@@ -4347,10 +4906,11 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                 if not guard.is_live():
                     return {"aborted": True, "offsetBytes": global_cursor}
                 rel_posix = str(entry["relPosix"])
+                dest_rel = (dest_rel_overrides or {}).get(rel_posix, rel_posix)
                 entry_fid = str(entry["fileId"])
                 f_size = int(entry["size"])
                 entry_sha1 = str(entry["sha1"] or "").lower()
-                dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
+                dest_file = _prepare_safe_dest_path(save_root, dest_rel, create_dirs=False)
 
                 done_rec = completed_files.get(rel_posix)
                 rec_sha1_ali = (
@@ -4436,7 +4996,7 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                     dl_url=dl_url,
                     dl_headers={"User-Agent": PROVIDER_USER_AGENT},
                     save_root=save_root,
-                    rel_posix=rel_posix,
+                    rel_posix=dest_rel,
                     dest_file=dest_file,
                     part_path=part_path,
                     expected_size=f_size,
@@ -4469,14 +5029,23 @@ class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
                     },
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
+                guard.record_transfer_event(
+                    path=dest_rel,
+                    direction="download",
+                    status="transferred",
+                    bytes_count=f_size,
+                )
                 global_cursor += f_size
 
             if not ali_dl_ledger.flush():
                 return {"aborted": True, "offsetBytes": total_bytes}
-            if not progress_callback(100, total_bytes, False):
-                return {"aborted": True, "offsetBytes": total_bytes}
-        guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
-        progress_callback(100, total_bytes, True)
+            if finalize_progress:
+                if not progress_callback(100, total_bytes, False):
+                    return {"aborted": True, "offsetBytes": total_bytes}
+        if only_rel_paths is None:
+            guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+        if finalize_progress:
+            progress_callback(100, total_bytes, True)
         return {"completed": True, "transferredBytes": total_bytes}
 
 
@@ -5134,6 +5703,18 @@ class RealHttpCloudProviderGateway:
                 map_http_error=self._map_http_error,
                 opener_factory=self._opener_factory,
             )
+            if direction == "bidirectional":
+                return _execute_bidirectional_sync(
+                    adapter=adapter_115,
+                    access_token=access_token,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=resume_offset_bytes,
+                    partial_file_factory=partial_file_factory,
+                    progress_callback=progress_callback,
+                    upload_state_factory=upload_state_factory,
+                    io_guard=io_guard,
+                )
             if direction == "upload":
                 return adapter_115.execute_upload(
                     access_token=access_token,
@@ -5163,6 +5744,18 @@ class RealHttpCloudProviderGateway:
                 map_http_error=self._map_http_error,
                 opener_factory=self._opener_factory,
             )
+            if direction == "bidirectional":
+                return _execute_bidirectional_sync(
+                    adapter=adapter_ali,
+                    access_token=access_token,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=resume_offset_bytes,
+                    partial_file_factory=partial_file_factory,
+                    progress_callback=progress_callback,
+                    upload_state_factory=upload_state_factory,
+                    io_guard=io_guard,
+                )
             if direction == "upload":
                 return adapter_ali.execute_upload(
                     access_token=access_token,
@@ -5185,6 +5778,374 @@ class RealHttpCloudProviderGateway:
             )
 
         raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
+
+
+def _execute_bidirectional_sync(
+    *,
+    adapter: Open115TransferAdapter | AliyunDriveOpenTransferAdapter,
+    access_token: str,
+    host_nas_dir: Path,
+    cloud_path: str,
+    resume_offset_bytes: int,
+    partial_file_factory: Callable[[str], Path],
+    progress_callback: Callable[[int, int, bool], bool],
+    upload_state_factory: Callable[[str], Path] | None = None,
+    io_guard: TransferIoGuard | None = None,
+) -> dict[str, Any]:
+    """Three-way bidirectional sync backed by a per-task baseline snapshot ledger.
+
+    - Propagates local-only and remote-only additions/modifications.
+    - Never auto-propagates deletions by default (protects against accidental erasure).
+    - Resolves two-sided conflicts safely by keeping the winning version at the canonical
+      path and writing a deterministic timestamped conflict copy for the losing version,
+      recording a `conflicted` entry in transfer history.
+    """
+    guard = io_guard or TransferIoGuard()
+    if not guard.is_live():
+        return {"aborted": True, "offsetBytes": resume_offset_bytes}
+
+    local_excluded_paths: set[str] = set()
+
+    def _on_local_excluded(rel_p: str, f_sz: int, reason: str) -> None:
+        local_excluded_paths.add(rel_p)
+        guard.record_transfer_event(
+            path=rel_p,
+            direction="bidirectional",
+            status="skipped",
+            bytes_count=f_sz,
+            reason=reason,
+        )
+
+    local_entries = _collect_local_regular_files(
+        host_nas_dir,
+        filters=guard.filters,
+        on_excluded=_on_local_excluded,
+    )
+    if not guard.is_live():
+        return {"aborted": True, "offsetBytes": resume_offset_bytes}
+
+    local_map: dict[str, dict[str, Any]] = {}
+    for rel_posix, file_path, file_size, st_res in local_entries:
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        sha1_upper, _ = _compute_file_sha1_and_pre128k_upper(file_path, guard, st_res)
+        local_map[rel_posix] = {
+            "path": file_path,
+            "size": file_size,
+            "sha1": sha1_upper,
+            "mtimeSec": int(getattr(st_res, "st_mtime", 0)),
+            "mtimeNs": int(getattr(st_res, "st_mtime_ns", 0)),
+        }
+
+    remote_excluded_paths: set[str] = set()
+    snap_res = adapter.list_remote_snapshot(
+        access_token=access_token,
+        cloud_path=cloud_path,
+        io_guard=guard,
+        ensure_root=True,
+        skip_exclusion_record=False,
+        excluded_paths=remote_excluded_paths,
+    )
+    remote_entries = snap_res[0]
+    if not guard.is_live():
+        return {"aborted": True, "offsetBytes": resume_offset_bytes}
+
+    remote_map: dict[str, dict[str, Any]] = {}
+    remote_duplicates: set[str] = set()
+    for entry in remote_entries:
+        rel_p = str(entry["relPosix"])
+        if rel_p in remote_map:
+            remote_duplicates.add(rel_p)
+        remote_map[rel_p] = {
+            "size": int(entry["size"]),
+            "sha1": str(entry.get("sha1") or "").strip().upper(),
+            "remoteId": str(entry.get("remoteId") or entry.get("fid") or entry.get("fileId") or ""),
+            "mtimeSec": int(entry.get("mtimeSec") or 0),
+        }
+
+    baseline_files = guard.read_baseline_ledger(
+        cloud_path=cloud_path,
+        upload_state_factory=upload_state_factory,
+    )
+
+    to_upload: set[str] = set()
+    to_download: set[str] = set()
+    remote_conflict_downloads: dict[str, str] = {}  # remote_rel -> local_conflict_rel
+    unverified_paths: list[str] = []
+    excluded_any_side: set[str] = local_excluded_paths | remote_excluded_paths
+    existing_paths: set[str] = set(local_map.keys()) | set(remote_map.keys()) | excluded_any_side
+    conflict_policy = guard.conflict_policy
+    now_ts = int(guard.wall_clock())
+    ts_str = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_ts))
+    save_root = host_nas_dir.resolve()
+    next_baseline: dict[str, dict[str, Any]] = {}
+
+    for rel in sorted(existing_paths):
+        loc = local_map.get(rel)
+        rem = remote_map.get(rel)
+        base = baseline_files.get(rel) if isinstance(baseline_files.get(rel), dict) else None
+
+        if rel in excluded_any_side:
+            # At least one side has an existing file at `rel` that was filtered out
+            # (e.g. exceeded maxFileSizeBytes). Never treat a filtered path as absent
+            # and never upload/download to overwrite it; preserve any prior baseline.
+            if base is not None:
+                next_baseline[rel] = dict(base)
+            continue
+
+        if loc is not None and rem is None:
+            # Local-only: upload ONLY when the path has no existing baseline (new file).
+            # When a baseline exists, remote was deleted: keep the local file and preserve
+            # the original baseline without auto-recreating the deleted remote side even if
+            # the surviving local file is subsequently modified.
+            if base is None:
+                to_upload.add(rel)
+            else:
+                next_baseline[rel] = dict(base)
+        elif rem is not None and loc is None:
+            # Remote-only: download ONLY when the path has no existing baseline (new file).
+            # When a baseline exists, local was deleted: keep the remote file and preserve
+            # the original baseline without auto-recreating the deleted local side even if
+            # the surviving remote file is subsequently modified.
+            if base is None:
+                to_download.add(rel)
+            else:
+                next_baseline[rel] = dict(base)
+        elif loc is not None and rem is not None:
+            if rel in remote_duplicates:
+                if base is not None:
+                    next_baseline[rel] = dict(base)
+                unverified_paths.append(rel)
+                guard.record_transfer_event(
+                    path=rel,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=loc["size"],
+                    reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
+                )
+                continue
+
+            has_remote_digest = bool(rem["sha1"])
+            same_content = (
+                has_remote_digest
+                and loc["size"] == rem["size"]
+                and loc["sha1"] == rem["sha1"]
+            )
+            if same_content:
+                next_baseline[rel] = {
+                    "size": loc["size"],
+                    "sha1": loc["sha1"],
+                    "localMtimeNs": loc["mtimeNs"],
+                    "remoteId": rem["remoteId"],
+                    "remoteUpdatedAt": rem["mtimeSec"],
+                }
+                continue
+
+            if not has_remote_digest:
+                if base is not None:
+                    next_baseline[rel] = dict(base)
+                unverified_paths.append(rel)
+                guard.record_transfer_event(
+                    path=rel,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=loc["size"],
+                    reason="云端缺少可靠内容摘要（SHA-1），无法可靠核实内容一致性，已保留原基线待核实",
+                )
+                continue
+
+            if base is None:
+                local_changed = True
+                remote_changed = True
+            else:
+                base_sha1 = str(base.get("sha1") or "").upper()
+                base_size = int(base.get("size", -1))
+                local_changed = (loc["size"] != base_size) or (loc["sha1"] != base_sha1)
+                remote_changed = (rem["size"] != base_size) or (rem["sha1"] != base_sha1)
+
+            if local_changed and not remote_changed:
+                to_upload.add(rel)
+            elif remote_changed and not local_changed:
+                to_download.add(rel)
+            else:
+                # Two-sided conflict: preserve BOTH versions deterministically!
+                if conflict_policy == "prefer_local":
+                    winner = "local"
+                elif conflict_policy == "prefer_remote":
+                    winner = "remote"
+                else:
+                    winner = "local" if loc["mtimeSec"] >= rem["mtimeSec"] else "remote"
+
+                if winner == "remote":
+                    conflict_rel = _build_conflict_copy_rel_path(rel, ts_str, "local", existing_paths)
+                    conflict_dest = _prepare_safe_dest_path(save_root, conflict_rel, create_dirs=True)
+                    shutil.copy2(loc["path"], conflict_dest)
+                    to_download.add(rel)
+                    to_upload.add(conflict_rel)
+                    guard.record_transfer_event(
+                        path=rel,
+                        direction="bidirectional",
+                        status="conflicted",
+                        bytes_count=loc["size"],
+                        reason=f"双向冲突（保留云端较新版本），本地版本已另存为 {conflict_rel}",
+                    )
+                else:
+                    conflict_rel = _build_conflict_copy_rel_path(rel, ts_str, "remote", existing_paths)
+                    remote_conflict_downloads[rel] = conflict_rel
+                    to_upload.add(rel)
+                    to_upload.add(conflict_rel)
+                    guard.record_transfer_event(
+                        path=rel,
+                        direction="bidirectional",
+                        status="conflicted",
+                        bytes_count=rem["size"],
+                        reason=f"双向冲突（保留本地较新版本），云端版本已另存为 {conflict_rel}",
+                    )
+
+    transferred_total = 0
+
+    def _sub_progress(pct: int, offset_b: int, _confirmed: bool) -> bool:
+        return progress_callback(min(99, max(0, pct)), transferred_total + offset_b, False)
+
+    # Phase 1a: Download remote conflict copies to conflict-copy paths
+    if remote_conflict_downloads:
+        res_rc = adapter.execute_download(
+            access_token=access_token,
+            host_nas_dir=host_nas_dir,
+            cloud_path=cloud_path,
+            resume_offset_bytes=0,
+            partial_file_factory=partial_file_factory,
+            progress_callback=_sub_progress,
+            upload_state_factory=upload_state_factory,
+            io_guard=guard,
+            only_rel_paths=set(remote_conflict_downloads.keys()),
+            dest_rel_overrides=remote_conflict_downloads,
+            finalize_progress=False,
+            skip_exclusion_record=True,
+        )
+        if res_rc.get("aborted"):
+            return res_rc
+        transferred_total += int(res_rc.get("transferredBytes") or 0)
+
+    # Phase 1b: Download remote-only / remote-newer / remote-winning canonical files
+    if to_download:
+        res_dl = adapter.execute_download(
+            access_token=access_token,
+            host_nas_dir=host_nas_dir,
+            cloud_path=cloud_path,
+            resume_offset_bytes=0,
+            partial_file_factory=partial_file_factory,
+            progress_callback=_sub_progress,
+            upload_state_factory=upload_state_factory,
+            io_guard=guard,
+            only_rel_paths=to_download,
+            finalize_progress=False,
+            skip_exclusion_record=True,
+        )
+        if res_dl.get("aborted"):
+            return res_dl
+        transferred_total += int(res_dl.get("transferredBytes") or 0)
+
+    # Phase 2: Upload local-only / local-newer / conflict copies
+    post_remote_by_rel: dict[str, list[dict[str, Any]]] = {}
+    if to_upload:
+        res_ul = adapter.execute_upload(
+            access_token=access_token,
+            host_nas_dir=host_nas_dir,
+            cloud_path=cloud_path,
+            resume_offset_bytes=0,
+            progress_callback=_sub_progress,
+            upload_state_factory=upload_state_factory,
+            io_guard=guard,
+            only_rel_paths=to_upload,
+            finalize_progress=False,
+            skip_exclusion_record=True,
+        )
+        if res_ul.get("aborted"):
+            return res_ul
+        transferred_total += int(res_ul.get("transferredBytes") or 0)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": transferred_total}
+        post_snap_res = adapter.list_remote_snapshot(
+            access_token=access_token,
+            cloud_path=cloud_path,
+            io_guard=guard,
+            ensure_root=False,
+            skip_exclusion_record=True,
+        )
+        for post_entry in post_snap_res[0]:
+            p_rel = str(post_entry["relPosix"])
+            post_remote_by_rel.setdefault(p_rel, []).append({
+                "size": int(post_entry["size"]),
+                "sha1": str(post_entry.get("sha1") or "").strip().upper(),
+                "remoteId": str(post_entry.get("remoteId") or post_entry.get("fid") or post_entry.get("fileId") or ""),
+                "mtimeSec": int(post_entry.get("mtimeSec") or 0),
+            })
+
+    # Refresh baseline ledger ONLY for reliably confirmed synced state
+    for rel_p in sorted(to_download | to_upload | set(remote_conflict_downloads.values())):
+        target_p = _prepare_safe_dest_path(save_root, rel_p, create_dirs=False)
+        if not (target_p.is_file() and not target_p.is_symlink()):
+            continue
+        st_now = os.lstat(target_p)
+        sha1_now, _ = _compute_file_sha1_and_pre128k_upper(target_p, guard, st_now)
+        if rel_p in to_upload:
+            candidates = post_remote_by_rel.get(rel_p, [])
+            confirmed = (
+                len(candidates) == 1
+                and int(candidates[0]["size"]) == int(st_now.st_size)
+                and bool(candidates[0]["sha1"])
+                and candidates[0]["sha1"] == sha1_now
+            )
+            if confirmed:
+                next_baseline[rel_p] = {
+                    "size": int(st_now.st_size),
+                    "sha1": sha1_now,
+                    "localMtimeNs": int(st_now.st_mtime_ns),
+                    "remoteId": candidates[0]["remoteId"],
+                    "remoteUpdatedAt": candidates[0]["mtimeSec"] or int(guard.wall_clock()),
+                }
+            else:
+                prev_base = baseline_files.get(rel_p)
+                if isinstance(prev_base, dict):
+                    next_baseline[rel_p] = dict(prev_base)
+                else:
+                    next_baseline.pop(rel_p, None)
+                unverified_paths.append(rel_p)
+                guard.record_transfer_event(
+                    path=rel_p,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=int(st_now.st_size),
+                    reason="上传后未确认云端原路径已替换为最新内容（可能生成了云端副本或缺少摘要），已保留原基线待核实",
+                )
+        else:
+            next_baseline[rel_p] = {
+                "size": int(st_now.st_size),
+                "sha1": sha1_now,
+                "localMtimeNs": int(st_now.st_mtime_ns),
+                "remoteId": remote_map.get(rel_p, {}).get("remoteId", ""),
+                "remoteUpdatedAt": int(remote_map.get(rel_p, {}).get("mtimeSec") or guard.wall_clock()),
+            }
+
+    if not guard.save_baseline_ledger(
+        next_baseline,
+        cloud_path=cloud_path,
+        upload_state_factory=upload_state_factory,
+    ):
+        return {"aborted": True, "offsetBytes": transferred_total}
+    if unverified_paths:
+        return {
+            "completed": False,
+            "verificationRequired": True,
+            "unverifiedPaths": sorted(set(unverified_paths)),
+            "transferredBytes": transferred_total,
+        }
+    if not progress_callback(100, transferred_total, False):
+        return {"aborted": True, "offsetBytes": transferred_total}
+    guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
+    progress_callback(100, transferred_total, True)
+    return {"completed": True, "transferredBytes": transferred_total}
 
 
 def normalize_cloud_remote_path(raw_path: str) -> str:
@@ -5273,6 +6234,8 @@ class CloudSyncBackend:
         self._active_task_io_handles: dict[tuple[str, str], int] = {}
         self._worker_quiesce_timeout_sec = max(0.2, float(worker_quiesce_timeout_sec))
         self._progress_flush_meta: dict[str, tuple[int, float, int]] = {}
+        self._pending_history: dict[tuple[str, str], collections.deque[dict[str, Any]]] = {}
+        self._pending_history_counts: dict[tuple[str, str], int] = {}
         self._job_queue: list[tuple[int, str, str, int]] = []
         self._active_job: tuple[int, str, str, int] | None = None
         self._active_job_guard: TransferIoGuard | None = None
@@ -5390,6 +6353,7 @@ class CloudSyncBackend:
         if self._lifecycle_lock.acquire(blocking=False):
             try:
                 with self._lock:
+                    self._flush_all_task_history_locked()
                     if any(acct.get("tokenPersistPending") for acct in self._state["accounts"].values()):
                         try:
                             self._persist_locked()
@@ -5461,6 +6425,20 @@ class CloudSyncBackend:
                     for t in acct_data.get("tasks") or []:
                         if not isinstance(t, dict):
                             continue
+                        # Seamless migration for existing one-way tasks lacking new settings fields
+                        if not isinstance(t.get("filters"), dict):
+                            t["filters"] = _default_task_filters()
+                        else:
+                            try:
+                                t["filters"] = _normalize_task_filters(t["filters"])
+                            except SecurityBoundaryError:
+                                t["filters"] = _default_task_filters()
+                        if type(t.get("uploadLimitKbps")) is not int or t["uploadLimitKbps"] < 0:
+                            t["uploadLimitKbps"] = 0
+                        if type(t.get("downloadLimitKbps")) is not int or t["downloadLimitKbps"] < 0:
+                            t["downloadLimitKbps"] = 0
+                        if t.get("conflictPolicy") not in VALID_CONFLICT_POLICIES:
+                            t["conflictPolicy"] = "conflict_copy"
                         if t.get("status") in ("transferring", "confirming") and not t.get("serverConfirmedCompleted"):
                             t["status"] = "paused"
                             t["interruptedByRestart"] = True
@@ -5531,6 +6509,18 @@ class CloudSyncBackend:
 
     @staticmethod
     def _public_task_view(task: dict[str, Any]) -> dict[str, Any]:
+        raw_filters = task.get("filters")
+        if isinstance(raw_filters, dict):
+            pub_filters = {
+                "excludeGlobs": list(raw_filters.get("excludeGlobs") or []),
+                "excludeExtensions": list(raw_filters.get("excludeExtensions") or []),
+                "maxFileSizeBytes": int(raw_filters.get("maxFileSizeBytes") or 0),
+            }
+        else:
+            pub_filters = _default_task_filters()
+        conflict_policy = str(task.get("conflictPolicy") or "conflict_copy")
+        if conflict_policy not in VALID_CONFLICT_POLICIES:
+            conflict_policy = "conflict_copy"
         return {
             "id": task["id"],
             "accountId": task["accountId"],
@@ -5544,6 +6534,10 @@ class CloudSyncBackend:
             "status": task.get("status", "paused"),
             "lastRunText": task.get("lastRunText", "等待调度"),
             "checkpointOffsetBytes": int(task.get("checkpointOffsetBytes", 0)),
+            "filters": pub_filters,
+            "uploadLimitKbps": max(0, int(task.get("uploadLimitKbps") or 0)),
+            "downloadLimitKbps": max(0, int(task.get("downloadLimitKbps") or 0)),
+            "conflictPolicy": conflict_policy,
         }
 
     def _public_account_view(self, acct: dict[str, Any]) -> dict[str, Any]:
@@ -6394,6 +7388,10 @@ class CloudSyncBackend:
         nas_path: str,
         cloud_path: str,
         schedule: str = "6h",
+        filters: dict[str, Any] | None = None,
+        upload_limit_kbps: int = 0,
+        download_limit_kbps: int = 0,
+        conflict_policy: str = "conflict_copy",
         expected_account_id: str | None = None,
         expected_session_epoch: int | None = None,
         require_expected_identity: bool = False,
@@ -6419,7 +7417,7 @@ class CloudSyncBackend:
         if direction not in VALID_DIRECTIONS:
             raise SecurityBoundaryError(
                 "INVALID_DIRECTION",
-                "同步方向仅支持 upload 或 download",
+                "同步方向仅支持 upload、download 或 bidirectional",
                 int(HTTPStatus.BAD_REQUEST),
             )
         if schedule not in VALID_SCHEDULES:
@@ -6428,6 +7426,10 @@ class CloudSyncBackend:
                 "调度周期不在允许列表中",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        norm_filters = _normalize_task_filters(filters)
+        norm_upload_kbps = _normalize_rate_limit_kbps(upload_limit_kbps, field_name="uploadLimitKbps")
+        norm_download_kbps = _normalize_rate_limit_kbps(download_limit_kbps, field_name="downloadLimitKbps")
+        norm_conflict_policy = _normalize_conflict_policy(conflict_policy)
         self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
         self.sandbox.ensure_pool_ready()
@@ -6501,6 +7503,10 @@ class CloudSyncBackend:
                 "status": "queued",
                 "lastRunText": "新建任务 · 等待首次调度",
                 "partialArtifacts": [],
+                "filters": norm_filters,
+                "uploadLimitKbps": norm_upload_kbps,
+                "downloadLimitKbps": norm_download_kbps,
+                "conflictPolicy": norm_conflict_policy,
             }
             acct.setdefault("tasks", []).insert(0, task)
             try:
@@ -6514,6 +7520,488 @@ class CloudSyncBackend:
                         pass
                 raise
             return self._public_task_view(task)
+
+    def _task_history_path(self, account_id: str, task_id: str) -> Path:
+        acct_slug = self._account_storage_slug(account_id)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
+        return self.state_dir / "accounts" / acct_slug / "history" / f"{safe_tid}.history.json"
+
+    def _task_baseline_path(self, account_id: str, task_id: str) -> Path:
+        acct_slug = self._account_storage_slug(account_id)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
+        return self.state_dir / "accounts" / acct_slug / "baselines" / f"{safe_tid}.baseline.json"
+
+    def _discard_task_history_buffer_locked(self, account_id: str, task_id: str | None = None) -> None:
+        if task_id is None:
+            keys = [k for k in self._pending_history if k[0] == account_id]
+        else:
+            keys = [(account_id, task_id)]
+        for key in keys:
+            self._pending_history.pop(key, None)
+            self._pending_history_counts.pop(key, None)
+
+    def _flush_task_history_locked(self, account_id: str, task_id: str) -> None:
+        key = (account_id, task_id)
+        pending_buf = self._pending_history.pop(key, None)
+        self._pending_history_counts.pop(key, None)
+        if not pending_buf:
+            return
+        acct = self._state["accounts"].get(account_id)
+        if not isinstance(acct, dict):
+            return
+        if not any(t.get("id") == task_id for t in acct.get("tasks") or []):
+            return
+        pending_entries = list(pending_buf)
+        hist_path = self._task_history_path(account_id, task_id)
+        ensure_private_dir(hist_path.parent, mode=0o700)
+        if len(pending_entries) >= MAX_TRANSFER_HISTORY_ENTRIES:
+            entries = pending_entries[:MAX_TRANSFER_HISTORY_ENTRIES]
+        else:
+            loaded = _read_bounded_private_json(
+                hist_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
+            )
+            existing: list[dict[str, Any]] = (
+                list(loaded.get("entries") or [])
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list)
+                else []
+            )
+            entries = (pending_entries + existing)[:MAX_TRANSFER_HISTORY_ENTRIES]
+        payload: dict[str, Any] = {"version": 1, "taskId": task_id, "entries": entries}
+        # Rotate/trim oldest entries if serialized payload exceeds bounded history cap
+        while len(entries) > 1:
+            encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if len(encoded) <= MAX_TRANSFER_HISTORY_JSON_BYTES:
+                break
+            entries = entries[: max(1, (len(entries) * 3) // 4)]
+            payload["entries"] = entries
+        try:
+            _write_bounded_private_json(
+                hist_path,
+                payload,
+                max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+            )
+        except (OSError, SecurityBoundaryError):
+            pass
+
+    def _flush_all_task_history_locked(self) -> None:
+        for account_id, task_id in list(self._pending_history.keys()):
+            self._flush_task_history_locked(account_id, task_id)
+
+    def _append_task_history(
+        self,
+        account_id: str,
+        task_id: str,
+        *,
+        path: str,
+        direction: str,
+        status: str,
+        bytes_count: int,
+        reason: str = "",
+        flush: bool = False,
+    ) -> None:
+        if status not in VALID_HISTORY_STATUSES:
+            return
+        entry = {
+            "id": secrets.token_hex(6),
+            "timestamp": int(self.wall_clock()),
+            "path": str(path)[:1024],
+            "direction": direction if direction in VALID_DIRECTIONS else "upload",
+            "status": status,
+            "bytes": max(0, int(bytes_count)),
+            "reason": str(reason or "")[:512],
+        }
+        with self._lock:
+            acct = self._state["accounts"].get(account_id)
+            if not isinstance(acct, dict):
+                return
+            if not any(t.get("id") == task_id for t in acct.get("tasks") or []):
+                return
+            key = (account_id, task_id)
+            buf = self._pending_history.get(key)
+            if buf is None:
+                buf = collections.deque(maxlen=MAX_TRANSFER_HISTORY_ENTRIES)
+                self._pending_history[key] = buf
+            buf.appendleft(entry)
+            new_count = self._pending_history_counts.get(key, 0) + 1
+            self._pending_history_counts[key] = new_count
+            if flush or new_count >= MAX_TRANSFER_HISTORY_ENTRIES:
+                self._flush_task_history_locked(account_id, task_id)
+
+    def get_task_history(
+        self,
+        *,
+        task_id: str,
+        page: int = 1,
+        page_size: int = 20,
+        status_filter: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise SecurityBoundaryError(
+                "INVALID_TASK_ID",
+                "缺少有效的任务标识 taskId",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if page < 1:
+            raise SecurityBoundaryError(
+                "INVALID_PAGINATION",
+                "页码 page 必须为大于等于 1 的整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if page_size < 1 or page_size > 100:
+            raise SecurityBoundaryError(
+                "INVALID_PAGINATION",
+                "每页条数 pageSize 必须在 1 到 100 之间",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if status_filter and status_filter not in VALID_HISTORY_STATUSES:
+            raise SecurityBoundaryError(
+                "INVALID_HISTORY_STATUS",
+                f"历史状态筛选仅支持 {', '.join(VALID_HISTORY_STATUSES)}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        with self._lock:
+            active_id = self._state.get("activeAccountId")
+            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                raise SecurityBoundaryError(
+                    "ACCOUNT_NOT_CONNECTED",
+                    "当前无已连接账号",
+                    int(HTTPStatus.CONFLICT),
+                )
+            acct = self._state["accounts"][active_id]
+            task = next(
+                (t for t in acct.get("tasks") or [] if t.get("id") == task_id and t.get("accountId") == active_id),
+                None,
+            )
+            if task is None:
+                raise SecurityBoundaryError(
+                    "TASK_NOT_FOUND",
+                    "未找到属于当前活跃账号的指定任务",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            self._flush_task_history_locked(active_id, task_id)
+            hist_path = self._task_history_path(active_id, task_id)
+            loaded = _read_bounded_private_json(
+                hist_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
+            )
+            all_entries: list[dict[str, Any]] = (
+                list(loaded.get("entries") or [])
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list)
+                else []
+            )
+        if status_filter:
+            filtered = [e for e in all_entries if isinstance(e, dict) and e.get("status") == status_filter]
+        else:
+            filtered = [e for e in all_entries if isinstance(e, dict)]
+        total = len(filtered)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        start = (page - 1) * page_size
+        end = start + page_size
+        entries = filtered[start:end]
+        return {
+            "ok": True,
+            "taskId": task_id,
+            "entries": entries,
+            "page": page,
+            "pageSize": page_size,
+            "total": total,
+            "totalPages": total_pages,
+            "hasMore": page < total_pages,
+        }
+
+    def update_task(
+        self,
+        *,
+        task_id: str,
+        name: str | None = None,
+        direction: str | None = None,
+        nas_path: str | None = None,
+        cloud_path: str | None = None,
+        schedule: str | None = None,
+        filters: dict[str, Any] | None = None,
+        upload_limit_kbps: int | None = None,
+        download_limit_kbps: int | None = None,
+        conflict_policy: str | None = None,
+        expected_account_id: str | None = None,
+        expected_session_epoch: int | None = None,
+        require_expected_identity: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise SecurityBoundaryError(
+                "INVALID_TASK_ID",
+                "缺少有效的任务标识 taskId",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_expected_acct, checked_expected_epoch = self._validate_expected_identity_args(
+            expected_account_id,
+            expected_session_epoch,
+            require=require_expected_identity,
+        )
+        cleaned_name: str | None = None
+        if name is not None:
+            if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+                raise SecurityBoundaryError(
+                    "INVALID_TASK_NAME",
+                    "同步任务名称长度需在 1 到 120 个字符之间且不得包含控制字符",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            cleaned_name = name.strip()
+            if not cleaned_name or len(cleaned_name) > 120:
+                raise SecurityBoundaryError(
+                    "INVALID_TASK_NAME",
+                    "同步任务名称长度需在 1 到 120 个字符之间",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        if direction is not None and direction not in VALID_DIRECTIONS:
+            raise SecurityBoundaryError(
+                "INVALID_DIRECTION",
+                "同步方向仅支持 upload、download 或 bidirectional",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if schedule is not None and schedule not in VALID_SCHEDULES:
+            raise SecurityBoundaryError(
+                "INVALID_SCHEDULE",
+                "调度周期不在允许列表中",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        norm_filters = _normalize_task_filters(filters) if filters is not None else None
+        norm_upload_kbps = (
+            _normalize_rate_limit_kbps(upload_limit_kbps, field_name="uploadLimitKbps")
+            if upload_limit_kbps is not None
+            else None
+        )
+        norm_download_kbps = (
+            _normalize_rate_limit_kbps(download_limit_kbps, field_name="downloadLimitKbps")
+            if download_limit_kbps is not None
+            else None
+        )
+        norm_conflict_policy = (
+            _normalize_conflict_policy(conflict_policy)
+            if conflict_policy is not None
+            else None
+        )
+        if nas_path is not None:
+            self.sandbox.normalize_logical_and_host_path(nas_path)
+        norm_cloud_arg = normalize_cloud_remote_path(cloud_path) if cloud_path is not None else None
+
+        with self._lifecycle_lock, self._lock:
+            active_id = self._state.get("activeAccountId")
+            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                raise SecurityBoundaryError(
+                    "ACCOUNT_NOT_CONNECTED",
+                    "当前无已连接账号",
+                    int(HTTPStatus.CONFLICT),
+                )
+            self._assert_expected_identity_locked(
+                active_id=active_id,
+                expected_account_id=cleaned_expected_acct,
+                expected_session_epoch=checked_expected_epoch,
+                require=require_expected_identity,
+                action_hint="编辑任务",
+            )
+            acct = self._state["accounts"][active_id]
+            if acct.get("cleanupPendingArtifacts") or acct.get("schedulerFrozen"):
+                raise SecurityBoundaryError(
+                    "CLEANUP_INCOMPLETE_LOCKED",
+                    "当前账号正在等待继续清理未完成缓存或切换状态，暂不能编辑同步任务",
+                    int(HTTPStatus.CONFLICT),
+                )
+            tasks: list[dict[str, Any]] = acct.get("tasks", [])
+            task = next((t for t in tasks if t["id"] == task_id and t["accountId"] == active_id), None)
+            if task is None:
+                raise SecurityBoundaryError(
+                    "TASK_NOT_FOUND",
+                    "未找到属于当前活跃账号的指定任务",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+
+            target_direction = direction if direction is not None else str(task["direction"])
+            target_nas_raw = nas_path if nas_path is not None else str(task["nasPath"])
+            target_cloud = norm_cloud_arg if norm_cloud_arg is not None else str(task["cloudPath"])
+            target_schedule = schedule if schedule is not None else str(task["schedule"])
+
+            # Validate/prepare NAS path before pausing/mutating if paths or direction changed
+            paths_or_dir_changed = (
+                target_direction != str(task["direction"])
+                or target_cloud != str(task["cloudPath"])
+                or (nas_path is not None and self.sandbox.normalize_logical_and_host_path(target_nas_raw)[0] != str(task["nasPath"]))
+            )
+            created_host_dirs: list[Path] = []
+            if paths_or_dir_changed or nas_path is not None:
+                self.sandbox.ensure_pool_ready()
+                if target_direction == "upload":
+                    target_nas_norm, _ = self.sandbox.require_existing_host_dir(target_nas_raw)
+                else:
+                    _, host_target = self.sandbox.normalize_logical_and_host_path(target_nas_raw)
+                    rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                    probe = self.sandbox.data_root
+                    missing_segs: list[Path] = []
+                    for seg in rel_segs:
+                        probe = probe / seg
+                        if not probe.exists() and not probe.is_symlink():
+                            missing_segs.append(probe)
+                    try:
+                        target_nas_norm, _ = self.sandbox.ensure_host_dir(target_nas_raw)
+                    except Exception:
+                        for created_dir in reversed(missing_segs):
+                            if created_dir.is_dir() and not created_dir.is_symlink():
+                                try:
+                                    created_dir.rmdir()
+                                except OSError:
+                                    pass
+                        raise
+                    created_host_dirs = [d for d in missing_segs if d.is_dir() and not d.is_symlink()]
+                paths_or_dir_changed = (
+                    target_direction != str(task["direction"])
+                    or target_cloud != str(task["cloudPath"])
+                    or target_nas_norm != str(task["nasPath"])
+                )
+            else:
+                target_nas_norm = str(task["nasPath"])
+
+            # Quiesce active I/O for this task before mutating state
+            prev_task = copy.deepcopy(task)
+            prev_ckpts = copy.deepcopy(acct.get("checkpoints") or {})
+            prev_deferred = list(acct.get("deferredPartialCleanup") or [])
+            was_active = str(task.get("status") or "") in ("queued", "transferring", "confirming")
+            removed_task_jobs = [
+                j for j in self._job_queue if j[1] == active_id and j[2] == task_id
+            ]
+            task["runSeq"] = int(task.get("runSeq", 0)) + 1
+            if was_active:
+                task["status"] = "paused"
+            self._job_queue = [
+                j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
+            ]
+            if not self._wait_for_task_io_quiescence_locked(active_id, task_id):
+                task.clear()
+                task.update(prev_task)
+                for j in removed_task_jobs:
+                    if j not in self._job_queue:
+                        self._job_queue.append(j)
+                self._reconcile_restored_jobs_locked(only_task_id=task_id)
+                for created_dir in reversed(created_host_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
+                raise SecurityBoundaryError(
+                    "TASK_IO_BUSY",
+                    "该任务当前仍有正在读写磁盘的传输句柄未能停止，请稍后重试编辑",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+            if cleaned_name is not None:
+                task["name"] = cleaned_name
+            task["direction"] = target_direction
+            task["nasPath"] = target_nas_norm
+            task["cloudPath"] = target_cloud
+            task["schedule"] = target_schedule
+            if norm_filters is not None:
+                task["filters"] = norm_filters
+            if norm_upload_kbps is not None:
+                task["uploadLimitKbps"] = norm_upload_kbps
+            if norm_download_kbps is not None:
+                task["downloadLimitKbps"] = norm_download_kbps
+            if norm_conflict_policy is not None:
+                task["conflictPolicy"] = norm_conflict_policy
+
+            now = int(self.wall_clock())
+            task["nextRunAt"] = (
+                now + SCHEDULE_INTERVAL_SECONDS[target_schedule]
+                if target_schedule in SCHEDULE_INTERVAL_SECONDS
+                else None
+            )
+
+            online_removals: list[Path] = []
+            if paths_or_dir_changed:
+                pool_ready = self.sandbox.is_pool_ready()
+                self._reclaim_deferred_partials_locked(acct, pool_ready=pool_ready)
+                deferred = list(acct.get("deferredPartialCleanup") or [])
+                for raw_p in list(task.get("partialArtifacts") or []):
+                    p_obj = Path(raw_p)
+                    if self._is_pool_path(p_obj) and not pool_ready:
+                        if raw_p not in deferred:
+                            deferred.append(raw_p)
+                    else:
+                        online_removals.append(p_obj)
+                acct["deferredPartialCleanup"] = deferred
+                task["checkpointOffsetBytes"] = 0
+                task["percent"] = 0
+                task["serverConfirmedCompleted"] = False
+                task["partialArtifacts"] = []
+                acct.get("checkpoints", {}).pop(task_id, None)
+                self._confirmed_checkpoint_progress.pop((active_id, task_id), None)
+                task["status"] = "queued" if was_active else "paused"
+                task["lastRunText"] = "任务路径或方向已更新 · 已重置断点等待下次同步"
+            else:
+                if was_active:
+                    task["status"] = "queued"
+                    task["lastRunText"] = "任务配置已更新 · 已重新排队继续同步"
+                else:
+                    task["status"] = str(prev_task.get("status") or "paused")
+                    if task["status"] == "paused":
+                        task["lastRunText"] = "任务配置已更新 · 已保留断点进度"
+
+            try:
+                self._persist_locked()
+            except Exception:
+                task.clear()
+                task.update(prev_task)
+                acct["checkpoints"] = prev_ckpts
+                acct["deferredPartialCleanup"] = prev_deferred
+                for j in removed_task_jobs:
+                    if j not in self._job_queue:
+                        self._job_queue.append(j)
+                self._reconcile_restored_jobs_locked(only_task_id=task_id)
+                for created_dir in reversed(created_host_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
+                raise
+
+            if paths_or_dir_changed:
+                post_deferred = list(acct.get("deferredPartialCleanup") or [])
+                for p_obj in online_removals:
+                    try:
+                        self._safe_remove_partial_artifact(p_obj, check_exists=True)
+                    except OSError:
+                        p_str = str(p_obj)
+                        if p_str not in post_deferred:
+                            post_deferred.append(p_str)
+                if post_deferred != list(acct.get("deferredPartialCleanup") or []):
+                    acct["deferredPartialCleanup"] = post_deferred
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
+                acct_dir = self.state_dir / "accounts" / self._account_storage_slug(active_id)
+                for sub_dir_name, pattern in (
+                    ("partials", f"{task_id}-*.upload-session.json"),
+                    ("manifests", f"{task_id}-*.manifest.json"),
+                ):
+                    sub_dir = acct_dir / sub_dir_name
+                    if sub_dir.is_dir() and not sub_dir.is_symlink():
+                        for fp in sub_dir.glob(pattern):
+                            try:
+                                self._safe_remove_partial_artifact(fp, check_exists=True)
+                            except OSError:
+                                pass
+                try:
+                    self._safe_remove_partial_artifact(
+                        self._task_baseline_path(active_id, task_id),
+                        check_exists=True,
+                    )
+                except OSError:
+                    pass
+
+            if task.get("status") == "queued":
+                job_item = (int(self._state["sessionEpoch"]), active_id, task_id, int(task["runSeq"]))
+                if job_item not in self._job_queue:
+                    self._job_queue.append(job_item)
+                self._wake_event.set()
+                self._job_cond.notify_all()
+            return {"ok": True, "task": self._public_task_view(task)}
 
     def create_tracked_partial_artifact(
         self,
@@ -7082,7 +8570,7 @@ class CloudSyncBackend:
         ):
             if (managed_file.exists() or managed_file.is_symlink()) and str(managed_file) not in candidate_artifacts:
                 candidate_artifacts.append(str(managed_file))
-        for sub_dir_name in ("partials", "manifests"):
+        for sub_dir_name in ("partials", "manifests", "history", "baselines"):
             sub_dir = acct_dir / sub_dir_name
             if sub_dir.is_dir() and not sub_dir.is_symlink():
                 for walk_root, dir_names, file_names in os.walk(sub_dir, followlinks=False):
@@ -7143,6 +8631,10 @@ class CloudSyncBackend:
             nas_path = str(task["nasPath"])
             cloud_path = str(task["cloudPath"])
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
+            task_filters = copy.deepcopy(task.get("filters") or _default_task_filters())
+            task_upload_limit_kbps = max(0, int(task.get("uploadLimitKbps") or 0))
+            task_download_limit_kbps = max(0, int(task.get("downloadLimitKbps") or 0))
+            task_conflict_policy = str(task.get("conflictPolicy") or "conflict_copy")
             self._confirmed_checkpoint_progress[(account_id, task_id)] = (
                 run_seq,
                 resume_offset,
@@ -7564,7 +9056,94 @@ class CloudSyncBackend:
                         except OSError:
                             pass
 
-            job_io_guard = _BackendJobIoGuard()
+                def record_transfer_event(
+                    self,
+                    *,
+                    path: str,
+                    direction: str,
+                    status: str,
+                    bytes_count: int,
+                    reason: str = "",
+                ) -> None:
+                    backend_ref._append_task_history(
+                        account_id,
+                        task_id,
+                        path=path,
+                        direction=direction,
+                        status=status,
+                        bytes_count=bytes_count,
+                        reason=reason,
+                    )
+
+                def read_baseline_ledger(
+                    self,
+                    *,
+                    cloud_path: str,
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                ) -> dict[str, dict[str, Any]]:
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            return {}
+                        b_path = backend_ref._task_baseline_path(account_id, task_id)
+                        loaded = _read_bounded_private_json(
+                            b_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
+                        )
+                        if (
+                            isinstance(loaded, dict)
+                            and loaded.get("cloudPath") == ((cloud_path or "/").rstrip("/") or "/")
+                            and isinstance(loaded.get("files"), dict)
+                        ):
+                            return {
+                                str(k): dict(v)
+                                for k, v in loaded["files"].items()
+                                if isinstance(k, str) and isinstance(v, dict)
+                            }
+                        return {}
+
+                def save_baseline_ledger(
+                    self,
+                    files_map: dict[str, dict[str, Any]],
+                    *,
+                    cloud_path: str,
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                ) -> bool:
+                    norm_cloud = (cloud_path or "/").rstrip("/") or "/"
+                    payload = {
+                        "version": 1,
+                        "cloudPath": norm_cloud,
+                        "updatedAt": int(backend_ref.wall_clock()),
+                        "files": {str(k): dict(v) for k, v in (files_map or {}).items()},
+                    }
+                    encoded = _encode_bounded_private_json(payload, max_bytes=MAX_BACKEND_STATE_JSON_BYTES)
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            return False
+                        b_path = backend_ref._task_baseline_path(account_id, task_id)
+                        ensure_private_dir(b_path.parent, mode=0o700)
+                        atomic_write_private_bytes(b_path, encoded, mode=0o600)
+                        return True
+
+                def clear_baseline_ledger(
+                    self,
+                    *,
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                ) -> None:
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            return
+                        b_path = backend_ref._task_baseline_path(account_id, task_id)
+                        try:
+                            backend_ref._artifact_remover(b_path)
+                        except OSError:
+                            pass
+
+            job_io_guard = _BackendJobIoGuard(
+                filters=task_filters,
+                upload_limit_kbps=task_upload_limit_kbps,
+                download_limit_kbps=task_download_limit_kbps,
+                conflict_policy=task_conflict_policy,
+                wall_clock=self.wall_clock,
+            )
             with self._lock:
                 self._active_job_guard = job_io_guard
                 self._active_job_guard_key = (account_id, task_id)
@@ -7714,7 +9293,7 @@ class CloudSyncBackend:
             used_access_token = access_token
             try:
                 try:
-                    self.gateway.execute_resumable_sync(
+                    sync_res = self.gateway.execute_resumable_sync(
                         provider_id=self.provider_id,
                         app_id=saved_app_id,
                         access_token=access_token,
@@ -7745,7 +9324,7 @@ class CloudSyncBackend:
                         cur_acct_retry = self._state["accounts"][account_id]
                         cur_task_retry = next(t for t in cur_acct_retry.get("tasks", []) if t["id"] == task_id)
                         retry_offset = int(cur_task_retry.get("checkpointOffsetBytes", resume_offset))
-                    self.gateway.execute_resumable_sync(
+                    sync_res = self.gateway.execute_resumable_sync(
                         provider_id=self.provider_id,
                         app_id=saved_app_id,
                         access_token=renewed_access,
@@ -7758,6 +9337,22 @@ class CloudSyncBackend:
                         upload_state_factory=_make_upload_state_file,
                         io_guard=job_io_guard,
                     )
+                if isinstance(sync_res, dict) and sync_res.get("verificationRequired"):
+                    unverified_list = sync_res.get("unverifiedPaths") or []
+                    with self._lock:
+                        if self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            cur_acct = self._state["accounts"][account_id]
+                            cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                            cur_task["status"] = "paused"
+                            cur_task["serverConfirmedCompleted"] = False
+                            cur_task["lastRunText"] = (
+                                f"双向同步待核实：有 {len(unverified_list)} 个文件未能确认云端内容一致，已保留原基线"
+                            )
+                            try:
+                                self._persist_locked()
+                                dirty_progress = False
+                            except (OSError, SecurityBoundaryError):
+                                pass
             except _TransferJobAborted:
                 return
             except (CloudProviderError, SecurityBoundaryError, OSError) as exc:
@@ -7795,6 +9390,16 @@ class CloudSyncBackend:
                         )
                     else:
                         cur_task["lastRunText"] = f"同步中断已保存断点：{err_summary}"
+                    self._append_task_history(
+                        account_id,
+                        task_id,
+                        path=cloud_path if direction == "download" else nas_path,
+                        direction=direction,
+                        status="failed",
+                        bytes_count=cur_offset,
+                        reason=err_summary,
+                        flush=True,
+                    )
                     ckpts[task_id] = {
                         "offsetBytes": cur_offset,
                         "percent": cur_pct,
@@ -7905,6 +9510,7 @@ class CloudSyncBackend:
             if dir_io_held:
                 self._release_io_handle(account_id, task_id)
             with self._lock:
+                self._flush_task_history_locked(account_id, task_id)
                 if self._active_job_guard is job_io_guard:
                     self._active_job_guard = None
                     self._active_job_guard_key = None
@@ -8227,6 +9833,16 @@ class CloudSyncBackend:
                             self._safe_remove_partial_artifact(mf, check_exists=True)
                         except OSError:
                             cleanup_failures.append(str(mf))
+                self._discard_task_history_buffer_locked(active_id, task_id)
+                for extra_file in (
+                    self._task_history_path(active_id, task_id),
+                    self._task_baseline_path(active_id, task_id),
+                ):
+                    if extra_file.exists() or extra_file.is_symlink():
+                        try:
+                            self._safe_remove_partial_artifact(extra_file, check_exists=True)
+                        except OSError:
+                            cleanup_failures.append(str(extra_file))
                 if cleanup_failures:
                     deferred_after = list(acct.get("deferredPartialCleanup") or [])
                     changed = False
@@ -8386,6 +10002,7 @@ class CloudSyncBackend:
                         task["status"] = "paused"
                 self._job_queue = [j for j in self._job_queue if j[1] != active_id]
 
+                self._discard_task_history_buffer_locked(active_id)
                 completed_summary = self._collect_completed_paths(acct)
                 acct["completedPaths"] = completed_summary
 
@@ -8691,6 +10308,31 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             st = self.cs_server.backend.get_status()
             self._send_json(HTTPStatus.OK, {"ok": True, "tasks": st["tasks"]})
             return
+        if sub_path == "/api/tasks/history":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query)
+            task_id_val = params.get("taskId", [""])[0].strip()
+            raw_page = params.get("page", ["1"])[0].strip()
+            raw_page_size = params.get("pageSize", ["20"])[0].strip()
+            status_val = params.get("status", [""])[0].strip()
+            try:
+                page_num = int(raw_page) if raw_page else 1
+                page_size_num = int(raw_page_size) if raw_page_size else 20
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "INVALID_PAGINATION",
+                    "分页参数 page 和 pageSize 必须为整数",
+                    int(HTTPStatus.BAD_REQUEST),
+                ) from exc
+            res = self.cs_server.backend.get_task_history(
+                task_id=task_id_val,
+                page=page_num,
+                page_size=page_size_num,
+                status_filter=status_val,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
         if sub_path == "/api/directories":
             if not self._require_auth(mutate=False):
                 return
@@ -8880,6 +10522,10 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                     "nasPath",
                     "cloudPath",
                     "schedule",
+                    "filters",
+                    "uploadLimitKbps",
+                    "downloadLimitKbps",
+                    "conflictPolicy",
                     "expectedAccountId",
                     "expectedSessionEpoch",
                 }
@@ -8891,11 +10537,53 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 nas_path=self._opt_str(body, "nasPath"),
                 cloud_path=self._opt_str(body, "cloudPath"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
+                filters=body.get("filters"),
+                upload_limit_kbps=body.get("uploadLimitKbps", 0),
+                download_limit_kbps=body.get("downloadLimitKbps", 0),
+                conflict_policy=body.get("conflictPolicy", "conflict_copy"),
                 expected_account_id=expected_acct,
                 expected_session_epoch=expected_epoch,
                 require_expected_identity=True,
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
+            return
+
+        if sub_path == "/api/tasks/update":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                allowed_keys={
+                    "taskId",
+                    "name",
+                    "direction",
+                    "nasPath",
+                    "cloudPath",
+                    "schedule",
+                    "filters",
+                    "uploadLimitKbps",
+                    "downloadLimitKbps",
+                    "conflictPolicy",
+                    "expectedAccountId",
+                    "expectedSessionEpoch",
+                }
+            )
+            expected_acct, expected_epoch = self._req_expected_identity(body)
+            res = self.cs_server.backend.update_task(
+                task_id=self._opt_str(body, "taskId"),
+                name=body["name"] if "name" in body else None,
+                direction=body["direction"] if "direction" in body else None,
+                nas_path=body["nasPath"] if "nasPath" in body else None,
+                cloud_path=body["cloudPath"] if "cloudPath" in body else None,
+                schedule=body["schedule"] if "schedule" in body else None,
+                filters=body["filters"] if "filters" in body else None,
+                upload_limit_kbps=body["uploadLimitKbps"] if "uploadLimitKbps" in body else None,
+                download_limit_kbps=body["downloadLimitKbps"] if "downloadLimitKbps" in body else None,
+                conflict_policy=body["conflictPolicy"] if "conflictPolicy" in body else None,
+                expected_account_id=expected_acct,
+                expected_session_epoch=expected_epoch,
+                require_expected_identity=True,
+            )
+            self._send_json(HTTPStatus.OK, res)
             return
 
         if sub_path == "/api/tasks/action":
