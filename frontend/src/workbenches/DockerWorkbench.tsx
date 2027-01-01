@@ -1,4 +1,5 @@
 import { copyTextToClipboard } from '../lib/clipboard';
+import { triggerBrowserBlobDownload } from '../lib/nasDownload';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
@@ -161,6 +162,337 @@ export const DOCKER_LOG_TAIL_OPTIONS: ReadonlyArray<SegmentedOption> = [
   { id: '200', label: '200 行', testId: 'docker-logs-tail-200' },
   { id: '500', label: '500 行', testId: 'docker-logs-tail-500' },
 ];
+
+export const DOCKER_LOG_MAX_LINES = 2000;
+export const DOCKER_LOG_POLL_INTERVAL_MS = 2000;
+export const DOCKER_LOG_MAX_CONSECUTIVE_ERRORS = 3;
+
+export function buildDockerLogsApiPath(
+  containerId: string,
+  options: {
+    tail: DockerLogTailOption;
+    timestamps?: boolean;
+    since?: string | null;
+  },
+): string {
+  const params = new URLSearchParams();
+  params.set('id', containerId);
+  params.set('tail', options.tail);
+  if (options.timestamps) {
+    params.set('timestamps', '1');
+  }
+  const cleanedSince = options.since?.trim();
+  if (cleanedSince) {
+    params.set('since', cleanedSince);
+  }
+  return `/api/containers/logs?${params.toString()}`;
+}
+
+export function splitDockerLogLines(text: string): string[] {
+  if (!text || !text.trim()) {
+    return [];
+  }
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+}
+
+export interface DockerLogTimestamp {
+  raw: string;
+  epochSec: number;
+  nanos: number;
+}
+
+export interface ParsedDockerLogLine {
+  raw: string;
+  timestamp: DockerLogTimestamp | null;
+  message: string;
+}
+
+const DOCKER_LOG_TIMESTAMP_RE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})(?: (.*))?$/;
+
+export function parseDockerLogLine(raw: string): ParsedDockerLogLine {
+  const match = DOCKER_LOG_TIMESTAMP_RE.exec(raw);
+  if (!match) {
+    return { raw, timestamp: null, message: raw };
+  }
+  const epochMs = Date.parse(`${match[1]}${match[3]}`);
+  if (!Number.isFinite(epochMs)) {
+    return { raw, timestamp: null, message: raw };
+  }
+  const frac = match[2] ?? '';
+  const timestampRaw = `${match[1]}${frac ? `.${frac}` : ''}${match[3]}`;
+  return {
+    raw,
+    timestamp: {
+      raw: timestampRaw,
+      epochSec: Math.floor(epochMs / 1000),
+      nanos: frac ? Number.parseInt(frac.padEnd(9, '0'), 10) : 0,
+    },
+    message: match[4] ?? '',
+  };
+}
+
+function compareDockerLogTimestamps(a: DockerLogTimestamp, b: DockerLogTimestamp): number {
+  if (a.epochSec !== b.epochSec) {
+    return a.epochSec - b.epochSec;
+  }
+  return a.nanos - b.nanos;
+}
+
+export function formatDockerLogLineForDisplay(raw: string, showTimestamps: boolean): string {
+  if (showTimestamps) {
+    return raw;
+  }
+  return parseDockerLogLine(raw).message;
+}
+
+export function formatDockerLogLines(
+  lines: readonly string[],
+  showTimestamps: boolean,
+): string[] {
+  if (showTimestamps) {
+    return [...lines];
+  }
+  return lines.map((line) => formatDockerLogLineForDisplay(line, false));
+}
+
+export interface DockerLogAppendOptions {
+  maxLines?: number;
+  tailLimit?: number;
+}
+
+export interface DockerLogAppendResult {
+  lines: string[];
+  appendedCount: number;
+  mayHaveMissedLines: boolean;
+}
+
+export function appendDockerLogLinesDetailed(
+  existing: readonly string[],
+  incomingText: string,
+  options: DockerLogAppendOptions = {},
+): DockerLogAppendResult {
+  const cap = Math.max(1, Math.floor(options.maxLines ?? DOCKER_LOG_MAX_LINES));
+  const tailLimit =
+    typeof options.tailLimit === 'number' && Number.isFinite(options.tailLimit) && options.tailLimit > 0
+      ? Math.floor(options.tailLimit)
+      : null;
+  const incoming = splitDockerLogLines(incomingText);
+  if (incoming.length === 0) {
+    return {
+      lines: existing.length > cap ? existing.slice(existing.length - cap) : [...existing],
+      appendedCount: 0,
+      mayHaveMissedLines: false,
+    };
+  }
+  if (existing.length === 0) {
+    const sliced = incoming.length > cap ? incoming.slice(incoming.length - cap) : [...incoming];
+    return {
+      lines: sliced,
+      appendedCount: incoming.length,
+      mayHaveMissedLines: tailLimit !== null && incoming.length >= tailLimit,
+    };
+  }
+
+  const parsedExisting = existing.map(parseDockerLogLine);
+  const parsedIncoming = incoming.map(parseDockerLogLine);
+  let maxExistingTs: DockerLogTimestamp | null = null;
+  for (const entry of parsedExisting) {
+    if (
+      entry.timestamp !== null &&
+      (maxExistingTs === null || compareDockerLogTimestamps(entry.timestamp, maxExistingTs) > 0)
+    ) {
+      maxExistingTs = entry.timestamp;
+    }
+  }
+  const firstIncomingTs = parsedIncoming.find((entry) => entry.timestamp !== null)?.timestamp ?? null;
+
+  if (maxExistingTs !== null && firstIncomingTs !== null) {
+    const boundaryCounts = new Map<string, number>();
+    for (const entry of parsedExisting) {
+      if (
+        entry.timestamp !== null &&
+        compareDockerLogTimestamps(entry.timestamp, maxExistingTs) === 0
+      ) {
+        boundaryCounts.set(entry.message, (boundaryCounts.get(entry.message) ?? 0) + 1);
+      }
+    }
+
+    const toAppend: string[] = [];
+    let lastDecisionKept = true;
+    for (const entry of parsedIncoming) {
+      if (entry.timestamp === null) {
+        if (lastDecisionKept) {
+          toAppend.push(entry.raw);
+        }
+        continue;
+      }
+      const cmp = compareDockerLogTimestamps(entry.timestamp, maxExistingTs);
+      if (cmp < 0) {
+        lastDecisionKept = false;
+        continue;
+      }
+      if (cmp === 0) {
+        const remaining = boundaryCounts.get(entry.message) ?? 0;
+        if (remaining > 0) {
+          boundaryCounts.set(entry.message, remaining - 1);
+          lastDecisionKept = false;
+          continue;
+        }
+      }
+      toAppend.push(entry.raw);
+      lastDecisionKept = true;
+    }
+
+    const mayHaveMissedLines =
+      tailLimit !== null &&
+      incoming.length >= tailLimit &&
+      compareDockerLogTimestamps(firstIncomingTs, maxExistingTs) >= 0;
+    const merged = [...existing, ...toAppend];
+    return {
+      lines: merged.length > cap ? merged.slice(merged.length - cap) : merged,
+      appendedCount: toAppend.length,
+      mayHaveMissedLines,
+    };
+  }
+
+  let overlap = 0;
+  const maxCheck = Math.min(existing.length, incoming.length);
+  for (let k = maxCheck; k >= 1; k -= 1) {
+    let matched = true;
+    for (let i = 0; i < k; i += 1) {
+      if (existing[existing.length - k + i] !== incoming[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      overlap = k;
+      break;
+    }
+  }
+  const toAppend = overlap > 0 ? incoming.slice(overlap) : incoming;
+  const mayHaveMissedLines =
+    tailLimit !== null && incoming.length >= tailLimit && overlap === 0;
+  const merged = [...existing, ...toAppend];
+  return {
+    lines: merged.length > cap ? merged.slice(merged.length - cap) : merged,
+    appendedCount: toAppend.length,
+    mayHaveMissedLines,
+  };
+}
+
+export function appendDockerLogLines(
+  existing: readonly string[],
+  incomingText: string,
+  maxLines: number = DOCKER_LOG_MAX_LINES,
+): string[] {
+  return appendDockerLogLinesDetailed(existing, incomingText, { maxLines }).lines;
+}
+
+export interface DockerLogsSessionState {
+  lines: string[];
+  error: string | null;
+  truncated: boolean;
+  possibleGap: boolean;
+}
+
+export const EMPTY_DOCKER_LOGS_SESSION_STATE: DockerLogsSessionState = {
+  lines: [],
+  error: null,
+  truncated: false,
+  possibleGap: false,
+};
+
+export function applyDockerLogsPollSuccess(
+  prev: DockerLogsSessionState,
+  payload: {
+    logs?: string;
+    truncated?: boolean;
+  },
+  options: DockerLogAppendOptions = {},
+): DockerLogsSessionState {
+  const rawLogs = typeof payload.logs === 'string' ? payload.logs : '';
+  const truncated = prev.truncated || Boolean(payload.truncated);
+  if (!rawLogs.trim()) {
+    return {
+      lines: prev.lines,
+      error: null,
+      truncated,
+      possibleGap: prev.possibleGap,
+    };
+  }
+  const merged = appendDockerLogLinesDetailed(prev.lines, rawLogs, options);
+  return {
+    lines: merged.lines,
+    error: null,
+    truncated,
+    possibleGap: prev.possibleGap || merged.mayHaveMissedLines,
+  };
+}
+
+export function canExportDockerLogs(state: {
+  loading: boolean;
+  error: string | null;
+  filteredLineCount: number;
+}): boolean {
+  return !state.loading && state.error === null && state.filteredLineCount > 0;
+}
+
+export interface DockerLogFilterResult {
+  lines: string[];
+  matchCount: number;
+  totalCount: number;
+  hasQuery: boolean;
+}
+
+export function filterDockerLogLines(
+  lines: readonly string[],
+  query: string,
+): DockerLogFilterResult {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) {
+    return {
+      lines: [...lines],
+      matchCount: lines.length,
+      totalCount: lines.length,
+      hasQuery: false,
+    };
+  }
+  const matched = lines.filter((line) => line.toLowerCase().includes(normalized));
+  return {
+    lines: matched,
+    matchCount: matched.length,
+    totalCount: lines.length,
+    hasQuery: true,
+  };
+}
+
+export function formatDockerLogFilename(
+  containerName: string,
+  date: Date = new Date(),
+): string {
+  const raw = String(containerName ?? '')
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 64);
+  const safeName = raw || 'container';
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const validDate = Number.isNaN(date.getTime()) ? new Date(0) : date;
+  const stamp = [
+    validDate.getUTCFullYear(),
+    pad2(validDate.getUTCMonth() + 1),
+    pad2(validDate.getUTCDate()),
+  ].join('') + '-' + [
+    pad2(validDate.getUTCHours()),
+    pad2(validDate.getUTCMinutes()),
+    pad2(validDate.getUTCSeconds()),
+  ].join('');
+  return `${safeName}-${stamp}.log`;
+}
 
 export type DockerTabRefreshScope = 'overview' | 'images' | 'topology';
 
@@ -372,8 +704,25 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
   const [logRefreshNonce, setLogRefreshNonce] = useState<number>(0);
-  const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
+  const [liveLogsState, setLiveLogsState] = useState<DockerLogsSessionState>(
+    EMPTY_DOCKER_LOGS_SESSION_STATE,
+  );
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
+  const [logTimestamps, setLogTimestamps] = useState<boolean>(false);
+  const [logFollow, setLogFollow] = useState<boolean>(false);
+  const [logQuery, setLogQuery] = useState<string>('');
+  const liveLogsLines = liveLogsState.lines;
+  const liveLogsError = liveLogsState.error;
+  const logTruncated = liveLogsState.truncated;
+  const logPossibleGap = liveLogsState.possibleGap;
+  const logSinceRef = useRef<string | null>(null);
+  const logPollTimerRef = useRef<number | null>(null);
+  const logControllerRef = useRef<AbortController | null>(null);
+  const logFollowControllerRef = useRef<AbortController | null>(null);
+  const logOutputRef = useRef<HTMLPreElement | null>(null);
+  const logPinnedToBottomRef = useRef<boolean>(true);
+  const logConsecutiveErrorsRef = useRef<number>(0);
+  const logInitialLoadingRef = useRef<boolean>(false);
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
   notifActiveCountRef.current = notifSummary.activeCount;
@@ -437,6 +786,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       topologyControllerRef.current = null;
       composeEngineControllerRef.current?.abort();
       composeEngineControllerRef.current = null;
+      if (logPollTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(logPollTimerRef.current);
+        logPollTimerRef.current = null;
+      }
+      logControllerRef.current?.abort();
+      logControllerRef.current = null;
+      logFollowControllerRef.current?.abort();
+      logFollowControllerRef.current = null;
     };
   }, []);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
@@ -458,9 +815,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     >
   >(new Map());
 
-  const handleCloseLogsModal = () => {
+  const resetLogsSessionState = useCallback(() => {
+    if (logPollTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(logPollTimerRef.current);
+      logPollTimerRef.current = null;
+    }
+    logControllerRef.current?.abort();
+    logControllerRef.current = null;
+    logFollowControllerRef.current?.abort();
+    logFollowControllerRef.current = null;
+    logSinceRef.current = null;
+    logConsecutiveErrorsRef.current = 0;
+    logPinnedToBottomRef.current = true;
+    logInitialLoadingRef.current = false;
+    setLogFollow(false);
+    setLogQuery('');
+    setLiveLogsState(EMPTY_DOCKER_LOGS_SESSION_STATE);
+    setLiveLogsLoading(false);
+  }, []);
+
+  const handleOpenLogsModal = useCallback(
+    (container: DockerContainerItem) => {
+      resetLogsSessionState();
+      setLogContainer(container);
+    },
+    [resetLogsSessionState],
+  );
+
+  const handleCloseLogsModal = useCallback(() => {
+    resetLogsSessionState();
     setLogContainer(null);
-  };
+  }, [resetLogsSessionState]);
 
   const handleCloseHostPrivConfirmModal = () => {
     setHostPrivConfirm(null);
@@ -535,11 +920,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     topologyControllerRef.current = null;
     composeEngineControllerRef.current?.abort();
     composeEngineControllerRef.current = null;
+    resetLogsSessionState();
     setLogContainer(null);
     setLogTail(DEFAULT_DOCKER_LOG_TAIL);
+    setLogTimestamps(false);
     setLogRefreshNonce(0);
-    setLiveLogsText(null);
-    setLiveLogsLoading(false);
     setStatusNotice(null);
     setMutationBusy(false);
     setRefreshingOverview(false);
@@ -1070,53 +1455,289 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     [applyHostPrivilegeSnapshot, fetchLiveOverview, setStatusNotice],
   );
 
+  const activeLogContainer = useMemo(
+    () =>
+      logContainer
+        ? containers.find((item) => item.id === logContainer.id) ?? logContainer
+        : null,
+    [containers, logContainer],
+  );
+
+  useEffect(() => {
+    if (
+      logFollow &&
+      activeLogContainer &&
+      activeLogContainer.state !== 'running' &&
+      activeLogContainer.state !== 'restarting'
+    ) {
+      setLogFollow(false);
+      setStatusNotice('容器已停止运行，已自动停止日志实时跟随。');
+    }
+  }, [activeLogContainer, logFollow, setStatusNotice]);
+
   useEffect(() => {
     if (!logContainer) {
-      setLiveLogsText(null);
+      logControllerRef.current?.abort();
+      logControllerRef.current = null;
+      logSinceRef.current = null;
+      logInitialLoadingRef.current = false;
+      setLiveLogsState(EMPTY_DOCKER_LOGS_SESSION_STATE);
       setLiveLogsLoading(false);
       return;
     }
     if (typeof window === 'undefined') {
-      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
+      setLiveLogsState({
+        lines: [],
+        error: '尚未连接到容器实时日志接口，暂无法读取容器日志。',
+        truncated: false,
+        possibleGap: false,
+      });
       setLiveLogsLoading(false);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
+      setLiveLogsState({
+        lines: [],
+        error: '尚未连接到容器实时日志接口，暂无法读取容器日志。',
+        truncated: false,
+        possibleGap: false,
+      });
       setLiveLogsLoading(false);
-      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
       return;
     }
+    logControllerRef.current?.abort();
     const controller = new AbortController();
+    logControllerRef.current = controller;
+    logSinceRef.current = null;
+    logConsecutiveErrorsRef.current = 0;
+    logPinnedToBottomRef.current = true;
+    logInitialLoadingRef.current = true;
     setLiveLogsLoading(true);
-    setLiveLogsText(null);
-    const logsPath = `/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=${logTail}`;
-    void workbenchApiGet<{ ok?: boolean; logs?: string; error?: string }>(ctx, logsPath, {
+    setLiveLogsState(EMPTY_DOCKER_LOGS_SESSION_STATE);
+    // Always request timestamps internally so follow deduplication distinguishes
+    // identical log lines emitted at different times; logTimestamps only controls display.
+    const logsPath = buildDockerLogsApiPath(logContainer.id, {
+      tail: logTail,
+      timestamps: true,
+    });
+    void workbenchApiGet<{
+      ok?: boolean;
+      logs?: string;
+      truncated?: boolean;
+      fetchedAt?: string;
+      error?: string;
+    }>(ctx, logsPath, {
       timeoutMs: 6000,
       signal: controller.signal,
     }).then((res) => {
       if (controller.signal.aborted) {
         return;
       }
+      logInitialLoadingRef.current = false;
       setLiveLogsLoading(false);
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setLiveLogsText(
-          res.timedOut
+        setLiveLogsState({
+          lines: [],
+          error: res.timedOut
             ? '读取容器实时日志超时，请稍后重试。'
             : res.error || '读取容器实时日志失败，请稍后重试。',
-        );
+          truncated: false,
+          possibleGap: false,
+        });
         return;
       }
-      setLiveLogsText(
-        typeof res.data.logs === 'string' && res.data.logs.trim()
-          ? res.data.logs
-          : '(容器暂无日志输出)',
-      );
+      const nextLines = splitDockerLogLines(
+        typeof res.data.logs === 'string' ? res.data.logs : '',
+      ).slice(-DOCKER_LOG_MAX_LINES);
+      setLiveLogsState({
+        lines: nextLines,
+        error: null,
+        truncated: Boolean(res.data.truncated),
+        possibleGap: false,
+      });
+      if (typeof res.data.fetchedAt === 'string' && res.data.fetchedAt.trim()) {
+        logSinceRef.current = res.data.fetchedAt.trim();
+      }
     });
     return () => {
       controller.abort();
+      if (logControllerRef.current === controller) {
+        logControllerRef.current = null;
+      }
     };
-  }, [logContainer, logTail, logRefreshNonce]);
+  }, [logContainer?.id, logTail, logRefreshNonce]);
+
+  useEffect(() => {
+    if (!logContainer || !logFollow || typeof window === 'undefined') {
+      if (logPollTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(logPollTimerRef.current);
+        logPollTimerRef.current = null;
+      }
+      logFollowControllerRef.current?.abort();
+      logFollowControllerRef.current = null;
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setLogFollow(false);
+      return;
+    }
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      if (cancelled) {
+        return;
+      }
+      logPollTimerRef.current = window.setTimeout(() => {
+        logPollTimerRef.current = null;
+        if (cancelled) {
+          return;
+        }
+        if (logInitialLoadingRef.current) {
+          scheduleNext();
+          return;
+        }
+        const pollController = new AbortController();
+        logFollowControllerRef.current?.abort();
+        logFollowControllerRef.current = pollController;
+        const usedSince = logSinceRef.current;
+        const pollPath = buildDockerLogsApiPath(logContainer.id, {
+          tail: logTail,
+          timestamps: true,
+          since: usedSince,
+        });
+        void workbenchApiGet<{
+          ok?: boolean;
+          logs?: string;
+          truncated?: boolean;
+          fetchedAt?: string;
+          error?: string;
+        }>(ctx, pollPath, {
+          timeoutMs: 6000,
+          signal: pollController.signal,
+        }).then((res) => {
+          if (cancelled || pollController.signal.aborted) {
+            return;
+          }
+          if (!res.ok || !res.data || res.data.ok !== true) {
+            logConsecutiveErrorsRef.current += 1;
+            if (
+              res.status === 404 ||
+              logConsecutiveErrorsRef.current >= DOCKER_LOG_MAX_CONSECUTIVE_ERRORS
+            ) {
+              setLogFollow(false);
+              setStatusNotice('日志实时跟随连续请求失败，已自动停止。');
+              return;
+            }
+            scheduleNext();
+            return;
+          }
+          logConsecutiveErrorsRef.current = 0;
+          if (typeof res.data.fetchedAt === 'string' && res.data.fetchedAt.trim()) {
+            logSinceRef.current = res.data.fetchedAt.trim();
+          }
+          if (typeof res.data.logs === 'string' && res.data.logs.trim()) {
+            const outputEl = logOutputRef.current;
+            if (outputEl) {
+              const distanceFromBottom =
+                outputEl.scrollHeight - outputEl.scrollTop - outputEl.clientHeight;
+              logPinnedToBottomRef.current = distanceFromBottom <= 48;
+            }
+          }
+          const parsedTailLimit = Number.parseInt(logTail, 10);
+          setLiveLogsState((prev) =>
+            applyDockerLogsPollSuccess(
+              prev,
+              { logs: res.data?.logs, truncated: res.data?.truncated },
+              {
+                maxLines: DOCKER_LOG_MAX_LINES,
+                tailLimit: usedSince ? parsedTailLimit : undefined,
+              },
+            ),
+          );
+          scheduleNext();
+        });
+      }, DOCKER_LOG_POLL_INTERVAL_MS);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (logPollTimerRef.current !== null) {
+        window.clearTimeout(logPollTimerRef.current);
+        logPollTimerRef.current = null;
+      }
+      logFollowControllerRef.current?.abort();
+      logFollowControllerRef.current = null;
+    };
+  }, [logContainer?.id, logFollow, logTail, logRefreshNonce, setStatusNotice]);
+
+  const displayedLogsLines = useMemo(
+    () => formatDockerLogLines(liveLogsLines, logTimestamps),
+    [liveLogsLines, logTimestamps],
+  );
+
+  const filteredLogs = useMemo(
+    () => filterDockerLogLines(displayedLogsLines, logQuery),
+    [displayedLogsLines, logQuery],
+  );
+
+  const canExportLogs = canExportDockerLogs({
+    loading: liveLogsLoading,
+    error: liveLogsError,
+    filteredLineCount: filteredLogs.lines.length,
+  });
+
+  useEffect(() => {
+    if (!logFollow || !logPinnedToBottomRef.current) {
+      return;
+    }
+    const outputEl = logOutputRef.current;
+    if (outputEl) {
+      outputEl.scrollTop = outputEl.scrollHeight;
+    }
+  }, [filteredLogs.lines, logFollow]);
+
+  const handleLogsScroll = useCallback(() => {
+    const outputEl = logOutputRef.current;
+    if (!outputEl) {
+      return;
+    }
+    const distanceFromBottom =
+      outputEl.scrollHeight - outputEl.scrollTop - outputEl.clientHeight;
+    logPinnedToBottomRef.current = distanceFromBottom <= 48;
+  }, []);
+
+  const handleCopyLogs = useCallback(async () => {
+    if (filteredLogs.lines.length === 0) {
+      return;
+    }
+    const copied = await copyTextToClipboard(filteredLogs.lines.join('\n'), {
+      restoreFocusOnFailure: true,
+    });
+    setStatusNotice(
+      copied
+        ? `已复制 ${filteredLogs.lines.length} 行容器日志到剪贴板。`
+        : '复制容器日志失败，请手动选中复制。',
+    );
+  }, [filteredLogs.lines, setStatusNotice]);
+
+  const handleDownloadLogs = useCallback(() => {
+    if (!logContainer || filteredLogs.lines.length === 0) {
+      return;
+    }
+    const filename = formatDockerLogFilename(logContainer.name);
+    const blob = new Blob([filteredLogs.lines.join('\n') + '\n'], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const ok = triggerBrowserBlobDownload(blob, filename);
+    setStatusNotice(
+      ok
+        ? `已开始导出日志文件 ${filename}。`
+        : '导出日志文件失败，请检查浏览器下载权限。',
+    );
+  }, [filteredLogs.lines, logContainer, setStatusNotice]);
 
   // Probe live backend /api/overview when mounted under valid standalone/gateway route
   useEffect(() => {
@@ -3562,7 +4183,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         id={`docker-logs-btn-${container.name}`}
                         type="button"
                         className="hg-btn"
-                        onClick={() => setLogContainer(container)}
+                        onClick={() => handleOpenLogsModal(container)}
                         data-testid={`docker-logs-btn-${container.name}`}
                       >
                         <HyperGlassIcon name="terminal-log" size={15} />
@@ -4579,21 +5200,146 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 }}
                 options={DOCKER_LOG_TAIL_OPTIONS}
               />
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                disabled={liveLogsLoading}
-                onClick={() => setLogRefreshNonce((prev) => prev + 1)}
-                data-testid="docker-logs-refresh-btn"
-              >
-                <HyperGlassIcon name="refresh" size={14} className={liveLogsLoading ? 'hg-spin' : ''} />
-                <span>{liveLogsLoading ? '读取中…' : '刷新日志'}</span>
-              </button>
+              <div className="hg-wb-actions">
+                <HyperGlassCheckbox
+                  id="docker-logs-timestamps-checkbox"
+                  checked={logTimestamps}
+                  onChange={setLogTimestamps}
+                  label="时间戳"
+                  testId="docker-logs-timestamps-toggle"
+                />
+                <button
+                  type="button"
+                  className={`hg-btn hg-btn-sm ${logFollow ? 'hg-btn-primary' : ''}`.trim()}
+                  aria-pressed={logFollow}
+                  disabled={
+                    liveLogsLoading ||
+                    (activeLogContainer !== null &&
+                      activeLogContainer.state !== 'running' &&
+                      activeLogContainer.state !== 'restarting')
+                  }
+                  onClick={() => setLogFollow((prev) => !prev)}
+                  data-testid="docker-logs-follow-toggle"
+                >
+                  <HyperGlassIcon name={logFollow ? 'pause' : 'play'} size={14} />
+                  <span>{logFollow ? '停止跟随' : '实时跟随'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={liveLogsLoading}
+                  onClick={() => setLogRefreshNonce((prev) => prev + 1)}
+                  data-testid="docker-logs-refresh-btn"
+                >
+                  <HyperGlassIcon name="refresh" size={14} className={liveLogsLoading ? 'hg-spin' : ''} />
+                  <span>{liveLogsLoading ? '读取中…' : '刷新日志'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={!canExportLogs}
+                  onClick={() => void handleCopyLogs()}
+                  data-testid="docker-logs-copy-btn"
+                >
+                  <HyperGlassIcon name="copy" size={14} />
+                  <span>复制</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={!canExportLogs}
+                  onClick={handleDownloadLogs}
+                  data-testid="docker-logs-download-btn"
+                >
+                  <HyperGlassIcon name="download-install" size={14} />
+                  <span>导出 .log</span>
+                </button>
+              </div>
             </div>
-            <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
+            <div
+              className="hg-wb-toolbar"
+              style={{ gap: 10 }}
+              data-testid="docker-logs-search-bar"
+            >
+              <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+                <input
+                  type="search"
+                  className="hg-input"
+                  value={logQuery}
+                  onChange={(event) => setLogQuery(event.target.value)}
+                  placeholder="按关键词筛选日志（不区分大小写）…"
+                  aria-label="筛选容器日志关键词"
+                  data-testid="docker-logs-search-input"
+                />
+              </div>
+              <span
+                className="hg-tabular-nums"
+                style={{ fontSize: 12.5, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
+                data-testid="docker-logs-match-count"
+              >
+                {filteredLogs.hasQuery
+                  ? `匹配 ${filteredLogs.matchCount} / ${filteredLogs.totalCount} 行`
+                  : `共 ${filteredLogs.totalCount} 行`}
+              </span>
+            </div>
+            {logTruncated ? (
+              <div
+                role="status"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: 'var(--status-warn-bg)',
+                  border: '1px solid rgba(217, 119, 6, 0.35)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12.5,
+                }}
+                data-testid="docker-logs-truncated-banner"
+              >
+                <HyperGlassIcon name="alert-triangle" size={15} />
+                <span>单次日志输出超过 64 KiB，较早内容已被截断，当前仅保留末尾部分。</span>
+              </div>
+            ) : null}
+            {logPossibleGap ? (
+              <div
+                role="status"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: 'var(--status-warn-bg)',
+                  border: '1px solid rgba(217, 119, 6, 0.35)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12.5,
+                }}
+                data-testid="docker-logs-gap-banner"
+              >
+                <HyperGlassIcon name="alert-triangle" size={15} />
+                <span>
+                  单次跟随轮询已触及当前 {logTail} 行窗口上限，期间可能存在缺失日志；可调大显示行数或点击“刷新日志”重新同步。
+                </span>
+              </div>
+            ) : null}
+            <pre
+              ref={logOutputRef}
+              onScroll={handleLogsScroll}
+              className="hg-recessed-code hg-tabular-nums"
+              style={{ maxHeight: '55vh', overflowY: 'auto', margin: 0 }}
+              data-testid="docker-logs-output"
+            >
               {liveLogsLoading
                 ? '正在读取容器实时日志…'
-                : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
+                : liveLogsError !== null
+                  ? liveLogsError
+                  : filteredLogs.totalCount === 0
+                    ? '(容器暂无日志输出)'
+                    : filteredLogs.hasQuery && filteredLogs.matchCount === 0
+                      ? `未找到包含“${logQuery.trim()}”的日志行。`
+                      : filteredLogs.lines.join('\n')}
             </pre>
           </div>
         ) : null}
