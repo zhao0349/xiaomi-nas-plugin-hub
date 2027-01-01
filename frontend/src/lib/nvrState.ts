@@ -1242,6 +1242,43 @@ export function selectVisibleNvrPageItems(
   return { compact: false, items: chosen };
 }
 
+export const NVR_LIVE_GRID_PAGE_SIZE = 4;
+
+export interface NvrLiveGridPage<T> {
+  items: T[];
+  page: number;
+  totalPages: number;
+  totalEnabled: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function paginateEnabledNvrGridCameras<T extends Pick<NvrCameraItem, 'enabled'>>(
+  cameras: readonly T[],
+  requestedPage: number,
+  pageSize: number = NVR_LIVE_GRID_PAGE_SIZE,
+): NvrLiveGridPage<T> {
+  const safePageSize = Math.max(
+    1,
+    Math.floor(Number.isFinite(pageSize) ? pageSize : NVR_LIVE_GRID_PAGE_SIZE),
+  );
+  const enabled = cameras.filter((cam) => cam.enabled);
+  const totalEnabled = enabled.length;
+  const totalPages = Math.max(1, Math.ceil(totalEnabled / safePageSize));
+  const normalizedRequested = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  const page = Math.max(1, Math.min(totalPages, normalizedRequested));
+  const offset = (page - 1) * safePageSize;
+  const items = enabled.slice(offset, offset + safePageSize);
+  return {
+    items,
+    page,
+    totalPages,
+    totalEnabled,
+    startIndex: items.length > 0 ? offset + 1 : 0,
+    endIndex: items.length > 0 ? offset + items.length : 0,
+  };
+}
+
 /** Shared Chinese notification stage labels published by NVR tasks. */
 export const NVR_NOTIFICATION_STAGES = {
   preparing: '正在准备',

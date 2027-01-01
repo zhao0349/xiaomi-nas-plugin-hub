@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
@@ -59,6 +59,10 @@ import {
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 import { encodeQrMatrix } from '../lib/qrSvg';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
@@ -173,6 +177,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
+  const newTaskFormRef = useRef<HTMLDivElement | null>(null);
+  const newTaskErrorId = useId();
+  const newTaskValidation = useFormValidation<
+    'name' | 'nasPath' | 'cloudPath' | 'maxFileSize' | 'uploadLimit' | 'downloadLimit'
+  >();
+  const { reset: resetNewTaskValidation } = newTaskValidation;
   const [newTaskConflictPolicy, setNewTaskConflictPolicy] =
     useState<CloudSyncConflictPolicy>('conflict_copy');
   const [newTaskExcludeGlobs, setNewTaskExcludeGlobs] = useState<string>('');
@@ -180,7 +190,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskMaxFileSizeMb, setNewTaskMaxFileSizeMb] = useState<string>('0');
   const [newTaskUploadLimitKbps, setNewTaskUploadLimitKbps] = useState<string>('0');
   const [newTaskDownloadLimitKbps, setNewTaskDownloadLimitKbps] = useState<string>('0');
-  const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [historyModalTask, setHistoryModalTask] = useState<CloudSyncTask | null>(null);
   const [historyModalTriggerId, setHistoryModalTriggerId] = useState<string>('');
   const [historyEntries, setHistoryEntries] = useState<CloudSyncHistoryEntry[]>([]);
@@ -467,13 +476,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath('');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
+    resetNewTaskValidation();
     setNewTaskConflictPolicy('conflict_copy');
     setNewTaskExcludeGlobs('');
     setNewTaskExcludeExtensions('');
     setNewTaskMaxFileSizeMb('0');
     setNewTaskUploadLimitKbps('0');
     setNewTaskDownloadLimitKbps('0');
-    setNewTaskError(null);
     setHistoryModalTask(null);
     setHistoryEntries([]);
     setHistoryPage(1);
@@ -504,6 +513,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     invalidatePendingStatus,
     invalidatePendingQrPoll,
     invalidatePendingDirBrowse,
+    resetNewTaskValidation,
   ]);
 
   const activeTasks = getActiveAccountTasks(state);
@@ -836,7 +846,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (mutationBusy || folderPickerOpen) {
       return;
     }
-    setNewTaskError(null);
+    newTaskValidation.reset();
     setEditingTaskId(null);
     setNewTaskModalOpen(false);
   };
@@ -855,7 +865,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskMaxFileSizeMb('0');
     setNewTaskUploadLimitKbps('0');
     setNewTaskDownloadLimitKbps('0');
-    setNewTaskError(null);
+    newTaskValidation.reset();
     setNewTaskModalOpen(true);
   };
 
@@ -874,7 +884,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskMaxFileSizeMb(maxBytes > 0 ? String(Math.round((maxBytes / (1024 * 1024)) * 100) / 100) : '0');
     setNewTaskUploadLimitKbps(String(task.uploadLimitKbps ?? 0));
     setNewTaskDownloadLimitKbps(String(task.downloadLimitKbps ?? 0));
-    setNewTaskError(null);
+    newTaskValidation.reset();
     setNewTaskModalOpen(true);
   };
 
@@ -944,36 +954,53 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (mutationBusy) {
       return;
     }
-    setNewTaskError(null);
+    newTaskValidation.setFieldErrors({}, null, false);
     if (!state.activeAccount) {
-      setNewTaskError('请先连接云盘账号后再保存同步任务。');
+      newTaskValidation.setFormError('请先连接云盘账号后再保存同步任务。');
       return;
     }
     if (!newTaskName.trim()) {
-      setNewTaskError('请填写同步任务名称。');
+      const msg = '请填写同步任务名称。';
+      newTaskValidation.setFieldErrors({ name: msg }, null, true);
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     if (!newTaskNasPath.trim() || !newTaskCloudPath.trim()) {
-      setNewTaskError('请完整填写 NAS 目录与网盘远端目录。');
+      const msg = '请完整填写 NAS 目录与网盘远端目录。';
+      newTaskValidation.setFieldErrors(
+        {
+          ...(!newTaskNasPath.trim() ? { nasPath: msg } : {}),
+          ...(!newTaskCloudPath.trim() ? { cloudPath: msg } : {}),
+        },
+        null,
+        true,
+      );
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const maxFileSizeMbNum = Number(newTaskMaxFileSizeMb.trim() || '0');
     const uploadLimitNum = Number(newTaskUploadLimitKbps.trim() || '0');
     const downloadLimitNum = Number(newTaskDownloadLimitKbps.trim() || '0');
-    if (
-      !Number.isFinite(maxFileSizeMbNum) ||
-      maxFileSizeMbNum < 0 ||
-      !Number.isFinite(uploadLimitNum) ||
-      uploadLimitNum < 0 ||
-      !Number.isFinite(downloadLimitNum) ||
-      downloadLimitNum < 0
-    ) {
-      setNewTaskError('单文件大小上限与限速数值须为大于等于 0 的有效数字（0 表示不限）。');
+    const maxFileSizeInvalid = !Number.isFinite(maxFileSizeMbNum) || maxFileSizeMbNum < 0;
+    const uploadLimitInvalid = !Number.isFinite(uploadLimitNum) || uploadLimitNum < 0;
+    const downloadLimitInvalid = !Number.isFinite(downloadLimitNum) || downloadLimitNum < 0;
+    if (maxFileSizeInvalid || uploadLimitInvalid || downloadLimitInvalid) {
+      const msg = '单文件大小上限与限速数值须为大于等于 0 的有效数字（0 表示不限）。';
+      newTaskValidation.setFieldErrors(
+        {
+          ...(maxFileSizeInvalid ? { maxFileSize: msg } : {}),
+          ...(uploadLimitInvalid ? { uploadLimit: msg } : {}),
+          ...(downloadLimitInvalid ? { downloadLimit: msg } : {}),
+        },
+        null,
+        true,
+      );
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNewTaskError(
+      newTaskValidation.setFormError(
         formatBackendUnavailableMessage(
           `${editingTaskId ? '更新' : '创建'}${providerMeta.providerName}同步任务`,
         ),
@@ -1005,14 +1032,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, endpoint, payload);
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(
+        newTaskValidation.setFormError(
           res.error ?? `${editingTaskId ? '更新' : '创建'}${providerMeta.providerName}同步任务失败。`,
         );
         return;
       }
       const savedName = newTaskName.trim();
       const wasEditing = Boolean(editingTaskId);
-      setNewTaskError(null);
+      newTaskValidation.reset();
       setEditingTaskId(null);
       setNewTaskModalOpen(false);
       await fetchLiveTasks({ advanceStatusSeq: true });
@@ -1933,6 +1960,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         closeAriaLabel={editingTaskId ? '关闭编辑同步任务弹窗' : '关闭新建同步任务弹窗'}
         closeButtonAutoFocus
         onClose={handleCloseNewTaskModal}
+        footerError={newTaskValidation.activeError}
+        footerErrorId={newTaskErrorId}
+        footerErrorTestId="cloudsync-new-task-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
@@ -1950,7 +1980,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+        <div ref={newTaskFormRef} className="hg-workbench-stack" style={{ gap: 14 }}>
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-name">
                   任务名称
@@ -1961,9 +1991,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   className="hg-input"
                   disabled={mutationBusy}
                   value={newTaskName}
+                  {...newTaskValidation.getFieldAriaProps('name', { errorId: newTaskErrorId })}
                   onChange={(e) => {
                     setNewTaskName(e.target.value);
-                    setNewTaskError(null);
+                    newTaskValidation.clearFieldError('name');
                   }}
                   data-testid="cloudsync-new-task-name-input"
                 />
@@ -1979,7 +2010,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   value={newTaskDirection}
                   onChange={(nextId) => {
                     setNewTaskDirection(nextId as CloudSyncDirection);
-                    setNewTaskError(null);
+                    newTaskValidation.setFormError(null);
                   }}
                   options={[
                     {
@@ -2008,7 +2039,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   disabled={mutationBusy}
                   onChange={(nextPolicy) => {
                     setNewTaskConflictPolicy(nextPolicy);
-                    setNewTaskError(null);
+                    newTaskValidation.setFormError(null);
                   }}
                   testId="cloudsync-conflict-policy-picker"
                 />
@@ -2025,6 +2056,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     readOnly
                     className="hg-input hg-tabular-nums"
                     value={newTaskNasPath}
+                    {...newTaskValidation.getFieldAriaProps('nasPath', { errorId: newTaskErrorId })}
                   />
                   <button
                     id="cloudsync-choose-nas-btn"
@@ -2051,9 +2083,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     className="hg-input hg-tabular-nums"
                     disabled={mutationBusy}
                     value={newTaskCloudPath}
+                    {...newTaskValidation.getFieldAriaProps('cloudPath', { errorId: newTaskErrorId })}
                     onChange={(e) => {
                       setNewTaskCloudPath(e.target.value);
-                      setNewTaskError(null);
+                      newTaskValidation.clearFieldError('cloudPath');
                     }}
                   />
                 </div>
@@ -2120,11 +2153,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 disabled={mutationBusy}
                 onChange={(nextSchedule) => {
                   setNewTaskSchedule(nextSchedule);
-                  setNewTaskError(null);
+                  newTaskValidation.setFormError(null);
                 }}
                 testId="cloudsync-schedule-picker"
               />
-
               {/* File exclusion rules */}
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-exclude-globs">
@@ -2139,7 +2171,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   value={newTaskExcludeGlobs}
                   onChange={(e) => {
                     setNewTaskExcludeGlobs(e.target.value);
-                    setNewTaskError(null);
+                    newTaskValidation.setFormError(null);
                   }}
                   data-testid="cloudsync-exclude-globs-input"
                 />
@@ -2158,7 +2190,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   value={newTaskExcludeExtensions}
                   onChange={(e) => {
                     setNewTaskExcludeExtensions(e.target.value);
-                    setNewTaskError(null);
+                    newTaskValidation.setFormError(null);
                   }}
                   data-testid="cloudsync-exclude-extensions-input"
                 />
@@ -2179,9 +2211,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassNumberInput
                     id="cloudsync-max-file-size-mb"
                     value={newTaskMaxFileSizeMb}
+                    {...newTaskValidation.getFieldAriaProps('maxFileSize', {
+                      errorId: newTaskErrorId,
+                    })}
                     onChange={(val) => {
                       setNewTaskMaxFileSizeMb(val);
-                      setNewTaskError(null);
+                      newTaskValidation.clearFieldError('maxFileSize');
                     }}
                     min={0}
                     step={50}
@@ -2198,9 +2233,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassNumberInput
                     id="cloudsync-upload-limit-kbps"
                     value={newTaskUploadLimitKbps}
+                    {...newTaskValidation.getFieldAriaProps('uploadLimit', {
+                      errorId: newTaskErrorId,
+                    })}
                     onChange={(val) => {
                       setNewTaskUploadLimitKbps(val);
-                      setNewTaskError(null);
+                      newTaskValidation.clearFieldError('uploadLimit');
                     }}
                     min={0}
                     step={128}
@@ -2217,9 +2255,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassNumberInput
                     id="cloudsync-download-limit-kbps"
                     value={newTaskDownloadLimitKbps}
+                    {...newTaskValidation.getFieldAriaProps('downloadLimit', {
+                      errorId: newTaskErrorId,
+                    })}
                     onChange={(val) => {
                       setNewTaskDownloadLimitKbps(val);
-                      setNewTaskError(null);
+                      newTaskValidation.clearFieldError('downloadLimit');
                     }}
                     min={0}
                     step={128}
@@ -2230,16 +2271,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   />
                 </div>
               </div>
-
-              {newTaskError ? (
-                <div
-                  className="hg-modal-danger-box"
-                  role="alert"
-                  data-testid="cloudsync-new-task-error"
-                >
-                  {newTaskError}
-                </div>
-              ) : null}
         </div>
       </HyperGlassModal>
 
@@ -2430,7 +2461,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           onConfirm={(selected) => {
             invalidatePendingDirBrowse();
             setNewTaskNasPath(selected);
-            setNewTaskError(null);
+            newTaskValidation.clearFieldError('nasPath');
             setFolderPickerOpen(false);
           }}
         />
