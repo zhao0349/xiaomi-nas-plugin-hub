@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Sequence
+from collections.abc import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from hub.manifest import MANIFEST_FORMAT_COMPAT, MANIFEST_FORMAT_DECLARATIVE
 from hub.mirror_transport import parse_github_mirrors_input, validate_github_mirrors
 from hub.signing import ensure_signing_key, public_key_der_sha256
 from scripts import publish_signed_release as publication
@@ -23,6 +24,7 @@ from scripts.prepare_catalog_branch import _read_index, make_mirrors_candidate, 
 
 OFFICIAL = ROOT / ".github/release-signing.pub"
 CATALOG_REF = publication.CATALOG_REF
+DECLARATIVE_CATALOG_REF = publication.DECLARATIVE_CATALOG_REF
 
 
 def _git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
@@ -137,16 +139,104 @@ def prepare_mirrors_update(
             public_key=public_key,
             signing_key=signing_key,
             output=candidate_dir,
+            manifest_format=MANIFEST_FORMAT_COMPAT,
         )
         verify_mirrors_candidate(
             current=current,
             candidate=candidate_dir,
             expected_mirrors=validated,
             public_key=public_key,
+            manifest_format=MANIFEST_FORMAT_COMPAT,
         )
         (output / "base.txt").write_text(head + "\n", encoding="ascii")
         (output / "mirrors.json").write_text(json.dumps(validated) + "\n", encoding="utf-8")
+
+        v2_head = _branch_head(repo_dir, DECLARATIVE_CATALOG_REF)
+        if v2_head:
+            current_v2 = _export_index(repo_dir, v2_head, work / "current-v2")
+            candidate_v2_dir = output / "catalog-v2"
+            make_mirrors_candidate(
+                current=current_v2,
+                github_mirrors=validated,
+                public_key=public_key,
+                signing_key=signing_key,
+                output=candidate_v2_dir,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            verify_mirrors_candidate(
+                current=current_v2,
+                candidate=candidate_v2_dir,
+                expected_mirrors=validated,
+                public_key=public_key,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+            (output / "base-v2.txt").write_text(v2_head + "\n", encoding="ascii")
         return proposed
+
+
+def _publish_single_catalog_mirrors(
+    *,
+    catalog_ref: str,
+    manifest_format: str,
+    base: str,
+    candidate_dir: Path,
+    validated: list[str],
+    repo_dir: Path,
+    public_key: Path,
+    work: Path,
+    label: str,
+) -> bool:
+    current_head = _branch_head(repo_dir, catalog_ref)
+    if not current_head:
+        raise ValueError(f"Catalog branch {catalog_ref} does not exist")
+    current_dir = _export_index(repo_dir, current_head, work / f"current-{label}")
+    if current_head != base:
+        current_doc = _read_index(current_dir, public_key, manifest_format=manifest_format)
+        if current_doc.get("githubMirrors") == validated:
+            print(f"{label} githubMirrors already updated to requested list")
+            return False
+        raise RuntimeError(f"CATALOG_BASE_CHANGED: {label} advanced; re-run update-catalog-mirrors workflow")
+
+    verify_mirrors_candidate(
+        current=current_dir,
+        candidate=candidate_dir,
+        expected_mirrors=validated,
+        public_key=public_key,
+        manifest_format=manifest_format,
+    )
+    if _read_index(current_dir, public_key, manifest_format=manifest_format) == _read_index(
+        candidate_dir, public_key, manifest_format=manifest_format
+    ):
+        print(f"{label} githubMirrors already matches requested list")
+        return False
+
+    commit = _commit_catalog_directory(
+        repo_dir,
+        candidate_dir,
+        base,
+        f"Update {label} githubMirrors ({len(validated)} mirror(s))",
+    )
+    push = subprocess.run(
+        ["git", "-C", str(repo_dir), "push", f"--force-with-lease={catalog_ref}:{base}", "origin", f"{commit}:{catalog_ref}"],
+        capture_output=True,
+        text=True,
+    )
+    if push.returncode:
+        actual = _branch_head(repo_dir, catalog_ref)
+        if actual == base:
+            push.check_returncode()
+        if actual is not None:
+            actual_doc = _read_index(
+                _export_index(repo_dir, actual, work / f"raced-{label}"),
+                public_key,
+                manifest_format=manifest_format,
+            )
+            if actual_doc.get("githubMirrors") == validated:
+                print(f"{label} githubMirrors already updated concurrently")
+                return False
+        raise RuntimeError(f"CATALOG_BASE_CHANGED: {label} advanced; re-run update-catalog-mirrors workflow")
+    print(f"Updated {label} githubMirrors to {validated} ({commit})")
+    return True
 
 
 def publish_mirrors_update(
@@ -162,53 +252,45 @@ def publish_mirrors_update(
     if staged_mirrors != validated:
         raise ValueError("Requested githubMirrors differ from the staged signed artifact")
     candidate_dir = input_dir / "catalog"
+    v2_base_file = input_dir / "base-v2.txt"
+    v2_candidate_dir = input_dir / "catalog-v2"
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        current_head = _branch_head(repo_dir, CATALOG_REF)
-        if not current_head:
-            raise ValueError("Catalog branch does not exist")
-        current_dir = _export_index(repo_dir, current_head, work / "current")
-        if current_head != base:
-            current_doc = _read_index(current_dir, public_key)
-            if current_doc.get("githubMirrors") == validated:
-                print("Catalog githubMirrors already updated to requested list")
-                return False
-            raise RuntimeError("CATALOG_BASE_CHANGED: catalog advanced; re-run update-catalog-mirrors workflow")
-
-        verify_mirrors_candidate(
-            current=current_dir,
-            candidate=candidate_dir,
-            expected_mirrors=validated,
+        updated_compat = _publish_single_catalog_mirrors(
+            catalog_ref=CATALOG_REF,
+            manifest_format=MANIFEST_FORMAT_COMPAT,
+            base=base,
+            candidate_dir=candidate_dir,
+            validated=validated,
+            repo_dir=repo_dir,
             public_key=public_key,
+            work=work,
+            label="catalog",
         )
-        if _read_index(current_dir, public_key) == _read_index(candidate_dir, public_key):
-            print("Catalog githubMirrors already matches requested list")
-            return False
-
-        commit = _commit_catalog_directory(
-            repo_dir,
-            candidate_dir,
-            base,
-            f"Update catalog githubMirrors ({len(validated)} mirror(s))",
-        )
-        push = subprocess.run(
-            ["git", "-C", str(repo_dir), "push", f"--force-with-lease={CATALOG_REF}:{base}", "origin", f"{commit}:{CATALOG_REF}"],
-            capture_output=True,
-            text=True,
-        )
-        if push.returncode:
-            actual = _branch_head(repo_dir, CATALOG_REF)
-            if actual == base:
-                push.check_returncode()
-            if actual is not None:
-                actual_doc = _read_index(_export_index(repo_dir, actual, work / "raced"), public_key)
-                if actual_doc.get("githubMirrors") == validated:
-                    print("Catalog githubMirrors already updated concurrently")
-                    return False
-            raise RuntimeError("CATALOG_BASE_CHANGED: catalog advanced; re-run update-catalog-mirrors workflow")
-        print(f"Updated catalog githubMirrors to {validated} ({commit})")
-        return True
+        v2_head = _branch_head(repo_dir, DECLARATIVE_CATALOG_REF)
+        updated_v2 = False
+        if v2_head is None:
+            if v2_base_file.exists():
+                raise RuntimeError("CATALOG_BASE_CHANGED: catalog-v2 disappeared; re-run update-catalog-mirrors workflow")
+        elif not v2_base_file.exists():
+            current_v2_dir = _export_index(repo_dir, v2_head, work / "current-v2-check")
+            current_v2_doc = _read_index(current_v2_dir, public_key, manifest_format=MANIFEST_FORMAT_DECLARATIVE)
+            if current_v2_doc.get("githubMirrors") != validated:
+                raise RuntimeError("CATALOG_BASE_CHANGED: catalog-v2 was created after prepare; re-run update-catalog-mirrors workflow")
+        else:
+            updated_v2 = _publish_single_catalog_mirrors(
+                catalog_ref=DECLARATIVE_CATALOG_REF,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+                base=v2_base_file.read_text(encoding="ascii").strip(),
+                candidate_dir=v2_candidate_dir,
+                validated=validated,
+                repo_dir=repo_dir,
+                public_key=public_key,
+                work=work,
+                label="catalog-v2",
+            )
+        return updated_compat or updated_v2
 
 
 def main(argv: list[str] | None = None) -> int:

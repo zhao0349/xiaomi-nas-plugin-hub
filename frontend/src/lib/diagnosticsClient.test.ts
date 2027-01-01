@@ -9,9 +9,7 @@ import { DiagnosticsModal } from '../components/DiagnosticsModal.tsx';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider.tsx';
 import {
   buildDiagnosticsDownloadEndpoint,
-  buildDiagnosticsEndpoint,
   formatDiagnosticsBytes,
-  serializeDiagnosticsSnapshot,
   summarizeDiagnosticsReport,
   type DiagnosticsReport, type ScopedDiagnosticsReport,
   newDiagnosticsQuery, buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, serializeScopedDiagnosticsSnapshot,
@@ -131,32 +129,9 @@ function buildSampleReport(overrides: Partial<DiagnosticsReport> = {}): Diagnost
   };
 }
 
-test('buildDiagnosticsEndpoint keeps logs disabled by default and formats windowMinutes cleanly', () => {
-  assert.equal(buildDiagnosticsEndpoint(false), 'api/diagnostics?includeLogs=0');
-  assert.equal(buildDiagnosticsEndpoint(true), 'api/diagnostics?includeLogs=1');
-  assert.equal(buildDiagnosticsEndpoint(true, 180), 'api/diagnostics?includeLogs=1&windowMinutes=180');
-  assert.equal(buildDiagnosticsEndpoint(false, 15), 'api/diagnostics?includeLogs=0&windowMinutes=15');
-  assert.equal(buildDiagnosticsEndpoint(true, 999), 'api/diagnostics?includeLogs=1&windowMinutes=180');
+test('buildDiagnosticsDownloadEndpoint and formatDiagnosticsBytes format parameters and sizes cleanly', () => {
   assert.equal(buildDiagnosticsDownloadEndpoint(false), 'api/diagnostics/download?includeLogs=0');
   assert.equal(buildDiagnosticsDownloadEndpoint(true, 180), 'api/diagnostics/download?includeLogs=1&windowMinutes=180');
-});
-
-test('serializeDiagnosticsSnapshot produces deterministic JSON text matching UTF-8 byte count', () => {
-  const report = buildSampleReport();
-  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json', {
-    androidNormalDownload: false,
-    windowsMicroApp: false,
-    browserHttp: true,
-  });
-  assert.equal(snapshot.filename, 'diag-sample.json');
-  assert.deepEqual(snapshot.downloadBridge, {
-    androidNormalDownload: false,
-    windowsMicroApp: false,
-    browserHttp: true,
-  });
-  assert.equal(snapshot.text, `${JSON.stringify(report, null, 2)}\n`);
-  assert.equal(snapshot.bytes, new TextEncoder().encode(snapshot.text).length);
-  assert.equal(snapshot.bytes <= 512 * 1024, true);
   assert.equal(formatDiagnosticsBytes(2048), '2.0 KiB');
 });
 
@@ -330,8 +305,12 @@ test('scoped query rejects unscoped/mismatched reports and separates view filter
   const html = renderToStaticMarkup(React.createElement(DiagnosticsModal, {
     query, packages: [], loading: false, error: null, snapshot,
     onQueryChange() {}, requestLogSettings: async () => { throw new Error('not requested'); },
+    onCopyJson() {},
   }));
   assert.ok(html.includes('仅筛选当前查看内容') && html.includes('hg-diagnostics-preview'));
+  assert.ok(html.includes('筛选预览日志') && html.includes('查看技术详情（原始 JSON）') && html.includes('复制当前页 JSON'));
+  assert.ok(html.includes('ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响'));
+  assert.ok(!html.includes('<details open'));
   assert.ok(!html.includes('hg-diagnostics-summary') && !html.includes('软件源与存储池'));
   assert.ok(html.includes('未知级别'));
   assert.ok(html.includes('aria-label="查看日志级别"') && html.includes('aria-label="查看日志来源"'));
@@ -340,23 +319,72 @@ test('scoped query rejects unscoped/mismatched reports and separates view filter
 
 test('DiagnosticsModal preserves overview summary and shows explicit time/export and paging controls', () => {
   const report = { ...buildSampleReport(), scope: { kind: 'overview' as const, pluginIds: [] },
+    truncated: true, truncationReasons: ['log_budget_dynamic_trimmed', 'future_unknown_reason'],
+    sectionStatus: { host: 'ok', preflight: 'ok', hub: 'ok', plugins: 'ok', logs: 'skipped', custom: 'mystery' },
     logs: { ...buildSampleReport().logs, entries: [] }, pagination: { page: 1, hasMore: true, nextCursor: "opaque", totalEntries: 210, pageSize: 200 } };
   const settings = async () => { throw new Error('not requested'); };
   const overview = newDiagnosticsQuery();
   const overviewSnapshot = serializeScopedDiagnosticsSnapshot(report, overview, 'diag.zip');
   const common = { packages: [], loading: false, error: null, downloadNotice: { tone: 'info' as const, text: '客户端已响应下载请求' },
-    onQueryChange() {}, requestLogSettings: settings };
+    onQueryChange() {}, requestLogSettings: settings, onCopyJson() {} };
   const html = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: overview, snapshot: overviewSnapshot }));
-  for (const token of ['hg-diagnostics-modal','hg-diagnostics-download-notice','客户端已响应下载请求','hg-diagnostics-summary','hg-diagnostics-preview','Hub v1.3.4','Schema v2','系统概况（不含日志）']) assert.ok(html.includes(token), token);
+  for (const token of [
+    'hg-diagnostics-modal',
+    'hg-diagnostics-download-notice',
+    '客户端已响应下载请求',
+    'hg-diagnostics-summary',
+    'hg-diagnostics-preview',
+    'Hub v1.3.4',
+    '诊断格式第 2 版',
+    '系统概况（不含日志）',
+    '设备概览',
+    '系统数据盘',
+    '临时空间',
+    '主存储池已挂载',
+    '高级日志设置',
+    '查看技术详情（原始 JSON）',
+    '复制当前页 JSON',
+    '设备信息 正常',
+    '其他模块 未知状态',
+    '日志超出体积上限已裁剪',
+    '部分内容已按安全上限裁剪',
+  ]) assert.ok(html.includes(token), token);
+  assert.ok(!html.includes('<details open'), 'details disclosures must stay collapsed by default');
+  for (const jargon of ['Schema v2', 'host=ok', '/data ', '/tmp ', '/nas/pool0', '易失日志', '白名单采集只读诊断信息']) {
+    assert.ok(!html.includes(jargon), `unexpected technical jargon in modal: ${jargon}`);
+  }
   assert.ok(!html.includes('hg-diag-window-180'));
   assert.ok(html.includes('aria-label="导出范围"') && html.includes('hg-picker-trigger'));
   const all = { ...overview, scope: 'all' as const, windowMinutes: 0 };
   const allSnap = serializeScopedDiagnosticsSnapshot({ ...report, scope: { kind: 'all', pluginIds: [] },
     options: { ...report.options, windowMinutes: 0, includeLogs: true },
-    logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'UNKNOWN', message: 'example', truncated: true }] },
+    logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'ERROR', message: 'example', truncated: true }] },
   }, all);
   const allHtml = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: all, snapshot: allSnap }));
-  for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP']) assert.ok(allHtml.includes(token), token);
+  for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP','筛选预览日志','ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响','[错误]']) assert.ok(allHtml.includes(token), token);
+  assert.ok(!allHtml.includes('<details open'));
+
+  const filteredQuery = { ...overview, scope: 'all' as const, windowMinutes: 60, level: 'error' as const, keyword: 'failed' };
+  const filteredSnap = serializeScopedDiagnosticsSnapshot({
+    ...report,
+    scope: { kind: 'all', pluginIds: [] },
+    options: { ...report.options, windowMinutes: 60, includeLogs: true },
+    logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'ERROR', message: 'sync failed', truncated: false }] },
+    pagination: { page: 1, hasMore: true, nextCursor: 'cursor-2', totalEntries: 70, pageSize: 200 },
+  }, filteredQuery);
+  const filteredPreviewParams = new URL(buildScopedDiagnosticsEndpoint(filteredQuery), 'https://test.invalid').searchParams;
+  const filteredExportParams = new URL(buildScopedDiagnosticsEndpoint(filteredQuery, true), 'https://test.invalid').searchParams;
+  assert.equal(filteredPreviewParams.get('level'), 'error');
+  assert.equal(filteredPreviewParams.get('keyword'), 'failed');
+  assert.deepEqual([...filteredExportParams.keys()].sort(), ['scope', 'windowMinutes']);
+  assert.equal(filteredExportParams.get('scope'), 'all');
+  assert.equal(filteredExportParams.get('windowMinutes'), '60');
+  const filteredHtml = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: filteredQuery, snapshot: filteredSnap }));
+  assert.ok(!filteredHtml.includes('<details open'));
+  const outsideDetailsHtml = filteredHtml.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '');
+  assert.ok(outsideDetailsHtml.includes('ZIP 按所选范围和回溯窗口重新采集，不受预览筛选影响'));
+  assert.ok(outsideDetailsHtml.includes('当前页 1 条 / 筛选后共 70 条'));
+  assert.ok(filteredHtml.includes('<summary class="hg-diag-disclosure-summary">筛选预览日志</summary>'));
 });
 
 test('ThemeSwitch renders compact icon-only controls and Hub overflow menu houses theme/diagnostics/logout', () => {
@@ -376,5 +404,5 @@ test('ThemeSwitch renders compact icon-only controls and Hub overflow menu house
   assert.ok(appSrc.includes('hg-menu-theme-section'));
   assert.ok(appSrc.includes('主题切换'));
   assert.ok(appSrc.includes('id="diagnosticsBtn"') && appSrc.includes('role="menuitem"'));
-  assert.ok(modalSrc.includes('ariaLabel="导出范围"') && modalSrc.includes('日志记录与保留设置'));
+  assert.ok(modalSrc.includes('ariaLabel="导出范围"') && modalSrc.includes('高级日志设置'));
 });

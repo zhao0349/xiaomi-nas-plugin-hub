@@ -21,10 +21,10 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
 
@@ -59,14 +59,12 @@ from audio_meta import render_recorder_sidecar
 from xmp import render_xmp_sidecar
 from calllog import list_calllogs, merge_calllog_records, render_calllog_csv
 from contacts import (
-    build_phone_name_map,
     download_contact_avatar,
     extract_contact_avatars,
     fetch_contact_phone_map,
     fetch_contacts_initdata,
     fetch_contacts_vcard,
     inspect_contact_snapshots,
-    parse_vcard_contacts,
     prune_contact_snapshots,
     validate_vcard_export,
 )
@@ -106,10 +104,8 @@ from gallery import (
 )
 from ledger import AccountLedger, rebuild_scope
 from mipush import (
-    CONTACT_WATERMARK_NAME,
     DEFAULT_DEBOUNCE_SEC,
     NOTE_WATERMARK_NAME,
-    SMS_WATERMARK_NAME,
     TASK_TYPE_WATERMARKS,
     TODO_WATERMARK_NAME,
     WATERMARK_TO_TASK_TYPES,
@@ -209,6 +205,101 @@ def _media_filter_expands(old_filter: str, new_filter: str) -> bool:
     old_set = _MEDIA_FILTER_SETS.get(old_filter, _MEDIA_FILTER_SETS["all"])
     new_set = _MEDIA_FILTER_SETS.get(new_filter, _MEDIA_FILTER_SETS["all"])
     return bool(new_set - old_set)
+
+
+def _parse_failed_item_json(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_preserved_rebuild_failure_row(row: dict[str, Any], *, drive_item_missing: bool = False) -> bool:
+    if row.get("isRebuildConflict"):
+        return True
+    err_code = row.get("errorCode")
+    if err_code == "REBUILD_LOCAL_RETAINED":
+        return True
+    if err_code == "REBUILD_COPY_CHANGED":
+        if drive_item_missing or row.get("itemJson") in (None, "", "{}"):
+            return True
+    return False
+
+
+def _drive_top_folder_in_scope(task: dict[str, Any], top_fid: str) -> bool:
+    drive_scope = str(task.get("driveScope") or "all")
+    if drive_scope != "selected":
+        return True
+    clean_top = str(top_fid or "").strip()
+    if not clean_top:
+        return bool(task.get("includeDriveRootFiles", False))
+    selected_fids = {
+        str(fid).strip() for fid in (task.get("selectedDriveFolderIds") or []) if str(fid).strip()
+    }
+    return clean_top in selected_fids
+
+
+def _gallery_personal_scope_ids(task: dict[str, Any]) -> set[str]:
+    ids = {
+        str(aid).strip()
+        for aid in (task.get("selectedAlbumIds") or [])
+        if str(aid).strip()
+    }
+    ids.discard(PRIVATE_ALBUM_ID)
+    if bool(task.get("includePrivateAlbum", False)):
+        ids.add(PRIVATE_ALBUM_ID)
+    return ids
+
+
+def _failed_item_in_scope(
+    task: dict[str, Any],
+    row: dict[str, Any],
+    *,
+    parsed_item: dict[str, Any] | None = None,
+    drive_top_folder_id: str | None = None,
+) -> bool:
+    task_type = str(task.get("taskType") or "gallery")
+    if task_type == "gallery":
+        album_id = str(row.get("albumId") or "").strip()
+        is_shared = bool(row.get("isShared"))
+        if is_shared:
+            selected_shared = {
+                str(sid).strip() for sid in (task.get("selectedSharedAlbumIds") or []) if str(sid).strip()
+            }
+            if album_id not in selected_shared:
+                return False
+        elif album_id == PRIVATE_ALBUM_ID:
+            if not bool(task.get("includePrivateAlbum", False)):
+                return False
+        else:
+            selected_personal = {
+                str(aid).strip() for aid in (task.get("selectedAlbumIds") or []) if str(aid).strip()
+            }
+            selected_personal.discard(PRIVATE_ALBUM_ID)
+            if album_id not in selected_personal:
+                return False
+        media_filter = str(task.get("mediaFilter") or "all")
+        if media_filter != "all":
+            item = parsed_item if parsed_item is not None else _parse_failed_item_json(row.get("itemJson"))
+            if item:
+                return _item_matches_media_filter(item, media_filter)
+        return True
+    if task_type == "recorder":
+        selected_cats = set(task.get("selectedCategories") or VALID_RECORDER_CATEGORIES)
+        item = parsed_item if parsed_item is not None else _parse_failed_item_json(row.get("itemJson"))
+        raw_cat = (item.get("category") if isinstance(item, dict) else None) or row.get("albumId")
+        category = str(raw_cat or "").strip()
+        if not category:
+            return True
+        return category in selected_cats
+    if task_type == "drive":
+        if drive_top_folder_id is None:
+            return True
+        return _drive_top_folder_in_scope(task, drive_top_folder_id)
+    return True
 
 
 def _drive_rel_key(rel_path: str) -> tuple[str, ...]:
@@ -2207,6 +2298,30 @@ class MiCloudBackupService:
             self._persist_task_locked(
                 task_id, next_task, reset_target=not is_new and target_changed, start_rebuild=_start_rebuild,
             )
+            if (
+                not is_new
+                and not target_changed
+                and not _start_rebuild
+                and task_type == "gallery"
+                and not filter_expands
+            ):
+                added_personal = sorted(
+                    _gallery_personal_scope_ids(next_task) - _gallery_personal_scope_ids(prev)
+                )
+                if added_personal:
+                    try:
+                        if self._get_ledger(account_id).reset_album_cursors(task_id, added_personal) > 0:
+                            cursor_reset = True
+                    except Exception:
+                        pass
+            if (
+                not is_new
+                and not target_changed
+                and not _start_rebuild
+                and task_type in ("gallery", "recorder", "drive")
+                and (scope_changed or (task_type == "gallery" and priv_changed))
+            ):
+                self._prune_out_of_scope_failed_items_locked(next_task)
 
         self._clear_resolved_block_alerts()
         if not enabled or not next_task["realtimeEnabled"]:
@@ -2293,6 +2408,56 @@ class MiCloudBackupService:
         except Exception:
             return False
         return False
+
+    def _prune_out_of_scope_failed_items_locked(self, task: dict[str, Any]) -> int:
+        task_type = str(task.get("taskType") or "gallery")
+        if task_type not in ("gallery", "recorder", "drive"):
+            return 0
+        if task_type == "drive" and str(task.get("driveScope") or "all") != "selected":
+            return 0
+        task_id = str(task["id"])
+        account_id = str(task["accountId"])
+        ledger = self._get_ledger(account_id)
+        rows = ledger.list_non_conflict_failed_items(task_id, include_payload=True)
+        if not rows:
+            return 0
+        node_map: dict[str, dict[str, Any]] = {}
+        folder_map: dict[str, dict[str, Any]] = {}
+        if task_type == "drive":
+            all_nodes = ledger.list_drive_nodes(task_id)
+            node_map = {str(n["id"]): n for n in all_nodes}
+            folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
+        pruned_ids: list[str] = []
+        invalidate_albums: set[str] = set()
+        gallery_personal_scope = _gallery_personal_scope_ids(task) if task_type == "gallery" else set()
+        for row in rows:
+            if task_type == "drive":
+                item = node_map.get(str(row["itemId"]))
+                if _is_preserved_rebuild_failure_row(row, drive_item_missing=(item is None)):
+                    continue
+                if item is None:
+                    continue
+                rel_segs, top_fid = resolve_drive_tree_rel_path(item, folder_map, {})
+                if not rel_segs:
+                    continue
+                in_scope = _failed_item_in_scope(task, row, drive_top_folder_id=top_fid)
+            else:
+                if _is_preserved_rebuild_failure_row(row):
+                    continue
+                in_scope = _failed_item_in_scope(task, row)
+            if not in_scope:
+                pruned_ids.append(str(row["itemId"]))
+                if task_type == "gallery" and not row.get("isShared"):
+                    alb_id = str(row.get("albumId") or "").strip()
+                    if alb_id and alb_id not in gallery_personal_scope:
+                        invalidate_albums.add(alb_id)
+        if not pruned_ids:
+            return 0
+        return ledger.prune_failed_items(
+            task_id,
+            pruned_ids,
+            invalidate_cursor_albums=sorted(invalidate_albums),
+        )
 
     def _persist_task_locked(
         self,
@@ -3510,6 +3675,56 @@ class MiCloudBackupService:
         return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite",
                      "before_commit_hook": check_copy}
 
+    def _make_item_progress_emitter(
+        self,
+        stats: dict[str, int],
+        total_items: int | None,
+        allow_complete: bool,
+        *,
+        phase: str | None = None,
+        current_file: str | None = None,
+        file_total: int = 0,
+    ) -> Callable[..., None]:
+        default_phase = phase
+        default_current_file = current_file
+        default_file_total = file_total
+
+        def _emit(
+            *,
+            phase: str | None = None,
+            current_file: str | None = None,
+            bytes_val: int | None = None,
+            file_bytes: int = 0,
+            file_total: int | None = None,
+        ) -> None:
+            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+            effective_phase = default_phase if phase is None else phase
+            effective_file = default_current_file if current_file is None else current_file
+            effective_file_total = default_file_total if file_total is None else file_total
+            payload: dict[str, Any] = {
+                "downloaded": stats["downloaded"],
+                "skipped": stats["skipped"],
+                "failed": stats["failed"],
+                "processed": processed_now,
+                "totalItems": total_items,
+                "percent": _compute_progress_percent(
+                    processed_now,
+                    total_items,
+                    current_file_bytes=file_bytes,
+                    current_file_total=effective_file_total,
+                    allow_complete=allow_complete,
+                ),
+            }
+            if effective_phase is not None:
+                payload["phase"] = effective_phase
+            if effective_file is not None:
+                payload["currentFile"] = effective_file
+            if bytes_val is not None:
+                payload["bytes"] = bytes_val
+            self._update_progress(**payload)
+
+        return _emit
+
     def _process_single_item(
         self,
         *,
@@ -3526,36 +3741,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_item_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_item_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
@@ -3807,36 +3993,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_rec_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_rec_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or "").strip()
@@ -4082,27 +4239,14 @@ class MiCloudBackupService:
         self._prepare_pending_root_for_write(task, target_logical, consume=False)
         parent_logical = target_logical.rsplit("/", 1)[0]
 
-        def _emit_drive_progress(file_bytes: int = 0, bytes_val: int | None = None) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            kwargs: dict[str, Any] = {
-                "phase": "downloading",
-                "currentFile": rel_path_display,
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=size,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if bytes_val is not None:
-                kwargs["bytes"] = bytes_val
-            self._update_progress(**kwargs)
+        _emit_drive_progress = self._make_item_progress_emitter(
+            stats,
+            total_items,
+            allow_complete,
+            phase="downloading",
+            current_file=rel_path_display,
+            file_total=size,
+        )
 
         def _regular_sha1_matches(path: Path, accepted: set[str]) -> bool:
             if not accepted or path.is_symlink() or not path.exists() or not path.is_file():
@@ -7566,27 +7710,36 @@ class MiCloudBackupService:
                         )
                     elif mode == "retry_failed":
                         handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
-                        failed_rows = [
+                        raw_failed_rows = [
                             r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
                             if str(r["itemId"]) not in handled_incomplete
                         ]
-                        total_items = len(failed_rows) + len(handled_incomplete)
+                        eligible_rows: list[tuple[dict[str, Any], dict[str, Any] | None, bool]] = []
+                        for row in raw_failed_rows:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            if _is_preserved_rebuild_failure_row(row):
+                                eligible_rows.append((row, None, True))
+                                continue
+                            parsed_item = _parse_failed_item_json(row.get("itemJson"))
+                            if not _failed_item_in_scope(task, row, parsed_item=parsed_item):
+                                ledger.remove_failed_item(task_id, str(row["itemId"]))
+                                continue
+                            eligible_rows.append((row, parsed_item, False))
+                        total_items = len(eligible_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
                             processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if failed_rows else 100.0,
+                            percent=0.0 if eligible_rows else 100.0,
                         )
-                        for row in failed_rows:
+                        for row, item, is_retained in eligible_rows:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
-                            if row.get("errorCode") == "REBUILD_LOCAL_RETAINED" or (
-                                    row.get("errorCode") == "REBUILD_COPY_CHANGED" and row.get("itemJson") in (None, "", "{}")):
+                            if is_retained:
                                 stats["failed"] += 1  # Do not turn a retained conflict into a successful empty retry.
                                 continue
-                            try:
-                                item = json.loads(row["itemJson"])
-                            except ValueError:
+                            if item is None:
                                 continue
                             self._process_single_recording(
                                 task=task,
@@ -7673,7 +7826,7 @@ class MiCloudBackupService:
                         old_rows = ledger.iter_synced_items(task_id)
                         shared_previous_paths = _shared_drive_paths(old_rows)
                         handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
-                        failed_rows = [
+                        raw_failed_rows = [
                             r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
                             if str(r["itemId"]) not in handled_incomplete
                         ]
@@ -7682,25 +7835,38 @@ class MiCloudBackupService:
                         node_map = {str(n["id"]): n for n in all_nodes}
                         segment_map = _drive_segment_map(ledger, task_id, all_nodes, old_rows) if all_nodes else {}
                         path_claims = _DrivePathClaims(ledger, task_id, old_rows)
-                        total_items = len(failed_rows) + len(handled_incomplete)
+                        eligible_rows: list[tuple[dict[str, Any], dict[str, Any] | None, tuple[str, ...] | None, str, bool]] = []
+                        for row in raw_failed_rows:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            item = node_map.get(str(row["itemId"]))
+                            if _is_preserved_rebuild_failure_row(row, drive_item_missing=(item is None)):
+                                eligible_rows.append((row, item, None, "", True))
+                                continue
+                            if item is None:
+                                eligible_rows.append((row, None, None, "", False))
+                                continue
+                            rel_segs, top_fid = resolve_drive_tree_rel_path(item, folder_map, segment_map)
+                            if rel_segs and not _failed_item_in_scope(task, row, drive_top_folder_id=top_fid):
+                                ledger.remove_failed_item(task_id, str(row["itemId"]))
+                                continue
+                            eligible_rows.append((row, item, rel_segs, top_fid, False))
+                        total_items = len(eligible_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
                             processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if failed_rows else 100.0,
+                            percent=0.0 if eligible_rows else 100.0,
                         )
-                        for row in failed_rows:
+                        for row, item, rel_segs, top_fid, is_retained in eligible_rows:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
-                            item = node_map.get(str(row["itemId"]))
-                            if row.get("errorCode") == "REBUILD_LOCAL_RETAINED" or (
-                                    row.get("errorCode") == "REBUILD_COPY_CHANGED" and item is None):
+                            if is_retained:
                                 stats["failed"] += 1  # Keep unresolved conflicts; retry known copies via normal checks.
                                 continue
                             if item is None:
                                 stats["skipped"] += 1
                                 continue
-                            rel_segs, top_fid = resolve_drive_tree_rel_path(item, folder_map, segment_map)
                             if not rel_segs:
                                 if drive_node_definitely_unavailable(item, node_map):
                                     ledger.remove_failed_item(task_id, str(row["itemId"]))
@@ -8073,27 +8239,47 @@ class MiCloudBackupService:
                         )
                     elif mode == "retry_failed":
                         handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
-                        failed_rows = [
+                        raw_failed_rows = [
                             r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
                             if str(r["itemId"]) not in handled_incomplete
                         ]
-                        total_items = len(failed_rows) + len(handled_incomplete)
+                        eligible_rows: list[tuple[dict[str, Any], dict[str, Any] | None, bool]] = []
+                        gallery_personal_scope = _gallery_personal_scope_ids(task)
+                        for row in raw_failed_rows:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            if _is_preserved_rebuild_failure_row(row):
+                                eligible_rows.append((row, None, True))
+                                continue
+                            parsed_item = _parse_failed_item_json(row.get("itemJson"))
+                            if not _failed_item_in_scope(task, row, parsed_item=parsed_item):
+                                alb_id = str(row.get("albumId") or "").strip()
+                                inv_albums = (
+                                    [alb_id]
+                                    if (not row.get("isShared") and alb_id and alb_id not in gallery_personal_scope)
+                                    else []
+                                )
+                                ledger.prune_failed_items(
+                                    task_id,
+                                    [str(row["itemId"])],
+                                    invalidate_cursor_albums=inv_albums,
+                                )
+                                continue
+                            eligible_rows.append((row, parsed_item, False))
+                        total_items = len(eligible_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
                             processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if failed_rows else 100.0,
+                            percent=0.0 if eligible_rows else 100.0,
                         )
-                        for row in failed_rows:
+                        for row, item, is_retained in eligible_rows:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
-                            if row.get("errorCode") == "REBUILD_LOCAL_RETAINED" or (
-                                    row.get("errorCode") == "REBUILD_COPY_CHANGED" and row.get("itemJson") in (None, "", "{}")):
+                            if is_retained:
                                 stats["failed"] += 1  # Do not turn a retained conflict into a successful empty retry.
                                 continue
-                            try:
-                                item = json.loads(row["itemJson"])
-                            except ValueError:
+                            if item is None:
                                 continue
                             self._process_single_item(
                                 task=task,

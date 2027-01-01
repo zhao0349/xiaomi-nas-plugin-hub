@@ -5,8 +5,6 @@ import {
   pushModal,
   popTopModal,
   closeModalById,
-  getTopModal,
-  cycleFocusIndex,
   tabbableControls,
   nextModalTabStop,
   trapModalTabKey,
@@ -17,11 +15,15 @@ import {
   resolvePoppedTriggerId,
   focusElementWithoutScroll,
 } from '../components/ModalStack';
-import { focusIfUninterrupted } from '../components/useModalKeyboardFocus';
+import {
+  focusIfUninterrupted,
+  handoffFocusAfterRemoval,
+  resolveNeighborItemIds,
+} from '../components/useModalKeyboardFocus';
 
 test('ModalStack pushes nested modals and pops only the topmost layer on Escape/backdrop', () => {
   let state = createModalStackState<{ pkgId: string }>();
-  assert.equal(getTopModal(state), null);
+  assert.equal(state.stack.length, 0);
 
   state = pushModal(state, {
     id: 'parent-form',
@@ -37,18 +39,17 @@ test('ModalStack pushes nested modals and pops only the topmost layer on Escape/
   });
 
   assert.equal(state.stack.length, 2);
-  assert.equal(getTopModal(state)?.id, 'child-dir-picker');
+  assert.equal(state.stack[state.stack.length - 1]?.id, 'child-dir-picker');
 
   // First Escape pops only child-dir-picker and records its triggerElementId
   state = popTopModal(state);
   assert.equal(state.stack.length, 1);
-  assert.equal(getTopModal(state)?.id, 'parent-form');
+  assert.equal(state.stack[state.stack.length - 1]?.id, 'parent-form');
   assert.equal(state.lastRestoredTriggerId, 'btn-pick-dir');
 
   // Second Escape pops parent-form and restores focus to btn-new-task
   state = popTopModal(state);
   assert.equal(state.stack.length, 0);
-  assert.equal(getTopModal(state), null);
   assert.equal(state.lastRestoredTriggerId, 'btn-new-task');
 });
 
@@ -62,14 +63,6 @@ test('closeModalById removes targeted modal and records triggerElementId', () =>
   state = closeModalById(state, 'uninstall-dockerctl');
   assert.equal(state.stack.length, 0);
   assert.equal(state.lastRestoredTriggerId, 'uninstall-btn-dockerctl');
-});
-
-test('cycleFocusIndex wraps forward and backward within focusable controls', () => {
-  assert.equal(cycleFocusIndex(0, 3, false), 1);
-  assert.equal(cycleFocusIndex(2, 3, false), 0);
-  assert.equal(cycleFocusIndex(0, 3, true), 2);
-  assert.equal(cycleFocusIndex(2, 3, true), 1);
-  assert.equal(cycleFocusIndex(0, 0, false), -1);
 });
 
 test('resolvePoppedTriggerId respects explicit override and falls back to popped entry trigger', () => {
@@ -307,6 +300,102 @@ test('focusIfUninterrupted hands off when focus is lost, on origin, or stranded,
   assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
   assert.equal(doc.activeElement, codeInput);
   assert.equal(codeInput.focusCalls.length, 3);
+});
+
+test('resolveNeighborItemIds picks next row first, then previous row, or empty when alone', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  assert.deepEqual(resolveNeighborItemIds(rows, 'a'), ['b']);
+  assert.deepEqual(resolveNeighborItemIds(rows, 'b'), ['c', 'a']);
+  assert.deepEqual(resolveNeighborItemIds(rows, 'c'), ['b']);
+  assert.deepEqual(resolveNeighborItemIds([{ id: 'only' }], 'only'), []);
+  assert.deepEqual(resolveNeighborItemIds(rows, 'missing'), []);
+});
+
+test('handoffFocusAfterRemoval hands off to next enabled row or add button without stealing user-moved focus', () => {
+  const body = { tagName: 'BODY' };
+  const docEl = { tagName: 'HTML' };
+  const elements = new Map<string, ReturnType<typeof makeEl>>();
+  const shadowRoot = {
+    activeElement: null as unknown,
+    getElementById(id: string) {
+      return (elements.get(id) ?? null) as unknown as HTMLElement | null;
+    },
+  };
+  const doc = {
+    body,
+    documentElement: docEl,
+    activeElement: body as unknown,
+    getElementById() {
+      return null;
+    },
+  };
+  const makeEl = (id: string, opts: { disabled?: boolean; connected?: boolean } = {}) => {
+    const focusCalls: Array<FocusOptions | undefined> = [];
+    const el = {
+      id,
+      isConnected: opts.connected ?? true,
+      disabled: opts.disabled ?? false,
+      hidden: false,
+      style: {},
+      parentElement: null,
+      focusCalls,
+      ownerDocument: doc,
+      getRootNode: () => shadowRoot,
+      hasAttribute: () => false,
+      closest: () => null,
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled;
+      },
+      getClientRects() {
+        return [{ width: 40 }];
+      },
+      focus(focusOpts?: FocusOptions) {
+        focusCalls.push(focusOpts);
+        shadowRoot.activeElement = el;
+      },
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  const disabledNext = makeEl('row-2-delete', { disabled: true });
+  const prevRow = makeEl('row-1-delete');
+  const addBtn = makeEl('add-item-btn');
+  const userMovedBtn = makeEl('other-tab-btn');
+
+  // 1. Focus lost after removed row unmounts -> skips disabled next row and focuses previous row
+  shadowRoot.activeElement = null;
+  doc.activeElement = body;
+  assert.equal(
+    handoffFocusAfterRemoval(
+      shadowRoot as unknown as ShadowRoot,
+      [disabledNext.id, prevRow.id, addBtn.id],
+      null,
+    ),
+    true,
+  );
+  assert.equal(shadowRoot.activeElement, prevRow);
+
+  // 2. When no sibling rows remain -> falls back to list header/add button
+  prevRow.isConnected = false;
+  shadowRoot.activeElement = null;
+  assert.equal(
+    handoffFocusAfterRemoval(
+      shadowRoot as unknown as ShadowRoot,
+      [disabledNext.id, prevRow.id, addBtn.id],
+      null,
+    ),
+    true,
+  );
+  assert.equal(shadowRoot.activeElement, addBtn);
+
+  // 3. When user deliberately moved focus to another usable control -> does NOT steal focus
+  shadowRoot.activeElement = userMovedBtn;
+  assert.equal(
+    handoffFocusAfterRemoval(shadowRoot as unknown as ShadowRoot, [addBtn.id], null),
+    false,
+  );
+  assert.equal(shadowRoot.activeElement, userMovedBtn);
 });
 
 interface FakeElementOptions {

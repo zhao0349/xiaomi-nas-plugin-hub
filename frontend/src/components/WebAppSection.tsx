@@ -1,18 +1,22 @@
 import { useMenuKeyboard } from '../lib/useMenuKeyboard';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { FrontendHostChannel } from '../lib/navigation';
 import {
   buildLanDirectUrl,
+  filterWebAppCards,
   formatOpenModeLabel,
+  formatWebAppSectionSubCopy,
   isProxyOpenMode,
   type WebAppCardItem,
 } from '../lib/webApps';
+import { ConfirmActionModal, useConfirmAction } from './ConfirmActionModal';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { HyperGlassModal } from './HyperGlassModal';
 import { SrOnly } from './SrOnly';
 
 export interface WebAppSectionProps {
   apps: WebAppCardItem[];
+  totalCount?: number;
+  searchQuery?: string;
   loading: boolean;
   busyKey: string | null;
   hostChannel: FrontendHostChannel;
@@ -276,6 +280,8 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
 
 export const WebAppSection: React.FC<WebAppSectionProps> = ({
   apps,
+  totalCount,
+  searchQuery = '',
   loading,
   busyKey,
   hostChannel,
@@ -285,11 +291,18 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
   onTogglePin,
   onDeleteCard,
 }) => {
-  const [deleteTarget, setDeleteTarget] = useState<{
-    card: WebAppCardItem;
-    triggerId: string;
-  } | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const confirmAction = useConfirmAction();
+  const hasActiveSearch = searchQuery.trim().length > 0;
+  const visibleApps = useMemo(
+    () => filterWebAppCards(apps, searchQuery),
+    [apps, searchQuery],
+  );
+  const sectionSubCopy = formatWebAppSectionSubCopy({
+    hasActiveSearch,
+    matchedCount: visibleApps.length,
+    totalCount: typeof totalCount === 'number' ? totalCount : apps.length,
+    loading,
+  });
 
   return (
     <section
@@ -301,11 +314,7 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
         <div className="hg-webapp-heading-group">
           <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
           <span className="hg-webapp-section-sub tabular-nums">
-            {apps.length > 0
-              ? `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
-              : loading
-                ? '正在读取已保存的自定义 Web 应用卡片…'
-                : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面'}
+            {sectionSubCopy}
           </span>
         </div>
         <button
@@ -319,7 +328,57 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
         </button>
       </div>
 
-      {apps.length === 0 ? (
+      {visibleApps.length > 0 ? (
+        <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
+          {visibleApps.map((card) => (
+            <WebAppCard
+              key={card.key}
+              card={card}
+              busy={busyKey === card.key}
+              hostChannel={hostChannel}
+              hubUrl={hubUrl}
+              onEdit={onEditCard}
+              onTogglePin={onTogglePin}
+              onRequestDelete={(target, triggerId) =>
+                confirmAction.requestConfirm({
+                  modalId: `webapp-delete-${target.key}`,
+                  title: `删除「${target.name}」卡片？`,
+                  message: (
+                    <>
+                      删除操作会移除 Hub 中的卡片记录（<code>{target.key}</code>）、关联图标与小米原生投影入口，使既有的代理会话立即失效。
+                    </>
+                  ),
+                  info: (
+                    <>
+                      <strong>宿主机容器与数据完全不受影响</strong>
+                      ：底层 Docker 容器、镜像与挂载数据卷均保持原状。
+                    </>
+                  ),
+                  confirmLabel: (
+                    <>
+                      <HyperGlassIcon name="trash-uninstall" size={15} />
+                      <span>确认删除</span>
+                    </>
+                  ),
+                  busyLabel: (
+                    <>
+                      <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                      <span>正在删除…</span>
+                    </>
+                  ),
+                  cancelAutoFocus: true,
+                  cancelButtonClassName: 'hg-btn hg-btn-glass',
+                  triggerElementId: triggerId,
+                  onConfirm: async () => {
+                    const ok = await onDeleteCard(target);
+                    return ok ? { ok: true } : { ok: false, silent: true };
+                  },
+                })
+              }
+            />
+          ))}
+        </div>
+      ) : !hasActiveSearch ? (
         <div className="hg-webapp-empty-strip" data-testid="webapp-empty-strip">
           <div className="hg-webapp-empty-icon" aria-hidden="true">
             <HyperGlassIcon name="docker-box" size={20} />
@@ -333,89 +392,9 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
             </div>
           </div>
         </div>
-      ) : (
-        <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
-          {apps.map((card) => (
-            <WebAppCard
-              key={card.key}
-              card={card}
-              busy={busyKey === card.key}
-              hostChannel={hostChannel}
-              hubUrl={hubUrl}
-              onEdit={onEditCard}
-              onTogglePin={onTogglePin}
-              onRequestDelete={(target, triggerId) =>
-                setDeleteTarget({ card: target, triggerId })
-              }
-            />
-          ))}
-        </div>
-      )}
+      ) : null}
 
-      {deleteTarget && (
-        <HyperGlassModal
-          isOpen
-          modalId={`webapp-delete-${deleteTarget.card.key}`}
-          title={`删除「${deleteTarget.card.name}」卡片？`}
-          triggerElementId={deleteTarget.triggerId}
-          closeDisabled={deleting}
-          onClose={() => {
-            if (!deleting) {
-              setDeleteTarget(null);
-            }
-          }}
-          footer={({ onRequestClose }) => (
-            <>
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-glass"
-                disabled={deleting}
-                onClick={onRequestClose}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger-solid"
-                disabled={deleting}
-                onClick={async () => {
-                  const targetCard = deleteTarget.card;
-                  setDeleting(true);
-                  try {
-                    const ok = await onDeleteCard(targetCard);
-                    if (ok) {
-                      setDeleteTarget(null);
-                    }
-                  } finally {
-                    setDeleting(false);
-                  }
-                }}
-              >
-                {deleting ? (
-                  <>
-                    <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-                    <span>正在删除…</span>
-                  </>
-                ) : (
-                  <>
-                    <HyperGlassIcon name="trash-uninstall" size={15} />
-                    <span>确认删除</span>
-                  </>
-                )}
-              </button>
-            </>
-          )}
-        >
-          <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-            删除操作会移除 Hub 中的卡片记录（<code>{deleteTarget.card.key}</code>）、关联图标与小米原生投影入口，使既有的代理会话立即失效。
-          </p>
-          <div className="hg-modal-info-box">
-            <strong>宿主机容器与数据完全不受影响</strong>
-            ：底层 Docker 容器、镜像与挂载数据卷均保持原状。
-          </div>
-        </HyperGlassModal>
-      )}
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </section>
   );
 };
