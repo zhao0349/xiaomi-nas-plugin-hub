@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 from .installer import HubError, HubInstaller
 from .manifest import MANIFEST_FORMAT_DECLARATIVE, MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
-from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, Source, open_static_url
+from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG as RAW_CATALOG, Source, open_static_url
 from .mirror_transport import (
     COMPAT_CATALOG_BRANCH,
     DECLARATIVE_CATALOG_BRANCH,
