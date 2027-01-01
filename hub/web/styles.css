@@ -806,7 +806,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-coexistence-left {
-  flex: 1 1 260px;
+  flex: 0 1 auto;
   min-width: 0;
   line-height: 1.45;
 }
@@ -817,7 +817,6 @@ main.hg-main:focus:not(:focus-visible) {
   gap: 6px;
   white-space: nowrap;
   vertical-align: middle;
-  margin-right: 10px;
 }
 
 .hg-coexistence-note {
@@ -1036,6 +1035,15 @@ main.hg-main:focus:not(:focus-visible) {
   flex-shrink: 0;
 }
 
+.hg-official-popover-note {
+  margin: 8px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
 .hg-official-popover-foot {
   margin-top: 8px;
   padding-top: 6px;
@@ -1101,6 +1109,40 @@ main.hg-main:focus:not(:focus-visible) {
   width: fit-content;
   min-width: 0;
   max-width: 100%;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.hg-segmented::-webkit-scrollbar,
+.hg-segmented-group::-webkit-scrollbar {
+  display: none;
+}
+
+.hg-segmented.has-scroll-fade-left:not(.has-scroll-fade-right) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+}
+
+.hg-segmented.has-scroll-fade-right:not(.has-scroll-fade-left) {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+}
+
+.hg-segmented.has-scroll-fade-left.has-scroll-fade-right {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
 }
 
 .hg-segmented-item,
@@ -3576,7 +3618,20 @@ main.hg-main:focus:not(:focus-visible) {
   }
 
   .hg-main {
-    padding: 14px 14px 36px;
+    padding: 8px 14px 36px;
+    gap: 8px;
+  }
+
+  .hg-status-strip {
+    justify-content: space-between;
+    margin-bottom: 0;
+    padding: 7px 12px;
+    gap: 6px 10px;
+    font-size: 12px;
+  }
+
+  .hg-toolbar-row {
+    gap: 8px;
   }
 
   .hg-plugin-grid,
@@ -6530,6 +6585,12 @@ html {
   min-width: 0;
 }
 
+.hg-notif-item-time {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .hg-notif-item-actions {
   display: inline-flex;
   align-items: center;
@@ -6741,13 +6802,35 @@ html {
 
 .hg-uc-batch-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   padding: 6px 8px;
   border-radius: 9px;
   background: var(--surface-recessed);
   font-size: 12.5px;
+}
+
+.hg-uc-batch-item-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-uc-batch-item-error {
+  font-size: 11.5px;
+  color: var(--status-danger-text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.hg-uc-batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .hg-uc-batch-item-name {
@@ -6800,6 +6883,34 @@ html {
 }
 
 .hg-uc-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.hg-uc-stale-batch-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-uc-stale-batch-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hg-uc-stale-batch-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
