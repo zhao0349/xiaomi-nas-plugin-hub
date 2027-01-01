@@ -117,7 +117,7 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 
 ## 许可证
 
-项目原创代码、文档和九枚自绘图标采用 GNU General Public License 第 3 版（`GPL-3.0-only`）。第三方组件、上游补丁和素材各自的许可与署名随包提供。[许可全文](LICENSE) · [适用范围](COPYING.md) · [第三方来源](docs/UPSTREAMS.md)
+项目原创代码、文档和十枚自绘图标采用 GNU General Public License 第 3 版（`GPL-3.0-only`）。第三方组件、上游补丁和素材各自的许可与署名随包提供。[许可全文](LICENSE) · [适用范围](COPYING.md) · [第三方来源](docs/UPSTREAMS.md)
 
 ## 致谢
 
