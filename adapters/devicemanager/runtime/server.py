@@ -1021,7 +1021,8 @@ class UpsMonitor:
             now_bt = self.clock()
             with self._lock:
                 if (
-                    self._uci_cache_value is not None
+                    self._watch_waiters == 0
+                    and self._uci_cache_value is not None
                     and self._uci_cache_sig == sig
                     and self._last_state != "UPS"
                     and self._uci_cache_value[0] != "UPS"
@@ -1298,6 +1299,8 @@ class UpsMonitor:
             ):
                 return UPS_POLL_ACTIVE_SEC
             if self._last_state == "ADAPTER":
+                if self._uci_cache_sig is not None:
+                    return UPS_POLL_ACTIVE_SEC
                 return UPS_POLL_ADAPTER_IDLE_SEC
             return UPS_POLL_DISCONNECTED_IDLE_SEC
 
