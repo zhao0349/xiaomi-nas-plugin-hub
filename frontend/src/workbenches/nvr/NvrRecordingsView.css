@@ -37,7 +37,7 @@
 .nvr-archive-pages { margin-top: 16px; min-width: 0; }
 .nvr-page-nav { display: flex; align-items: center; gap: 4px; }
 .nvr-page-window { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 4px; overflow: hidden; }
-.nvr-page-window span { flex: none; width: 16px; text-align: center; }
+.nvr-page-window > span { flex: none; width: 16px; text-align: center; }
 .nvr-page-window .nvr-page-compact { width: auto; font-size: 13px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
 .nvr-page-nav .hg-btn { padding: 4px 6px; min-width: 32px; height: 36px; font-variant-numeric: tabular-nums; }
 .nvr-page-nav .is-current { opacity: 1; font-weight: bold; box-shadow: inset 0 0 0 2px currentColor; }
@@ -53,7 +53,7 @@
   .nvr-page-nav > .hg-btn { min-width: 26px; }
   .nvr-page-window { gap: 2px; }
   .nvr-page-window .hg-btn { min-width: 28px; padding: 4px 5px; }
-  .nvr-page-window span:not(.nvr-page-compact) { width: 12px; }
+  .nvr-page-window > span:not(.nvr-page-compact) { width: 12px; }
 }
 .nvr-bulk-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 190; }
 .nvr-bulk-overlay > .hg-modal-backdrop, .nvr-sheet-layer > .hg-picker-sheet-backdrop { position: absolute; inset: auto; left: var(--nvr-overlay-x); top: var(--nvr-overlay-y); width: var(--nvr-overlay-width); height: var(--nvr-overlay-height); box-sizing: border-box; pointer-events: auto; }
