@@ -739,6 +739,124 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
+    def test_flat_album_rebuild_bounds_directory_scans_and_name_normalization(self) -> None:
+        count = 50
+        for mode in ("identical", "cloud_only"):
+            with self.subTest(mode=mode):
+                self.backup = self.data / f"flat-{mode}"
+                self.backup.mkdir()
+                self.logical = f"/nas/pool0/u100/data/flat-{mode}"
+                self.fetches.clear()
+                manifest = []
+                for idx in range(count):
+                    rel = f"旅行相册/照片_{idx:04d}.jpg"
+                    data = f"{mode}-photo-{idx}".encode()
+                    manifest.append(self.cloud(f"{mode}-{idx}", rel, data))
+                    if mode == "identical":
+                        self.local(rel, data)
+                plan = self.plan(manifest)
+                self.assertTrue(plan.complete, plan.issues)
+
+                with mock.patch("os.scandir", wraps=os.scandir) as scandir, \
+                     mock.patch.object(rebuild, "drive_smb_name_key", wraps=rebuild.drive_smb_name_key) as smb_key:
+                    result = self.apply(plan)
+
+                self.assertEqual(len(result.verified), count)
+                self.assertLessEqual(scandir.call_count, 5)
+                self.assertLess(smb_key.call_count, count * 2)
+                if mode == "cloud_only":
+                    self.assertEqual(len(self.fetches), count)
+                else:
+                    self.assertEqual(self.fetches, [])
+
+    def test_mid_run_external_smb_alias_raises_rebuild_changed(self) -> None:
+        # 1. Alias injected mid-loop during identical run is caught before verifying next file.
+        self.local("album/a.jpg", b"a")
+        self.local("album/b.jpg", b"b")
+        plan = self.plan([self.cloud("a", "album/a.jpg", b"a"), self.cloud("b", "album/b.jpg", b"b")])
+        self.assertTrue(plan.complete, plan.issues)
+
+        def inject_on_first(items) -> None:
+            self.remember(items)
+            if items and items[0].item_id == "a":
+                (self.backup / "album" / "B.JPG").write_bytes(b"external")
+
+        with self.assertRaises(rebuild.RebuildError) as ctx:
+            rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=inject_on_first,
+            )
+        self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
+
+        # 2. Alias injected after the last item is caught by deduplicated post-loop recheck.
+        self.backup = self.data / "post-loop"
+        self.backup.mkdir()
+        self.logical = "/nas/pool0/u100/data/post-loop"
+        self.local("album/a.jpg", b"a")
+        self.local("album/b.jpg", b"b")
+        plan = self.plan([self.cloud("a2", "album/a.jpg", b"a"), self.cloud("b2", "album/b.jpg", b"b")])
+        self.assertTrue(plan.complete, plan.issues)
+
+        def inject_on_last(items) -> None:
+            self.remember(items)
+            if items and items[0].item_id == "b2":
+                (self.backup / "album" / "A.JPG").write_bytes(b"external")
+
+        with self.assertRaises(rebuild.RebuildError) as ctx:
+            rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=inject_on_last,
+            )
+        self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
+
+        # 3. Alias injected during cloud_only fetch is caught before staging/publish.
+        self.backup = self.data / "cloud-alias"
+        self.backup.mkdir()
+        self.logical = "/nas/pool0/u100/data/cloud-alias"
+        plan = self.plan([self.cloud("c1", "album/a.jpg", b"a"), self.cloud("c2", "album/b.jpg", b"b")])
+        self.assertTrue(plan.complete, plan.issues)
+
+        def fetch_with_external_alias(entry) -> bytes:
+            if entry.item_id == "c2":
+                (self.backup / "album" / "B.JPG").write_bytes(b"external")
+            return self.fetch(entry)
+
+        with self.assertRaises(rebuild.RebuildError) as ctx:
+            rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=fetch_with_external_alias,
+                check_ownership=self.check_owner, record_verified=self.remember,
+            )
+        self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
+
+    def test_write_through_index_does_not_mask_pre_mutation_external_alias(self) -> None:
+        self.backup = self.data / "pre-mutation-guard"
+        self.backup.mkdir()
+        self.logical = "/nas/pool0/u100/data/pre-mutation-guard"
+        plan = self.plan([self.cloud("a", "album/a.jpg", b"a"), self.cloud("b", "album/b.jpg", b"b")])
+        self.assertTrue(plan.complete, plan.issues)
+
+        real_stat_entry = rebuild._stat_entry
+        staged_stats = 0
+        injected = False
+
+        def stat_and_inject_before_publish(path: Path, rel: str):
+            nonlocal staged_stats, injected
+            result = real_stat_entry(path, rel)
+            # Trigger on the second staged stat (inside publish(), after _validate_destination
+            # and right before capture_stamp + _publish_verified_file).
+            if rel == "album/a.jpg" and path.parent.name == rebuild.TEMP_STAGING_DIR_NAME:
+                staged_stats += 1
+                if staged_stats == 2 and not injected:
+                    injected = True
+                    (self.backup / "album" / "B.JPG").write_bytes(b"external")
+            return result
+
+        with mock.patch.object(rebuild, "_stat_entry", side_effect=stat_and_inject_before_publish), \
+             self.assertRaises(rebuild.RebuildError) as ctx:
+            self.apply(plan)
+        self.assertTrue(injected)
+        self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
+
 
 if __name__ == "__main__":
     unittest.main()
