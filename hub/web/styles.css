@@ -41,6 +41,7 @@
   --text-disabled: #94A3B8;
 
   --accent-primary: #1664FF;
+  --accent-primary-text: #0B4FD4;
   --accent-primary-hover: #0E53DB;
   --accent-telemetry: #FF6900;
   --hg-task-progress-gradient: linear-gradient(90deg, #1664FF 0%, #0EA5E9 52%, #7C3AED 100%);
@@ -229,6 +230,7 @@
   --text-disabled: #475569;
 
   --accent-primary: #3B82F6;
+  --accent-primary-text: #7BB8FF;
   --accent-primary-hover: #2563EB;
   --accent-telemetry: #FF7A1A;
   --hg-task-progress-gradient: linear-gradient(90deg, #3B82F6 0%, #38BDF8 50%, #A78BFA 100%);
@@ -1365,7 +1367,7 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-segmented-item.is-selected .hg-segmented-count,
 .hg-segmented-item.is-active .hg-segmented-count {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 600;
 }
 
@@ -3175,7 +3177,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-chart-readout-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-chart-readout-time {
@@ -3244,7 +3246,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-chart-popover-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   line-height: 1.3;
 }
 
@@ -4539,7 +4541,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-picker-option-check {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 700;
   font-size: 13px;
   flex-shrink: 0;
@@ -5031,7 +5033,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-sheet-dualline-check {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 700;
   font-size: 15px;
 }
@@ -5127,7 +5129,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-folder-crumb.is-current {
   background: var(--surface-recessed);
   border-color: var(--border-hairline);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 600;
 }
 
@@ -5230,7 +5232,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-folder-tree-badge {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-folder-new-row {
@@ -5374,7 +5376,7 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-number-step:hover:not(:disabled) {
   background: var(--surface-glass-2);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-number-step:focus-visible {
@@ -5825,7 +5827,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-op-progress-pct {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-op-progress-detail {
@@ -6768,7 +6770,7 @@ html {
 }
 
 .hg-nvr-cal-day.is-selected {
-  background: var(--accent-primary);
+  background: var(--btn-primary-bg-color);
   color: #FFFFFF;
 }
 
@@ -6805,7 +6807,7 @@ html {
 }
 
 .hg-nvr-timeline-hover {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-nvr-timeline-zoom-row {
@@ -7618,7 +7620,7 @@ html {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   overflow-wrap: anywhere;
   text-underline-offset: 3px;
 }
