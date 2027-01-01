@@ -16,49 +16,23 @@ let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
 let lastRecoveredFocusTarget: HTMLElement | null = null;
-let suppressedBackdropTarget: EventTarget | null = null;
-let suppressedBackdropTimer: ReturnType<typeof setTimeout> | null = null;
+const popoverDismissEvents = new WeakSet<Event>();
 
-function clearSuppressedBackdropTarget() {
-  suppressedBackdropTarget = null;
-  if (suppressedBackdropTimer !== null) {
-    clearTimeout(suppressedBackdropTimer);
-    suppressedBackdropTimer = null;
-  }
+/**
+ * Marks a capture-phase native pointerdown event that dismissed a topmost
+ * transient popover so an underlying ModalStackHost backdrop skips onPopTop()
+ * for the same nativeEvent without blocking clicks on normal controls.
+ */
+export function markEventAsPopoverDismiss(event: Event): void {
+  popoverDismissEvents.add(event);
 }
 
 /**
- * Records the primary target of a capture-phase pointerdown that dismissed a
- * topmost transient popover so an underlying ModalStackHost backdrop does not
- * also pop on the paired mousedown of the same gesture, without blocking clicks
- * on normal controls.
+ * Returns true if the given native event was already used to dismiss a topmost
+ * transient popover during capture phase.
  */
-export function suppressBackdropMouseDownForEvent(
-  event: Pick<Event, 'target'> & { composedPath?: () => EventTarget[] },
-): void {
-  clearSuppressedBackdropTarget();
-  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-  const primaryTarget = path[0] ?? event.target ?? null;
-  if (!primaryTarget) {
-    return;
-  }
-  suppressedBackdropTarget = primaryTarget;
-  suppressedBackdropTimer = setTimeout(() => {
-    suppressedBackdropTarget = null;
-    suppressedBackdropTimer = null;
-  }, 0);
-}
-
-/**
- * Consumes a pending backdrop mousedown suppression when the mousedown target
- * matches the element from the dismissing pointerdown gesture.
- */
-export function consumeSuppressedBackdropMouseDown(target: EventTarget | null): boolean {
-  if (!target || suppressedBackdropTarget !== target) {
-    return false;
-  }
-  clearSuppressedBackdropTarget();
-  return true;
+export function isEventPopoverDismiss(event: Event | null | undefined): boolean {
+  return Boolean(event && popoverDismissEvents.has(event));
 }
 
 export function registerTransientModalLayer(layerId: string): () => void {

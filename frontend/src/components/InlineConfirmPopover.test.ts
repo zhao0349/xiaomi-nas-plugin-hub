@@ -9,12 +9,12 @@ import {
 import { getMarketSourceActionAria } from './MarketSourcesPanel';
 import { PluginInstallButton } from './PluginInstallButton';
 import {
-  consumeSuppressedBackdropMouseDown,
   focusIfLost,
+  isEventPopoverDismiss,
   isTransientModalLayerTop,
+  markEventAsPopoverDismiss,
   registerTransientModalLayer,
   resolveUsableFocusTarget,
-  suppressBackdropMouseDownForEvent,
 } from './useModalKeyboardFocus';
 import { trapModalTabKey } from '../lib/modalStack';
 
@@ -363,48 +363,37 @@ test('InlineConfirmPopover and PluginInstallButton render dialog ARIA attributes
   assert.match(downloadingBtnMarkup, /aria-expanded="false"/);
 });
 
-test('suppressBackdropMouseDownForEvent blocks only the paired backdrop mousedown (Document & ShadowRoot) and leaves normal controls unaffected', async () => {
-  const backdropEl = { id: 'modal-backdrop' } as unknown as EventTarget;
-  const shadowHostEl = { id: 'shadow-host' } as unknown as EventTarget;
-  const normalBtnEl = { id: 'normal-button' } as unknown as EventTarget;
-
+test('markEventAsPopoverDismiss skips outer backdrop onPointerDown for the same nativeEvent and allows subsequent gestures', () => {
   const unregisterModal = registerTransientModalLayer('modal-stack:upload');
   try {
     const unregisterPopover = registerTransientModalLayer('market-source-confirm-s1');
     let popCount = 0;
-    const simulateBackdropMouseDown = (target: EventTarget) => {
+    const simulateBackdropPointerDown = (nativeEvent: Event) => {
       if (
-        !consumeSuppressedBackdropMouseDown(target) &&
+        !isEventPopoverDismiss(nativeEvent) &&
         isTransientModalLayerTop('modal-stack:upload')
       ) {
         popCount += 1;
       }
     };
 
-    // Gesture 1 (ShadowRoot): pointerdown target is retargeted to shadowHostEl, composedPath()[0] is backdropEl
-    suppressBackdropMouseDownForEvent({
-      target: shadowHostEl,
-      composedPath: () => [backdropEl, shadowHostEl],
-    });
-    // Popover unmounts before mousedown fires on backdrop
+    // Gesture 1 (mouse or touch press+hold): capture-phase pointerdown marks the nativeEvent and unmounts popover
+    const firstGestureEvent = new Event('pointerdown');
+    markEventAsPopoverDismiss(firstGestureEvent);
     unregisterPopover();
-    // Paired mousedown on backdrop is suppressed -> outer modal stays open
-    simulateBackdropMouseDown(backdropEl);
+    // Same nativeEvent reaching ModalStackHost backdrop onPointerDown is skipped -> outer modal stays open
+    simulateBackdropPointerDown(firstGestureEvent);
     assert.equal(popCount, 0);
 
-    // Gesture 2: second click on backdrop is NOT suppressed -> outer modal closes
-    simulateBackdropMouseDown(backdropEl);
+    // Gesture 2: a fresh pointerdown event on the backdrop is NOT marked -> outer modal closes
+    const secondGestureEvent = new Event('pointerdown');
+    assert.equal(isEventPopoverDismiss(secondGestureEvent), false);
+    simulateBackdropPointerDown(secondGestureEvent);
     assert.equal(popCount, 1);
 
-    // Clicking a normal control while popover is open does not suppress backdrop clicks
-    suppressBackdropMouseDownForEvent({
-      target: normalBtnEl,
-      composedPath: () => [normalBtnEl, backdropEl],
-    });
-    assert.equal(consumeSuppressedBackdropMouseDown(backdropEl), false);
-    // Stale suppression clears on next macrotask if mousedown never targets it
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(consumeSuppressedBackdropMouseDown(normalBtnEl), false);
+    // Null/undefined guard
+    assert.equal(isEventPopoverDismiss(null), false);
+    assert.equal(isEventPopoverDismiss(undefined), false);
   } finally {
     unregisterModal();
   }

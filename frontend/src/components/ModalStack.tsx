@@ -4,7 +4,7 @@ import { getVisibleFocusableElements } from '../lib/focusable';
 import { trapModalTabKey, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import {
-  consumeSuppressedBackdropMouseDown,
+  isEventPopoverDismiss,
   isTransientModalLayerTop,
   registerTransientModalLayer,
 } from './useModalKeyboardFocus';
@@ -209,12 +209,12 @@ export function ModalStackHost<TPayload = unknown>({
           <div
             key={entry.id}
             className={`hg-modal-backdrop${isTop ? ' is-top' : ' is-underlay'}`}
-            onMouseDown={(event) => {
+            onPointerDown={(event) => {
               if (
                 event.target === event.currentTarget &&
                 isTop &&
                 !busy &&
-                !consumeSuppressedBackdropMouseDown(event.currentTarget) &&
+                !isEventPopoverDismiss(event.nativeEvent) &&
                 isTransientModalLayerTop(`modal-stack:${entry.id}`)
               ) {
                 onPopTop();
