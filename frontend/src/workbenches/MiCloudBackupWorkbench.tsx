@@ -929,7 +929,9 @@ export function MiCloudBackupWorkbench() {
                           : isCalllog
                             ? 'mcb-badge-calllog'
                             : 'mcb-badge-primary';
-                const isTaskBusy = Boolean(busyTaskIds[task.id]);
+                const busyAction = busyTaskIds[task.id];
+                const isTaskBusy = Boolean(busyAction);
+                const busyLabel = busyAction === 'stop' ? '停止中…' : '提交中…';
                 return (
                   <article
                     key={task.id}
@@ -1024,7 +1026,7 @@ export function MiCloudBackupWorkbench() {
                             id={`mcb-run-task-${task.id}`}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
-                            {isTaskBusy ? '提交中…' : task.rebuildPending ? '继续重建' : '立即备份'}
+                            {isTaskBusy ? busyLabel : task.rebuildPending ? '继续重建' : '立即备份'}
                           </button>
                         ) : (
                           <button
@@ -1035,7 +1037,7 @@ export function MiCloudBackupWorkbench() {
                             id={`mcb-run-task-${task.id}`}
                             onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
                           >
-                            {isTaskBusy ? '停止中…' : '停止'}
+                            {isTaskBusy ? busyLabel : '停止'}
                           </button>
                         )}
                         <button
