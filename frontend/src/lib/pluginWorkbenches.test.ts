@@ -149,8 +149,6 @@ import {
   isDockerComposeEngineHealthy,
   isDownloadEngineHealthy,
   normalizeDockerContainerConfigSpec,
-  normalizeDockerOverviewPayload,
-  parseHostPrivilegeConfirmPayload,
   parseImportedDockerContainerConfigJson,
   resolveDockerComposeEnginePresentation,
   shouldConfirmComposeStackNameSwitch,
