@@ -203,21 +203,6 @@ export interface NvrTimelineGap {
   endTime: string;
 }
 
-export interface NvrTimelinePayload {
-  cameraId: string;
-  from: string;
-  to: string;
-  segments: NvrTimelineSegment[];
-  gaps: NvrTimelineGap[];
-  coverage?: NvrTimelineGap[];
-  motionEvents?: NvrTimelineGap[];
-  nextCursor?: string | null;
-  hasMore?: boolean;
-  totalRecordings?: number;
-  deviceTimeZone?: string | null;
-  deviceUtcOffsetMinutes?: number;
-}
-
 export interface NvrDaysPayload {
   cameraId: string;
   month: string;
@@ -1018,13 +1003,6 @@ export function resolveRtspEditPasswordPolicy(options: {
     canKeepExistingPassword,
     hintText,
   };
-}
-
-export function extractLocalCalendarDate(dateObj: Date = new Date()): string {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-  const d = String(dateObj.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
 }
 
 /** Resolve an exact local time, or the first instant of a calendar day for playback. */
