@@ -93,9 +93,12 @@ def _matches_filter_pattern(
     rel_posix: str = "",
     is_dir: bool = False,
 ) -> bool:
+    if not patterns:
+        return False
     case_insensitive = os.name == "nt"
     target_name = name.lower() if case_insensitive else name
     target_rel = rel_posix.lower() if case_insensitive else rel_posix
+    rel_parts = target_rel.split("/") if target_rel else ()
     for pat in patterns:
         cleaned = pat.strip().replace("\\", "/")
         if not cleaned:
@@ -107,7 +110,12 @@ def _matches_filter_pattern(
                 continue
         p = cleaned.lower() if case_insensitive else cleaned
         if "/" in p:
-            if target_rel and fnmatch.fnmatchcase(target_rel, p):
+            rule_parts = p.split("/")
+            if (
+                rel_parts
+                and len(rel_parts) == len(rule_parts)
+                and all(fnmatch.fnmatchcase(seg, rule) for seg, rule in zip(rel_parts, rule_parts))
+            ):
                 return True
         elif fnmatch.fnmatchcase(target_name, p):
             return True

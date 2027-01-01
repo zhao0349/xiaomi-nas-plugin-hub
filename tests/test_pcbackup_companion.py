@@ -1045,6 +1045,12 @@ class PcBackupCompanionTest(unittest.TestCase):
             (src_dir / "logs" / "summary.txt").write_text("summary", encoding="utf-8")
             (src_dir / "ignored.del" / "child.txt").write_text("ignored", encoding="utf-8")
 
+            logs_src = root / "logs-depth"
+            (logs_src / "logs" / "year").mkdir(parents=True)
+            (logs_src / "logs" / "current.log").write_text("current", encoding="utf-8")
+            (logs_src / "logs" / "year" / "historic.log").write_text("historic", encoding="utf-8")
+            (logs_src / "logs" / "year" / "memo.txt").write_text("memo", encoding="utf-8")
+
             ctrl = CompanionController(data_dir=root / "comp")
             try:
                 auth_src = ctrl.authorize_directory(src_dir, label="Project")
@@ -1060,6 +1066,11 @@ class PcBackupCompanionTest(unittest.TestCase):
                     "/",
                 ]
                 res = scan_authorized_directory(src_obj, filter_patterns=patterns)
+
+                logs_auth = ctrl.authorize_directory(logs_src, label="LogsDepth")
+                logs_obj = ctrl.config_store.resolve_authorized_source(logs_auth["sourceId"])
+                res_rel_log = scan_authorized_directory(logs_obj, filter_patterns=["logs/*.log"])
+                res_any_log = scan_authorized_directory(logs_obj, filter_patterns=["*.log"])
             finally:
                 ctrl.close()
 
@@ -1079,6 +1090,19 @@ class PcBackupCompanionTest(unittest.TestCase):
             # Excluded ignored.del directory must not produce a skipped constraint issue
             self.assertEqual(res.skipped_count, 0)
             self.assertEqual(res.issues, [])
+
+            # Per-segment matching: logs/*.log excludes only first-level logs/current.log;
+            # *.log matches at any depth and excludes both logs/current.log and logs/year/historic.log.
+            self.assertEqual(
+                {f.rel_path for f in res_rel_log.files},
+                {"logs/year/historic.log", "logs/year/memo.txt"},
+            )
+            self.assertEqual(res_rel_log.filtered_count, 1)
+            self.assertEqual(
+                {f.rel_path for f in res_any_log.files},
+                {"logs/year/memo.txt"},
+            )
+            self.assertEqual(res_any_log.filtered_count, 2)
 
             # Windows case folding and backslash normalization in _matches_filter_pattern
             with mock.patch.object(scanner.os, "name", "nt"):
@@ -1100,6 +1124,16 @@ class PcBackupCompanionTest(unittest.TestCase):
                 self.assertTrue(
                     scanner._matches_filter_pattern(
                         "Build.TMP", ["build/", "*.tmp"], rel_posix="Build.TMP", is_dir=False
+                    )
+                )
+                self.assertTrue(
+                    scanner._matches_filter_pattern(
+                        "Current.log", [r"Logs\*.LOG"], rel_posix="logs/Current.log", is_dir=False
+                    )
+                )
+                self.assertFalse(
+                    scanner._matches_filter_pattern(
+                        "Historic.log", [r"Logs\*.LOG"], rel_posix="logs/year/Historic.log", is_dir=False
                     )
                 )
 
