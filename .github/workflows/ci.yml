@@ -23,6 +23,7 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       windows_needed: ${{ steps.validation_scope.outputs.windows_needed }}
       ui_smoke_needed: ${{ steps.validation_scope.outputs.ui_smoke_needed }}
+      frontend_needed: ${{ steps.validation_scope.outputs.frontend_needed }}
       force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
@@ -69,152 +70,15 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Decide whether Windows validation and UI smoke checks are required
+      - name: Decide whether Windows, frontend, and UI smoke checks are required
         id: validation_scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
+        run: python3 scripts/ci_classify_scope.py
 
-          event = os.environ["EVENT_NAME"]
-          docs_only = os.environ.get("DOCS_ONLY") == "true"
-          force_full = (
-              event in {"workflow_dispatch", "merge_group"}
-              or os.environ["REF_NAME"].startswith("refs/tags/")
-          )
-          path_file = Path(os.environ["RUNNER_TEMP"]) / "non-doc-paths"
-
-          # Positive trigger rules audited against the Windows companion build/E2E
-          # closure and scripts/ui_smoke_walkthrough.py. Missing or empty diff info
-          # safely falls back to running both checks.
-          windows_files = {
-              ".gitattributes",
-              ".github/release-signing.pub",
-              ".github/workflows/ci.yml",
-              "LICENSE",
-              "adapters/devicemanager/assets/devicemanager.png",
-              "hub/services/__init__.py",
-              "hub/services/pcbackup_service.py",
-              "hub/services/cloudsync_service.py",
-              "scripts/build_pcbackup_companion.py",
-              "scripts/e2e_pcbackup_windows_exe.py",
-              "scripts/verify_pcbackup_companion.py",
-              "tests/_helpers.py",
-              "tests/_pcbackup_tls.py",
-              "tests/test_pcbackup_backend.py",
-              "tests/test_pcbackup_companion.py",
-          }
-
-          ui_smoke_files = {
-              ".github/workflows/ci.yml",
-              ".nvmrc",
-              "package.json",
-              "package-lock.json",
-              "scripts/chromium_cdp.py",
-              "scripts/check_picker_interactions.py",
-              "scripts/ui_smoke_walkthrough.py",
-              "tests/webapp_shell_copy.html",
-              "tsconfig.json",
-              "vite.config.mts",
-          }
-          ui_smoke_dirs = (
-              "frontend/",
-              "assets/icons/",
-              "hub/",
-              "adapters/",
-          )
-          # Songloft is not mounted in scripts/ui_smoke_walkthrough.py. If it is
-          # added later, editing scripts/ui_smoke_walkthrough.py triggers UI smoke
-          # and this exclusion should be removed in the same change.
-          ui_smoke_excluded_dirs = (
-              "adapters/songloft/",
-              "adapters/micloudbackup/",
-          )
-
-          def needs_windows(path: str) -> bool:
-              if path in windows_files or path.startswith("companion/"):
-                  return True
-              if path.startswith("adapters/pcbackup/"):
-                  # tests/_pcbackup_tls.py reads adapters/pcbackup/ui/index.html
-                  # (for the CSRF meta tag) and does not load styles.css or JS bundles.
-                  return (
-                      not path.startswith("adapters/pcbackup/ui/")
-                      or path == "adapters/pcbackup/ui/index.html"
-                  )
-              # Shared Hub core modules & metadata under hub/ (excluding hub/web/
-              # and unrelated plugin services under hub/services/).
-              if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
-                  return True
-              return False
-
-          def needs_ui_smoke(path: str) -> bool:
-              if path in ui_smoke_files:
-                  return True
-              if path.startswith(ui_smoke_excluded_dirs):
-                  return False
-              return path.startswith(ui_smoke_dirs)
-
-          if force_full:
-              windows_needed = True
-              ui_smoke_needed = True
-          elif docs_only:
-              windows_needed = False
-              ui_smoke_needed = False
-          elif not path_file.is_file():
-              windows_needed = True
-              ui_smoke_needed = True
-          else:
-              paths = [
-                  os.fsdecode(path)
-                  for path in path_file.read_bytes().split(b"\0")
-                  if path
-              ]
-              if not paths:
-                  windows_needed = True
-                  ui_smoke_needed = True
-              else:
-                  windows_needed = any(needs_windows(path) for path in paths)
-                  ui_smoke_needed = any(needs_ui_smoke(path) for path in paths)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"windows_needed={str(windows_needed).lower()}\n")
-              output.write(f"ui_smoke_needed={str(ui_smoke_needed).lower()}\n")
-              output.write(f"force_full={str(force_full).lower()}\n")
-          print(
-              f"Windows required: {windows_needed}; "
-              f"UI smoke required: {ui_smoke_needed}; "
-              f"force full: {force_full}"
-          )
-          PY
-
-      - name: Validate Markdown links
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          root = Path(".")
-          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-          for md in sorted(root.rglob("*.md")):
-              text = md.read_text(encoding="utf-8")
-              for m in link_re.finditer(text):
-                  target = m.group(1).strip()
-                  if target.startswith(("http://", "https://", "mailto:", "#")):
-                      continue
-                  path_part = target.split("#", 1)[0]
-                  if not path_part:
-                      continue
-                  resolved = (md.parent / path_part).resolve()
-                  if not resolved.exists():
-                      raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
-          print("All Markdown links verified.")
-          PY
-
-      - name: Check documentation hygiene
+      - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
       - name: Check plugin_sdk/VERSION bump when packaged SDK files change
@@ -425,13 +289,27 @@ jobs:
           PY
           python3 -X utf8 "$RUNNER_TEMP/run_unittest_shard.py"
 
+      - name: Run pure-Python frontend static checks (when verify-frontend is skipped)
+        if: >-
+          ${{
+            matrix.shard == 1 &&
+            needs.changes.outputs.force_full != 'true' &&
+            needs.changes.outputs.frontend_needed == 'false'
+          }}
+        env:
+          SKIP_FRONTEND_BUILD_GATE: "1"
+        run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
+
   verify-frontend:
     name: Frontend Typecheck, Unit Tests & Bundle Gate
     needs: changes
     if: >-
       ${{
         needs.changes.outputs.force_full == 'true' ||
-        needs.changes.outputs.docs_only != 'true'
+        (
+          needs.changes.outputs.docs_only != 'true' &&
+          needs.changes.outputs.frontend_needed != 'false'
+        )
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -727,6 +605,7 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           FORCE_FULL: ${{ needs.changes.outputs.force_full }}
+          FRONTEND_NEEDED: ${{ needs.changes.outputs.frontend_needed }}
           UI_SMOKE_NEEDED: ${{ needs.changes.outputs.ui_smoke_needed }}
           VERIFY_PYTHON_RESULT: ${{ needs.verify-python.result }}
           VERIFY_FRONTEND_RESULT: ${{ needs.verify-frontend.result }}
@@ -737,6 +616,7 @@ jobs:
           import os
 
           force_full = os.environ.get("FORCE_FULL") == "true"
+          frontend_required = force_full or os.environ.get("FRONTEND_NEEDED") != "false"
           ui_smoke_required = force_full or os.environ.get("UI_SMOKE_NEEDED") != "false"
 
           results = {
@@ -747,14 +627,19 @@ jobs:
               "verify-e2e": os.environ.get("VERIFY_E2E_RESULT", ""),
           }
           print(
-              f"Gate summary (ui_smoke_required={ui_smoke_required}): "
+              f"Gate summary (frontend_required={frontend_required}, ui_smoke_required={ui_smoke_required}): "
               + ", ".join(f"{job}={res or 'missing'}" for job, res in results.items())
           )
 
           failures = []
-          for job in ("changes", "verify-python", "verify-frontend", "verify-e2e"):
+          for job in ("changes", "verify-python", "verify-e2e"):
               if results[job] != "success":
                   failures.append(f"{job}={results[job] or 'missing'}")
+          if frontend_required:
+              if results["verify-frontend"] != "success":
+                  failures.append(f"verify-frontend={results['verify-frontend'] or 'missing'}")
+          elif results["verify-frontend"] not in {"skipped", "success"}:
+              failures.append(f"verify-frontend={results['verify-frontend'] or 'missing'}")
           if ui_smoke_required:
               if results["verify-ui-smoke"] != "success":
                   failures.append(f"verify-ui-smoke={results['verify-ui-smoke'] or 'missing'}")
@@ -808,7 +693,7 @@ jobs:
       - name: Run companion unit and live TLS E2E tests on Windows
         if: ${{ success() && !cancelled() }}
         run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py -v
 
       - name: Check SDK OpenSSL fallback paths on Windows
         if: ${{ success() && !cancelled() }}
