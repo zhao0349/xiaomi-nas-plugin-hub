@@ -143,13 +143,19 @@
   max-width: 100%;
 }
 
+.mcb-toolbar > .hg-segmented-wrap,
 .mcb-toolbar > .hg-segmented {
   flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.mcb-toolbar > .hg-segmented,
+.mcb-toolbar > .hg-segmented-wrap > .hg-segmented {
   flex-wrap: nowrap;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
   max-width: 100%;
   min-width: 0;
 }
@@ -869,15 +875,18 @@
   max-width: 100%;
 }
 
+.mcb-filter-bar .hg-segmented-wrap,
 .mcb-filter-bar .hg-segmented {
   flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.mcb-filter-bar .hg-segmented {
   flex-wrap: nowrap;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  max-width: 100%;
-  min-width: 0;
 }
 
 .mcb-filter-bar-right {
@@ -1013,54 +1022,70 @@
 }
 
 @media (max-width: 639px) {
-  .mcb-toolbar > .hg-segmented,
-  .mcb-filter-bar .hg-segmented {
-    scrollbar-width: none;
+  .mcb-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
   }
 
-  .mcb-toolbar > .hg-segmented::-webkit-scrollbar,
-  .mcb-filter-bar .hg-segmented::-webkit-scrollbar {
-    display: none;
+  .mcb-toolbar > .hg-segmented-wrap {
+    width: 100%;
   }
 
-  .mcb-toolbar,
+  .mcb-toolbar > .hg-segmented-wrap > .hg-segmented {
+    width: 100%;
+  }
+
+  .mcb-toolbar > .hg-segmented-wrap > .hg-segmented > .hg-segmented-item {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 10px;
+  }
+
+  .mcb-toolbar-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-inline-start: 0;
+  }
+
+  .mcb-toolbar-actions .mcb-toolbar-btn {
+    height: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+
   .mcb-filter-bar {
+    flex-wrap: nowrap;
     gap: 8px;
   }
 
-  .mcb-toolbar-actions,
+  .mcb-filter-bar > .hg-segmented-picker {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .mcb-filter-bar > .hg-segmented-picker .hg-picker-trigger {
+    width: 100%;
+    height: 44px;
+    min-height: 44px;
+    font-size: 16px;
+  }
+
   .mcb-filter-bar-right {
     gap: 6px;
   }
 
-  .mcb-toolbar-actions .mcb-toolbar-btn {
-    width: 40px;
-    min-width: 40px;
-    height: 40px;
-    min-height: 40px;
-    padding: 0;
-    justify-content: center;
-    gap: 0;
-  }
-
-  .mcb-toolbar-btn-label {
-    display: none;
-  }
-
-  .mcb-toolbar-btn-icon {
-    width: 17px;
-    height: 17px;
-  }
-
   .hg-adaptive-picker.mcb-account-picker {
     max-width: none;
+    flex: 0 0 auto;
   }
 
   .mcb-account-picker .hg-picker-trigger {
-    width: 40px;
-    min-width: 40px;
-    height: 40px;
-    min-height: 40px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
     padding: 0;
     justify-content: center;
     gap: 0;
