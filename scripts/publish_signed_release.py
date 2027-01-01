@@ -17,6 +17,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from hub.manifest import MANIFEST_FORMAT_COMPAT
 from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
 from hub.stable_release import (
     FIELDS as STABLE_CORE_FIELDS,
@@ -32,6 +33,7 @@ REPOSITORY = "zhao0349/xiaomi-nas-plugin-hub"
 BOOTSTRAP = "xmhub-bootstrap.tar.gz"
 PUBLIC_KEY = "repository-public.pem"
 CATALOG_REF = "refs/heads/catalog"
+DECLARATIVE_CATALOG_REF = "refs/heads/catalog-v2"
 STABLE_REF = "refs/heads/hub-stable"
 STABLE_FILES = (MANIFEST_NAME, SIGNATURE_NAME)
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -249,9 +251,11 @@ def promote_catalog(
     message: str,
     *,
     repo_dir: Path = ROOT,
+    catalog_ref: str = CATALOG_REF,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> str | None:
-    """Verify and advance refs/heads/catalog as a single fast-forward-only commit."""
-    _read_index(candidate_dir, public_key)
+    """Verify and advance the selected catalog ref as a single fast-forward-only commit."""
+    _read_index(candidate_dir, public_key, manifest_format=manifest_format)
     tree = _write_catalog_tree(repo_dir, candidate_dir)
     if base_head and command("git", "-C", str(repo_dir), "rev-parse", f"{base_head}^{{tree}}") == tree:
         return None
@@ -263,10 +267,10 @@ def promote_catalog(
         "-c", "commit.gpgSign=false",
         "commit-tree", tree, *parent, "-m", message,
     )
-    lease = f"--force-with-lease={CATALOG_REF}:{base_head or ''}"
-    push = subprocess.run(["git", "-C", str(repo_dir), "push", lease, "origin", f"{tip}:{CATALOG_REF}"])
+    lease = f"--force-with-lease={catalog_ref}:{base_head or ''}"
+    push = subprocess.run(["git", "-C", str(repo_dir), "push", lease, "origin", f"{tip}:{catalog_ref}"])
     if push.returncode:
-        actual = branch_head(CATALOG_REF, cwd=repo_dir)
+        actual = branch_head(catalog_ref, cwd=repo_dir)
         if actual == base_head:
             push.check_returncode()
         if actual != tip:

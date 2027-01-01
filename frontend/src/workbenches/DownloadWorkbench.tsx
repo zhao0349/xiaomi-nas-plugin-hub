@@ -40,6 +40,7 @@ import {
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
 } from '../lib/pluginWorkbenches';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -96,6 +97,15 @@ export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
 }
 
+function formatDownloadLoadError(
+  prefix: string,
+  detail: string | null | undefined,
+  suffix: string,
+): string {
+  const cleaned = typeof detail === 'string' ? detail.trim().replace(/[。.]$/, '') : '';
+  return cleaned ? `${prefix}（${cleaned}），${suffix}` : `${prefix}，${suffix}`;
+}
+
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   providerId,
 }) => {
@@ -141,6 +151,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     [toast],
   );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
+  const [engineLoadError, setEngineLoadError] = useState<string | null>(null);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
@@ -169,6 +181,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
   }, []);
   const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
+  const engineSnapshotRef = useRef<DownloadManagedEngineSnapshot | null>(null);
+  engineSnapshotRef.current = engineSnapshot;
   const [engineImageInput, setEngineImageInput] = useState<string>(() =>
     isQb
       ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
@@ -184,8 +198,25 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
+    const providerLabel = isQb ? 'qBittorrent' : 'Motrix';
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
+      setStatusLoadError(
+        formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          '缺少下载后端会话上下文',
+          '请检查后端服务后重试。',
+        ),
+      );
+      if (!engineSnapshotRef.current) {
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            '缺少下载后端会话上下文',
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
       return false;
     }
     statusRequestRef.current?.abort();
@@ -194,6 +225,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     statusRequestRef.current = request;
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     try {
       const applyOperations = (rawOps: unknown) => {
         if (!Array.isArray(rawOps)) {
@@ -207,6 +240,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
         setOperations(nextOps);
       };
+      const isStale = () =>
+        request.signal.aborted || !mountedRef.current || statusRequestRef.current !== request;
       const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
         signal: request.signal,
       });
@@ -214,56 +249,114 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         timeoutMs: 8000,
         signal: request.signal,
       });
-      const res = await statusPromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        request.abort();
-        return false;
-      }
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        request.abort();
-        setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
-        return false;
-      }
-      const payload = res.data;
-      const dirs = Array.isArray(payload.directories)
-        ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-        : [];
-      if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
-        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+      const handleStatus = async (): Promise<boolean> => {
+        const res = await statusPromise;
+        if (isStale()) {
+          return false;
         }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
-        }
-      }
-      setPoolReady(Boolean(payload.poolReady));
-      setNasDirectories(dirs);
-      setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
-      setLiveLoaded(true);
-      if (taskChange === taskChangeRef.current) {
-        applyOperations(payload.operations);
-      }
-      const engRes = await enginePromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        return false;
-      }
-      if (engRes.ok && engRes.data) {
-        if (taskChange === taskChangeRef.current) {
-          applyOperations(engRes.data.operations);
-        }
-        const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
-        if (normalizedEng) {
-          setEngineSnapshot(normalizedEng);
-          setEngineImageInput((prev) =>
-            prev.trim()
-              ? prev
-              : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          const statusErr = formatDownloadLoadError(
+            `读取 ${providerLabel} 任务列表失败`,
+            res.error,
+            '请检查后端服务后重试。',
           );
+          setStatusLoadError(statusErr);
+          setNotice(statusErr);
+          return false;
         }
+        const payload = res.data;
+        const dirs = Array.isArray(payload.directories)
+          ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
+        if (taskChange === taskChangeRef.current) {
+          setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
+            setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+          }
+          if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
+            setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+          }
+        }
+        setPoolReady(Boolean(payload.poolReady));
+        setNasDirectories(dirs);
+        setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+        setLiveLoaded(true);
+        setStatusLoadError(null);
+        if (taskChange === taskChangeRef.current) {
+          applyOperations(payload.operations);
+        }
+        return true;
+      };
+      const handleEngine = async (): Promise<boolean> => {
+        const engRes = await enginePromise;
+        if (isStale()) {
+          return false;
+        }
+        if (engRes.ok && engRes.data) {
+          if (taskChange === taskChangeRef.current) {
+            applyOperations(engRes.data.operations);
+          }
+          const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+          if (normalizedEng) {
+            engineSnapshotRef.current = normalizedEng;
+            setEngineSnapshot(normalizedEng);
+            setEngineLoadError(null);
+            setEngineImageInput((prev) =>
+              prev.trim()
+                ? prev
+                : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+            );
+            return true;
+          }
+          setEngineLoadError(
+            formatDownloadLoadError(
+              '无法探测本地容器与网络环境',
+              '受管引擎状态数据格式异常',
+              '请检查插件服务后重试。',
+            ),
+          );
+          return false;
+        }
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            engRes.error,
+            '请检查插件服务后重试。',
+          ),
+        );
+        return false;
+      };
+      const [statusSettled, engineSettled] = await Promise.allSettled([
+        handleStatus(),
+        handleEngine(),
+      ]);
+      if (isStale()) {
+        return false;
       }
-      return true;
+      if (statusSettled.status === 'rejected') {
+        const errMsg =
+          statusSettled.reason instanceof Error ? statusSettled.reason.message : undefined;
+        const statusErr = formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          errMsg,
+          '请检查后端服务后重试。',
+        );
+        setStatusLoadError(statusErr);
+        setNotice(statusErr);
+      }
+      if (engineSettled.status === 'rejected') {
+        const errMsg =
+          engineSettled.reason instanceof Error ? engineSettled.reason.message : undefined;
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            errMsg,
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
+      return statusSettled.status === 'fulfilled' && statusSettled.value;
     } finally {
       if (statusRequestRef.current === request) {
         statusRequestRef.current = null;
@@ -287,12 +380,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     setPoolReady(false);
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     setDeleteModalTask(null);
     setDeleteWithFilesChecked(true);
     setDeleteTaskError(null);
+    engineSnapshotRef.current = null;
     setEngineSnapshot(null);
     setEngineImageInput(
       isQb
@@ -451,117 +547,45 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
 
   // Lightweight background polling while live tasks are actively transferring/confirming/queued
-  useEffect(() => {
-    if (!hasActiveTasks || mutationBusy || loadingStatus || typeof window === 'undefined') {
-      return;
-    }
-    const ctx = resolveWorkbenchRuntimeContext(providerId);
-    if (!ctx) {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
-
-    const clearScheduled = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+  const ctx = typeof window === 'undefined' ? null : resolveWorkbenchRuntimeContext(providerId);
+  const pollDownloadTasks = useCallback(
+    async (signal: AbortSignal) => {
+      const runtimeCtx = resolveWorkbenchRuntimeContext(providerId);
+      if (!runtimeCtx) {
         return;
       }
-      timerId = window.setTimeout(() => {
-        void pollTasksOnce();
-      }, DOWNLOAD_TASK_POLL_INTERVAL_MS);
-    };
+      const res = await workbenchApiGet<LiveDownloadStatusPayload>(
+        runtimeCtx,
+        '/api/status?filter=all',
+        { timeoutMs: 8000, signal },
+      );
+      if (signal.aborted) {
+        return;
+      }
+      if (res.ok && res.data && res.data.ok === true) {
+        const payload = res.data;
+        const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+        setTasks(nextTasks);
+        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+        setPoolReady(Boolean(payload.poolReady));
+        setLiveLoaded(true);
+        setStatusLoadError(null);
+        return hasActiveDownloadTasks(nextTasks);
+      }
+      return true;
+    },
+    [providerId],
+  );
 
-    const pollTasksOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      if (statusRequestRef.current) {
-        scheduleNext();
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
+  useVisibilityPolling({
+    enabled: hasActiveTasks && !mutationBusy && !loadingStatus && Boolean(ctx),
+    intervalMs: DOWNLOAD_TASK_POLL_INTERVAL_MS,
+    poll: pollDownloadTasks,
+    shouldSkip: () => Boolean(statusRequestRef.current),
+    onControllerChange: (controller) => {
       taskPollRef.current = controller;
-      let shouldContinue = true;
-      try {
-        const res = await workbenchApiGet<LiveDownloadStatusPayload>(
-          ctx,
-          '/api/status?filter=all',
-          { timeoutMs: 8000, signal: controller.signal },
-        );
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        if (res.ok && res.data && res.data.ok === true) {
-          const payload = res.data;
-          const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
-          setTasks(nextTasks);
-          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-          setPoolReady(Boolean(payload.poolReady));
-          setLiveLoaded(true);
-          shouldContinue = hasActiveDownloadTasks(nextTasks);
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (taskPollRef.current === controller) {
-          taskPollRef.current = null;
-        }
-        if (!cancelled && shouldContinue) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollTasksOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollTasksOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [hasActiveTasks, loadingStatus, mutationBusy, providerId]);
+    },
+  });
 
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
@@ -611,7 +635,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       } else if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       scheduleNotificationRefresh();
@@ -644,7 +670,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
@@ -676,7 +704,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
@@ -1084,7 +1114,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             <div>
               <h3 className="hg-dm-panel-title">
                 {!engineSnapshot
-                  ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                  ? engineLoadError
+                    ? '受管下载引擎 · 状态探测失败'
+                    : loadingStatus
+                      ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                      : '受管下载引擎 · 尚未探测本地容器与网络环境'
                   : engineSnapshot.managedEngine.status === 'external_conflict'
                     ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
                     : engineSnapshot.managedEngine.running
@@ -1215,6 +1249,27 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {engineLoadError ? (
+            <div
+              className="hg-modal-danger-box hg-inline-alert-row"
+              role="alert"
+              data-testid="download-engine-load-error"
+            >
+              <div className="hg-inline-alert-main">
+                <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                <span className="hg-inline-alert-text">{engineLoadError}</span>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-inline-alert-action"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="download-engine-retry-btn"
+              >
+                {loadingStatus ? '探测中…' : '重试探测'}
+              </button>
+            </div>
+          ) : null}
           {engineSnapshot?.managedEngine.idleIoHardening.needsRedeploy &&
           engineSnapshot.managedEngine.idleIoHardening.summary ? (
             <p
@@ -1365,7 +1420,29 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
-          {visibleTasks.length === 0 ? (
+          {statusLoadError ? (
+            <div
+              className="hg-modal-danger-box hg-inline-alert-row"
+              role="alert"
+              style={{ marginTop: 0 }}
+              data-testid="download-status-load-error"
+            >
+              <div className="hg-inline-alert-main">
+                <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                <span className="hg-inline-alert-text">{statusLoadError}</span>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-inline-alert-action"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="download-status-retry-btn"
+              >
+                {loadingStatus ? '加载中…' : '重新加载'}
+              </button>
+            </div>
+          ) : null}
+          {!statusLoadError && visibleTasks.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="download-live-empty-state">
               {!liveLoaded
                 ? '尚未获取到下载引擎任务列表，请刷新重试。'
