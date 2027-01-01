@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ToastOptions } from '../components/NotificationCenterProvider';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from '../lib/autoUpdateState';
 import {
   formatBatchTerminalToast,
   formatSingleCheckToast,
   isBatchActive,
   isHubDisconnectError,
+  type FocusedBatchVerificationState,
   type SingleCheckOutcome,
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
@@ -22,7 +24,7 @@ export interface UseUpdateCenterOptions {
   hubUrl: (relPath: string) => string;
   buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
   clearAuthSession: (message?: string) => void;
-  showToast: (message: string) => void;
+  showToast: (message: string, options?: ToastOptions) => void;
   refreshNotifications: () => Promise<void> | void;
   fetchCatalog: (mode?: 'load' | 'refresh' | 'background', overrideSessionToken?: string) => Promise<void>;
 }
@@ -37,6 +39,9 @@ export function useUpdateCenter({
   fetchCatalog,
 }: UseUpdateCenterOptions) {
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
+  const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
+  const [updateCenterFocusState, setUpdateCenterFocusState] = useState<FocusedBatchVerificationState>('idle');
+  const focusBatchCheckSeqRef = useRef<number>(0);
   const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<ConfirmCheckIgnoredState | null>(null);
   const [updateSnapshot, setUpdateSnapshot] = useState<UpdateCenterSnapshot | null>(null);
   const [checkingUpdatesAll, setCheckingUpdatesAll] = useState(false);
@@ -107,13 +112,26 @@ export function useUpdateCenter({
       setReconnectingHub(false);
       const snap = ingestUpdateSnapshot(body, false);
       if (snap) {
+        focusBatchCheckSeqRef.current += 1;
+        setUpdateCenterFocusState((prev) =>
+          prev === 'checking' || prev === 'unverified' ? 'verified' : prev,
+        );
         const prevStatus = prevBatchStatusRef.current;
         const nextStatus = snap.batch?.status ?? null;
         const wasActive = prevStatus === 'running' || prevStatus === 'waiting_hub_restart';
         const nowActive = isBatchActive(snap.batch);
         prevBatchStatusRef.current = nextStatus;
         if (wasActive && !nowActive && snap.batch) {
-          showToast(formatBatchTerminalToast(snap.batch));
+          const hasBatchFailure = snap.batch.items.some(
+            (it) => it.status === 'failed' || it.status === 'interrupted',
+          );
+          const hasBatchSkipped = snap.batch.items.some((it) => it.status === 'skipped');
+          const batchTone = hasBatchFailure
+            ? 'error'
+            : snap.batch.status === 'cancelled' || hasBatchSkipped
+              ? 'warn'
+              : 'success';
+          showToast(formatBatchTerminalToast(snap.batch), { tone: batchTone });
           void refreshNotifications();
           void fetchCatalog('refresh');
         }
@@ -331,6 +349,9 @@ export function useUpdateCenter({
           return;
         }
         const snap = ingestUpdateSnapshot(body);
+        focusBatchCheckSeqRef.current += 1;
+        setUpdateCenterFocusBatchId(null);
+        setUpdateCenterFocusState('idle');
         prevBatchStatusRef.current = snap?.batch?.status ?? null;
         void refreshNotifications();
         showToast(
@@ -421,8 +442,79 @@ export function useUpdateCenter({
     [autoUpdateSaving, buildAuthedHeaders, clearAuthSession, hubUrl],
   );
 
-  const resetUpdateCenterState = useCallback(() => {
+  const openUpdateCenter = useCallback(() => {
+    focusBatchCheckSeqRef.current += 1;
+    setUpdateCenterFocusBatchId(null);
+    setUpdateCenterFocusState('idle');
+    setUpdateCenterOpen(true);
+    void fetchUpdates();
+  }, [fetchUpdates]);
+
+  const openUpdateCenterForBatch = useCallback(
+    (batchId?: string) => {
+      const normalizedBatchId = batchId?.trim() || null;
+      const checkSeq = ++focusBatchCheckSeqRef.current;
+      setUpdateCenterFocusBatchId(normalizedBatchId);
+      setUpdateCenterOpen(true);
+      if (normalizedBatchId) {
+        setUpdateCenterFocusState('checking');
+        void fetchUpdates().then((snap) => {
+          if (focusBatchCheckSeqRef.current === checkSeq) {
+            setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+          }
+        });
+      } else {
+        setUpdateCenterFocusState('idle');
+        void fetchUpdates();
+      }
+    },
+    [fetchUpdates],
+  );
+
+  const retryVerifyFocusedBatch = useCallback(() => {
+    if (!updateCenterFocusBatchId) {
+      return;
+    }
+    const checkSeq = ++focusBatchCheckSeqRef.current;
+    setUpdateCenterFocusState('checking');
+    void fetchUpdates().then((snap) => {
+      if (focusBatchCheckSeqRef.current === checkSeq) {
+        setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+      }
+    });
+  }, [fetchUpdates, updateCenterFocusBatchId]);
+
+  const clearFocusedBatch = useCallback(() => {
+    if (updateCenterFocusState === 'verified') {
+      focusBatchCheckSeqRef.current += 1;
+      setUpdateCenterFocusBatchId(null);
+      setUpdateCenterFocusState('idle');
+      return;
+    }
+    const checkSeq = ++focusBatchCheckSeqRef.current;
+    setUpdateCenterFocusState('checking');
+    void fetchUpdates().then((snap) => {
+      if (snap) {
+        setUpdateCenterFocusBatchId(null);
+        setUpdateCenterFocusState('idle');
+      } else if (focusBatchCheckSeqRef.current === checkSeq) {
+        setUpdateCenterFocusState('unverified');
+      }
+    });
+  }, [fetchUpdates, updateCenterFocusState]);
+
+  const closeUpdateCenter = useCallback(() => {
+    focusBatchCheckSeqRef.current += 1;
     setUpdateCenterOpen(false);
+    setUpdateCenterFocusBatchId(null);
+    setUpdateCenterFocusState('idle');
+  }, []);
+
+  const resetUpdateCenterState = useCallback(() => {
+    focusBatchCheckSeqRef.current += 1;
+    setUpdateCenterOpen(false);
+    setUpdateCenterFocusBatchId(null);
+    setUpdateCenterFocusState('idle');
     setConfirmCheckIgnored(null);
     setUpdateSnapshot(null);
     setReconnectingHub(false);
@@ -431,6 +523,13 @@ export function useUpdateCenter({
   return {
     updateCenterOpen,
     setUpdateCenterOpen,
+    updateCenterFocusBatchId,
+    updateCenterFocusState,
+    openUpdateCenter,
+    openUpdateCenterForBatch,
+    retryVerifyFocusedBatch,
+    clearFocusedBatch,
+    closeUpdateCenter,
     confirmCheckIgnored,
     setConfirmCheckIgnored,
     updateSnapshot,

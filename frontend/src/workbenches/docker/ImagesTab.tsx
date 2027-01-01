@@ -8,7 +8,7 @@ export interface ImagesTabProps {
   mutationBusy: boolean;
   activePullOrComposeKind: string | null;
   onPullImage: (imageRef: string) => Promise<boolean>;
-  onRemoveImage: (img: DockerImageItem) => void;
+  onRequestRemoveImage: (img: DockerImageItem, imageRowKey: string) => void;
 }
 
 export const ImagesTab: React.FC<ImagesTabProps> = ({
@@ -17,7 +17,7 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
   mutationBusy,
   activePullOrComposeKind,
   onPullImage,
-  onRemoveImage,
+  onRequestRemoveImage,
 }) => {
   const [pullInput, setPullInput] = useState('');
   const hasActiveOp = Boolean(activePullOrComposeKind);
@@ -61,50 +61,54 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
               : '当前暂无本地 Docker 镜像。'}
           </div>
         ) : null}
-        {sortedImages.map((img) => (
-          <div
-            key={img.id}
-            className="hg-dm-docker-row"
-            data-testid={`docker-image-row-${img.repository}`}
-          >
-            <div className="hg-dm-docker-main">
-              <div className="hg-dm-docker-title-row">
-                <span className="hg-dm-docker-name">
-                  {img.repository}:{img.tag}
-                </span>
-                <span
-                  className={`hg-dm-status-pill ${
-                    img.inUse ? 'hg-pill-ok' : 'hg-pill-neutral'
-                  }`}
+        {sortedImages.map((img) => {
+          const imageRowKey = `${encodeURIComponent(img.repository)}:${encodeURIComponent(img.tag)}:${encodeURIComponent(img.id)}`;
+          return (
+            <div
+              key={imageRowKey}
+              className="hg-dm-docker-row"
+              data-testid={`docker-image-row-${img.repository}`}
+            >
+              <div className="hg-dm-docker-main">
+                <div className="hg-dm-docker-title-row">
+                  <span className="hg-dm-docker-name">
+                    {img.repository}:{img.tag}
+                  </span>
+                  <span
+                    className={`hg-dm-status-pill ${
+                      img.inUse ? 'hg-pill-ok' : 'hg-pill-neutral'
+                    }`}
+                  >
+                    {img.inUse ? '使用中' : '未挂载'}
+                  </span>
+                </div>
+                <div className="hg-dm-docker-meta hg-tabular-nums">
+                  <span>镜像 ID：{img.id}</span>
+                  <span>·</span>
+                  <span>{img.pulledAtLabel}</span>
+                  <span>·</span>
+                  <span>{img.createdAtLabel}</span>
+                </div>
+              </div>
+              <div className="hg-dm-docker-stat-cell hg-tabular-nums">
+                <span>体积</span>
+                <strong>{img.sizeText}</strong>
+              </div>
+              {!img.inUse ? (
+                <button
+                  id={`docker-image-remove-btn-${imageRowKey}`}
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                  disabled={mutationBusy}
+                  onClick={() => onRequestRemoveImage(img, imageRowKey)}
+                  data-testid={`docker-image-remove-${img.repository}`}
                 >
-                  {img.inUse ? '使用中' : '未挂载'}
-                </span>
-              </div>
-              <div className="hg-dm-docker-meta hg-tabular-nums">
-                <span>镜像 ID：{img.id}</span>
-                <span>·</span>
-                <span>{img.pulledAtLabel}</span>
-                <span>·</span>
-                <span>{img.createdAtLabel}</span>
-              </div>
+                  删除镜像
+                </button>
+              ) : null}
             </div>
-            <div className="hg-dm-docker-stat-cell hg-tabular-nums">
-              <span>体积</span>
-              <strong>{img.sizeText}</strong>
-            </div>
-            {!img.inUse ? (
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm hg-btn-danger"
-                disabled={mutationBusy}
-                onClick={() => onRemoveImage(img)}
-                data-testid={`docker-image-remove-${img.repository}`}
-              >
-                删除镜像
-              </button>
-            ) : null}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </>
   );

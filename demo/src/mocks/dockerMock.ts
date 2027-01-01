@@ -336,21 +336,60 @@ export class DockerMock implements DemoEndpointHandler {
       if (!Number.isSafeInteger(parsedTail)) {
         return errorResponse('tail 参数必须为整数', 400, { errorCode: 'INVALID_TAIL' });
       }
+      const rawTimestamps = (req.searchParams.get('timestamps') ?? '').trim();
+      let includeTimestamps = false;
+      if (rawTimestamps) {
+        const lowerTs = rawTimestamps.toLowerCase();
+        if (lowerTs === '1' || lowerTs === 'true') {
+          includeTimestamps = true;
+        } else if (lowerTs === '0' || lowerTs === 'false') {
+          includeTimestamps = false;
+        } else {
+          return errorResponse('timestamps 参数仅允许 0 / 1 / true / false', 400, {
+            errorCode: 'INVALID_TIMESTAMPS',
+          });
+        }
+      }
+      const rawSince = (req.searchParams.get('since') ?? '').trim();
+      if (rawSince) {
+        const validSince =
+          !rawSince.startsWith('-') &&
+          rawSince.length <= 64 &&
+          (/^\d{1,12}(?:\.\d{1,9})?$/.test(rawSince) ||
+            /^(?:\d+(?:ms|s|m|h))+$/.test(rawSince) ||
+            /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$/.test(rawSince));
+        if (!validSince) {
+          return errorResponse('since 参数格式无效', 400, { errorCode: 'INVALID_SINCE' });
+        }
+      }
       const boundedTail = Math.max(1, Math.min(500, parsedTail));
       const c = this.containers.find((x) => x.id === cid || x.name === cid) ?? this.containers[0];
-      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-      const lines: string[] = [];
-      for (let idx = 1; idx <= 496; idx += 1) {
-        lines.push(`[${now}] INFO  [${c.name}] Heartbeat tick #${String(idx).padStart(3, '0')}`);
+      const fetchedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const now = fetchedAt.slice(0, 19).replace('T', ' ');
+      const formatLine = (body: string) => (includeTimestamps ? `${fetchedAt} ${body}` : body);
+      let selectedLines: string[];
+      if (rawSince) {
+        selectedLines = [
+          formatLine(`[${now}] INFO  [${c.name}] Incremental follow tick (${fetchedAt})`),
+        ];
+      } else {
+        const lines: string[] = [];
+        for (let idx = 1; idx <= 496; idx += 1) {
+          lines.push(formatLine(`[${now}] INFO  [${c.name}] Heartbeat tick #${String(idx).padStart(3, '0')}`));
+        }
+        lines.push(formatLine(`[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}`));
+        lines.push(formatLine(`[${now}] INFO  Bound ports: ${c.ports}`));
+        lines.push(formatLine(`[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}`));
+        lines.push(formatLine(`[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`));
+        selectedLines = lines.slice(-boundedTail);
       }
-      lines.push(`[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}`);
-      lines.push(`[${now}] INFO  Bound ports: ${c.ports}`);
-      lines.push(`[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}`);
-      lines.push(`[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`);
+      const combined = selectedLines.join('\n');
       return jsonResponse({
         ok: true,
         containerId: c.id,
-        logs: lines.slice(-boundedTail).join('\n'),
+        logs: combined.slice(-65536),
+        truncated: combined.length > 65536,
+        fetchedAt,
       });
     }
     if (p === '/api/containers/restart-policy' && req.method === 'POST') {

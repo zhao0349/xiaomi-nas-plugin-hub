@@ -1,7 +1,9 @@
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import {
   SegmentedControl,
@@ -48,6 +50,10 @@ import {
   type DockerUnconfirmedComposeDeploymentItem,
 } from './docker/model';
 import {
+  filterSelectedContainerIds,
+  shouldConfirmComposeStackNameSwitch,
+} from './docker/composeModel';
+import {
   normalizeDockerNetworksPayload,
   normalizeDockerVolumesPayload,
   type DockerNetworkItem,
@@ -64,6 +70,10 @@ import {
   ContainerActionModals,
   useContainerActionModals,
 } from './docker/ContainerActionModals';
+import {
+  ContainerLogsModal,
+  useContainerLogsModal,
+} from './docker/ContainerLogsModal';
 
 const RECOVERY_STATE_LABELS: Record<string, string> = {
   running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
@@ -82,6 +92,7 @@ export interface DockerWorkbenchProps {
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   initialLiveSnapshot = null,
 }) => {
+  const confirmAction = useConfirmAction();
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
@@ -112,6 +123,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     () => initialLiveSnapshot?.composeEngine ?? null,
   );
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
+  const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
+  const [containerStackFilter, setContainerStackFilter] = useState<string | null>(null);
+  const [pendingStackNameFill, setPendingStackNameFill] = useState<string | null>(null);
   const [composeCustomUrl, setComposeCustomUrl] = useState('');
   const [composeCustomSha256, setComposeCustomSha256] = useState('');
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
@@ -258,6 +272,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     handleOpenRemoveTopologyModal,
   } = topologyModals;
 
+  const logsModal = useContainerLogsModal({
+    containers,
+    setStatusNotice,
+  });
+  const {
+    handleOpenLogsModal,
+    closeIfMatchingContainer,
+    resetAllLogsState,
+  } = logsModal;
+
   const containerModals = useContainerActionModals({
     containers,
     setContainers,
@@ -271,9 +295,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     fetchLiveTopology: (opts) => fetchLiveTopologyRef.current(opts),
     recordIncomingOperation: (op) => recordIncomingOperationRef.current(op),
     scheduleNotificationRefresh,
+    onContainerRemoved: closeIfMatchingContainer,
   });
   const {
-    setLogContainer,
     resetContainerActionModals,
     handleOpenRemoveContainerModal,
     handleOpenProtectedRestartModal,
@@ -287,12 +311,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNetworks(initialLiveSnapshot?.networks ?? []);
     resetTopologyModals();
     resetContainerActionModals();
+    resetAllLogsState();
     setComposeStacks(initialLiveSnapshot?.composeStacks ?? []);
     setUnconfirmedComposeDeployments(initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
     setPendingContainerUpgrades(initialLiveSnapshot?.pendingContainerUpgrades ?? []);
     setComposeEngine(initialLiveSnapshot?.composeEngine ?? null);
     resetHostPrivilegeState(initialLiveSnapshot?.hostPrivilege ?? null);
     setComposeCustomOpen(false);
+    setComposeEnginePanelExpanded(false);
+    setContainerStackFilter(null);
+    setPendingStackNameFill(null);
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
@@ -326,7 +354,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
     pendingOpContextRef.current.clear();
-  }, [initialLiveSnapshot, resetContainerActionModals, resetHostPrivilegeState, resetTopologyModals, setStatusNotice]);
+  }, [initialLiveSnapshot, resetAllLogsState, resetContainerActionModals, resetHostPrivilegeState, resetTopologyModals, setStatusNotice]);
 
   const trackActiveOperation = useCallback((op: OperationSnapshot) => {
     if (isOperationActive(op) && !sessionOpIdsRef.current.has(op.operationId)) {
@@ -1044,11 +1072,55 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const displayedContainers = useMemo(
+    () =>
+      containerStackFilter
+        ? containers.filter((c) => c.composeProject === containerStackFilter)
+        : containers,
+    [containers, containerStackFilter],
+  );
+
+  const visibleSelectedIds = useMemo(
+    () => filterSelectedContainerIds(selectedIds, containers, containerStackFilter),
+    [selectedIds, containers, containerStackFilter],
+  );
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      const next = filterSelectedContainerIds(prev, containers, containerStackFilter);
+      return next.length === prev.length ? prev : next;
+    });
+  }, [containers, containerStackFilter]);
+
+  const applyComposeStackNameFill = useCallback((stackName: string) => {
+    setComposeStackName(stackName);
+    setStatusNotice(`已仅填入编排栈名「${stackName}」（当前 YAML 内容未变动，不会自动读取已有配置）`);
+    if (typeof document !== 'undefined') {
+      const inputEl = document.getElementById('docker-compose-stack-name-input');
+      if (inputEl instanceof HTMLInputElement) {
+        inputEl.focus();
+        inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }, [setStatusNotice]);
+
+  const handleRequestComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      if (shouldConfirmComposeStackNameSwitch(composeStackName, stackName, composeYaml)) {
+        setPendingStackNameFill(stackName);
+        return;
+      }
+      applyComposeStackNameFill(stackName);
+    },
+    [applyComposeStackNameFill, composeStackName, composeYaml],
+  );
+
   const handleBatchContainerAction = async (action: 'start' | 'stop' | 'restart') => {
-    if (selectedIds.length === 0) {
+    const targetIds = visibleSelectedIds;
+    if (targetIds.length === 0) {
       return;
     }
-    if (containers.some(c => selectedIds.includes(c.id) && c.state === 'paused')) {
+    if (displayedContainers.some((c) => targetIds.includes(c.id) && c.state === 'paused')) {
       setStatusNotice('所选容器已暂停，请在 Docker 中恢复后再操作');
       return;
     }
@@ -1064,15 +1136,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ctx,
         '/api/containers/action',
         {
-          ids: selectedIds,
+          ids: targetIds,
           action,
         },
       );
       if (!res.ok) {
         if (action === 'restart' && res.errorCode === 'PROTECTED_CONTAINER_CONFIRM_REQUIRED') {
-          const protectedItem = containers.find(
+          const protectedItem = displayedContainers.find(
             (c) =>
-              selectedIds.includes(c.id) &&
+              targetIds.includes(c.id) &&
               (Boolean(c.protectedSystem) || isProtectedDockerContainer(c.name)),
           );
           if (protectedItem) {
@@ -1145,12 +1217,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setMutationBusy(false);
     }
   };
-  const handleRemoveImage = async (img: DockerImageItem) => {
+  const handleRemoveImage = async (img: DockerImageItem): Promise<string | null> => {
     const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(`删除镜像 ${ref}`));
-      return;
+      const errMsg = formatBackendUnavailableMessage(`删除镜像 ${ref}`);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     try {
@@ -1162,8 +1235,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         image: ref,
       });
       if (!res.ok) {
-        setStatusNotice(res.error || '删除镜像失败');
-        return;
+        const errMsg = res.error || '删除镜像失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextImages = normalizeDockerImagesList(res.data?.images);
       if (nextImages) {
@@ -1173,6 +1247,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveImages({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已删除镜像：${ref}`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -1408,12 +1483,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     });
   };
 
-  const handleUninstallComposeEngine = async () => {
+  const handleUninstallComposeEngine = async (): Promise<string | null> => {
     const actionLabel = '卸载受管 Compose 引擎';
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
-      return;
+      const errMsg = formatBackendUnavailableMessage(actionLabel);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     setStatusNotice('正在卸载受管 Compose 引擎二进制（既有编排栈与 YAML 将完整保留）…');
@@ -1424,8 +1500,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
-        setStatusNotice(res.error || '卸载受管 Compose 引擎失败');
-        return;
+        const errMsg = res.error || '卸载受管 Compose 引擎失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextEng = res.data.composeEngine
         ? normalizeDockerComposeEnginePayload(res.data.composeEngine)
@@ -1437,6 +1514,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveComposeEngine({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -1714,9 +1792,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             idPrefix="docker-workbench"
             ariaLabel="Docker 控制台视图切换"
             value={activeTab}
-            onChange={(nextId) =>
-              setActiveTab(nextId as 'containers' | 'images' | 'compose' | 'volumes')
-            }
+            onChange={(nextId) => {
+              const nextTab = nextId as 'containers' | 'images' | 'compose' | 'volumes';
+              if (nextTab !== 'containers') {
+                setContainerStackFilter(null);
+              }
+              setActiveTab(nextTab);
+            }}
             options={[
               { id: 'containers', label: '容器管理', testId: 'docker-tab-containers' },
               { id: 'images', label: '镜像仓库', testId: 'docker-tab-images' },
@@ -1746,7 +1828,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
             </button>
 
-            {activeTab === 'containers' && selectedIds.length > 0 ? (
+            {activeTab === 'containers' && visibleSelectedIds.length > 0 ? (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
@@ -1754,7 +1836,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   disabled={mutationBusy}
                   onClick={() => void handleBatchContainerAction('start')}
                 >
-                  启动所选 ({selectedIds.length})
+                  启动所选 ({visibleSelectedIds.length})
                 </button>
                 <button
                   type="button"
@@ -1800,13 +1882,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         >
           {activeTab === 'containers' ? (
             <ContainersTab
-              containers={containers}
+              containers={displayedContainers}
+              containerStackFilter={containerStackFilter}
+              onClearStackFilter={() => setContainerStackFilter(null)}
               liveSnapshotLoaded={liveSnapshotLoaded}
               selectedIds={selectedIds}
               mutationBusy={mutationBusy}
               hasActivePullOrComposeOp={Boolean(activePullOrComposeOp)}
               onToggleSelectContainer={toggleSelectContainer}
-              onOpenLogs={setLogContainer}
+              onOpenLogs={handleOpenLogsModal}
               onToggleContainerState={(container) => void handleToggleContainerState(container)}
               onOpenProtectedRestart={handleOpenProtectedRestartModal}
               onOpenUpgrade={handleOpenUpgradeModal}
@@ -1832,7 +1916,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               mutationBusy={mutationBusy}
               activePullOrComposeKind={activePullOrComposeOp?.kind ?? null}
               onPullImage={handlePullImage}
-              onRemoveImage={(img) => void handleRemoveImage(img)}
+              onRequestRemoveImage={(img, imageRowKey) => {
+                const ref =
+                  img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+                confirmAction.requestConfirm({
+                  modalId: 'docker-confirm-remove-image-modal',
+                  title: '删除 Docker 镜像',
+                  subtitle: `${ref} · ${img.sizeText}`,
+                  warning:
+                    '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
+                  confirmLabel: '确认删除镜像',
+                  busyLabel: '正在删除镜像…',
+                  triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
+                  onConfirm: () => handleRemoveImage(img),
+                });
+              }}
             />
           ) : null}
         </div>
@@ -1859,6 +1957,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               onOpenHostPrivilegeRequestModal={() => void handleOpenHostPrivilegeRequestModal()}
               liveSnapshotLoaded={liveSnapshotLoaded}
               composeEngine={composeEngine}
+              composeEnginePanelExpanded={composeEnginePanelExpanded}
+              onToggleComposeEnginePanelExpanded={() =>
+                setComposeEnginePanelExpanded((prev) => !prev)
+              }
               refreshingComposeEngine={refreshingComposeEngine}
               hasActiveComposeEngineOp={Boolean(activeComposeEngineOp)}
               activePullOrComposeKind={activePullOrComposeOp?.kind ?? null}
@@ -1873,13 +1975,36 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 void fetchLiveComposeEngine({ showSpinner: true, forceRefresh: true })
               }
               onInstallComposeEngine={(mode) => void handleInstallComposeEngine(mode)}
-              onUninstallComposeEngine={() => void handleUninstallComposeEngine()}
+              onRequestUninstallComposeEngine={() => {
+                confirmAction.requestConfirm({
+                  modalId: 'docker-confirm-uninstall-compose-modal',
+                  title: '卸载受管 Compose 引擎',
+                  subtitle: composeEngine?.version
+                    ? `Docker Compose ${composeEngine.version}`
+                    : '受管 Docker Compose 引擎',
+                  warning:
+                    '卸载后将移除插件托管的 Docker Compose 引擎二进制，未安装系统级引擎前将无法执行编排栈部署与重建；既有编排栈配置、YAML 文件与运行中的容器会完整保留。',
+                  confirmLabel: '确认卸载引擎',
+                  busyLabel: '正在卸载引擎…',
+                  triggerElementId: 'docker-compose-engine-uninstall-btn',
+                  onConfirm: () => handleUninstallComposeEngine(),
+                });
+              }}
               composeStackName={composeStackName}
               onChangeComposeStackName={setComposeStackName}
               composeYaml={composeYaml}
               onChangeComposeYaml={setComposeYaml}
               composeStacks={composeStacks}
               unconfirmedComposeDeployments={unconfirmedComposeDeployments}
+              containers={containers}
+              onRequestComposeStackNameFill={handleRequestComposeStackNameFill}
+              onInspectComposeStackContainers={(stackName) => {
+                setContainerStackFilter(stackName);
+                setSelectedIds((prev) =>
+                  filterSelectedContainerIds(prev, containers, stackName),
+                );
+                setActiveTab('containers');
+              }}
               onDeployCompose={() => void handleDeployCompose()}
             />
           ) : null}
@@ -1908,16 +2033,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
       </section>
 
+      <ContainerLogsModal controller={logsModal} />
+
       <ContainerActionModals
         containers={containers}
         mutationBusy={mutationBusy}
-        logContainer={containerModals.logContainer}
-        logTail={containerModals.logTail}
-        liveLogsText={containerModals.liveLogsText}
-        liveLogsLoading={containerModals.liveLogsLoading}
-        onChangeLogTail={containerModals.setLogTail}
-        onRefreshLogs={containerModals.triggerLogRefresh}
-        onCloseLogsModal={containerModals.handleCloseLogsModal}
         removeContainerTarget={containerModals.removeContainerTarget}
         removeContainerError={containerModals.removeContainerError}
         onCloseRemoveContainerModal={containerModals.handleCloseRemoveContainerModal}
@@ -2011,6 +2131,58 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         onCloseRemoveTopologyModal={topologyModals.handleCloseRemoveTopologyModal}
         onConfirmRemoveTopology={() => void topologyModals.handleConfirmRemoveTopology()}
       />
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
+
+      {/* Compose Stack Name Switch Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={pendingStackNameFill !== null}
+        modalId="docker-compose-stack-name-switch-modal"
+        title="确认仅切换编排栈名称"
+        subtitle="该操作只会修改栈名输入框，不会读取已有栈的 YAML 配置"
+        backdropTestId="docker-compose-stack-name-switch-modal"
+        dialogTestId="docker-compose-stack-name-switch-dialog"
+        closeAriaLabel="关闭切换编排栈名称确认弹窗"
+        onClose={() => setPendingStackNameFill(null)}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => {
+                if (pendingStackNameFill) {
+                  applyComposeStackNameFill(pendingStackNameFill);
+                }
+                setPendingStackNameFill(null);
+              }}
+              data-testid="docker-compose-stack-name-switch-confirm-btn"
+            >
+              确认仅填入栈名
+            </button>
+          </>
+        )}
+      >
+        {pendingStackNameFill ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box">
+              <div>
+                编辑器中当前存在未提交的 YAML 草稿
+                {composeStackName.trim()
+                  ? `（原目标栈名：「${composeStackName.trim()}」）`
+                  : '（尚未指定目标栈名）'}
+                。
+              </div>
+              <div style={{ marginTop: 6 }}>
+                继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
+                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </HyperGlassModal>
     </div>
   );
 };

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { LanPasswordPage, type LanPasswordView } from '../components/LanPasswordPage';
+import type { ToastOptions } from '../components/NotificationCenterProvider';
 import { buildLanLoginPayload } from '../lib/navigation';
 
 export interface HubAuthViewProps {
@@ -11,7 +12,7 @@ export interface HubAuthViewProps {
   buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
   acceptAndRefresh: (newSession: string, newCsrf: string) => void;
   clearAuthSession: (message?: string) => void;
-  showToast: (message: string) => void;
+  showToast: (message: string, options?: ToastOptions) => void;
   fetchAuthSecurity: (opts?: { overrideSessionToken?: string; manual?: boolean }) => Promise<void>;
   fetchCatalog: (mode?: 'load' | 'refresh' | 'background', overrideSessionToken?: string) => Promise<void>;
 }
@@ -69,7 +70,7 @@ export const HubAuthView: React.FC<HubAuthViewProps> = ({
         throw new Error(body?.error || '重置密码失败');
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
+      showToast('新密码已保存', { tone: 'success' });
       void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
@@ -123,7 +124,7 @@ export const HubAuthView: React.FC<HubAuthViewProps> = ({
       }
 
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('已通过局域网管理认证');
+      showToast('已通过局域网管理认证', { tone: 'success' });
       await fetchCatalog('load', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '认证请求失败');

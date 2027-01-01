@@ -14,6 +14,8 @@ import {
 
 export interface ContainersTabProps {
   containers: DockerContainerItem[];
+  containerStackFilter: string | null;
+  onClearStackFilter: () => void;
   liveSnapshotLoaded: boolean;
   selectedIds: string[];
   mutationBusy: boolean;
@@ -29,6 +31,8 @@ export interface ContainersTabProps {
 
 export const ContainersTab: React.FC<ContainersTabProps> = ({
   containers,
+  containerStackFilter,
+  onClearStackFilter,
   liveSnapshotLoaded,
   selectedIds,
   mutationBusy,
@@ -42,7 +46,43 @@ export const ContainersTab: React.FC<ContainersTabProps> = ({
   onRestartPolicyChange,
 }) => (
   <>
+    {containerStackFilter ? (
+      <div
+        className="hg-modal-info-box hg-wb-toolbar"
+        data-testid="docker-containers-stack-filter-bar"
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          <span>已按 Compose 栈筛选：</span>
+          <span className="hg-dm-status-pill hg-pill-system">{containerStackFilter}</span>
+          <span className="hg-tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            共 {containers.length} 个关联容器
+          </span>
+        </div>
+        <button
+          type="button"
+          className="hg-btn hg-btn-sm"
+          onClick={onClearStackFilter}
+          data-testid="docker-containers-clear-stack-filter"
+        >
+          清除筛选
+        </button>
+      </div>
+    ) : null}
     {containers.length === 0 ? (() => {
+      if (containerStackFilter) {
+        return (
+          <div className="hg-modal-info-box hg-wb-toolbar" data-testid="docker-containers-stack-empty-state">
+            <span>编排栈「{containerStackFilter}」当前没有关联容器。</span>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              onClick={onClearStackFilter}
+            >
+              显示全部容器
+            </button>
+          </div>
+        );
+      }
       const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
       return (
         <div className="hg-modal-info-box" data-testid={emptyPresentation.testId}>

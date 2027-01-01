@@ -618,3 +618,18 @@ export function formatDownloadOrphanClearNotice(result: {
   }
   return `已从下载引擎清除 ${clearedCount} 个残留任务。`;
 }
+
+export function isDownloadEngineHealthy(
+  snapshot: DownloadManagedEngineSnapshot | null,
+  hasActiveOp: boolean = false,
+): boolean {
+  if (!snapshot || hasActiveOp) {
+    return false;
+  }
+  return (
+    snapshot.managedEngine.running &&
+    snapshot.diskSpace.sufficient &&
+    !snapshot.managedEngine.idleIoHardening.needsRedeploy &&
+    snapshot.managedEngine.status !== 'external_conflict'
+  );
+}

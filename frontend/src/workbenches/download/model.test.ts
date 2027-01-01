@@ -9,6 +9,7 @@ import {
   formatDownloadOrphanSummary,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
+  isDownloadEngineHealthy,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
   resolveDownloadDeleteModalModel,
@@ -406,4 +407,54 @@ test('normalizeDownloadEngineStatusPayload parses idleIoHardening with legacy fa
   assert.equal(legacy.managedEngine.idleIoHardening.profileVersion, 'v1');
   assert.equal(legacy.managedEngine.idleIoHardening.applied, false);
   assert.equal(legacy.managedEngine.idleIoHardening.needsRedeploy, false);
+});
+
+test('isDownloadEngineHealthy collapses only when running, sufficient disk, no redeploy needed, no external conflict, and idle', () => {
+  const healthy = normalizeDownloadEngineStatusPayload(
+    {
+      managedEngine: {
+        containerName: 'xiaomi-hub-qbittorrent',
+        exists: true,
+        running: true,
+        status: 'running',
+        loopbackBind: '127.0.0.1:18088',
+        idleIoHardening: { applied: true, needsRedeploy: false, summary: '' },
+      },
+      diskSpace: { sufficient: true, freeMiB: 2048, minRequiredMiB: 512 },
+      bridgeNat: { docker0Cidr: '172.17.0.0/16', natNeeded: false, masqueradeRuleActive: true },
+    },
+    'qbittorrent',
+  );
+  assert.ok(healthy !== null);
+  assert.equal(isDownloadEngineHealthy(healthy, false), true);
+  assert.equal(isDownloadEngineHealthy(healthy, true), false);
+  assert.equal(isDownloadEngineHealthy(null, false), false);
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, managedEngine: { ...healthy.managedEngine, running: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, diskSpace: { ...healthy.diskSpace, sufficient: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      {
+        ...healthy,
+        managedEngine: {
+          ...healthy.managedEngine,
+          idleIoHardening: { ...healthy.managedEngine.idleIoHardening, applied: false, needsRedeploy: true, summary: 'needs redeploy' },
+        },
+      },
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      { ...healthy, managedEngine: { ...healthy.managedEngine, status: 'external_conflict' } },
+      false,
+    ),
+    false,
+  );
 });

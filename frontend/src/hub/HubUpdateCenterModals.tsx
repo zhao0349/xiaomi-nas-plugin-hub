@@ -29,6 +29,10 @@ export const HubUpdateCenterModals: React.FC<HubUpdateCenterModalsProps> = ({
           ignoringTargetKey={updateCenter.ignoringTargetKey}
           batchBusy={updateCenter.batchUpdateBusy}
           reconnectingHub={updateCenter.reconnectingHub}
+          focusedBatchId={updateCenter.updateCenterFocusBatchId}
+          focusedBatchState={updateCenter.updateCenterFocusState}
+          onRetryVerifyFocusedBatch={updateCenter.retryVerifyFocusedBatch}
+          onClearFocusedBatch={updateCenter.clearFocusedBatch}
           coveredByNestedModal={Boolean(updateCenter.confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
           onCheckAll={updateCenter.handleCheckAllUpdates}
@@ -46,7 +50,7 @@ export const HubUpdateCenterModals: React.FC<HubUpdateCenterModalsProps> = ({
           onUpdateAutoConfig={updateCenter.handleUpdateAutoConfig}
           autoSaving={updateCenter.autoUpdateSaving}
           autoError={updateCenter.autoUpdateError}
-          onClose={() => updateCenter.setUpdateCenterOpen(false)}
+          onClose={updateCenter.closeUpdateCenter}
         />
       )}
 

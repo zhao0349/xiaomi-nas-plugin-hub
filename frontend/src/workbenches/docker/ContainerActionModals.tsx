@@ -1,8 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { SegmentedControl } from '../../components/SegmentedControl';
 import {
   extractActiveOperationFromPayload,
   type OperationSnapshot,
@@ -10,19 +8,15 @@ import {
 import { formatBackendUnavailableMessage } from '../../lib/pluginWorkbenches';
 import {
   resolveWorkbenchRuntimeContext,
-  workbenchApiGet,
   workbenchApiPost,
 } from '../../lib/workbenchClient';
 import {
-  DEFAULT_DOCKER_LOG_TAIL,
-  DOCKER_LOG_TAIL_OPTIONS,
   normalizeDockerContainersList,
   parseContainerUpgradeConfirmPayload,
   resolveDockerContainerRemoveEligibility,
   resolveDockerContainerUpgradeEligibility,
   type DockerContainerItem,
   type DockerContainerUpgradeConfirmPayload,
-  type DockerLogTailOption,
 } from './model';
 
 export interface UseContainerActionModalsOptions {
@@ -42,6 +36,7 @@ export interface UseContainerActionModalsOptions {
   }) => Promise<boolean>;
   recordIncomingOperation: (op: OperationSnapshot) => void;
   scheduleNotificationRefresh: () => void;
+  onContainerRemoved?: (containerId: string) => void;
 }
 
 export function useContainerActionModals({
@@ -57,13 +52,8 @@ export function useContainerActionModals({
   fetchLiveTopology,
   recordIncomingOperation,
   scheduleNotificationRefresh,
+  onContainerRemoved,
 }: UseContainerActionModalsOptions) {
-  const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
-  const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
-  const [logRefreshNonce, setLogRefreshNonce] = useState<number>(0);
-  const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
-  const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
-
   const [removeContainerTarget, setRemoveContainerTarget] = useState<DockerContainerItem | null>(null);
   const [removeContainerError, setRemoveContainerError] = useState<string | null>(null);
 
@@ -78,58 +68,6 @@ export function useContainerActionModals({
   const [upgradeHighRiskConfirm, setUpgradeHighRiskConfirm] =
     useState<DockerContainerUpgradeConfirmPayload | null>(null);
   const [upgradeHighRiskChecked, setUpgradeHighRiskChecked] = useState(false);
-
-  useEffect(() => {
-    if (!logContainer) {
-      setLiveLogsText(null);
-      setLiveLogsLoading(false);
-      return;
-    }
-    if (typeof window === 'undefined') {
-      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
-      setLiveLogsLoading(false);
-      return;
-    }
-    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
-    if (!ctx) {
-      setLiveLogsLoading(false);
-      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
-      return;
-    }
-    const controller = new AbortController();
-    setLiveLogsLoading(true);
-    setLiveLogsText(null);
-    const logsPath = `/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=${logTail}`;
-    void workbenchApiGet<{ ok?: boolean; logs?: string; error?: string }>(ctx, logsPath, {
-      timeoutMs: 6000,
-      signal: controller.signal,
-    }).then((res) => {
-      if (controller.signal.aborted) {
-        return;
-      }
-      setLiveLogsLoading(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setLiveLogsText(
-          res.timedOut
-            ? '读取容器实时日志超时，请稍后重试。'
-            : res.error || '读取容器实时日志失败，请稍后重试。',
-        );
-        return;
-      }
-      setLiveLogsText(
-        typeof res.data.logs === 'string' && res.data.logs.trim()
-          ? res.data.logs
-          : '(容器暂无日志输出)',
-      );
-    });
-    return () => {
-      controller.abort();
-    };
-  }, [logContainer, logTail, logRefreshNonce]);
-
-  const handleCloseLogsModal = () => {
-    setLogContainer(null);
-  };
 
   const handleOpenRemoveContainerModal = (container: DockerContainerItem) => {
     const eligibility = resolveDockerContainerRemoveEligibility(container);
@@ -192,9 +130,7 @@ export function useContainerActionModals({
           return;
         }
       }
-      if (logContainer?.id === target.id) {
-        setLogContainer(null);
-      }
+      onContainerRemoved?.(target.id);
       setRemoveContainerTarget(null);
       setRemoveContainerError(null);
       setStatusNotice(`已删除容器「${target.name}」（挂载目录与数据卷已保留）`);
@@ -377,11 +313,6 @@ export function useContainerActionModals({
   };
 
   const resetContainerActionModals = useCallback(() => {
-    setLogContainer(null);
-    setLogTail(DEFAULT_DOCKER_LOG_TAIL);
-    setLogRefreshNonce(0);
-    setLiveLogsText(null);
-    setLiveLogsLoading(false);
     setRemoveContainerTarget(null);
     setRemoveContainerError(null);
     setProtectedRestartTarget(null);
@@ -396,14 +327,6 @@ export function useContainerActionModals({
   }, []);
 
   return {
-    logContainer,
-    setLogContainer,
-    logTail,
-    setLogTail,
-    triggerLogRefresh: () => setLogRefreshNonce((prev) => prev + 1),
-    liveLogsText,
-    liveLogsLoading,
-    handleCloseLogsModal,
     resetContainerActionModals,
     removeContainerTarget,
     removeContainerError,
@@ -437,13 +360,6 @@ export function useContainerActionModals({
 export interface ContainerActionModalsProps {
   containers: DockerContainerItem[];
   mutationBusy: boolean;
-  logContainer: DockerContainerItem | null;
-  logTail: DockerLogTailOption;
-  liveLogsText: string | null;
-  liveLogsLoading: boolean;
-  onChangeLogTail: (tail: DockerLogTailOption) => void;
-  onRefreshLogs: () => void;
-  onCloseLogsModal: () => void;
   removeContainerTarget: DockerContainerItem | null;
   removeContainerError: string | null;
   onCloseRemoveContainerModal: () => void;
@@ -470,13 +386,6 @@ export interface ContainerActionModalsProps {
 export const ContainerActionModals: React.FC<ContainerActionModalsProps> = ({
   containers,
   mutationBusy,
-  logContainer,
-  logTail,
-  liveLogsText,
-  liveLogsLoading,
-  onChangeLogTail,
-  onRefreshLogs,
-  onCloseLogsModal,
   removeContainerTarget,
   removeContainerError,
   onCloseRemoveContainerModal,
@@ -500,58 +409,6 @@ export const ContainerActionModals: React.FC<ContainerActionModalsProps> = ({
   onSubmitContainerUpgrade,
 }) => (
   <>
-    {/* 3-Zone Container Logs Modal */}
-    <HyperGlassModal
-      isOpen={logContainer !== null}
-      modalId="docker-logs-modal"
-      title={logContainer ? `容器实时日志 · ${logContainer.name}` : '容器实时日志'}
-      subtitle={logContainer ? `镜像：${logContainer.image}` : undefined}
-      size="wide"
-      triggerElementId={logContainer ? `docker-logs-btn-${logContainer.name}` : undefined}
-      backdropTestId="docker-logs-modal"
-      closeAriaLabel="关闭日志弹窗"
-      onClose={onCloseLogsModal}
-      footer={({ onRequestClose }) => (
-        <button type="button" className="hg-btn" onClick={onRequestClose}>
-          关闭
-        </button>
-      )}
-    >
-      {logContainer ? (
-        <div className="hg-workbench-stack" style={{ gap: 10 }}>
-          <div className="hg-wb-toolbar" data-testid="docker-logs-toolbar">
-            <SegmentedControl
-              role="radiogroup"
-              ariaLabel="容器日志显示行数"
-              dataTestId="docker-logs-tail-segmented"
-              value={logTail}
-              onChange={(nextId) => {
-                if (nextId === '100' || nextId === '200' || nextId === '500') {
-                  onChangeLogTail(nextId);
-                }
-              }}
-              options={DOCKER_LOG_TAIL_OPTIONS}
-            />
-            <button
-              type="button"
-              className="hg-btn hg-btn-sm"
-              disabled={liveLogsLoading}
-              onClick={onRefreshLogs}
-              data-testid="docker-logs-refresh-btn"
-            >
-              <HyperGlassIcon name="refresh" size={14} className={liveLogsLoading ? 'hg-spin' : ''} />
-              <span>{liveLogsLoading ? '读取中…' : '刷新日志'}</span>
-            </button>
-          </div>
-          <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
-            {liveLogsLoading
-              ? '正在读取容器实时日志…'
-              : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
-          </pre>
-        </div>
-      ) : null}
-    </HyperGlassModal>
-
     {/* 3-Zone Remove Docker Container Confirmation Modal */}
     <HyperGlassModal
       isOpen={removeContainerTarget !== null}
