@@ -296,9 +296,9 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         up = _Passport()
         mgr = self.make_manager(up)
         first = mgr.start("one@example.invalid", "fixture")
-        for i in range(xiaomi_auth.MAX_CONCURRENT_FLOWS - 1):
+        for i in range(auth.MAX_CONCURRENT_FLOWS - 1):
             mgr.start(f"fixture{i}@example.invalid", "fixture")
-        self.assertEqual(len(mgr._flows), xiaomi_auth.MAX_CONCURRENT_FLOWS)
+        self.assertEqual(len(mgr._flows), auth.MAX_CONCURRENT_FLOWS)
         self.assertEqual(mgr.refresh_captcha(first["flowId"])["flowId"], first["flowId"])
 
     def test_refresh_does_not_bypass_following_manual_two_factor_challenge(self) -> None:
