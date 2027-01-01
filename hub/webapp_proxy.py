@@ -23,8 +23,8 @@ from typing import Any
 from collections.abc import Mapping
 
 from . import log_utils
-from .native_entry import _extract_cookie_value, _norm_uid
-from .security import prepare_unix_socket_path, resolve_socket_gid
+from .native_entry import _norm_uid
+from .security import extract_cookie_value, prepare_unix_socket_path, resolve_socket_gid
 from .web_apps import (
     WEB_APP_COOKIE_PREFIX,
     WebAppStore,
@@ -614,7 +614,7 @@ class WebAppProxyServer:
 
             cookie_name = f"{WEB_APP_COOKIE_PREFIX}{key.removeprefix('xmhubweb')}"
             combined_cookie = "; ".join(header_map.get("cookie", []))
-            cookie_val = _extract_cookie_value(combined_cookie, cookie_name)
+            cookie_val = extract_cookie_value(combined_cookie, cookie_name)
             card, needs_renew = self.store.verify_cookie_token(
                 cookie_val,
                 expected_key=key,

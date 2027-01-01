@@ -13,7 +13,6 @@ import socket
 import stat
 import sys
 from html.parser import HTMLParser
-from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NamedTuple
 from collections.abc import Mapping
@@ -30,7 +29,14 @@ from .manifest import (
     resolve_manifest_lan_routing,
 )
 from .registry import atomic_write_json
-from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
+from .security import (
+    SecurityBoundaryError,
+    check_mutation_origin_headers,
+    extract_cookie_value,
+    leaf_certificate_sha256,
+    mkdir_traversable,
+    read_regular_file_bytes,
+)
 from .version import HUB_VERSION
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
@@ -490,36 +496,6 @@ def _norm_uid(value: str | None) -> str:
     return cleaned
 
 
-def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
-    if not raw_cookie or not cookie_name:
-        return None
-    if any((ord(c) < 32 and c != '\t') or ord(c) == 127 for c in raw_cookie):
-        return None
-    try:
-        parsed = SimpleCookie(raw_cookie)
-        morsel = parsed.get(cookie_name)
-        if morsel is not None:
-            val = morsel.value
-            if _has_control_chars(val) or ';' in val:
-                return None
-            return val
-    except CookieError:
-        pass
-    for segment in raw_cookie.split(';'):
-        if '=' not in segment:
-            continue
-        k, v = segment.split('=', 1)
-        if k.strip() != cookie_name:
-            continue
-        cleaned = v.strip()
-        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-            cleaned = cleaned[1:-1]
-        if _has_control_chars(cleaned) or ';' in cleaned:
-            return None
-        return cleaned
-    return None
-
-
 def _gateway_token_missing_response() -> tuple[int, list, bytes]:
     return (
         503,
@@ -942,7 +918,7 @@ def page_request(
             if cert_fp:
                 headers['X-Xiaomi-LAN-TLS-Cert-SHA256'] = cert_fp
                 headers['X-Xiaomi-LAN-TLS-Port'] = str(int(lan_tls_port))
-        cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
+        cookie_val = extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
         if cookie_val is not None:
             headers['Cookie'] = cookie_name + '=' + cookie_val
         forward_header_map = [
@@ -1085,22 +1061,6 @@ def cgi_main() -> None:
         sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
-def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-    for new_dir in reversed(missing):
-        new_dir.mkdir(mode=mode, exist_ok=True)
-        try:
-            os.chmod(new_dir, mode)
-        except OSError:
-            pass
-
-
 def _chmod_public_tree(tree_root: Path) -> None:
     for item in (tree_root, *(p for p in tree_root.rglob('*'))):
         if item.is_symlink():
@@ -1128,7 +1088,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     nginx = render_nginx(user_id)
     base = _managed_target(root, BASE)
     runtime = base / 'current'
-    _mkdir_traversable(runtime, 0o755)
+    mkdir_traversable(runtime, 0o755)
     for d in (base, runtime):
         if d.is_dir() and not d.is_symlink():
             try:
@@ -1139,7 +1099,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
         source = source_root / directory
         dst_dir = runtime / directory
-        _mkdir_traversable(dst_dir.parent, 0o755)
+        mkdir_traversable(dst_dir.parent, 0o755)
         if source.resolve() != dst_dir.resolve():
             shutil.copytree(source, dst_dir, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns('services', '__pycache__', '*.pyc', '*.pyo'))
@@ -1154,7 +1114,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     deploy_sh_src = source_root / 'scripts' / 'deploy.sh'
     deploy_sh_dst = runtime / 'scripts' / 'deploy.sh'
     if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink() and deploy_sh_src.resolve() != deploy_sh_dst.resolve():
-        _mkdir_traversable(deploy_sh_dst.parent, 0o755)
+        mkdir_traversable(deploy_sh_dst.parent, 0o755)
         _atomic_write_file_bytes(
             deploy_sh_dst,
             deploy_sh_src.read_bytes().replace(b'\r\n', b'\n'),
@@ -1282,10 +1242,10 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         resources.append(('/etc/systemd/system/xiaomi-plugin-hub-update.service', update_service, 0o644))
     for path, text, mode in resources:
         p = _managed_target(root, path)
-        _mkdir_traversable(p.parent, 0o755)
+        mkdir_traversable(p.parent, 0o755)
         _atomic_write_file_bytes(p, text.replace('\r\n', '\n').encode('utf-8'), mode=mode)
     icon = _managed_target(root, '/data/plugin/www/icon/pluginhub.icon')
-    _mkdir_traversable(icon.parent, 0o755)
+    mkdir_traversable(icon.parent, 0o755)
     shutil.copyfile(source_root / 'hub/web/icon.png', icon)
     try:
         os.chmod(icon, 0o644)

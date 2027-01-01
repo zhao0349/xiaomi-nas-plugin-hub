@@ -2588,9 +2588,7 @@ def _parse_oss_initiate_upload_id(xml_bytes: bytes) -> str:
     raise CloudProviderError("provider_error", "OSS 分片初始化响应缺少 UploadId")
 
 
-class Open115TransferAdapter:
-    """Authentic 115 Open API (`proapi.115.com` + Aliyun OSS callback) transfer implementation."""
-
+class _BaseOpenTransferAdapter:
     def __init__(
         self,
         *,
@@ -2607,6 +2605,10 @@ class Open115TransferAdapter:
         self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
         self._opener_factory = opener_factory
         self._transfer_opener = opener_factory(self._allowed_test_origins)
+
+
+class Open115TransferAdapter(_BaseOpenTransferAdapter):
+    """Authentic 115 Open API (`proapi.115.com` + Aliyun OSS callback) transfer implementation."""
 
     def _request_115(
         self,
@@ -3588,25 +3590,8 @@ class Open115TransferAdapter:
         return {"completed": True, "transferredBytes": total_bytes}
 
 
-class AliyunDriveOpenTransferAdapter:
+class AliyunDriveOpenTransferAdapter(_BaseOpenTransferAdapter):
     """Authentic AliyunDrive Open API (`openapi.alipan.com/adrive/v1.0/...`) transfer implementation."""
-
-    def __init__(
-        self,
-        *,
-        api_base: str,
-        timeout_sec: float,
-        part_bytes: int,
-        map_http_error: Callable[[Exception], CloudProviderError],
-        opener_factory: Callable[[frozenset[tuple[str, str, int]]], urllib.request.OpenerDirector] = _build_transfer_opener,
-    ) -> None:
-        self.api_base = api_base.rstrip("/")
-        self.timeout_sec = timeout_sec
-        self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
-        self._map_http_error = map_http_error
-        self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
-        self._opener_factory = opener_factory
-        self._transfer_opener = opener_factory(self._allowed_test_origins)
 
     def _post_alipan(
         self,

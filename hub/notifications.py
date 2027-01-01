@@ -9,7 +9,6 @@ import math
 import os
 import re
 import socket
-import socketserver
 import stat
 import struct
 import threading
@@ -23,8 +22,8 @@ from urllib.parse import unquote
 
 from .security import (
     atomic_write_private_bytes,
+    bind_unix_http_server,
     ensure_private_dir,
-    prepare_unix_socket_path,
     read_private_json,
 )
 
@@ -1084,24 +1083,12 @@ class InternalNotificationServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
-            prepare_unix_socket_path(self.socket_path, socket_group="", manage_existing_dir=False)
-            old_umask = os.umask(0o177)
-            try:
-                socketserver.TCPServer.server_bind(self)
-                self._bound_unix_socket = True
-                try:
-                    st_bound = os.lstat(self.socket_path)
-                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
-                except OSError:
-                    self._bound_socket_identity = None
-            finally:
-                os.umask(old_umask)
-            try:
-                os.chmod(self.socket_path, 0o600)
-            except OSError:
-                pass
-            self.server_name = "localhost"
-            self.server_port = 0
+            bind_unix_http_server(
+                self,
+                self.socket_path,
+                socket_group="",
+                manage_existing_dir=False,
+            )
         else:
             super().server_bind()
 

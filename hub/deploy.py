@@ -34,10 +34,10 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
 from . import log_utils, native_entry
-from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
+from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _remove_path, _replace_tree_or_file
 from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
 from .registry import RegistryError, atomic_write_json
-from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
+from .security import LanAuthManager, SecurityBoundaryError, mkdir_traversable, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
@@ -231,7 +231,7 @@ def _verify_anchor_permissions(anchor_path: Path, *, isolated_root: bool) -> Non
 @contextlib.contextmanager
 def _deploy_lock(resolved_root: Path) -> Iterator[None]:
     lock_path = _safe_target(resolved_root, DEPLOY_LOCK_POSIX)
-    _mkdir_traversable(lock_path.parent, 0o755)
+    mkdir_traversable(lock_path.parent, 0o755)
     flags = (
         os.O_CREAT
         | os.O_RDWR
@@ -744,7 +744,7 @@ def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
         return
     if dest_catalog.is_symlink():
         raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink catalog directory: {dest_catalog}")
-    _mkdir_traversable(dest_catalog.parent, 0o755)
+    mkdir_traversable(dest_catalog.parent, 0o755)
     staging = Path(tempfile.mkdtemp(prefix=".catalog.stage-", dir=dest_catalog.parent))
     stage_dir = staging / "new"
     backup = staging / "previous"
@@ -916,7 +916,7 @@ def _execute_hub_deploy(
             raise DeployError("INVALID_CATALOG", f"Catalog path is not a regular directory: {catalog_dir}")
 
         hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
-        _mkdir_traversable(hub_base, 0o755)
+        mkdir_traversable(hub_base, 0o755)
         if os.name != "nt":
             try:
                 os.chmod(hub_base, 0o755)
