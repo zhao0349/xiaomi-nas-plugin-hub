@@ -148,7 +148,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               value={query.scope} options={SCOPE_OPTIONS} busy={loading}
               onChange={scope => changeScope(scope)} />
           </div>
-          {query.scope === 'plugins' && <div className="hg-diag-plugin-list" aria-label="选择受管插件">
+          {query.scope === 'plugins' && <div className="hg-diag-plugin-list" role="group" aria-label="选择受管插件">
             {installed.length ? installed.map(pkg => <HyperGlassCheckbox key={pkg.id}
               id={`diag-scope-${pkg.id}`} label={pkg.name} checked={query.pluginIds.includes(pkg.id)} disabled={loading}
               onChange={checked => changeScope('plugins', checked
@@ -346,7 +346,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
             {!!report.logs.unknownTimestampCount && <span>{report.logs.unknownTimestampCount} 条记录时间未知</span>}
             {logCount === 0 && <span>当前条件没有可显示日志（不代表没有发生故障）。</span>}
           </div>}
-          {page && query.scope !== 'overview' && <div className="hg-diag-field-row" aria-label="日志分页">
+          {page && query.scope !== 'overview' && <nav className="hg-diag-field-row" aria-label="日志分页">
             <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || !query.cursorHistory.length}
               onClick={() => onQueryChange({ ...query, page: query.page - 1, cursorHistory: query.cursorHistory.slice(0, -1) })}>上一页</button>
             <span>第 {query.page} 页</span>
@@ -354,7 +354,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               onClick={() => {
                 if (page.nextCursor) onQueryChange({ ...query, page: query.page + 1, cursorHistory: [...query.cursorHistory, page.nextCursor] });
               }}>下一页</button>
-          </div>}
+          </nav>}
           <div className="hg-diagnostics-meta tabular-nums">
             <span>Schema v{report.schemaVersion}</span>
             <span>当前页 {formatDiagnosticsBytes(snapshot.bytes)}（最多 200 条 / 256 KiB，摘要不等于导出文件）</span>
