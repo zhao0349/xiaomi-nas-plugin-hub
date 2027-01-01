@@ -68,6 +68,19 @@ const BATCH_STATUS_LABELS: Record<BatchItemStatus, string> = {
   interrupted: '已中断',
 };
 
+const HUB_UPGRADE_GUIDANCE_TEXT = '需先更新 Hub 或与 Hub 一并勾选批量更新';
+
+export function triggerRowUpdate(
+  entry: UnifiedUpdateEntry,
+  onTrigger: (targets: string[]) => void,
+): boolean {
+  if (entry.kind === 'plugin' && entry.item.requiresHubUpgrade) {
+    return false;
+  }
+  onTrigger([entry.item.targetKey]);
+  return true;
+}
+
 function UpdateRowMenu({ focusedRow, children }: {
   focusedRow: React.RefObject<HTMLDivElement | null>;
   children: (menu: ReturnType<typeof useMenuKeyboard>, open: boolean) => ReactNode;
@@ -378,6 +391,22 @@ export function UpdateCenterDialog({
   };
 
   const batchProgress = batch ? computeBatchOverallPercent(batch) : null;
+  const batchFailureErrors =
+    batch && batch.status === 'failed'
+      ? batch.items
+          .filter(
+            (item) =>
+              (item.status === 'failed' || item.status === 'interrupted') &&
+              Boolean(item.error),
+          )
+          .map((item) => `${item.name}：${item.error}`)
+      : [];
+  const batchFailureAlertText =
+    batch && batch.status === 'failed' && batchProgress
+      ? batchFailureErrors.length > 0
+        ? `批量更新未全部完成（${batchProgress.doneCount}/${batchProgress.totalCount}）：${batchFailureErrors.join('；')}`
+        : `批量更新未全部完成（${batchProgress.doneCount}/${batchProgress.totalCount}）`
+      : '';
   const hubConfirmVersion = snapshot?.hub.latestVersion || '';
   const confirmRemainingCount = confirmHubBatch
     ? confirmHubBatch.filter((k) => k !== 'hub').length
@@ -589,31 +618,54 @@ export function UpdateCenterDialog({
           className={`hg-uc-batch-banner ${activeBatch ? 'is-active' : ''} ${batch.status === 'failed' ? 'is-failed' : ''}`}
           data-testid="hg-uc-batch-banner"
         >
-          <div className="hg-uc-batch-head">
-            <span className="hg-uc-batch-head-left">
-              {activeBatch ? (
-                <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-              ) : batch.status === 'failed' ? (
-                <HyperGlassIcon name="alert-triangle" size={15} />
-              ) : (
-                <HyperGlassIcon name="check-circle" size={15} />
-              )}
-              <span>
-                {batch.status === 'waiting_hub_restart'
-                  ? '正在升级 Hub 本体并等待重启续跑'
-                  : batch.status === 'running'
-                    ? '批量更新执行中'
-                    : batch.status === 'cancelled'
-                      ? '批量更新已取消'
-                      : batch.status === 'failed'
-                        ? '批量更新未全部完成'
+          {batch.status === 'failed' ? (
+            <>
+              <div
+                className="hg-sr-only"
+                role="alert"
+                aria-atomic="true"
+                data-testid="hg-uc-batch-alert"
+              >
+                {batchFailureAlertText}
+              </div>
+              <div key="batch-head-failed" className="hg-uc-batch-head">
+                <span className="hg-uc-batch-head-left">
+                  <HyperGlassIcon name="alert-triangle" size={15} />
+                  <span>批量更新未全部完成</span>
+                </span>
+                <span className="tabular-nums">
+                  {batchProgress.doneCount}/{batchProgress.totalCount}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div
+              key="batch-head-status"
+              className="hg-uc-batch-head"
+              role="status"
+              aria-atomic="true"
+            >
+              <span className="hg-uc-batch-head-left">
+                {activeBatch ? (
+                  <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                ) : (
+                  <HyperGlassIcon name="check-circle" size={15} />
+                )}
+                <span>
+                  {batch.status === 'waiting_hub_restart'
+                    ? '正在升级 Hub 本体并等待重启续跑'
+                    : batch.status === 'running'
+                      ? '批量更新执行中'
+                      : batch.status === 'cancelled'
+                        ? '批量更新已取消'
                         : '最近一次批量更新已完成'}
+                </span>
               </span>
-            </span>
-            <span className="tabular-nums">
-              {batchProgress.doneCount}/{batchProgress.totalCount}
-            </span>
-          </div>
+              <span className="tabular-nums">
+                {batchProgress.doneCount}/{batchProgress.totalCount}
+              </span>
+            </div>
+          )}
 
           {batchProgress.mode === 'determinate' ? (
             <ProgressBar
@@ -761,6 +813,10 @@ export function UpdateCenterDialog({
                     entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
                   const toVer = entry.item.latestVersion || fromVer;
                   const canSelect = entry.item.eligible && !activeBatch && !batchBusy && !reconnectingHub;
+                  const requiresHubUpgrade =
+                    entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade);
+                  const hubReqId = requiresHubUpgrade ? `hg-uc-hub-req-${key}` : undefined;
+                  const rowActionLocked = activeBatch || batchBusy || reconnectingHub;
 
                   return (
                     <div
@@ -783,13 +839,18 @@ export function UpdateCenterDialog({
                         <div className="hg-uc-row-title-line">
                           <span className="hg-uc-row-name">{entry.item.name}</span>
                           {renderSourcePill(entry)}
-                          {entry.kind === 'plugin' && entry.item.requiresHubUpgrade && (
+                          {requiresHubUpgrade && (
                             <span className="hg-uc-pill is-third">需先升 Hub</span>
                           )}
                         </div>
                         <div className="hg-uc-row-sub tabular-nums">
                           {formatVersionTransition(fromVer, toVer)}
                         </div>
+                        {requiresHubUpgrade && (
+                          <div id={hubReqId} className="hg-uc-row-warn">
+                            {HUB_UPGRADE_GUIDANCE_TEXT}
+                          </div>
+                        )}
                         {entry.item.ineligibleReason && (
                           <div className="hg-uc-row-warn">{entry.item.ineligibleReason}</div>
                         )}
@@ -799,13 +860,12 @@ export function UpdateCenterDialog({
                           <button
                             type="button"
                             className="hg-btn hg-btn-primary hg-btn-sm"
-                            disabled={activeBatch || batchBusy || reconnectingHub || (entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade))}
-                            title={
-                              entry.kind === 'plugin' && entry.item.requiresHubUpgrade
-                                ? '需先更新 Hub 或与 Hub 一并勾选批量更新'
-                                : undefined
-                            }
-                            onClick={() => triggerBatch([key])}
+                            disabled={rowActionLocked}
+                            aria-disabled={requiresHubUpgrade ? 'true' : undefined}
+                            aria-describedby={hubReqId}
+                            onClick={() => {
+                              triggerRowUpdate(entry, triggerBatch);
+                            }}
                           >
                             更新
                           </button>

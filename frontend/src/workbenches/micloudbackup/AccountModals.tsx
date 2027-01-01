@@ -23,8 +23,6 @@ import {
   XiaomiLoginRedirectPanel,
   type PopupWindowHandle,
   type XiaomiLoginTab,
-  type XiaomiTwofaChannel,
-  type XiaomiTwofaChannelOption,
 } from '../../components/XiaomiAccountLoginModal';
 import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
 import {
@@ -84,8 +82,6 @@ export async function pollQrLoginStatus(flowId: string, get = mcbGet, signal?: A
   }
 }
 
-export type TwofaChannel = XiaomiTwofaChannel;
-export type TwofaChannelOption = XiaomiTwofaChannelOption;
 export const twofaChannelShortLabel = sharedTwofaChannelShortLabel;
 export type TwofaStatusResp = SharedTwofaStatusResp<MiCloudAccountSummary>;
 export const startLoginStatusPolling = startSerialPolling;
