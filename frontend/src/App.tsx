@@ -163,8 +163,8 @@ interface HubStoreScreenProps {
   authError: string | null;
   setAuthError: React.Dispatch<React.SetStateAction<string | null>>;
   sessionToken: string;
-  sessionTokenRef: React.MutableRefObject<string>;
-  csrfTokenRef: React.MutableRefObject<string>;
+  sessionTokenRef: React.RefObject<string>;
+  csrfTokenRef: React.RefObject<string>;
   buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
   acceptSession: (newSession: string, newCsrf: string) => void;
   clearAuthSession: (message?: string) => void;

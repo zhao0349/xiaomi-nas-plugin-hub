@@ -6,7 +6,6 @@ import {
   createComposeDraftFromDetail,
   createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
-  inferComposeStackName,
   isComposeDraftDirty,
   reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
@@ -20,6 +19,13 @@ import {
 } from '../lib/composeDraftState';
 import { triggerBrowserBlobDownload } from '../lib/nasDownload';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
+import {
+  normalizeComposeStackName,
+  resolveComposeStackName,
+  validateComposeStackName,
+  validateComposeYaml,
+  validateDockerImageRef,
+} from '../utils/formValidators';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
@@ -749,6 +755,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     () => initialLiveSnapshot !== null,
   );
   const [pullInput, setPullInput] = useState('');
+  const [pullImageError, setPullImageError] = useState<string | null>(null);
+  const [composeStackError, setComposeStackError] = useState<string | null>(null);
+  const [composeYamlError, setComposeYamlError] = useState<string | null>(null);
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
   const [logRefreshNonce, setLogRefreshNonce] = useState<number>(0);
@@ -1811,11 +1820,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
   };
-
-  const inferStackName = useCallback(
-    (): string => inferComposeStackName(composeStackName, composeYaml),
-    [composeStackName, composeYaml],
-  );
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
@@ -2915,9 +2919,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handlePullImage = async () => {
     const trimmed = pullInput.trim();
-    if (!trimmed) {
+    const imageCheck = validateDockerImageRef(trimmed);
+    if (!imageCheck.valid) {
+      setPullImageError(imageCheck.message);
       return;
     }
+    setPullImageError(null);
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(formatBackendUnavailableMessage(`拉取镜像 ${trimmed}`));
@@ -3442,8 +3449,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       submittedDraftOverride?: ComposeSubmittedDraftSnapshot;
     },
   ) => {
-    const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
+    const resolvedStack = normalizeComposeStackName(
+      opts?.stackNameOverride ?? resolveComposeStackName(composeStackName, targetYaml),
+    );
+    const stackCheck = validateComposeStackName(resolvedStack);
+    const yamlCheck = validateComposeYaml(targetYaml);
+    setComposeStackError(stackCheck.valid ? null : stackCheck.message);
+    setComposeYamlError(yamlCheck.valid ? null : yamlCheck.message);
+    if (!stackCheck.valid || !yamlCheck.valid) {
+      return;
+    }
     const targetEnv = opts?.envOverride ?? buildComposeEnvPayload(composeEnvRows);
     const isEditorDraftDeploy =
       opts?.stackNameOverride === undefined &&
@@ -3459,10 +3475,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(
         formatBackendUnavailableMessage(`验证并部署 Compose 编排栈 ${resolvedStack || ''}`),
       );
-      return;
-    }
-    if (!resolvedStack || !targetYaml.trim()) {
-      setStatusNotice('请填写 Compose 编排栈名称（小写字母/数字/连字符）与 YAML 内容');
       return;
     }
     setMutationBusy(true);
@@ -4567,10 +4579,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="text"
                 className="hg-input"
                 aria-label="镜像名称与标签"
+                aria-invalid={pullImageError ? true : undefined}
+                aria-describedby={pullImageError ? 'docker-pull-image-error' : undefined}
                 placeholder="输入镜像名称与标签（如 lscr.io/linuxserver/transmission:latest）"
                 value={pullInput}
                 disabled={Boolean(activePullOrComposeOp) || mutationBusy}
-                onChange={(e) => setPullInput(e.target.value)}
+                onChange={(e) => {
+                  setPullInput(e.target.value);
+                  if (pullImageError) {
+                    setPullImageError(null);
+                  }
+                }}
               />
               <button
                 type="button"
@@ -4583,6 +4602,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <span>{activePullOrComposeOp?.kind === 'pull_image' ? '正在拉取镜像…' : '拉取镜像'}</span>
               </button>
             </div>
+            {pullImageError ? (
+              <div
+                id="docker-pull-image-error"
+                role="alert"
+                className="hg-modal-danger-box"
+                data-testid="docker-pull-image-error"
+              >
+                {pullImageError}
+              </div>
+            ) : null}
 
             <div className="hg-dm-docker-list">
               {sortedImages.length === 0 ? (
@@ -5399,11 +5428,27 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   className="hg-input hg-tabular-nums"
                   placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
                   value={composeStackName}
-                  onChange={(e) =>
-                    setComposeDraft((prev) => updateComposeDraftStackName(prev, e.target.value))
-                  }
+                  aria-invalid={composeStackError ? true : undefined}
+                  aria-describedby={composeStackError ? 'docker-compose-stack-name-error' : undefined}
+                  onChange={(e) => {
+                    setComposeDraft((prev) => updateComposeDraftStackName(prev, e.target.value));
+                    if (composeStackError) {
+                      setComposeStackError(null);
+                    }
+                  }}
                   data-testid="docker-compose-stack-name-input"
                 />
+                {composeStackError ? (
+                  <div
+                    id="docker-compose-stack-name-error"
+                    role="alert"
+                    className="hg-modal-danger-box"
+                    style={{ marginTop: 8 }}
+                    data-testid="docker-compose-stack-name-error"
+                  >
+                    {composeStackError}
+                  </div>
+                ) : null}
               </div>
               {composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0 ? (
                 <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
@@ -5421,13 +5466,31 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassTextarea
                 variant="code"
                 value={composeYaml}
-                onChange={(e) =>
-                  setComposeDraft((prev) => updateComposeDraftYaml(prev, e.target.value))
-                }
+                aria-invalid={composeYamlError ? true : undefined}
+                aria-describedby={composeYamlError ? 'docker-compose-yaml-error' : undefined}
+                onChange={(e) => {
+                  setComposeDraft((prev) => updateComposeDraftYaml(prev, e.target.value));
+                  if (composeYamlError) {
+                    setComposeYamlError(null);
+                  }
+                  if (!composeStackName.trim() && composeStackError) {
+                    setComposeStackError(null);
+                  }
+                }}
                 placeholder="粘贴或输入 docker-compose.yml 配置内容…"
                 aria-label="Docker Compose YAML 编辑器"
                 rows={11}
               />
+              {composeYamlError ? (
+                <div
+                  id="docker-compose-yaml-error"
+                  role="alert"
+                  className="hg-modal-danger-box"
+                  data-testid="docker-compose-yaml-error"
+                >
+                  {composeYamlError}
+                </div>
+              ) : null}
 
               <div className="hg-compose-env-panel" data-testid="docker-compose-env-panel">
                 <div className="hg-wb-toolbar">
