@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from companion.pcbackup import __version__ as COMPANION_VERSION
 from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, compare_semver
-from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
+from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, verify_detached
 from hub.version import parse_version
 from scripts import build_plugin_sdk as sdk
 from scripts import publish_signed_release as publication
@@ -581,7 +581,8 @@ def assemble(args, commit: str, work: Path) -> None:
         raise ValueError(f"Draft {tag} has unexpected or unfinished assets; inspect or delete the draft before retrying")
 
     built_subjects: list[Path] = []
-    if uploaded == set(names):
+    # Even a complete SDK draft must still match a deterministic build of this commit.
+    if previous and uploaded == set(names) and not (args.target == SDK_TARGET and previous["isDraft"]):
         output("gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", assets)
         if args.target == "hub":
             _prepare_hub_stable_files(assets, work, args.output / "stable", tag[1:], key, public_key)
@@ -595,29 +596,21 @@ def assemble(args, commit: str, work: Path) -> None:
         if publication.BOOTSTRAP not in uploaded:
             built_subjects.append(assets / publication.BOOTSTRAP)
     elif args.target == SDK_TARGET:
-        archive_name, sig_name = names
+        archive_name, _ = names
         sdk_version = tag.removeprefix("sdk-v")
-        source_version = git(ROOT, "show", f"{commit}:{sdk.VERSION_PATH}").strip()
-        if source_version != sdk_version:
-            raise ValueError(f"SDK version in {sdk.VERSION_PATH} ({source_version}) differs from requested version ({sdk_version})")
-        built_archive = assets / archive_name
-        sdk.build(built_archive, source=ROOT, commit=commit)
-        if archive_name in uploaded:
-            draft_dir = work / "draft-sdk"
+        draft_dir = work / "draft-sdk"
+        if uploaded:
             draft_dir.mkdir()
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
-                   "--pattern", archive_name, "--dir", draft_dir, "--clobber")
-            if sha256_digest(draft_dir / archive_name) != sha256_digest(built_archive):
-                raise ValueError(
-                    f"Draft release {tag} archive {archive_name} differs from commit build; "
-                    "delete the draft release and retry"
-                )
-        if sig_name in uploaded:
-            output("gh", "release", "download", tag, "--repo", REPOSITORY,
-                   "--pattern", sig_name, "--dir", assets, "--clobber")
-        else:
-            sign_detached(built_archive, key, assets / sig_name)
-        built_subjects.append(built_archive)
+                   "--dir", draft_dir)
+            if {p.name for p in draft_dir.iterdir()} != uploaded:
+                raise ValueError(f"Draft {tag} changed during assembly")
+        build_dir = work / "sdk-build"
+        sdk.build_release(build_dir, ROOT, sdk_version, commit, key, draft=draft_dir if uploaded else None)
+        for name in names:
+            shutil.move(build_dir / name, assets / name)
+        if uploaded != set(names):
+            built_subjects.append(assets / archive_name)
     elif args.target == COMPANION_TARGET:
         zip_name, sig_name = names
         if zip_name in uploaded:
@@ -803,6 +796,9 @@ def publish(target: str, commit: str, staged: Path, work: Path) -> None:
         verify_companion_release(release_dir=assets, public_key=OFFICIAL)
 
     ensure_source_tag(ROOT, tag, commit)
+    if target == SDK_TARGET:
+        # ensure_source_tag just fetched refs/tags/<tag> and checked its commit.
+        sdk.check_release_source(ROOT, "FETCH_HEAD", tag.removeprefix("sdk-v"))
     existing_assets = (release or {}).get("assets", [])
     for item in existing_assets:
         name = item["name"]

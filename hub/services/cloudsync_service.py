@@ -59,10 +59,12 @@ from ..security import (
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
     ensure_private_dir,
+    is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
     sigterm_shutdown_context,
+    unwrap_ip_addresses,
 )
 
 try:
@@ -1888,11 +1890,6 @@ def _map_storage_http_error(
     return CloudProviderError("network_error", "暂时无法连接云端存储传输节点")
 
 
-_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
-_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
-_IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
-
-
 def _origin_key(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
     scheme = parsed.scheme.lower()
     raw_host = (parsed.hostname or "").strip("[]")
@@ -1916,44 +1913,6 @@ def _extract_loopback_test_origins(api_base: str) -> frozenset[tuple[str, str, i
     if host in ("127.0.0.1", "::1", "localhost"):
         return frozenset({_origin_key(parsed)})
     return frozenset()
-
-
-def _unwrap_transfer_ips(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj.ipv4_mapped is not None:
-            out.append(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None:
-            out.append(ip_obj.sixtofour)
-        if ip_obj.teredo is not None:
-            out.append(ip_obj.teredo[0])
-            out.append(ip_obj.teredo[1])
-        ip_int = int(ip_obj)
-        if (ip_int >> 32) == 0xFFFF_0000:
-            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-        if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
-            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-    return out
-
-
-def _is_forbidden_transfer_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return bool(
-        not ip_obj.is_global
-        or ip_obj.is_loopback
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_unspecified
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or getattr(ip_obj, "is_site_local", False)
-        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
-        or (
-            isinstance(ip_obj, ipaddress.IPv6Address)
-            and (ip_obj in _IPV6_COMPAT_NETWORK or ip_obj in _IPV6_LOCAL_NAT64_NETWORK)
-        )
-    )
 
 
 def _validate_provider_transfer_url(
@@ -2000,7 +1959,7 @@ def _validate_provider_transfer_url(
     def _check_ip(ip_str: str) -> None:
         clean_ip = ip_str.split("%", 1)[0]
         ip_obj = ipaddress.ip_address(clean_ip)
-        if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(ip_obj)):
+        if any(is_forbidden_ssrf_ip(cand) for cand in unwrap_ip_addresses(ip_obj)):
             raise CloudProviderError("provider_error", f"{context} URL 指向内网、回环或保留地址，已拒绝")
 
     try:
@@ -2057,7 +2016,7 @@ def _resolve_validated_transfer_infos(
             if "%" in raw_ip:
                 raise CloudProviderError("provider_error", f"{context} 测试回环白名单域名解析为带作用域地址，已拒绝")
             ip_obj = ipaddress.ip_address(raw_ip)
-            if not any(cand.is_loopback for cand in _unwrap_transfer_ips(ip_obj)):
+            if not any(cand.is_loopback for cand in unwrap_ip_addresses(ip_obj)):
                 raise CloudProviderError("provider_error", f"{context} 测试回环白名单域名解析为非回环地址，已拒绝")
         return list(infos)
 
@@ -2096,7 +2055,7 @@ def _resolve_validated_transfer_infos(
         if "%" in raw_ip:
             raise CloudProviderError("provider_error", f"{context} URL 解析到带作用域标识的地址，已拒绝")
         resolved_ip = ipaddress.ip_address(raw_ip)
-        if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(resolved_ip)):
+        if any(is_forbidden_ssrf_ip(cand) for cand in unwrap_ip_addresses(resolved_ip)):
             raise CloudProviderError("provider_error", f"{context} URL 指向内网、回环或保留地址，已拒绝")
     return list(infos)
 
@@ -2124,8 +2083,9 @@ def _connect_pinned_transfer_socket(
             if "%" in raw_ip:
                 raise CloudProviderError("provider_error", f"{scheme} 连接目标包含作用域标识，已拒绝")
             ip_obj = ipaddress.ip_address(raw_ip)
-            if not (allowed_origins and target_key in allowed_origins and any(c.is_loopback for c in _unwrap_transfer_ips(ip_obj))):
-                if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(ip_obj)):
+            candidates = unwrap_ip_addresses(ip_obj)
+            if not (allowed_origins and target_key in allowed_origins and any(c.is_loopback for c in candidates)):
+                if any(is_forbidden_ssrf_ip(cand) for cand in candidates):
                     raise CloudProviderError("provider_error", f"{scheme} 连接目标指向内网、回环或保留地址，已拒绝")
     else:
         infos = _resolve_validated_transfer_infos(

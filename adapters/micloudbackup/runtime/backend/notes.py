@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from auth import MiCloudClient, MiCloudError
+from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from hub.services.xiaomi_e2ee import E2eeError, decrypt_e2ee_text, decrypt_e2ee_text_with_key, unwrap_record_key
 from gallery import (
     ItemDeletedOnCloudError,
@@ -75,22 +75,6 @@ def _millis() -> int:
     return int(time.time() * 1000)
 
 
-def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-    raw_code = payload.get("code")
-    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
-        code: int | None = int(raw_code)
-    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
-        code = raw_code
-    else:
-        code = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return code, data
-    if "code" not in payload:
-        return code, payload
-    return code, {}
-
-
 def _raise_for_note_error(st: int, code: int | None, msg: str) -> None:
     if st == 401:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
@@ -103,7 +87,7 @@ def _require_envelope_data(st: int, payload: Any, msg: str) -> dict[str, Any]:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
     if not isinstance(payload, dict) or not payload:
         raise MiCloudError("PAGINATION_INCOMPLETE", f"{msg}（响应为空或非有效 JSON 对象）", 502)
-    code, data = _unwrap_payload(payload)
+    code, data = unwrap_api_payload(payload)
     if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
         raise MiCloudError("NOTE_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
     if "code" in payload and not isinstance(payload.get("data"), dict):
@@ -274,7 +258,7 @@ def fetch_note_detail(client: MiCloudClient, note_id: str) -> dict[str, Any]:
         raise ItemDeletedOnCloudError("笔记 ID 为空")
     safe_id = urllib.parse.quote(clean_id, safe="")
     st, payload = client.get_json(f"/note/note/{safe_id}/?ts={_millis()}")
-    code, data = _unwrap_payload(payload)
+    code, data = unwrap_api_payload(payload)
     if st == 401:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
     if code in _NOTE_DELETED_CODES:
@@ -792,7 +776,7 @@ def render_todos_markdown(todos: list[dict[str, Any]]) -> str:
 def _fetch_note_attachment_kss(client: MiCloudClient, file_id: str) -> dict[str, Any]:
     qs = urllib.parse.urlencode({"type": "note_img", "fileid": file_id})
     st, payload = client.get_json(f"/file/full/v2?{qs}")
-    code, data = _unwrap_payload(payload)
+    code, data = unwrap_api_payload(payload)
     if st == 401:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
     if code in _NOTE_DELETED_CODES:

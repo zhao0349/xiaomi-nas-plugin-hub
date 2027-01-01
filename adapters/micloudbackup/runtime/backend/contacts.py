@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from auth import MiCloudClient, MiCloudError
+from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from gallery import ItemDeletedOnCloudError, TaskCancelledError
 from hub.security import DataPoolSandbox
 from structured_io import (
@@ -42,22 +42,6 @@ _SNAPSHOT_NAME_RE = re.compile(r"^contacts_(\d{8}_\d{6})(?:_(\d+))?\.(vcf|json)$
 
 def _millis() -> int:
     return int(time.time() * 1000)
-
-
-def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-    raw_code = payload.get("code")
-    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
-        code: int | None = int(raw_code)
-    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
-        code = raw_code
-    else:
-        code = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return code, data
-    if "code" not in payload:
-        return code, payload
-    return code, {}
 
 
 def fetch_contacts_initdata(
@@ -90,7 +74,7 @@ def fetch_contacts_initdata(
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
         if not isinstance(payload, dict) or not payload:
             raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应为空或非有效 JSON", 502)
-        code, data = _unwrap_payload(payload)
+        code, data = unwrap_api_payload(payload)
         if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
             raise MiCloudError("CONTACT_INITDATA_FAILED", f"拉取通讯录结构化数据失败（HTTP {st}, code={code}）", 502)
         if "code" in payload and not isinstance(payload.get("data"), dict):

@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 from plugin_sdk import runtime as sdk_runtime
 from plugin_sdk.cli import service_unit
@@ -77,6 +78,8 @@ if os.environ["SDK_TEST_INIT_GATE"] == "1":
         time.sleep(0.01)
 
 def application(environ, start_response):
+    if environ["wsgi.multithread"] is not True:
+        raise AssertionError("threaded request reported as single-threaded")
     record("request-start")
     deadline = time.monotonic() + 8
     while not (root / "finish-request").exists() and time.monotonic() < deadline:
@@ -102,6 +105,30 @@ class TcpForTest(sdk_http.UnixServer):
 sdk_http.UnixServer = TcpForTest
 sdk_http.main()
 '''
+
+
+class PluginSdkInterruptTests(unittest.TestCase):
+    def test_keyboard_interrupt_begins_shutdown_before_draining(self):
+        events = []
+
+        class InterruptedServer:
+            def handle_request(self):
+                raise KeyboardInterrupt
+
+        @contextmanager
+        def create_server(backend, defer_update):
+            server = InterruptedServer()
+            try:
+                yield server
+            finally:
+                self.assertTrue(server.stopping)
+                events.append("drain")
+
+        hooks = (None, None, lambda: events.append("begin"), lambda: events.append("shutdown"))
+        with (patch.object(sdk_runtime, "load_backend", return_value=hooks),
+              patch.object(signal, "signal", side_effect=ValueError)):
+            sdk_runtime.run_server("demo", Path("."), create_server)
+        self.assertEqual(events, ["begin", "drain", "shutdown"])
 
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX subprocess signals")

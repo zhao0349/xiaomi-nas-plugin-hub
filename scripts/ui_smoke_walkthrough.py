@@ -986,7 +986,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sh=document.querySelector('.hg-app-shell[data-host-channel=\"desktop_micro_app\"]');const sc=sh?.querySelector(':scope > .hg-desktop-scrollport[data-hg-scroll-container=\"true\"]');if(!sh||!sc)return false;const scs=getComputedStyle(sh);const ov=getComputedStyle(sc).overflowY;return scs.contain.includes('layout') && scs.contain.includes('paint') && scs.overflowY==='hidden' && (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
 
             # Verify official app monitor normal state (+2 flat pill, alert non-gradient uniform fill, and 3-bar 36x36 Hub menu icon)
-            official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');if(!btn||(btn.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
+            official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');const cnt=btn?.querySelector('[data-testid=\"official-apps-normal-count\"]');if(!btn||(cnt?.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
             time.sleep(0.12)
             official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('正常运行中的官方应用（1）') && txt.includes('正常运行中的其他应用（1）') && txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
             esc()
@@ -1008,12 +1008,12 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             atomic_write_json(installer.registry.registry_path, reg_raw)
             cdp.eval_js("document.getElementById('refreshBtn')?.click()")
             alert_seen = wait_u("Boolean(document.querySelector('.hg-coexistence-bar.is-alert [data-testid=\"official-app-abnormal-baidunetdisk\"]'))", 5.0)
-            official_alert_ok = bool(alert_seen and cdp.eval_js("(()=>{const bar=document.querySelector('.hg-coexistence-bar.is-alert');const ab=document.querySelector('[data-testid=\"official-app-abnormal-baidunetdisk\"]');const norm=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');if(!bar||!ab||!norm)return false;const bs=getComputedStyle(bar),abs=getComputedStyle(ab);return bs.backgroundImage==='none' && abs.backgroundImage==='none' && (ab.textContent||'').includes('异常：百度网盘') && (norm.textContent||'').trim()==='+1';})()"))
+            official_alert_ok = bool(alert_seen and cdp.eval_js("(()=>{const bar=document.querySelector('.hg-coexistence-bar.is-alert');const ab=document.querySelector('[data-testid=\"official-app-abnormal-baidunetdisk\"]');const norm=document.querySelector('[data-testid=\"official-apps-normal-trigger\"] [data-testid=\"official-apps-normal-count\"]');if(!bar||!ab||!norm)return false;const bs=getComputedStyle(bar),abs=getComputedStyle(ab);return bs.backgroundImage==='none' && abs.backgroundImage==='none' && (ab.textContent||'').includes('异常：百度网盘') && (norm.textContent||'').trim()==='+1';})()"))
             snap("01a_pc_app_hub_official_alert_light", "pc_xiaomi_app")
             reg_raw["baidunetdisk"]["status"] = "running"
             atomic_write_json(installer.registry.registry_path, reg_raw)
             cdp.eval_js("document.getElementById('refreshBtn')?.click()")
-            wait_u("Boolean(!document.querySelector('.hg-coexistence-bar.is-alert') && document.querySelector('[data-testid=\"official-apps-normal-trigger\"]')?.textContent?.trim()==='+2')", 5.0)
+            wait_u("Boolean(!document.querySelector('.hg-coexistence-bar.is-alert') && document.querySelector('[data-testid=\"official-apps-normal-trigger\"] [data-testid=\"official-apps-normal-count\"]')?.textContent?.trim()==='+2')", 5.0)
             official_monitor_ok = bool(official_popover_closed and official_alert_ok)
 
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)

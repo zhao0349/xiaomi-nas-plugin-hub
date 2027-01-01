@@ -21,7 +21,7 @@ from typing import Any
 from collections.abc import Callable
 
 from audio_meta import backfill_mp3_id3v23_file, write_recorder_sidecar
-from auth import MiCloudClient, MiCloudError
+from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from gallery import (
     ItemDeletedOnCloudError,
     TaskCancelledError,
@@ -95,22 +95,6 @@ def _safe_int(raw: Any, default: int = 0) -> int:
     if text and text.lstrip("-").isdigit():
         return int(text)
     return default
-
-
-def _unwrap_recorder_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-    raw_code = payload.get("code")
-    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
-        code: int | None = int(raw_code)
-    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
-        code = raw_code
-    else:
-        code = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return code, data
-    if "code" not in payload:
-        return code, payload
-    return code, {}
 
 
 def _parse_extra_info_whitelist(raw_extra: Any) -> dict[str, Any]:
@@ -271,7 +255,7 @@ def list_recordings_ex(
         st, payload = client.get_json(f"/sfs/ns/recorder/dir/0/list?{q}")
         if st == 401:
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-        code, data = _unwrap_recorder_payload(payload)
+        code, data = unwrap_api_payload(payload)
         if st != 200 or code not in (0, None):
             raise MiCloudError("RECORDER_LIST_FAILED", f"获取云录音列表失败（HTTP {st}, code={code}）", 502)
         raw_list = data.get("list")
@@ -341,7 +325,7 @@ def fetch_recorder_storage_meta(client: MiCloudClient, item_id: str) -> dict[str
     st, payload = client.get_json(f"/sfs/ns/recorder/file/{encoded_id}/block/storage?ts={_millis()}")
     if st == 401:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-    code, data = _unwrap_recorder_payload(payload)
+    code, data = unwrap_api_payload(payload)
     if code in RECORDER_CLOUD_DELETED_CODES:
         raise ItemDeletedOnCloudError("云端录音已删除")
     if st != 200 or code not in (0, None):
