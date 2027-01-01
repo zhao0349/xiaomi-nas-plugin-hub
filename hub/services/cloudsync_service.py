@@ -655,6 +655,34 @@ def _candidate_matches_verified(
         return False
 
 
+def _conflict_candidate_sort_key(
+    name: str,
+    *,
+    stem: str,
+    suffix: str,
+) -> tuple[int, int, str] | None:
+    """Return a deterministic sort key if `name` is a conflict copy filename for `(stem, suffix)`."""
+    if name == f"{stem}.conflict{suffix}":
+        return (0, 1, name)
+    prefix = f"{stem}.conflict-"
+    if not name.startswith(prefix):
+        return None
+    if suffix and not name.endswith(suffix):
+        return None
+    end = len(name) - len(suffix)
+    if end <= len(prefix):
+        return None
+    token = name[len(prefix):end]
+    if token.isascii() and token.isdigit() and not token.startswith("0"):
+        num = int(token)
+        if 2 <= num <= 999:
+            return (0, num, name)
+        return None
+    if len(token) == 8 and all(ch in "0123456789abcdef" for ch in token):
+        return (1, 0, name)
+    return None
+
+
 def _find_matching_conflict_copy(
     dest_file: Path,
     *,
@@ -665,20 +693,32 @@ def _find_matching_conflict_copy(
     """Return an existing regular conflict sibling matching size & SHA-1, never following symlinks."""
     if not verified_sha1_lower:
         return None
-    for attempt in range(1, 1000):
+    stem = dest_file.stem
+    suffix = dest_file.suffix
+    candidates: list[tuple[tuple[int, int, str], Path]] = []
+    try:
+        with os.scandir(dest_file.parent) as entries:
+            for entry in entries:
+                if is_live is not None and not is_live():
+                    return None
+                sort_key = _conflict_candidate_sort_key(entry.name, stem=stem, suffix=suffix)
+                if sort_key is None:
+                    continue
+                try:
+                    lst = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if int(lst.st_size) != int(expected_size):
+                    continue
+                candidates.append((sort_key, Path(entry.path)))
+    except OSError:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    for _, candidate in candidates:
         if is_live is not None and not is_live():
             return None
-        candidate = _build_conflict_candidate(dest_file, attempt)
-        try:
-            lst = os.lstat(candidate)
-        except FileNotFoundError:
-            break
-        except OSError:
-            continue
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-            continue
-        if int(lst.st_size) != int(expected_size):
-            continue
         if _candidate_matches_verified(
             candidate,
             expected_size=expected_size,

@@ -782,6 +782,21 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertEqual(len(dl_hits), hits_before_reuse_v2)
                     self.assertFalse((d_keep / "notes.conflict-3.txt").exists())
 
+                    # Deleting old v1 (leaving a gap at notes.conflict.txt) and re-syncing unchanged v2
+                    # still finds and reuses notes.conflict-2.txt without re-downloading or creating a duplicate v2
+                    (d_keep / "notes.conflict.txt").unlink()
+                    hits_before_gap_reuse = len(dl_hits)
+                    res_keep_gap_reuse = run_adapter(
+                        d_keep, s_keep, conflict_policy="keep_both", guard=cloud.TransferIoGuard(), part_factory=part_factory
+                    )
+                    self.assertTrue(res_keep_gap_reuse["completed"])
+                    self.assertNotIn("conflictCount", res_keep_gap_reuse)
+                    self.assertEqual(len(dl_hits), hits_before_gap_reuse)
+                    self.assertEqual((d_keep / "notes.txt").read_bytes(), local_edited)
+                    self.assertFalse((d_keep / "notes.conflict.txt").exists())
+                    self.assertEqual((d_keep / "notes.conflict-2.txt").read_bytes(), cloud_bytes_v2)
+                    self.assertFalse((d_keep / "notes.conflict-3.txt").exists())
+
                     active_cloud["bytes"] = cloud_bytes_v1
                     active_cloud["sha1"] = cloud_sha1_v1
 
