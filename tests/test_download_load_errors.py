@@ -138,7 +138,7 @@ class _FaultProxyServer(ThreadingHTTPServer):
         self.faults: dict[str, int] = {}
 
 
-def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
+def _launch_cdp(root: Path, stack: ExitStack) -> tuple[subprocess.Popen[bytes], CDPClient]:
     chrome_bin = find_chromium_binary()
     prof = root / "chrome-prof"
     prof.mkdir(parents=True, exist_ok=True)
@@ -165,6 +165,7 @@ def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    stack.callback(_stop_proc, proc)
     port_f = prof / "DevToolsActivePort"
     deadline = time.time() + 30.0
     cdp_port: int | None = None
@@ -189,10 +190,9 @@ def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
                 pass
         time.sleep(0.15)
     if not ws_url:
-        proc.terminate()
-        proc.wait(timeout=5)
         raise RuntimeError("Timed out waiting for headless Chromium CDP target")
     cdp = CDPClient(ws_url)
+    stack.callback(cdp.close)
     cdp.call("Page.enable")
     cdp.call("Runtime.enable")
     cdp.call("DOM.enable")
@@ -204,11 +204,14 @@ def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
 
 
 def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
     proc.terminate()
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait(timeout=5)
 
 
 class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
@@ -410,9 +413,7 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                 ),
             )
 
-            proc, cdp = _launch_cdp(root)
-            stack.callback(_stop_proc, proc)
-            stack.callback(cdp.close)
+            _, cdp = _launch_cdp(root, stack)
 
             def wait_until(expr: str, timeout: float = 10.0) -> None:
                 dl = time.monotonic() + timeout
