@@ -123,6 +123,14 @@ class _ChannelProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if parsed.path.endswith("/api/engine/status"):
+            entered = server.engine_request_entered
+            gate = server.engine_request_gate
+            if entered is not None:
+                entered.set()
+            if gate is not None:
+                gate.wait(timeout=10.0)
+
         for suffix, code in server.faults.items():
             if parsed.path.endswith(suffix):
                 self._send_json(code, {"ok": False, "error": f"模拟接口异常 ({suffix} HTTP {code})"})
@@ -182,6 +190,8 @@ class _ChannelProxyServer(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.faults: dict[str, int] = {}
         self.mock_running_engine = True
+        self.engine_request_entered: threading.Event | None = None
+        self.engine_request_gate: threading.Event | None = None
 
 
 def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
@@ -516,11 +526,17 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                         f"""(() => {{
                             const banner = document.querySelector('[data-testid="download-error-banner-{provider_id}"]');
                             const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            const pill = panel?.querySelector('[data-testid="download-engine-status-pill"]');
+                            const retryBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
                             return {{
                                 bannerRole: banner?.getAttribute('role') || '',
                                 bannerText: banner?.textContent?.trim() || '',
+                                enginePill: pill?.textContent?.trim() || '',
+                                enginePillClass: pill?.className || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                 engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
+                                retryBtnText: retryBtn?.textContent?.trim() || '',
+                                retryBtnDisabled: Boolean(retryBtn?.disabled),
                                 hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
                                 limitText: document.querySelector('[data-testid="download-limit-value"]')?.textContent?.trim() || '',
@@ -529,15 +545,102 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     )
                     self.assertEqual(degraded["bannerRole"], "alert")
                     self.assertIn("503", degraded["bannerText"])
+                    self.assertEqual(degraded["enginePill"], "上次：运行中")
+                    self.assertIn("hg-pill-warn", degraded["enginePillClass"])
+                    self.assertNotIn("hg-pill-ok", degraded["enginePillClass"])
                     self.assertEqual(degraded["engineHeading"], "受管下载引擎 · 本次探测失败")
-                    self.assertEqual(degraded["engineMeta"], expected_bind)
+                    self.assertEqual(degraded["engineMeta"], f"上次状态：{expected_bind}")
+                    self.assertEqual(degraded["retryBtnText"], "重试探测")
+                    self.assertFalse(degraded["retryBtnDisabled"])
                     self.assertTrue(degraded["hasEngineChip"])
                     self.assertGreaterEqual(degraded["taskCards"], 1)
                     self.assertEqual(degraded["limitText"], expected_limit)
 
-                    # Step 3: restore /api/engine/status to 200, click「刷新状态」-> stale marker clears
+                    # Step 2.5: click「重试探测」while /api/engine/status is held in-flight (still failing 503)
+                    # -> panel stays open, pill stays non-green 上次：运行中, retry button disabled with「探测中…」
+                    entered = threading.Event()
+                    gate = threading.Event()
+                    proxy.engine_request_entered = entered
+                    proxy.engine_request_gate = gate
+                    try:
+                        cdp.eval_js("document.querySelector('[data-testid=\"download-engine-retry-btn\"]').click()")
+                        self.assertTrue(entered.wait(timeout=5.0), "expected /api/engine/status retry request")
+                        wait_until(
+                            "Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
+                            "&& Boolean(document.querySelector('[data-testid=\"download-engine-retry-btn\"]')?.disabled)",
+                        )
+                        retrying_fail = cdp.eval_js(
+                            """(() => {
+                                const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                                const pill = panel?.querySelector('[data-testid="download-engine-status-pill"]');
+                                const retryBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
+                                return {
+                                    hasEngineError: Boolean(document.querySelector('[data-testid="download-engine-load-error"]')),
+                                    enginePill: pill?.textContent?.trim() || '',
+                                    enginePillClass: pill?.className || '',
+                                    engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                    engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
+                                    retryBtnText: retryBtn?.textContent?.trim() || '',
+                                    retryBtnDisabled: Boolean(retryBtn?.disabled),
+                                };
+                            })()""",
+                        )
+                        self.assertTrue(retrying_fail["hasEngineError"])
+                        self.assertEqual(retrying_fail["enginePill"], "上次：运行中")
+                        self.assertIn("hg-pill-warn", retrying_fail["enginePillClass"])
+                        self.assertNotIn("hg-pill-ok", retrying_fail["enginePillClass"])
+                        self.assertEqual(retrying_fail["engineHeading"], "受管下载引擎 · 本次探测失败")
+                        self.assertEqual(retrying_fail["engineMeta"], f"上次状态：{expected_bind}")
+                        self.assertEqual(retrying_fail["retryBtnText"], "探测中…")
+                        self.assertTrue(retrying_fail["retryBtnDisabled"])
+                    finally:
+                        gate.set()
+                        proxy.engine_request_entered = None
+                        proxy.engine_request_gate = None
+
+                    wait_until(
+                        "Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
+                        "&& !document.querySelector('[data-testid=\"download-engine-retry-btn\"]')?.disabled",
+                    )
+
+                    # Step 3: restore /api/engine/status to 200 and hold in-flight while clicking「重试探测」
+                    # -> stays stale & disabled during in-flight, then clears error and restores green「● 运行中」
                     proxy.faults.clear()
-                    cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
+                    entered2 = threading.Event()
+                    gate2 = threading.Event()
+                    proxy.engine_request_entered = entered2
+                    proxy.engine_request_gate = gate2
+                    try:
+                        cdp.eval_js("document.querySelector('[data-testid=\"download-engine-retry-btn\"]').click()")
+                        self.assertTrue(entered2.wait(timeout=5.0), "expected /api/engine/status recovery request")
+                        wait_until(
+                            "Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
+                            "&& Boolean(document.querySelector('[data-testid=\"download-engine-retry-btn\"]')?.disabled)",
+                        )
+                        retrying_recover = cdp.eval_js(
+                            """(() => {
+                                const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                                const pill = panel?.querySelector('[data-testid="download-engine-status-pill"]');
+                                const retryBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
+                                return {
+                                    hasEngineError: Boolean(document.querySelector('[data-testid="download-engine-load-error"]')),
+                                    enginePill: pill?.textContent?.trim() || '',
+                                    enginePillClass: pill?.className || '',
+                                    retryBtnText: retryBtn?.textContent?.trim() || '',
+                                    retryBtnDisabled: Boolean(retryBtn?.disabled),
+                                };
+                            })()""",
+                        )
+                        self.assertTrue(retrying_recover["hasEngineError"])
+                        self.assertEqual(retrying_recover["enginePill"], "上次：运行中")
+                        self.assertNotIn("hg-pill-ok", retrying_recover["enginePillClass"])
+                        self.assertEqual(retrying_recover["retryBtnText"], "探测中…")
+                        self.assertTrue(retrying_recover["retryBtnDisabled"])
+                    finally:
+                        gate2.set()
+                        proxy.engine_request_entered = None
+                        proxy.engine_request_gate = None
+
                     wait_until(
                         f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
                         "&& !document.querySelector('[data-testid=\"download-engine-load-error\"]') "
@@ -546,8 +649,10 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     recovered = cdp.eval_js(
                         """(() => {
                             const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            const pill = panel?.querySelector('[data-testid="download-engine-status-pill"]');
                             return {
-                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
+                                enginePill: pill?.textContent?.trim() || '',
+                                enginePillClass: pill?.className || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                 engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
@@ -555,6 +660,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                         })()""",
                     )
                     self.assertEqual(recovered["enginePill"], "● 运行中")
+                    self.assertIn("hg-pill-ok", recovered["enginePillClass"])
                     self.assertEqual(recovered["engineHeading"], "受管下载引擎")
                     self.assertEqual(recovered["engineMeta"], expected_bind)
                     self.assertNotIn("本次探测失败", recovered["engineHeading"])

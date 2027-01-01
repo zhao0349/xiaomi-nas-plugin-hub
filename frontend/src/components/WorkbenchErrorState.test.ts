@@ -13,6 +13,7 @@ import {
 } from '../DeviceManagerApp.tsx';
 import {
   DownloadWorkbench,
+  resolveDownloadEngineBarPresentation,
   resolveDownloadEngineHeaderText,
   resolveDownloadSummaryError,
 } from '../workbenches/DownloadWorkbench.tsx';
@@ -156,6 +157,11 @@ describe('DownloadWorkbench engine header state machine', () => {
         status: 'running',
         loopbackBind: '127.0.0.1:18080',
       },
+      diskSpace: {
+        freeMiB: 20480,
+        minRequiredMiB: 512,
+        sufficient: true,
+      },
     },
     'qbittorrent',
   );
@@ -183,6 +189,51 @@ describe('DownloadWorkbench engine header state machine', () => {
       resolveDownloadEngineHeaderText(sampleRunningEngine, null),
       '受管下载引擎 · 运行中（127.0.0.1:18080）',
     );
+  });
+
+  it('marks stale running snapshot as 上次状态 (non-green) during error and retry, then restores green on recovery', () => {
+    // 1) No snapshot, initial loading
+    assert.deepEqual(resolveDownloadEngineBarPresentation(null, null, true), {
+      badge: { label: '探测中', tone: 'hg-pill-neutral' },
+      title: '受管下载引擎',
+      meta: '正在探测本地容器与网络环境',
+    });
+    // 2) No snapshot, idle
+    assert.deepEqual(resolveDownloadEngineBarPresentation(null, null, false), {
+      badge: { label: '未探测', tone: 'hg-pill-neutral' },
+      title: '受管下载引擎',
+      meta: '尚未探测本地容器与网络环境',
+    });
+    // 3) No snapshot, initial failure
+    assert.deepEqual(resolveDownloadEngineBarPresentation(null, 'HTTP 503', false), {
+      badge: { label: '探测失败', tone: 'hg-pill-danger' },
+      title: '受管下载引擎 · 状态探测失败',
+      meta: '',
+    });
+    // 4) Healthy running snapshot
+    assert.deepEqual(resolveDownloadEngineBarPresentation(sampleRunningEngine, null, false), {
+      badge: { label: '● 运行中', tone: 'hg-pill-ok' },
+      title: '受管下载引擎',
+      meta: '127.0.0.1:18080',
+    });
+    // 5) Stale running snapshot on subsequent 503 failure -> non-green warn pill + 上次状态 meta
+    assert.deepEqual(resolveDownloadEngineBarPresentation(sampleRunningEngine, 'HTTP 503', false), {
+      badge: { label: '上次：运行中', tone: 'hg-pill-warn' },
+      title: '受管下载引擎 · 本次探测失败',
+      meta: '上次状态：127.0.0.1:18080',
+    });
+    // 6) Stale running snapshot while retrying (error preserved until request succeeds) -> stays non-green
+    assert.deepEqual(resolveDownloadEngineBarPresentation(sampleRunningEngine, 'HTTP 503', true), {
+      badge: { label: '上次：运行中', tone: 'hg-pill-warn' },
+      title: '受管下载引擎 · 本次探测失败',
+      meta: '上次状态：127.0.0.1:18080',
+    });
+    // 7) Recovery after 200 clears error -> restores normal green pill and bind meta
+    assert.deepEqual(resolveDownloadEngineBarPresentation(sampleRunningEngine, null, false), {
+      badge: { label: '● 运行中', tone: 'hg-pill-ok' },
+      title: '受管下载引擎',
+      meta: '127.0.0.1:18080',
+    });
   });
 
   it('aggregates independent task and engine channel errors for the top summary banner', () => {

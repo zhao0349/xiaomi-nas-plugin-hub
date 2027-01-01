@@ -166,6 +166,83 @@ export function resolveDownloadEngineHeaderText(
   return `受管下载引擎 · ${statusSummary}`;
 }
 
+export interface DownloadEngineBarPresentation {
+  badge: {
+    label: string;
+    tone: 'hg-pill-ok' | 'hg-pill-warn' | 'hg-pill-danger' | 'hg-pill-neutral';
+  };
+  title: string;
+  meta: string;
+}
+
+export function resolveDownloadEngineBarPresentation(
+  engineSnapshot: DownloadManagedEngineSnapshot | null,
+  engineError: string | null,
+  loadingStatus: boolean,
+): DownloadEngineBarPresentation {
+  const hasEngineError = Boolean(engineError?.trim());
+  if (!engineSnapshot) {
+    if (hasEngineError) {
+      return {
+        badge: { label: '探测失败', tone: 'hg-pill-danger' },
+        title: '受管下载引擎 · 状态探测失败',
+        meta: '',
+      };
+    }
+    return loadingStatus
+      ? {
+          badge: { label: '探测中', tone: 'hg-pill-neutral' },
+          title: '受管下载引擎',
+          meta: '正在探测本地容器与网络环境',
+        }
+      : {
+          badge: { label: '未探测', tone: 'hg-pill-neutral' },
+          title: '受管下载引擎',
+          meta: '尚未探测本地容器与网络环境',
+        };
+  }
+
+  const baseBadge: DownloadEngineBarPresentation['badge'] =
+    engineSnapshot.managedEngine.status === 'external_conflict'
+      ? { label: '命名冲突', tone: 'hg-pill-danger' }
+      : !engineSnapshot.diskSpace.sufficient
+        ? { label: '空间不足', tone: 'hg-pill-warn' }
+        : engineSnapshot.managedEngine.running
+          ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+            ? { label: '待重新部署', tone: 'hg-pill-warn' }
+            : { label: '● 运行中', tone: 'hg-pill-ok' }
+          : engineSnapshot.managedEngine.exists
+            ? { label: '已停止', tone: 'hg-pill-warn' }
+            : { label: '未部署', tone: 'hg-pill-warn' };
+
+  const baseMeta =
+    engineSnapshot.managedEngine.status === 'external_conflict'
+      ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
+      : engineSnapshot.managedEngine.running
+        ? engineSnapshot.managedEngine.loopbackBind
+        : engineSnapshot.managedEngine.exists
+          ? engineSnapshot.managedEngine.containerName
+          : '尚未部署受管容器';
+
+  if (hasEngineError) {
+    const cleanLabel = baseBadge.label.replace(/^●\s*/, '');
+    return {
+      badge: {
+        label: `上次：${cleanLabel}`,
+        tone: baseBadge.tone === 'hg-pill-danger' ? 'hg-pill-danger' : 'hg-pill-warn',
+      },
+      title: '受管下载引擎 · 本次探测失败',
+      meta: baseMeta ? `上次状态：${baseMeta}` : '',
+    };
+  }
+
+  return {
+    badge: baseBadge,
+    title: '受管下载引擎',
+    meta: baseMeta,
+  };
+}
+
 export function resolveDownloadSummaryError(
   loadError: string | null,
   engineError: string | null,
@@ -343,8 +420,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     statusRequestRef.current = request;
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
-    setStatusLoadError(null);
-    setEngineLoadError(null);
     try {
       const applyOperations = (rawOps: unknown) => {
         if (!Array.isArray(rawOps)) {
@@ -1620,41 +1695,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           const isEnginePanelOpen = engineSnapshot
             ? !downloadEngineHealthy || Boolean(engineLoadError) || enginePanelExpanded
             : Boolean(activeEngineOp) || Boolean(engineLoadError) || enginePanelExpanded;
-          const engineStatusBadge = !engineSnapshot
-            ? engineLoadError
-              ? { label: '探测失败', tone: 'hg-pill-danger' }
-              : loadingStatus
-                ? { label: '探测中', tone: 'hg-pill-neutral' }
-                : { label: '未探测', tone: 'hg-pill-neutral' }
-            : engineSnapshot.managedEngine.status === 'external_conflict'
-              ? { label: '命名冲突', tone: 'hg-pill-danger' }
-              : !engineSnapshot.diskSpace.sufficient
-                ? { label: '空间不足', tone: 'hg-pill-warn' }
-                : engineSnapshot.managedEngine.running
-                  ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
-                    ? { label: '待重新部署', tone: 'hg-pill-warn' }
-                    : { label: '● 运行中', tone: 'hg-pill-ok' }
-                  : engineSnapshot.managedEngine.exists
-                    ? { label: '已停止', tone: 'hg-pill-warn' }
-                    : { label: '未部署', tone: 'hg-pill-warn' };
-          const engineBarTitle = engineLoadError
-            ? engineSnapshot
-              ? '受管下载引擎 · 本次探测失败'
-              : '受管下载引擎 · 状态探测失败'
-            : '受管下载引擎';
-          const engineBarMeta = !engineSnapshot
-            ? engineLoadError
-              ? ''
-              : loadingStatus
-                ? '正在探测本地容器与网络环境'
-                : '尚未探测本地容器与网络环境'
-            : engineSnapshot.managedEngine.status === 'external_conflict'
-              ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-              : engineSnapshot.managedEngine.running
-                ? engineSnapshot.managedEngine.loopbackBind
-                : engineSnapshot.managedEngine.exists
-                  ? engineSnapshot.managedEngine.containerName
-                  : '尚未部署受管容器';
+          const {
+            badge: engineStatusBadge,
+            title: engineBarTitle,
+            meta: engineBarMeta,
+          } = resolveDownloadEngineBarPresentation(
+            engineSnapshot,
+            engineLoadError,
+            loadingStatus,
+          );
           const deployIsPrimary = Boolean(engineSnapshot && !engineSnapshot.managedEngine.exists);
 
           return (
