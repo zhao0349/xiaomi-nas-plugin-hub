@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
@@ -42,6 +43,7 @@ const certificateOptions: readonly AdaptivePickerOption<CertificateMode>[] = [
 ];
 
 export function WebdavSharePanel() {
+  const confirmAction = useConfirmAction();
   const [share, setShare] = useState(emptyShare);
   const [directory, setDirectory] = useState('');
   const [username, setUsername] = useState('');
@@ -173,10 +175,10 @@ export function WebdavSharePanel() {
     }
   };
 
-  const configure = async (enabled: boolean) => {
-    if (busy) return;
+  const configure = async (enabled: boolean): Promise<string | null> => {
+    if (busy) return null;
     const ctx = resolveWorkbenchRuntimeContext('webdav');
-    if (!ctx) return;
+    if (!ctx) return '缺少 WebDAV 后端会话上下文，无法更新共享设置。';
     refreshRequestRef.current += 1;
     refreshControllerRef.current?.abort();
     const reqId = ++refreshRequestRef.current;
@@ -188,12 +190,18 @@ export function WebdavSharePanel() {
         certificateMode: mode, ...(mode === 'custom' && (cert || key) ? { certificatePem: cert, privateKeyPem: key } : {}),
       } : { enabled };
       const res = await workbenchApiPost<{ share: Share }>(ctx, '/api/share/configure', body, { timeoutMs: 30000 });
-      if (!mountedRef.current || reqId !== refreshRequestRef.current) return;
+      if (!mountedRef.current || reqId !== refreshRequestRef.current) return null;
       if (res.ok && res.data?.share) {
         apply(res.data.share);
-        if (!res.data.share.error) toast(enabled ? '共享设置已生效。' : '共享已停止。');
+        if (res.data.share.error) {
+          return res.data.share.error;
+        }
+        toast(enabled ? '共享设置已生效。' : '共享已停止。');
+        return null;
       } else {
-        setPanelError(res.error || '保存共享设置失败。');
+        const errMsg = res.error || '保存共享设置失败。';
+        setPanelError(errMsg);
+        return errMsg;
       }
     } finally {
       if (reqId === refreshRequestRef.current && mountedRef.current) {
@@ -293,8 +301,30 @@ export function WebdavSharePanel() {
             <button type="submit" className="hg-btn hg-btn-primary" disabled={formDisabled || !directory}>
               {busy ? '处理中…' : share.running ? '应用共享设置' : '启用 HTTPS 共享'}
             </button>
-            {share.enabled && <button type="button" className="hg-btn hg-btn-danger" disabled={busy}
-              onClick={() => void configure(false)}>停止共享</button>}
+            {share.enabled && (
+              <button
+                id="webdav-share-stop-btn"
+                type="button"
+                className="hg-btn hg-btn-danger-subtle"
+                disabled={busy}
+                onClick={() => {
+                  confirmAction.requestConfirm({
+                    modalId: 'webdav-confirm-stop-share-modal',
+                    title: '停止局域网 HTTPS 共享',
+                    subtitle: share.address || directory || 'WebDAV 局域网共享',
+                    warning:
+                      '停止后将立即关闭本地 HTTPS WebDAV 共享服务，正在挂载或播放此共享目录的局域网设备与客户端将断开连接；共享目录内的文件与已保存配置会完整保留。',
+                    confirmLabel: '确认停止共享',
+                    busyLabel: '正在停止共享…',
+                    triggerElementId: 'webdav-share-stop-btn',
+                    onConfirm: () => configure(false),
+                  });
+                }}
+                data-testid="webdav-share-stop-btn"
+              >
+                停止共享
+              </button>
+            )}
             <button type="button" className="hg-btn" disabled={busy} onClick={() => void refresh()}>刷新状态</button>
           </div>
         </form>
@@ -328,6 +358,7 @@ export function WebdavSharePanel() {
               </button>)}
         </div>
       </HyperGlassModal>}
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </section>
   );
 }
