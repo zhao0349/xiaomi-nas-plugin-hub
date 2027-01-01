@@ -1000,6 +1000,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait(f'{select(add)}?.getAttribute("aria-label")==="新建备份任务"')
         # A filtered account keeps the accent border when expanded or keyboard-focused.
         account_filter = '[data-testid=mcb-account-filter-trigger]'
+        wait(f'!!{select(account_filter)}')
         focus(account_filter)
         press('Enter')
         wait("!!q('[data-testid=mcb-account-filter-option-a]')")
