@@ -16,8 +16,54 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Classify CodeQL languages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      languages: ${{ steps.classify.outputs.languages }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Collect changed paths for CodeQL classification
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          head=${PR_HEAD:-HEAD}
+          base=$BEFORE
+          if [[ -n "$PR_BASE" ]]; then
+            base=$(git merge-base "$PR_BASE" "$head") || base=
+          elif [[ "$BEFORE" =~ ^0+$ && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            base=$(git merge-base "origin/$DEFAULT_BRANCH" "$head") || base=
+          fi
+          if [[ -z "$base" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            exit 0
+          fi
+
+          if ! git diff --name-only --no-renames -z "$base" "$head" -- . > "$RUNNER_TEMP/codeql-changed-paths"; then
+            rm -f "$RUNNER_TEMP/codeql-changed-paths"
+          fi
+
+      - name: Classify required CodeQL languages
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci_classify_codeql_scope.py
+
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: changes
+    if: ${{ needs.changes.outputs.languages != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -27,13 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: python
-            queries: security-extended
-          - language: actions
-            queries: security-extended
-          - language: javascript-typescript
-            queries: ""
+        include: ${{ fromJSON(needs.changes.outputs.languages) }}
 
     steps:
       - name: Checkout repository
