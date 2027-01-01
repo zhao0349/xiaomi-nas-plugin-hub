@@ -418,40 +418,10 @@ function diagnosticsQuery(includeLogs: boolean, windowMinutes: number, pluginId?
   return query.toString();
 }
 
-export function buildDiagnosticsEndpoint(
-  includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
-): string {
-  return `api/diagnostics?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
-}
-
 export function buildDiagnosticsDownloadEndpoint(
   includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
 ): string {
   return `api/diagnostics/download?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
-}
-
-export function serializeDiagnosticsSnapshot(
-  report: DiagnosticsReport | PluginDiagnosticsReport,
-  filename?: string,
-  downloadBridge?: NasDownloadBridgeCapabilities,
-  expectedPluginId?: string,
-): DiagnosticsSnapshot {
-  if (report.scope?.pluginId !== expectedPluginId) {
-    throw new Error('诊断报告的范围与请求不一致，未展示或导出。请刷新 Hub 后重试。');
-  }
-  const text = `${JSON.stringify(report, null, 2)}\n`;
-  const bytes = new TextEncoder().encode(text).length;
-  const resolvedFilename =
-    filename && filename.trim()
-      ? filename.trim()
-      : 'xiaomi-nas-plugin-hub-diagnostics-snapshot.json';
-  return {
-    filename: resolvedFilename,
-    ...(downloadBridge ? { downloadBridge } : {}),
-    report,
-    text,
-    bytes,
-  };
 }
 
 export function formatDiagnosticsBytes(bytes: number): string {
