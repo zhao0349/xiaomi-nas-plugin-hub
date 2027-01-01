@@ -1,9 +1,11 @@
-import type {
-  NvrCameraItem,
-  NvrEngineState,
-  NvrRecordingRule,
-  NvrStatePayload,
-  NvrTimelineSegment,
+import {
+  DEFAULT_NVR_ALERTS_CONFIG,
+  type NvrAlertsConfig,
+  type NvrCameraItem,
+  type NvrEngineState,
+  type NvrRecordingRule,
+  type NvrStatePayload,
+  type NvrTimelineSegment,
 } from '../../../frontend/src/lib/nvrState';
 import {
   errorResponse,
@@ -209,6 +211,7 @@ export class NvrMock implements DemoEndpointHandler {
         recordingMode: 'motion',
         motionSensitivity: 'high',
         motionListening: true,
+        retentionDays: 14,
         online: true,
         recording: false,
         archiveChannel: 2,
@@ -274,12 +277,14 @@ export class NvrMock implements DemoEndpointHandler {
         poolFreeBytes: 8.2 * 1024 * 1024 * 1024 * 1024,
         recordingsBytes: 412 * 1024 * 1024 * 1024,
         retentionDays: 30,
+        maxArchiveGb: 500,
         diskThresholdPercent: 85,
         diskThresholdNotice: '录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。',
         deviceTimeZone: 'Asia/Shanghai',
         segmentSeconds: 60,
         archiveLayoutAvailable: true,
       },
+      alerts: { ...DEFAULT_NVR_ALERTS_CONFIG },
       cameras,
       capabilities: {
         hasFfmpeg: true,
@@ -364,16 +369,63 @@ export class NvrMock implements DemoEndpointHandler {
     }
     if (p === '/api/storage/config' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
+      const rawMaxGb = body.maxArchiveGb;
+      const nextMaxGb =
+        rawMaxGb === undefined
+          ? this.state.storage.maxArchiveGb ?? null
+          : rawMaxGb === null || Number(rawMaxGb) === 0
+            ? null
+            : Number(rawMaxGb);
       this.state.storage = {
         ...this.state.storage,
         recordingDir: String(body.recordingDir ?? this.state.storage.recordingDir),
         retentionDays: Number(body.retentionDays ?? this.state.storage.retentionDays),
+        maxArchiveGb: nextMaxGb,
         diskThresholdPercent: Number(body.diskThresholdPercent ?? this.state.storage.diskThresholdPercent),
         segmentSeconds: Number(body.segmentSeconds ?? this.state.storage.segmentSeconds),
         deviceTimeZone: String(body.deviceTimeZone ?? this.state.storage.deviceTimeZone),
       };
       this.state.deviceTimeZone = this.state.storage.deviceTimeZone;
       return okJson({ storage: this.state.storage });
+    }
+    if (p === '/api/alerts/config') {
+      if (req.method === 'GET') {
+        return okJson({ alerts: this.state.alerts ?? { ...DEFAULT_NVR_ALERTS_CONFIG } });
+      }
+      if (req.method === 'POST') {
+        const body = req.bodyJson<Partial<NvrAlertsConfig>>();
+        const prev = this.state.alerts ?? { ...DEFAULT_NVR_ALERTS_CONFIG };
+        const webhookUrl = String(body.webhookUrl ?? prev.webhookUrl ?? '').trim();
+        if (webhookUrl) {
+          try {
+            const parsed = new URL(webhookUrl);
+            const host = parsed.hostname.toLowerCase();
+            if (
+              (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+              host === 'localhost' ||
+              host === '127.0.0.1' ||
+              host === '::1' ||
+              host === '169.254.169.254' ||
+              host.endsWith('.internal')
+            ) {
+              return errorResponse('Webhook 地址不安全或不被支持（禁止回环、链路本地及元数据地址）', 400);
+            }
+          } catch {
+            return errorResponse('Webhook 地址格式无效', 400);
+          }
+        }
+        const nextAlerts: NvrAlertsConfig = {
+          enabled: body.enabled ?? prev.enabled,
+          engineExit: body.engineExit ?? prev.engineExit,
+          cameraOffline: body.cameraOffline ?? prev.cameraOffline,
+          motionDetected: body.motionDetected ?? prev.motionDetected,
+          storageQuota: body.storageQuota ?? prev.storageQuota,
+          cooldownMinutes: Number(body.cooldownMinutes ?? prev.cooldownMinutes) || 5,
+          webhookUrl,
+        };
+        this.state.alerts = nextAlerts;
+        return okJson({ alerts: nextAlerts });
+      }
     }
     if (p === '/api/engine/action' && req.method === 'POST') {
       const body = req.bodyJson<{ action?: 'start' | 'restart' | 'stop' }>();
@@ -530,6 +582,12 @@ export class NvrMock implements DemoEndpointHandler {
     if (p === '/api/cameras/save' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
       const existing = body.id ? this.state.cameras.find((c) => c.id === body.id) : undefined;
+      const nextRetentionDays =
+        body.retentionDays === undefined
+          ? existing?.retentionDays ?? null
+          : body.retentionDays === null || body.retentionDays === ''
+            ? null
+            : Number(body.retentionDays);
       const saved: NvrCameraItem = existing
         ? {
             ...existing,
@@ -537,6 +595,7 @@ export class NvrMock implements DemoEndpointHandler {
             enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
             recordingEnabled: body.recordingEnabled !== undefined ? Boolean(body.recordingEnabled) : existing.recordingEnabled,
             audioEnabled: body.audioEnabled !== undefined ? Boolean(body.audioEnabled) : existing.audioEnabled,
+            retentionDays: nextRetentionDays,
           }
         : {
             id: `cam-${Date.now()}`,
@@ -544,6 +603,7 @@ export class NvrMock implements DemoEndpointHandler {
             enabled: body.enabled !== false,
             recordingEnabled: body.recordingEnabled !== false,
             audioEnabled: body.audioEnabled !== false,
+            retentionDays: nextRetentionDays,
             online: this.state.engine.status === 'running' && body.enabled !== false,
             recording: this.state.engine.status === 'running' && body.recordingEnabled !== false,
             mainUrlMasked: (() => {
@@ -659,8 +719,17 @@ export class NvrMock implements DemoEndpointHandler {
       const segs = this.getCameraSegments(cameraId).filter(
         (s) => Date.parse(s.endTime) > fromMs && Date.parse(s.startTime) < toMs,
       );
+      const cam = this.state.cameras.find((c) => c.id === cameraId);
+      const motionEvents =
+        cam?.recordingMode === 'motion'
+          ? segs.map((s) => ({
+              startTime: s.startTime,
+              endTime: new Date(Math.min(Date.parse(s.endTime), Date.parse(s.startTime) + 5 * 60_000)).toISOString(),
+            }))
+          : [];
       return okJson({
         coverage: segs.map((s) => ({ startTime: s.startTime, endTime: s.endTime })),
+        motionEvents,
       });
     }
     if (p === '/api/recordings/locate' && req.method === 'GET') {

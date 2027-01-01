@@ -1804,3 +1804,43 @@ test('batch partial failure preserves saved outcomes, removes succeeded items, a
     { mode: 'batch', isRetryOnly: false, count: 1 },
   );
 });
+
+test('buildSaveCameraRequestBody serializes per-camera retentionDays override and blank reset', () => {
+  const baseDraft = {
+    name: '客厅',
+    mainUrl: 'rtsp://192.168.31.120:554/stream1',
+    mainUrlDirty: true,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const withOverride = buildSaveCameraRequestBody({ ...baseDraft, retentionDays: '14' }, null);
+  assert.equal(withOverride.retentionDays, 14);
+
+  const cleared = buildSaveCameraRequestBody({ ...baseDraft, retentionDays: '' }, null);
+  assert.equal(cleared.retentionDays, null);
+});
+
+test('findAdjacentMotionEvent steps to previous and next motion events with boundary checks', async () => {
+  const { findAdjacentMotionEvent } = await import('../workbenches/nvr/nvrTimelineWindow');
+  const events: Array<[number, number]> = [
+    [100_000, 120_000],
+    [200_000, 230_000],
+    [300_000, 315_000],
+  ];
+  assert.equal(findAdjacentMotionEvent([], 150_000, 'next'), null);
+  assert.equal(findAdjacentMotionEvent(events, 50_000, 'prev'), null);
+  assert.equal(findAdjacentMotionEvent(events, 50_000, 'next'), 100_000);
+  assert.equal(findAdjacentMotionEvent(events, 100_000, 'next'), 200_000);
+  assert.equal(findAdjacentMotionEvent(events, 200_000, 'prev'), 100_000);
+  assert.equal(findAdjacentMotionEvent(events, 200_000, 'next'), 300_000);
+  assert.equal(findAdjacentMotionEvent(events, 300_000, 'next'), null);
+  assert.equal(findAdjacentMotionEvent(events, 350_000, 'prev'), 300_000);
+});
