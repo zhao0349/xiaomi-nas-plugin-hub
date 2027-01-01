@@ -2401,6 +2401,16 @@ main.hg-main:focus:not(:focus-visible) {
   word-break: break-word;
 }
 
+.hg-scrollable-region:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hg-scrollable-region:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
+  border-radius: 6px;
+}
+
 .hg-inline-alert-row {
   display: flex;
   flex-wrap: wrap;
@@ -7603,6 +7613,15 @@ html {
   text-align: center;
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.hg-notif-popover-foot {
+  padding: 7px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .hg-notif-item {
