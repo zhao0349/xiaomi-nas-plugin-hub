@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
 from hub.services.nvr_alerts import (
@@ -222,6 +223,23 @@ class NvrAlertManagerTests(unittest.TestCase):
 
 
 class NvrQuotaAndEngineTests(unittest.TestCase):
+    def _make_engine(self, state_dir: Path, **kwargs) -> nvr_engine.ManagedNvrEngine:
+        reporter = kwargs.get("notification_reporter")
+        if reporter is None:
+            reporter = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+            kwargs["notification_reporter"] = reporter
+        self.addCleanup(reporter.close, 2.0)
+        engine = nvr_engine.ManagedNvrEngine(state_dir, self.sandbox, self.binary, **kwargs)
+        self.addCleanup(engine.close)
+        return engine
+
+    def _make_media(self, engine: nvr_engine.ManagedNvrEngine, cache_dir: Path) -> NvrMedia:
+        reporter = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(reporter.close, 2.0)
+        media = NvrMedia(engine, cache_dir, notification_reporter=reporter)
+        self.addCleanup(media.close)
+        return media
+
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -232,8 +250,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         self.sandbox = DataPoolSandbox(self.pool, "u01", require_mount=True, mount_checker=lambda _: True)
         self.binary = self.base / "mibee-nvr"
         self.binary.touch()
-        self.engine = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
-        self.addCleanup(self.engine.close)
+        self.engine = self._make_engine(self.base / "state")
         self.engine.configure_storage(
             {
                 "recordingDir": "/nas/pool0/u01/data/clips",
@@ -456,8 +473,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             self.engine.database_path,
             [(cam_id, str(seg_file), 128, "h264", t0, t1)],
         )
-        media = NvrMedia(self.engine, self.base / "cache")
-        self.addCleanup(media.close)
+        media = self._make_media(self.engine, self.base / "cache")
         history = RecordingHistory(media)
         cov = history.coverage({"cameraId": [cam_id], "from": [from_iso], "to": [to_iso]})
         self.assertTrue(len(cov["coverage"]) >= 1)
@@ -756,8 +772,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         with self.engine.lock:
             self.engine.config["cameras"][cam_id]["recordingMode"] = "motion"
 
-        media = NvrMedia(self.engine, self.base / "cache")
-        self.addCleanup(media.close)
+        media = self._make_media(self.engine, self.base / "cache")
         history = RecordingHistory(media)
         cov = history.coverage({"cameraId": [cam_id], "from": [from_iso], "to": [to_iso]})
         self.assertEqual(len(cov["coverage"]), 1)
@@ -825,8 +840,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         )
 
         # Restarting engine on same state_dir must succeed cleanly.
-        restarted = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
-        self.addCleanup(restarted.close)
+        restarted = self._make_engine(self.base / "state")
         self.assertTrue(len(restarted._motion_events) == 2)
 
         # Even with 4 cameras x 5000 events, serialized size stays within MOTION_EVENTS_MAX_BYTES.
@@ -848,13 +862,11 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
 
         # Oversized or corrupted motion-events.json must not prevent engine initialization.
         self.engine.motion_events_file.write_bytes(b"{" + b"x" * (nvr_engine.MOTION_EVENTS_MAX_BYTES + 1024))
-        recovered_oversize = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
-        self.addCleanup(recovered_oversize.close)
+        recovered_oversize = self._make_engine(self.base / "state")
         self.assertEqual(recovered_oversize._motion_events, {})
 
         self.engine.motion_events_file.write_text("{corrupt json", encoding="utf-8")
-        recovered_corrupt = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
-        self.addCleanup(recovered_corrupt.close)
+        recovered_corrupt = self._make_engine(self.base / "state")
         self.assertEqual(recovered_corrupt._motion_events, {})
 
     def test_quota_pruner_dynamic_mid_pass_retention_and_fail_closed_on_error(self):
@@ -953,8 +965,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        upgraded = nvr_engine.ManagedNvrEngine(legacy_dir, self.sandbox, self.binary)
-        self.addCleanup(upgraded.close)
+        upgraded = self._make_engine(legacy_dir)
         upgraded_alerts = upgraded.alerts_config()
         self.assertEqual(upgraded_alerts["enabled"], True)
         self.assertEqual(upgraded_alerts["engineExit"], True)
@@ -974,8 +985,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             }
         )
         upgraded.close()
-        reloaded = nvr_engine.ManagedNvrEngine(legacy_dir, self.sandbox, self.binary)
-        self.addCleanup(reloaded.close)
+        reloaded = self._make_engine(legacy_dir)
         reloaded_alerts = reloaded.alerts_config()
         self.assertEqual(reloaded_alerts["enabled"], True)
         self.assertEqual(reloaded_alerts["engineExit"], False)
