@@ -1,4 +1,4 @@
-import React, { useId, useRef } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
 
 export interface SegmentedOption {
@@ -82,6 +82,56 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
     activeIndex,
     itemCount: options.length,
   });
+  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const updateScrollFade = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) {
+      return;
+    }
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    if (maxScrollLeft <= 2) {
+      setScrollFade((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
+      return;
+    }
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft < maxScrollLeft - 2;
+    setScrollFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, [containerRef]);
+
+  useLayoutEffect(() => {
+    updateScrollFade();
+  }, [options, updateScrollFade]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) {
+      return undefined;
+    }
+    updateScrollFade();
+    const handleScroll = () => updateScrollFade();
+    el.addEventListener('scroll', handleScroll, { passive: true });
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(handleScroll);
+      ro.observe(el);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', handleScroll);
+    }
+
+    return () => {
+      el.removeEventListener('scroll', handleScroll);
+      ro?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', handleScroll);
+      }
+    };
+  }, [containerRef, options.length, updateScrollFade]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (options.length === 0) {
@@ -110,6 +160,12 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   const containerClasses = ['hg-segmented'];
   if (thumbReady) {
     containerClasses.push('has-sliding-thumb');
+  }
+  if (scrollFade.left) {
+    containerClasses.push('has-scroll-fade-left');
+  }
+  if (scrollFade.right) {
+    containerClasses.push('has-scroll-fade-right');
   }
   if (className) {
     containerClasses.push(className);
