@@ -8,6 +8,7 @@ import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } f
 import { DeveloperModeApiError } from '../lib/developerModeState';
 import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { SrOnly } from './SrOnly';
 import { useToast } from './NotificationCenterProvider';
 
 interface PackageCompatibility {
@@ -217,7 +218,8 @@ export const CustomInstallDialog: React.FC<Props> = ({
               </div>
               <div>
                 <h3>{preview.name}</h3>
-                <p className="tabular-nums" aria-label="插件版本">
+                <p className="tabular-nums">
+                  <SrOnly>插件版本：</SrOnly>
                   {preview.installedVersion && <>{preview.installedVersion}
                     {preview.installedSignatureStatus === 'unsigned' && <strong style={{ color: 'var(--status-danger-text)' }}>（未签名）</strong>}
                     {' → '}
