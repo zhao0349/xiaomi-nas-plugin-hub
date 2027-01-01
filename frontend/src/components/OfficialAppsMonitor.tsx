@@ -4,24 +4,41 @@ import {
   partitionOfficialApps,
   type OfficialAppItem,
 } from '../lib/pluginCardState';
+import { formatOfficialAppsMonitorAnnouncement } from '../lib/liveStatusAnnouncement';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './LiveStatusRegion';
 import { SrOnly } from './SrOnly';
+import { StatusPill } from './StatusPill';
 
 export interface OfficialAppsMonitorProps {
   apps: ReadonlyArray<OfficialAppItem>;
 }
 
-export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
-  const { normalApps, officialNormalApps, otherNormalApps, abnormalApps } = useMemo(
-    () => partitionOfficialApps(apps),
-    [apps],
-  );
+interface OfficialAppsMonitorContentProps {
+  normalApps: OfficialAppItem[];
+  officialNormalApps: OfficialAppItem[];
+  otherNormalApps: OfficialAppItem[];
+  abnormalApps: OfficialAppItem[];
+}
+
+const OfficialAppsMonitorContent: React.FC<OfficialAppsMonitorContentProps> = ({
+  normalApps,
+  officialNormalApps,
+  otherNormalApps,
+  abnormalApps,
+}) => {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const totalInstalled = normalApps.length + abnormalApps.length;
   const hasAbnormal = abnormalApps.length > 0;
+  const monitorStatusMessage = formatOfficialAppsMonitorAnnouncement({
+    abnormalCount: abnormalApps.length,
+    normalCount: normalApps.length,
+  });
+  const monitorAnnouncement = useDebouncedStatusAnnouncement(monitorStatusMessage, {
+    delayMs: 0,
+  });
 
   // Close popover if there are no longer any normal apps
   useEffect(() => {
@@ -72,10 +89,6 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     };
   }, [popoverOpen]);
 
-  if (totalInstalled === 0) {
-    return null;
-  }
-
   const renderNormalAppItem = (app: OfficialAppItem) => (
     <li
       key={app.id}
@@ -97,9 +110,12 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     <section
       className={hasAbnormal ? 'hg-coexistence-bar is-alert' : 'hg-coexistence-bar'}
       aria-label="其他应用运行状态监测"
-      aria-live="polite"
       data-testid="official-apps-monitor"
     >
+      <LiveStatusRegion
+        message={monitorAnnouncement}
+        testId="official-apps-live-status"
+      />
       <div className="hg-coexistence-left">
         <span className="hg-coexistence-title-group">
           <span
@@ -113,17 +129,40 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
       </div>
 
       <div id="officialAppList" className="hg-official-pills">
-        {abnormalApps.map((app) => (
-          <span
-            key={app.id}
-            className="hg-official-abnormal-pill"
-            data-testid={`official-app-abnormal-${app.id}`}
-            title={`${app.name}${app.version ? ` v${app.version}` : ''} · ${formatOfficialAppStatus(app.status)}（请在小米官方应用市场或原安装渠道排查或启动）`}
-          >
-            <span className="hg-official-dot is-danger" aria-hidden="true" />
-            <span className="hg-official-abnormal-label">异常：{app.name}</span>
-          </span>
-        ))}
+        {abnormalApps.map((app) => {
+          const statusLabel = formatOfficialAppStatus(app.status);
+          return (
+            <StatusPill
+              key={app.id}
+              mode="disclosure"
+              className="hg-official-abnormal-pill"
+              testId={`official-app-abnormal-${app.id}`}
+              popoverTestId={`official-app-abnormal-popover-${app.id}`}
+              popoverLabel={`${app.name} 异常状态与排查建议`}
+              popoverMinWidth={272}
+              content={
+                <div className="hg-official-abnormal-popover-body">
+                  <div className="hg-official-abnormal-popover-head">
+                    <span className="hg-official-popover-name">
+                      <span className="hg-official-dot is-danger" aria-hidden="true" />
+                      <span>{app.name}</span>
+                      {app.version ? (
+                        <span className="hg-official-popover-ver hg-tabular-nums">v{app.version}</span>
+                      ) : null}
+                    </span>
+                    <span className="hg-official-abnormal-popover-status">{statusLabel}</span>
+                  </div>
+                  <p className="hg-official-abnormal-popover-recovery">
+                    请在小米官方应用市场或原安装渠道排查或启动
+                  </p>
+                </div>
+              }
+            >
+              <span className="hg-official-dot is-danger" aria-hidden="true" />
+              <span className="hg-official-abnormal-label">异常：{app.name}</span>
+            </StatusPill>
+          );
+        })}
 
         {normalApps.length > 0 ? (
           <div className="hg-official-normal-anchor" style={{ position: 'static' }}>
@@ -205,5 +244,25 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
         ) : null}
       </div>
     </section>
+  );
+};
+
+export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
+  const { normalApps, officialNormalApps, otherNormalApps, abnormalApps } = useMemo(
+    () => partitionOfficialApps(apps),
+    [apps],
+  );
+
+  if (normalApps.length + abnormalApps.length === 0) {
+    return null;
+  }
+
+  return (
+    <OfficialAppsMonitorContent
+      normalApps={normalApps}
+      officialNormalApps={officialNormalApps}
+      otherNormalApps={otherNormalApps}
+      abnormalApps={abnormalApps}
+    />
   );
 };
