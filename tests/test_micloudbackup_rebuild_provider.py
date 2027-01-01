@@ -626,24 +626,26 @@ class RebuildProviderTest(unittest.TestCase):
 
         def trace(sql: str) -> None:
             norm = " ".join(sql.strip().upper().split())
-            if norm.startswith("SELECT") and "FROM REBUILD_CHOICES" in norm and "WHERE TASK_ID=?" in norm and "AND" not in norm:
+            if norm.startswith("SELECT") and "FROM REBUILD_CHOICES" in norm and "AND" not in norm:
                 full_choice_scans.append(norm)
             if norm.startswith("SELECT") and "FROM SYNCED_ITEMS" in norm:
                 synced_selects.append(norm)
 
         stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
-        self.book._conn.set_trace_callback(trace)
-        try:
-            handled = inst.reclassify_incomplete_items(
-                self.task, ledger=self.book, item_ids=retry_ids, cancel=self.cancel,
-                check_ownership=self.own, progress=lambda **kw: None, stats=stats,
-            )
-        finally:
-            self.book._conn.set_trace_callback(None)
+        with mock.patch.object(self.book, "list_rebuild_decisions", wraps=self.book.list_rebuild_decisions) as list_dec_plain:
+            self.book._conn.set_trace_callback(trace)
+            try:
+                handled = inst.reclassify_incomplete_items(
+                    self.task, ledger=self.book, item_ids=retry_ids, cancel=self.cancel,
+                    check_ownership=self.own, progress=lambda **kw: None, stats=stats,
+                )
+            finally:
+                self.book._conn.set_trace_callback(None)
 
         self.assertEqual(handled, set(retry_ids))
         self.assertEqual(stats["downloaded"], 12)
         self.assertEqual(self.book.count_synced("new"), 12)
+        self.assertEqual(list_dec_plain.call_count, 0)
         self.assertEqual(full_choice_scans, [])
         # Only the single initial iter_synced_items() in _read(); zero per-item queries in _execute_root().
         self.assertEqual(len(synced_selects), 1)
@@ -705,6 +707,118 @@ class RebuildProviderTest(unittest.TestCase):
             self.assertFalse(private)
             self.assertEqual(mapping.get("existing_ok"), "existing_ok.jpg")
             self.assertNotIn("stale_pending", mapping)
+
+    def test_reclassify_incomplete_items_bind_paths_scans_once_and_sees_batch_updates(self):
+        # Seed 500 already-synced paths plus an attachment previously recorded at an old path
+        # and a pending_conflict row that must stay excluded from bound mappings.
+        self.book.record_rebuild_verified_batch(
+            "new",
+            synced_items=[
+                {
+                    "item_id": f"pre:{i:04d}",
+                    "album_id": "album",
+                    "is_shared": False,
+                    "file_name": f"pre_{i:04d}.jpg",
+                    "rel_path": f"pre_{i:04d}.jpg",
+                    "size_bytes": 4,
+                    "sha1": digest(f"p{i}".encode()),
+                    "disk_sha1": digest(f"p{i}".encode()),
+                    "date_taken_ms": 0,
+                }
+                for i in range(500)
+            ] + [
+                {
+                    "item_id": "note_att:n1:a1",
+                    "album_id": "album",
+                    "is_shared": False,
+                    "file_name": "att_old.jpg",
+                    "rel_path": "notes/att_old.jpg",
+                    "size_bytes": 3,
+                    "sha1": digest(b"old"),
+                    "disk_sha1": digest(b"old"),
+                    "date_taken_ms": 0,
+                },
+                {
+                    "item_id": "stale_pending",
+                    "album_id": "album",
+                    "is_shared": False,
+                    "file_name": "stale_pending.jpg",
+                    "rel_path": "stale_pending.jpg",
+                    "size_bytes": 2,
+                    "sha1": digest(b"st"),
+                    "disk_sha1": digest(b"st"),
+                    "date_taken_ms": 0,
+                },
+            ],
+        )
+        self.book._conn.execute(
+            "INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+            ("new", "stale_pending", "pending_conflict", "stale_pending.jpg",
+             self.book._choice_path_key("stale_pending.jpg"), "", "", digest(b"st")),
+        )
+        self.book._conn.commit()
+
+        # Retry 12 items: an attachment moving to a new path, a note depending on that attachment
+        # (sorting after note_att:n1:a1), and 10 additional items.
+        (self.backup / "notes").mkdir(parents=True, exist_ok=True)
+        att_body = b"new-attachment-bytes"
+        note_initial = b"link:notes/att_old.jpg"
+        rows = [
+            self.row("notes/att_new.jpg", att_body, id="note_att:n1:a1"),
+            self.row("notes/note.md", note_initial, id="note_md:n1", dependsOn=["note_att:n1:a1"]),
+        ]
+        bodies = {"note_att:n1:a1": att_body, "note_md:n1": note_initial}
+        retry_ids = ["note_att:n1:a1", "note_md:n1"]
+        for i in range(10):
+            iid = f"note_extra:{i:02d}"
+            body = f"extra-body-{i}".encode()
+            rows.append(self.row(f"notes/extra_{i:02d}.md", body, id=iid))
+            bodies[iid] = body
+            retry_ids.append(iid)
+
+        snap = provider.snapshot_from_allocated_rows(rows, complete=True)
+        bound_by_private = {}
+        note_observed_att_path = []
+
+        def bind_paths(mapping, *, private):
+            bound_by_private[private] = dict(mapping)
+
+        def prepare(entry, path, *, metadata, cancel):
+            if entry.item_id == "note_md:n1":
+                att_path = bound_by_private.get(False, {}).get("note_att:n1:a1")
+                note_observed_att_path.append(att_path)
+                self.assertNotIn("stale_pending", bound_by_private.get(False, {}))
+                if att_path:
+                    path.write_bytes(f"link:{att_path}".encode("utf-8"))
+
+        def bind_source(task, *, drive_segments, evidence, cancel, progress=None):
+            return SimpleNamespace(
+                snapshot=snap,
+                failure_payload=lambda entry, metadata: {"id": entry.item_id},
+                fetch=lambda entry, **kw: io.BytesIO(bodies[entry.item_id]),
+                bind_paths=bind_paths,
+                prepare=prepare,
+            )
+
+        inst = provider.TaskRebuildProvider(
+            self.sandbox, get_ledger=lambda aid: self.book, source_factory=bind_source,
+        )
+        stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
+        with mock.patch.object(self.book, "list_synced_item_paths", wraps=self.book.list_synced_item_paths) as list_paths, \
+             mock.patch.object(self.book, "list_rebuild_decisions", wraps=self.book.list_rebuild_decisions) as list_dec:
+            handled = inst.reclassify_incomplete_items(
+                self.task, ledger=self.book, item_ids=retry_ids, cancel=self.cancel,
+                check_ownership=self.own, progress=lambda **kw: None, stats=stats,
+            )
+
+        self.assertEqual(handled, set(retry_ids))
+        self.assertEqual(stats["downloaded"], 12)
+        self.assertEqual(list_dec.call_count, 0)
+        # Built once for the retry batch rather than 12 full synced_items scans.
+        self.assertEqual(list_paths.call_count, 1)
+        # Later note in the same batch observed the attachment's newly committed path, not att_old.jpg.
+        self.assertEqual(note_observed_att_path, ["notes/att_new.jpg"])
+        self.assertEqual((self.backup / "notes" / "note.md").read_bytes(), b"link:notes/att_new.jpg")
 
 
 if __name__ == "__main__":

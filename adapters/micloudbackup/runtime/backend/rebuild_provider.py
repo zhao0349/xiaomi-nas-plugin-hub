@@ -368,9 +368,24 @@ class TaskRebuildProvider:
             ids.update(added)
         return {paths[iid].rel_path for iid in ids if iid in paths}
 
+    @staticmethod
+    def _synced_paths_by_root(book, tid, plan, *, omit_ids=()):
+        by_root = {r.logical_root: {} for r in plan.roots}
+        for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
+            if item_id in omit_ids:
+                continue
+            if not path.startswith("/"):
+                by_root[plan.logical_root][item_id] = path
+                continue
+            for r in plan.roots:
+                if r.logical_root != plan.logical_root and path.startswith(r.logical_root + "/"):
+                    by_root[r.logical_root][item_id] = path.removeprefix(r.logical_root + "/")
+                    break
+        return by_root
+
     def _execute_root(self, source, task, plan, root, *, book, cancel, check_ownership, progress,
                       stats, decisions=None, selected_ids=None, defer=(), segments=None, on_verified=None, omit_ids=(),
-                      retry_sidecar="", retained_owners=None):
+                      retry_sidecar="", retained_owners=None, synced_paths=None):
         snap = plan.context.snapshot
         scope = plan.context.scope
         tid = plan.context.task_id
@@ -391,6 +406,13 @@ class TaskRebuildProvider:
                 synced_items=buffered_synced,
                 sidecars=buffered_sidecars,
             )
+            if synced_paths is not None:
+                for row in buffered_synced:
+                    rel = row["rel_path"]
+                    if root.logical_root == plan.logical_root and not rel.startswith("/"):
+                        synced_paths[row["item_id"]] = rel
+                    elif root.logical_root != plan.logical_root and rel.startswith(root.logical_root + "/"):
+                        synced_paths[row["item_id"]] = rel.removeprefix(root.logical_root + "/")
             buffered_segments.clear()
             buffered_synced.clear()
             buffered_sidecars.clear()
@@ -483,14 +505,17 @@ class TaskRebuildProvider:
         source_bind_paths = getattr(source, "bind_paths", None)
         bind_paths = None
         if callable(source_bind_paths):
-            current_paths = {}
-            for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
-                if item_id in omit_ids:
-                    continue
-                if root.logical_root == plan.logical_root and not path.startswith("/"):
-                    current_paths[item_id] = path
-                elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
-                    current_paths[item_id] = path.removeprefix(root.logical_root + "/")
+            if synced_paths is not None:
+                current_paths = synced_paths
+            else:
+                current_paths = {}
+                for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
+                    if item_id in omit_ids:
+                        continue
+                    if root.logical_root == plan.logical_root and not path.startswith("/"):
+                        current_paths[item_id] = path
+                    elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
+                        current_paths[item_id] = path.removeprefix(root.logical_root + "/")
             def bind_paths(paths):
                 source_bind_paths({**current_paths, **paths}, private=root.logical_root != plan.logical_root)
         def on_failure(entry, exc):
@@ -1024,6 +1049,8 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
+            has_bind_paths = callable(getattr(source, "bind_paths", None))
+            synced_paths_by_root = None
             retrying = _file_progress(progress, "downloading", len(targets), stats)
             handled = set()
             for iid in sorted(targets):
@@ -1074,6 +1101,10 @@ class TaskRebuildProvider:
                                 linked=comp_e.status in ("identical", "cloud_only"),
                                 refresh_pending=bool(comp_choice),
                             )
+                    if synced_paths_by_root is not None:
+                        synced_paths_by_root[root.logical_root].pop(iid, None)
+                        if comp_e:
+                            synced_paths_by_root[root.logical_root].pop(comp_id, None)
                     stats["failed"] += 1
                     handled.add(iid)
                     continue
@@ -1084,11 +1115,17 @@ class TaskRebuildProvider:
                     side_path = comp_e.rel_path
                 def report(path, *, advance=True):
                     retrying(path, advance=advance and (not side_path or path == side_path))
+                root_synced_paths = None
+                if has_bind_paths:
+                    if synced_paths_by_root is None:
+                        synced_paths_by_root = self._synced_paths_by_root(book, tid, plan)
+                    root_synced_paths = synced_paths_by_root[root.logical_root]
                 self._execute_root(
                     source, task, plan, root, book=book, cancel=cancel,
                     check_ownership=check_ownership, progress=report, stats=stats,
                     selected_ids=sel, segments=segments,
                     retry_sidecar=side_path.rsplit("/", 1)[-1],
+                    synced_paths=root_synced_paths,
                 )
                 if plan.context.scope.task_type == "drive":
                     node_segs = [s for s in segments if s[1] == iid]
