@@ -17,7 +17,8 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from audio_meta import backfill_mp3_id3v23_file, write_recorder_sidecar
 from auth import MiCloudClient, MiCloudError, unwrap_api_payload

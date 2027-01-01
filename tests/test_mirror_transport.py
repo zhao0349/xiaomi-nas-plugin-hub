@@ -425,6 +425,23 @@ class MirrorTransportTest(unittest.TestCase):
                 ("GitHub", f"https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog/catalog.json"),
             ],
         )
+        # CNB does not sync catalog-v2 and must not be advertised for it.
+        self.assertFalse(hasattr(mt, "CNB_RAW_CATALOG_V2"))
+        raw_v2 = mt.official_raw_candidates(
+            mt.DECLARATIVE_CATALOG_BRANCH, "catalog.json", github_mirrors=["https://m1.example"]
+        )
+        self.assertEqual(
+            raw_v2,
+            [
+                ("加速源 (m1.example)", f"https://m1.example/https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog-v2/catalog.json"),
+                ("GitHub", f"https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog-v2/catalog.json"),
+            ],
+        )
+        raw_v2_empty = mt.official_raw_candidates(mt.DECLARATIVE_CATALOG_BRANCH, "catalog.json", github_mirrors=[])
+        self.assertEqual(
+            raw_v2_empty,
+            [("GitHub", f"https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog-v2/catalog.json")],
+        )
 
     def test_five_way_race_picks_fast_proxy_and_falls_back_on_corruption(self):
         payload = b"PK\x03\x04" + b"P" * (200 * 1024)
