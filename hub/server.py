@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html as html_lib
 import http.client
 import ipaddress
@@ -2866,34 +2867,39 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
                         "errorCode": "DATA_POOL_NOT_READY", "error": "外挂存储数据目录尚未就绪"})
                     return
-        with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
-                preview_filters=options if not download else None,
-                export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
-            pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
-            filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+        with contextlib.ExitStack() as stack:
+            with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
+                    preview_filters=options if not download else None,
+                    export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
+                pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
+                filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+                if not download:
+                    report = diagnostics_v2.page_diagnostics(report, spool, options)
+                    source = None
+                else:
+                    source = stack.enter_context(diagnostics_v2.build_zip(report, spool, work))
             if not download:
-                report = diagnostics_v2.page_diagnostics(report, spool, options)
                 self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
                     "downloadBridge": build_download_bridge_capabilities(is_lan_direct=session["channel"] == "lan_direct"),
                     "diagnostics": report})
                 return
-            with diagnostics_v2.build_zip(report, spool, work) as source:
-                if not prepare:
-                    # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
-                    content_length = source.seek(0, os.SEEK_END)
-                    source.seek(0)
-                    self._send_bytes(HTTPStatus.OK, source, "application/zip",
-                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-                        content_length=content_length)
-                    return
-                assert sandbox is not None
-                try:
-                    staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
-                        payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
-                except SecurityBoundaryError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                    return
-                self._send_json(HTTPStatus.OK, {"ok": True, **staged})
+            assert source is not None
+            if not prepare:
+                # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
+                content_length = source.seek(0, os.SEEK_END)
+                source.seek(0)
+                self._send_bytes(HTTPStatus.OK, source, "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                    content_length=content_length)
+                return
+            assert sandbox is not None
+            try:
+                staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
+                    payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
     def _handle_diagnostics_prepare_download(self) -> None:
         session = self._require_auth(mutate=True)
