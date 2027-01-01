@@ -2,6 +2,10 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
+  getActiveElementInRoot,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
+import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
@@ -285,6 +289,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [selectedTorrents, setSelectedTorrents] = useState<DownloadTorrentSubmissionItem<File>[]>([]);
   const torrentSeqRef = useRef<number>(0);
   const torrentFileInputRef = useRef<HTMLInputElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [savePath, setSavePath] = useState<string>('');
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
@@ -887,6 +892,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleUninstallManagedEngine = async (): Promise<string | null> => {
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
+    const originEl = getActiveElementInRoot(containerRef.current);
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       const errMsg = formatBackendUnavailableMessage(actionLabel);
@@ -916,6 +922,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       await fetchLiveStatus();
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
+      scheduleFocusAfterRemoval(
+        containerRef.current,
+        ['download-engine-deploy-btn', 'download-nat-open-modal-btn'],
+        originEl,
+      );
       return null;
     } finally {
       setMutationBusy(false);
@@ -1622,7 +1633,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
+    <div ref={containerRef} className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
       {/* Top Overview & Global Speed Stepper Controls */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -1793,6 +1804,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                     </div>
                     <div className="hg-wb-actions">
                       <button
+                        id="download-engine-deploy-btn"
                         type="button"
                         className={deployIsPrimary ? 'hg-btn hg-btn-primary' : 'hg-btn'}
                         disabled={
