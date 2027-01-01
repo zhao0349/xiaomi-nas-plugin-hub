@@ -680,6 +680,9 @@ export class HubStoreMock implements DemoEndpointHandler {
   private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
   private notifications = new Map<string, DemoStoredNotification>();
   private notificationSeq = 0;
+  private alertChannels: Array<Record<string, unknown>> = [];
+  private alertRules: Array<Record<string, unknown>> = [];
+  private alertSeq = 0;
 
   constructor() {
     this.reset();
@@ -705,6 +708,36 @@ export class HubStoreMock implements DemoEndpointHandler {
       this.batchTimer = null;
     }
     this.logSettings = { level: 'INFO', maxFileMiB: 1 };
+    this.alertSeq = 0;
+    this.alertChannels = [
+      {
+        id: 'ch_demo_bark',
+        name: '机主手机 Bark',
+        kind: 'bark',
+        enabled: true,
+        createdAtMs: nowMs - 3600_000,
+        updatedAtMs: nowMs - 3600_000,
+        lastDeliveryStatus: 'succeeded',
+        lastDeliveryAtMs: nowMs - 600_000,
+        lastDeliveryError: null,
+        lastDeliveryKind: 'test',
+        maskedUrl: 'https://api.day.app/***',
+        hasUrl: true,
+        group: 'Xiaomi NAS Hub',
+      },
+    ];
+    this.alertRules = [
+      {
+        id: 'rule_demo_fail',
+        name: '失败与中断立即告警',
+        enabled: true,
+        statuses: ['failed', 'interrupted'],
+        sources: ['all'],
+        channelIds: ['ch_demo_bark'],
+        createdAtMs: nowMs - 3600_000,
+        updatedAtMs: nowMs - 3600_000,
+      },
+    ];
     this.hubVersion = '1.6.1';
     this.hubLatestVersion = '1.6.2';
     this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
@@ -1671,6 +1704,131 @@ export class HubStoreMock implements DemoEndpointHandler {
         serverNowMs: nowMs,
         csrfToken: 'demo-hub-csrf',
       });
+    }
+    if (p === '/api/notifications/settings' && req.method === 'GET') {
+      return jsonResponse({
+        ok: true,
+        channels: this.alertChannels.map((c) => ({ ...c })),
+        rules: this.alertRules.map((r) => ({ ...r })),
+        availableSources: [
+          { id: 'all', label: '全部来源' },
+          { id: 'hub', label: '插件中心' },
+          ...this.packages.map((pkg) => ({ id: pkg.id, label: pkg.name })),
+        ],
+        csrfToken: 'demo-hub-csrf',
+      });
+    }
+    if (p === '/api/notifications/channels/create' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const nowMs = Date.now();
+      const id = `ch_demo_${++this.alertSeq}`;
+      const kind = String(body.kind || 'webhook');
+      const channel: Record<string, unknown> = {
+        id,
+        name: String(body.name || '未命名通道').trim() || '未命名通道',
+        kind,
+        enabled: body.enabled !== false,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        lastDeliveryStatus: 'never',
+        lastDeliveryAtMs: null,
+        lastDeliveryError: null,
+        lastDeliveryKind: null,
+      };
+      if (kind === 'smtp') {
+        channel.host = String(body.host || '');
+        channel.port = Number(body.port || 587);
+        channel.security = String(body.security || 'starttls');
+        channel.username = String(body.username || '');
+        channel.hasPassword = Boolean(body.password);
+        channel.fromAddress = String(body.fromAddress || '');
+        channel.toAddresses = Array.isArray(body.toAddresses) ? body.toAddresses : [];
+      } else if (kind === 'telegram') {
+        channel.chatId = String(body.chatId || '');
+        channel.apiBaseUrl = String(body.apiBaseUrl || 'https://api.telegram.org');
+        channel.hasBotToken = Boolean(body.botToken);
+      } else {
+        const rawUrl = String(body.url || '');
+        channel.maskedUrl = rawUrl ? `${rawUrl.split('?')[0]}?***` : '***';
+        channel.hasUrl = Boolean(rawUrl);
+        channel.hasSecret = Boolean(body.secret);
+        channel.group = String(body.group || '');
+      }
+      this.alertChannels.push(channel);
+      return jsonResponse({ ok: true, channel, channels: this.alertChannels, rules: this.alertRules });
+    }
+    if (p === '/api/notifications/channels/update' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const idx = this.alertChannels.findIndex((c) => c.id === body.id);
+      if (idx < 0) return errorResponse('未找到指定的推送通道', 404);
+      const existing = this.alertChannels[idx];
+      const updated = {
+        ...existing,
+        name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+        updatedAtMs: Date.now(),
+      };
+      this.alertChannels[idx] = updated;
+      return jsonResponse({ ok: true, channel: updated, channels: this.alertChannels, rules: this.alertRules });
+    }
+    if (p === '/api/notifications/channels/delete' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      this.alertChannels = this.alertChannels.filter((c) => c.id !== body.id);
+      this.alertRules = this.alertRules.map((r) => {
+        const nextIds = (Array.isArray(r.channelIds) ? r.channelIds : []).filter((id) => id !== body.id);
+        return { ...r, channelIds: nextIds, enabled: nextIds.length > 0 ? r.enabled : false };
+      });
+      return jsonResponse({ ok: true, deleted: true, channels: this.alertChannels, rules: this.alertRules });
+    }
+    if (p === '/api/notifications/channels/test' && req.method === 'POST') {
+      const body = req.bodyJson<{ channelId?: string; id?: string }>();
+      const cid = body.channelId || body.id;
+      const ch = this.alertChannels.find((c) => c.id === cid);
+      if (!ch) return errorResponse('未找到指定的推送通道', 404);
+      const nowMs = Date.now();
+      ch.lastDeliveryStatus = 'succeeded';
+      ch.lastDeliveryAtMs = nowMs;
+      ch.lastDeliveryError = null;
+      ch.lastDeliveryKind = 'test';
+      return jsonResponse({
+        ok: true,
+        result: { ok: true, message: '测试告警发送成功（演示模式）', deliveredAtMs: nowMs, channel: ch },
+        channels: this.alertChannels,
+        rules: this.alertRules,
+      });
+    }
+    if (p === '/api/notifications/rules/create' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const nowMs = Date.now();
+      const rule = {
+        id: `rule_demo_${++this.alertSeq}`,
+        name: String(body.name || '未命名规则').trim() || '未命名规则',
+        enabled: body.enabled !== false,
+        statuses: Array.isArray(body.statuses) ? body.statuses : ['failed'],
+        sources: Array.isArray(body.sources) ? body.sources : ['all'],
+        channelIds: Array.isArray(body.channelIds) ? body.channelIds : [],
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+      this.alertRules.push(rule);
+      return jsonResponse({ ok: true, rule, rules: this.alertRules });
+    }
+    if (p === '/api/notifications/rules/update' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const idx = this.alertRules.findIndex((r) => r.id === body.id);
+      if (idx < 0) return errorResponse('未找到指定的路由规则', 404);
+      const updated = {
+        ...this.alertRules[idx],
+        ...body,
+        updatedAtMs: Date.now(),
+      };
+      this.alertRules[idx] = updated;
+      return jsonResponse({ ok: true, rule: updated, rules: this.alertRules });
+    }
+    if (p === '/api/notifications/rules/delete' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      this.alertRules = this.alertRules.filter((r) => r.id !== body.id);
+      return jsonResponse({ ok: true, deleted: true, rules: this.alertRules });
     }
     if (p === '/api/notifications/upsert' && req.method === 'POST') {
       const nowMs = Date.now();

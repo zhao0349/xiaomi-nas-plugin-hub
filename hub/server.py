@@ -49,6 +49,10 @@ from .manifest import (
     resolve_manifest_bridge,
     resolve_manifest_lan_routing,
 )
+from .alert_dispatcher import (
+    AlertDispatcher,
+    AlertValidationError,
+)
 from .notifications import (
     DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
     InternalNotificationServer,
@@ -501,6 +505,7 @@ class HubWebServer(ThreadingHTTPServer):
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         self._owns_notification_center = False
+        self._owns_alert_dispatcher = False
         self._owns_internal_notification_server = False
         self._owns_update_center = False
         self.internal_notification_server: InternalNotificationServer | None = None
@@ -526,6 +531,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = shared_security_from.secret_key
             self.lan_auth = shared_security_from.lan_auth
             self.revocation_store = shared_security_from.revocation_store
+            self.alert_dispatcher = shared_security_from.alert_dispatcher
             self.notification_center = shared_security_from.notification_center
             self.operation_coordinator = shared_security_from.operation_coordinator
         else:
@@ -537,6 +543,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None)
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
+            self.alert_dispatcher = AlertDispatcher(state_file=None)
             self.notification_center = NotificationCenter(state_file=None)
             self.operation_coordinator = HubOperationCoordinator(state_file=None)
         else:
@@ -558,12 +565,19 @@ class HubWebServer(ThreadingHTTPServer):
                 on_overflow=lambda: self.lan_auth.bump_session_epoch(),
                 epoch_provider=lambda: self.lan_auth.session_epoch,
             )
+            self.alert_dispatcher = AlertDispatcher(
+                state_file=(effective_state_dir / "notification-alerts.json")
+                if effective_state_dir
+                else None,
+                logger=self.logger,
+            )
             self.notification_center = NotificationCenter(
                 state_file=(effective_state_dir / "notifications-state.json")
                 if effective_state_dir
                 else None,
                 owner_liveness_probe=self._probe_notification_owner_liveness,
                 logger=self.logger,
+                on_terminal_event=self.alert_dispatcher.enqueue_notification,
             )
             self.operation_coordinator = HubOperationCoordinator(
                 state_file=(effective_state_dir / "operations-state.json")
@@ -573,7 +587,7 @@ class HubWebServer(ThreadingHTTPServer):
                 on_change=self.notification_center.sync_hub_operation,
             )
             for boot_op in reversed(self.operation_coordinator.list_operations()):
-                self.notification_center.sync_hub_operation(boot_op)
+                self.notification_center.sync_hub_operation(boot_op, suppress_dispatch=True)
             self.installer.on_plugin_lifecycle = self._handle_plugin_lifecycle
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -726,6 +740,8 @@ class HubWebServer(ThreadingHTTPServer):
                     self._owns_internal_notification_server = True
                 self.notification_center.start_gc_thread()
                 self._owns_notification_center = True
+                self.alert_dispatcher.start()
+                self._owns_alert_dispatcher = True
             except Exception:
                 if (
                     not self._owns_internal_notification_server
@@ -837,6 +853,8 @@ class HubWebServer(ThreadingHTTPServer):
         try:
             if getattr(self, "_owns_update_center", False) and getattr(self, "update_center", None) is not None:
                 self.update_center.stop()
+            if getattr(self, "_owns_alert_dispatcher", False) and getattr(self, "alert_dispatcher", None) is not None:
+                self.alert_dispatcher.stop()
             if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
                 self.notification_center.stop_gc_thread()
             if (
@@ -2317,6 +2335,9 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         if req_path == "/api/notifications":
             self._handle_notifications_get(base_prefix)
             return
+        if req_path == "/api/notifications/settings":
+            self._handle_notification_settings_get()
+            return
         if req_path == "/api/log-settings":
             self._handle_log_settings(mutate=False)
             return
@@ -3677,7 +3698,64 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             headers = {"Set-Cookie": self._session_cookie(new_token, base_prefix)}
         self._send_json(HTTPStatus.OK, payload, headers)
 
+    def _available_alert_sources(self) -> list[dict[str, str]]:
+        sources: list[dict[str, str]] = [
+            {"id": "all", "label": "全部来源"},
+            {"id": "hub", "label": "插件中心"},
+        ]
+        seen = {"all", "hub"}
+        try:
+            catalog_state = self.hub_server.installer.get_status()
+            packages = catalog_state.get("catalog", {}).get("packages") or []
+            for pkg in packages:
+                if not isinstance(pkg, dict):
+                    continue
+                pid = str(pkg.get("id") or "").strip()
+                name = str(pkg.get("name") or pid).strip()
+                if pid and pid not in seen:
+                    seen.add(pid)
+                    sources.append({"id": pid, "label": name})
+        except Exception:
+            for pid, label in (
+                ("dockerctl", "Docker 控制台"),
+                ("qbittorrent", "qBittorrent"),
+                ("motrix", "Motrix"),
+                ("micloudbackup", "小米云备份"),
+                ("nvr", "摄像头录像"),
+            ):
+                if pid not in seen:
+                    seen.add(pid)
+                    sources.append({"id": pid, "label": label})
+        return sources
+
+    def _handle_notification_settings_get(self) -> None:
+        sess = self._require_auth(mutate=False)
+        if not sess:
+            return
+        settings = self.hub_server.alert_dispatcher.get_public_settings()
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "channels": settings["channels"],
+                "rules": settings["rules"],
+                "availableSources": self._available_alert_sources(),
+                "csrfToken": str(sess["csrf"]),
+            },
+        )
+
     def _handle_notifications_post(self, action: str) -> None:
+        if action in (
+            "channels/create",
+            "channels/update",
+            "channels/delete",
+            "channels/test",
+            "rules/create",
+            "rules/update",
+            "rules/delete",
+        ):
+            self._handle_notification_alert_mutation(action)
+            return
         if action not in ("upsert", "heartbeat", "remove", "dismiss"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -3774,6 +3852,121 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "errorCode": "INVALID_NOTIFICATION", "error": str(exc)},
+            )
+
+    def _handle_notification_alert_mutation(self, action: str) -> None:
+        sess = self._require_auth(mutate=True)
+        if not sess:
+            return
+        dispatcher = self.hub_server.alert_dispatcher
+        channel_allowed_keys = {
+            "id",
+            "name",
+            "kind",
+            "enabled",
+            "url",
+            "secret",
+            "clearSecret",
+            "group",
+            "customHeaderName",
+            "customHeaderValue",
+            "clearCustomHeaderValue",
+            "botToken",
+            "chatId",
+            "apiBaseUrl",
+            "host",
+            "port",
+            "security",
+            "username",
+            "password",
+            "clearPassword",
+            "fromAddress",
+            "toAddresses",
+        }
+        rule_allowed_keys = {"id", "name", "enabled", "statuses", "sources", "channelIds"}
+        try:
+            if action == "channels/create":
+                body = self._read_strict_json_dict(max_bytes=16384, allowed_keys=channel_allowed_keys - {"id"})
+                channel = dispatcher.create_channel(body)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "channel": channel, "channels": settings["channels"], "rules": settings["rules"]},
+                )
+                return
+            if action == "channels/update":
+                body = self._read_strict_json_dict(max_bytes=16384, allowed_keys=channel_allowed_keys)
+                cid = self._require_str_field(body, "id") or ""
+                channel = dispatcher.update_channel(cid, body)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "channel": channel, "channels": settings["channels"], "rules": settings["rules"]},
+                )
+                return
+            if action == "channels/delete":
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"id"})
+                cid = self._require_str_field(body, "id") or ""
+                deleted = dispatcher.delete_channel(cid)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "deleted": deleted, "channels": settings["channels"], "rules": settings["rules"]},
+                )
+                return
+            if action == "channels/test":
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"id", "channelId"})
+                cid = self._require_str_field(body, "channelId", required=False) or self._require_str_field(
+                    body, "id", required=True
+                ) or ""
+                result = dispatcher.send_test_channel(cid)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "result": result,
+                        "channels": settings["channels"],
+                        "rules": settings["rules"],
+                    },
+                )
+                return
+            if action == "rules/create":
+                body = self._read_strict_json_dict(max_bytes=8192, allowed_keys=rule_allowed_keys - {"id"})
+                rule = dispatcher.create_rule(body)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "rule": rule, "rules": settings["rules"]},
+                )
+                return
+            if action == "rules/update":
+                body = self._read_strict_json_dict(max_bytes=8192, allowed_keys=rule_allowed_keys)
+                rid = self._require_str_field(body, "id") or ""
+                rule = dispatcher.update_rule(rid, body)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "rule": rule, "rules": settings["rules"]},
+                )
+                return
+            if action == "rules/delete":
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"id"})
+                rid = self._require_str_field(body, "id") or ""
+                deleted = dispatcher.delete_rule(rid)
+                settings = dispatcher.get_public_settings()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "deleted": deleted, "rules": settings["rules"]},
+                )
+                return
+        except AlertValidationError as exc:
+            status = HTTPStatus.NOT_FOUND if exc.code in ("CHANNEL_NOT_FOUND", "RULE_NOT_FOUND") else HTTPStatus.BAD_REQUEST
+            self._send_json(status, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+        except HubError as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_ALERT_CONFIG", "error": str(exc)},
             )
 
 
