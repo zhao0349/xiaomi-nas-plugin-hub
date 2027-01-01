@@ -4,7 +4,7 @@
 case "$REQUEST_METHOD" in
     GET|HEAD)
         if [ -n "$XMHUB_MEDIA_OWNER" ] && [ "${USER#u}" = "$XMHUB_MEDIA_OWNER" ]; then
-            printf 'Status: 200\r\nX-Accel-Redirect: /__xmhub_sdk_file\r\nCache-Control: no-store\r\n\r\n'
+            printf 'Status: 200\r\nX-Accel-Redirect: /__xmhub_sdk_file\r\n\r\n'
             exit 0
         fi ;;
 esac

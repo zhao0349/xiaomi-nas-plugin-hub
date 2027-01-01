@@ -23,6 +23,7 @@ from .security import (
 )
 
 TTL = 600
+CSRF_TTL = 3600
 PLAY_ID = r"[a-f0-9]{32}"
 PLUGIN_ID = r"[a-z0-9][a-z0-9-]{2,39}"
 DENIED = (OSError, ValueError, TypeError, KeyError, SecurityBoundaryError, HubError,
@@ -32,6 +33,11 @@ DENIED = (OSError, ValueError, TypeError, KeyError, SecurityBoundaryError, HubEr
 def require(ok):
     if not ok:
         raise PermissionError
+
+
+def _media_cookie(scope: Scope, path: str, value: str, max_age: int) -> str:
+    policy = "SameSite=Strict" if scope.lan else "SameSite=None; Partitioned"
+    return f"xmhub_media={value}; Path={path}; HttpOnly; Secure; Max-Age={max_age}; {policy}"
 
 
 @dataclass(frozen=True)
@@ -120,7 +126,7 @@ def resolve(h, scope, asset):
         require_projected=scope.pin is not None,
     )
     require(not error and token and manifest and manifest.get("media") == "media.file.v1")
-    sock = installer.root / native_entry.plugin_socket_path(scope.plugin).lstrip("/")
+    sock = installer.root / native_entry.plugin_socket_path(scope.plugin, manifest).lstrip("/")
     conn = native_entry.UnixConnection("localhost", socket_path=str(sock), timeout=3)
     header = "X-Xiaomi-LAN-Proxy-Token" if scope.lan else "X-Xiaomi-Proxy-Token"
     try:
@@ -179,13 +185,33 @@ def _access(h, scope, reader):
     record = read_private_json(location, {})
     active = record.get("install") == scope.installation and record.get("owner") == scope.owner
     current = escape(record["root"]) if active else "未授权"
-    page = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
+    state = read_private_json(h.hub_server.installer.state_dir / (scope.plugin + ".json"), {})
+    raw_name = state.get("manifest", {}).get("name") if isinstance(state, dict) else None
+    display_name = escape(str(raw_name)) if raw_name else escape(scope.plugin)
+    plugin_id = escape(scope.plugin)
+    revoke_disabled = "" if active else " disabled"
+    page = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>原片读取授权</title><h2>{scope.plugin} 的原片读取权限</h2>
-<p>当前目录为 <strong>{current}</strong>。仅允许该插件播放所选目录和子目录中的 MP4、MOV 原片。</p>
-<p>请填写机主 data 目录下已有的相对目录，例如 Movies/Family。重新授权将停止旧播放。</p>
-<input id="folder" aria-label="媒体目录" required><button id="grant">授权此目录</button>
-<button id="revoke">撤销授权</button><p role="status" id="message"></p>
+<title>原片读取授权 - {display_name}</title>
+<style nonce="{nonce}">
+:root{{color-scheme:light dark;font:100%/1.6 system-ui,-apple-system,sans-serif}}
+body{{margin:0;padding:1.5rem 1rem}}
+main{{max-width:34rem;margin:2rem auto}}
+h2{{margin:0 0 .75rem;font-size:1.25rem}}
+p{{margin:.5rem 0}}
+.row{{display:flex;gap:.5rem;margin:1rem 0;flex-wrap:wrap}}
+input{{flex:1 1 14rem;padding:.5rem .65rem;font:inherit}}
+button{{padding:.5rem .9rem;font:inherit;cursor:pointer}}
+button:disabled{{opacity:.5;cursor:not-allowed}}
+#message{{min-height:1.4em;font-size:.95rem}}
+</style>
+<main><h2>{display_name}（{plugin_id}）的原片读取权限</h2>
+<p>当前授权目录为 <strong>{current}</strong>，仅允许该插件读取所选目录及其子目录中的 MP4、MOV 原片。</p>
+<p>请填写机主 data 目录下已有的相对目录，例如 <code>我的照片</code> 或 <code>Movies/Family</code>。重新授权或撤销后，旧播放地址会立即失效。</p>
+<div class="row"><input id="folder" aria-label="媒体目录" placeholder="例如：我的照片 或 Movies/Family" required>
+<button id="grant" type="button">授权此目录</button>
+<button id="revoke" type="button"{revoke_disabled}>撤销授权</button></div>
+<p role="status" id="message"></p></main>
 <script nonce="{nonce}">
 async function save(root) {{
   const msg = document.querySelector('#message');
@@ -199,19 +225,29 @@ async function save(root) {{
 }}
 document.querySelector('#grant').onclick=()=>{{
   const input=document.querySelector('#folder');
+  input.value=input.value.trim().replace(/\\/+$/,'');
   if(input.reportValidity()) save(input.value);
 }};
 document.querySelector('#revoke').onclick=()=>save('');
 </script></html>"""
-    h._send_bytes(200, page.encode(), "text/html; charset=utf-8",
-                  csp=f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'")
+    h._send_bytes(
+        200,
+        page.encode("utf-8"),
+        "text/html; charset=utf-8",
+        csp=(
+            f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+            "connect-src 'self'; frame-ancestors 'none'"
+        ),
+    )
 
 
 class ExtensionMedia:
-    def __init__(self):
+    def __init__(self, *, slot_timeout: float = 0.5):
         self.reader = OwnerReader()
         self.lock = threading.Lock()
-        self.slots = threading.BoundedSemaphore(4)
+        self.control_slots = threading.BoundedSemaphore(8)
+        self.stream_slots = threading.BoundedSemaphore(8)
+        self.slot_timeout = max(0.0, float(slot_timeout))
         self.plays: dict[str, Playback] = {}
         self.epoch = secrets.token_hex(16)
 
@@ -242,8 +278,9 @@ class ExtensionMedia:
         now = int(time.time())
         if action == "context":
             require(h.command == "GET")
-            value = str(now + 3600) + "." + secrets.token_hex(16)
-            h._send_json(200, {"csrf": value + "." + sign(value), "lan": scope.lan})
+            csrf_expires = now + CSRF_TTL
+            value = str(csrf_expires) + "." + secrets.token_hex(16)
+            h._send_json(200, {"csrf": value + "." + sign(value), "lan": scope.lan, "csrfExpiresAt": csrf_expires})
             return
         require(action == "session" and h.command == "POST" and h._check_same_origin_headers())
         csrf = h.headers.get("X-CSRF-Token", "")
@@ -258,18 +295,23 @@ class ExtensionMedia:
         require(expires > now)
         body = h._read_strict_json_dict(max_bytes=1024, reject_duplicates=True,
                                         allowed_keys={"assetId", "playId", "close"})
+        close_flag = body.get("close")
+        require(close_flag in (None, True))
         pid = body.get("playId")
+        if close_flag is True:
+            require(isinstance(pid, str) and re.fullmatch(PLAY_ID, pid))
+            with self.lock:
+                old = self.plays[pid]
+                require(old.scope == scope)
+                del self.plays[pid]
+            path = f"{scope.prefix}/_hub/media/{pid}/file"
+            h._send_json(200, {"ok": True}, {"Set-Cookie": _media_cookie(scope, path, "", 0)})
+            return
         if pid is not None:
             require(isinstance(pid, str) and re.fullmatch(PLAY_ID, pid))
             with self.lock:
                 old = self.plays[pid]
-                require(old.scope == scope and old.csrf == csrf)
-                if body.get("close") is True:
-                    del self.plays[pid]
-            if body.get("close") is True:
-                h._send_json(200, {"ok": True})
-                return
-            require(old.expires > now and old.asset == body["assetId"])
+                require(old.scope == scope and old.expires > now and old.asset == body["assetId"])
         asset = body["assetId"]
         stream, identity, _ = self.open_asset(h, scope, asset)
         stream.close()
@@ -285,11 +327,11 @@ class ExtensionMedia:
             else:
                 require(self.plays.get(pid) is old and old.identity == identity)
                 old.expires = expires
+                old.csrf = csrf
                 play = old
         path = f"{scope.prefix}/_hub/media/{pid}/file"
-        cookie = (f"xmhub_media={play.cookie}; Path={path}; HttpOnly; Secure; Max-Age={expires-now}; "
-                  + ("SameSite=Strict" if scope.lan else "SameSite=None; Partitioned"))
-        h._send_json(200, {"src": path, "playId": pid, "ttlSec": expires-now, "expiresAt": expires},
+        cookie = _media_cookie(scope, path, play.cookie, expires - now)
+        h._send_json(200, {"src": path, "playId": pid, "ttlSec": expires - now, "expiresAt": expires},
                      {"Set-Cookie": cookie})
 
     def send(self, h, scope, pid):
@@ -337,16 +379,21 @@ class ExtensionMedia:
                 _access(h, scope, self.reader)
             elif action == "context":
                 self.control(h, scope, action)
-            else:
-                if not self.slots.acquire(blocking=False):
+            elif action.endswith("/file"):
+                if not self.stream_slots.acquire(timeout=self.slot_timeout):
                     h._send_json(503, {"errorCode": "MEDIA_BUSY"}, {"Retry-After": "1"})
                     return
                 try:
-                    if action.endswith("/file"):
-                        self.send(h, scope, action.split("/")[0])
-                    else:
-                        self.control(h, scope, action)
+                    self.send(h, scope, action.split("/")[0])
                 finally:
-                    self.slots.release()
+                    self.stream_slots.release()
+            else:
+                if not self.control_slots.acquire(timeout=self.slot_timeout):
+                    h._send_json(503, {"errorCode": "MEDIA_BUSY"}, {"Retry-After": "1"})
+                    return
+                try:
+                    self.control(h, scope, action)
+                finally:
+                    self.control_slots.release()
         except DENIED:
             h._send_json(403, {"errorCode": "MEDIA_FORBIDDEN"}, _skip_error_log=True)

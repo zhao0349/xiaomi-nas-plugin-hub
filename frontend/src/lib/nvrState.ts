@@ -11,10 +11,6 @@ export type NvrDownloadMode = 'original' | 'compat_aac';
 
 export const NVR_LIVE_QUALITY_STORAGE_KEY = 'xiaomi_nas_nvr_live_quality';
 
-export function isNvrQualityMode(val: unknown): val is NvrQualityMode {
-  return val === 'auto' || val === 'main' || val === 'sub';
-}
-
 export function readStoredNvrLiveQuality(
   storage?: Pick<Storage, 'getItem'> | null,
 ): NvrQualityMode {
@@ -71,6 +67,7 @@ export interface NvrStorageState {
   poolFreeBytes: number | null;
   recordingsBytes: number | null;
   retentionDays: number;
+  maxArchiveGb?: number | null;
   diskThresholdPercent: number;
   diskThresholdNotice: string;
   deviceTimeZone?: string;
@@ -78,6 +75,26 @@ export interface NvrStorageState {
   archiveLayoutAvailable?: boolean;
   updatedAt?: string;
 }
+
+export interface NvrAlertsConfig {
+  enabled: boolean;
+  engineExit: boolean;
+  cameraOffline: boolean;
+  motionDetected: boolean;
+  storageQuota: boolean;
+  cooldownMinutes: number;
+  webhookUrl: string;
+}
+
+export const DEFAULT_NVR_ALERTS_CONFIG: NvrAlertsConfig = {
+  enabled: true,
+  engineExit: true,
+  cameraOffline: true,
+  motionDetected: false,
+  storageQuota: false,
+  cooldownMinutes: 5,
+  webhookUrl: '',
+};
 
 export interface NvrStreamProbe {
   available: boolean;
@@ -118,6 +135,7 @@ export interface NvrCameraItem {
   recordingMode?: NvrRecordingMode;
   motionSensitivity?: NvrMotionSensitivity;
   motionListening?: boolean;
+  retentionDays?: number | null;
   online: boolean;
   recording: boolean;
   archiveChannel?: number;
@@ -155,6 +173,7 @@ export interface NvrStatePayload {
   deviceTimeZone?: string | null;
   engine: NvrEngineState;
   storage: NvrStorageState;
+  alerts?: NvrAlertsConfig;
   cameras: NvrCameraItem[];
   capabilities: NvrCapabilities;
   legacyShm?: NvrLegacyShmState;
@@ -182,20 +201,6 @@ export interface NvrTimelineSegment {
 export interface NvrTimelineGap {
   startTime: string;
   endTime: string;
-}
-
-export interface NvrTimelinePayload {
-  cameraId: string;
-  from: string;
-  to: string;
-  segments: NvrTimelineSegment[];
-  gaps: NvrTimelineGap[];
-  coverage?: NvrTimelineGap[];
-  nextCursor?: string | null;
-  hasMore?: boolean;
-  totalRecordings?: number;
-  deviceTimeZone?: string | null;
-  deviceUtcOffsetMinutes?: number;
 }
 
 export interface NvrDaysPayload {
@@ -293,14 +298,6 @@ export interface NvrLiveStreamPlan {
   fallbackNotice: string | null;
 }
 
-export interface NvrPlaybackSourcePlan {
-  kind: 'hls' | 'mp4';
-  relativeUrl: string;
-  fallbackRelativeUrl: string | null;
-  isTranscodedAudio: boolean;
-  hasAudio: boolean;
-}
-
 export interface NvrCameraDraft {
   id?: string;
   name: string;
@@ -316,6 +313,7 @@ export interface NvrCameraDraft {
   enabled: boolean;
   recordingEnabled: boolean;
   audioEnabled: boolean;
+  retentionDays?: string;
 }
 
 export interface NvrRtspPasswordPolicy {
@@ -324,6 +322,166 @@ export interface NvrRtspPasswordPolicy {
   requiresPasswordReentry: boolean;
   canKeepExistingPassword: boolean;
   hintText: string;
+}
+
+export interface NvrDiscoveredCamera {
+  id: string;
+  ip: string;
+  port: number;
+  xaddr: string;
+  name: string;
+  manufacturer: string;
+  model: string;
+  hardware: string;
+  source: 'ws-discovery' | 'ip-scan' | string;
+  alreadyAdded: boolean;
+  existingCameraId: string | null;
+  existingCameraName: string | null;
+}
+
+export interface NvrDiscoverResponse {
+  mode: 'lan' | 'range' | 'auto';
+  scannedHosts: number;
+  devices: NvrDiscoveredCamera[];
+}
+
+export interface NvrOnvifProfileSummary {
+  token: string;
+  name: string;
+  videoCodec: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  role: 'main' | 'sub' | null;
+}
+
+export interface NvrOnvifResolveResponse {
+  device: {
+    ip: string;
+    port: number;
+    xaddr: string;
+    manufacturer: string;
+    model: string;
+    firmwareVersion: string;
+    serialNumber: string;
+    suggestedName: string;
+  };
+  mainUrl: string;
+  subUrl: string;
+  profiles: NvrOnvifProfileSummary[];
+}
+
+export interface NvrOnvifCredentials {
+  username: string;
+  password: string;
+}
+
+export function applyOnvifResolveToDraft(
+  draft: NvrCameraDraft,
+  resolved: NvrOnvifResolveResponse,
+  credentials: NvrOnvifCredentials,
+): NvrCameraDraft {
+  const username = credentials.username.trim();
+  const password = credentials.password;
+  const hasSub = Boolean(resolved.subUrl && resolved.subUrl.trim());
+  const nextName = draft.name.trim() || resolved.device.suggestedName || `ONVIF ${resolved.device.ip}`;
+  return {
+    ...draft,
+    name: nextName.slice(0, 60),
+    mainUrl: resolved.mainUrl.trim(),
+    mainUrlDirty: true,
+    mainUsername: username,
+    mainPassword: password,
+    subUrl: hasSub ? resolved.subUrl.trim() : '',
+    subUrlDirty: hasSub,
+    subCleared: !hasSub,
+    subUsername: hasSub ? username : '',
+    subPassword: hasSub ? password : '',
+  };
+}
+
+export function resolveBatchDeviceCredentials(
+  deviceId: string,
+  shared: NvrOnvifCredentials,
+  overrides: Record<string, NvrOnvifCredentials>,
+): NvrOnvifCredentials {
+  const custom = overrides[deviceId];
+  if (custom && (custom.username.trim() || custom.password)) {
+    return {
+      username: custom.username.trim(),
+      password: custom.password,
+    };
+  }
+  return {
+    username: shared.username.trim(),
+    password: shared.password,
+  };
+}
+
+export interface NvrBatchDeviceOutcome {
+  status: 'pending' | 'saved' | 'error';
+  message?: string;
+}
+
+export function selectPendingBatchDevices(
+  devices: readonly NvrDiscoveredCamera[],
+  selectedIds: readonly string[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+): NvrDiscoveredCamera[] {
+  return devices.filter(
+    (dev) => selectedIds.includes(dev.id) && outcomes[dev.id]?.status !== 'saved',
+  );
+}
+
+export function mergePendingBatchOutcomes(
+  prevOutcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  pendingDevices: readonly Pick<NvrDiscoveredCamera, 'id'>[],
+): Record<string, NvrBatchDeviceOutcome> {
+  const next: Record<string, NvrBatchDeviceOutcome> = { ...prevOutcomes };
+  for (const dev of pendingDevices) {
+    next[dev.id] = { status: 'pending' };
+  }
+  return next;
+}
+
+export interface NvrOnvifSelectionAction {
+  mode: 'single' | 'batch';
+  isRetryOnly: boolean;
+  count: number;
+}
+
+export function resolveOnvifSelectionAction(
+  selectedDevices: readonly Pick<NvrDiscoveredCamera, 'id'>[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  activeResolveMode: 'single' | 'batch' | null = null,
+): NvrOnvifSelectionAction {
+  const count = selectedDevices.length;
+  const isRetryOnly =
+    count > 0 && selectedDevices.every((dev) => outcomes[dev.id]?.status === 'error');
+  const mode: 'single' | 'batch' =
+    activeResolveMode === 'batch' || count > 1 || isRetryOnly ? 'batch' : 'single';
+  return { mode, isRetryOnly, count };
+}
+
+export function applyBatchDeviceOutcome(
+  selectedIds: readonly string[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  deviceId: string,
+  outcome: NvrBatchDeviceOutcome,
+): {
+  selectedIds: string[];
+  outcomes: Record<string, NvrBatchDeviceOutcome>;
+} {
+  return {
+    selectedIds:
+      outcome.status === 'saved'
+        ? selectedIds.filter((id) => id !== deviceId)
+        : [...selectedIds],
+    outcomes: {
+      ...outcomes,
+      [deviceId]: outcome,
+    },
+  };
 }
 
 function cleanSafeRelativeMediaPath(rawPath: string): string {
@@ -433,11 +591,6 @@ export function isG711AudioCodec(codec: string | null | undefined): boolean {
 export function isHevcVideoCodec(codec: string | null | undefined): boolean {
   const norm = String(codec ?? '').trim().toLowerCase();
   return norm === 'hevc' || norm === 'h265' || norm === 'h.265';
-}
-
-export function isH264VideoCodec(codec: string | null | undefined): boolean {
-  const norm = String(codec ?? '').trim().toLowerCase();
-  return norm === 'h264' || norm === 'avc' || norm === 'h.264';
 }
 
 export function detectBrowserHevcSupport(): boolean {
@@ -732,72 +885,6 @@ export function resolveLiveSettingsHints(options: {
   return { qualityHint, audioHint, transportHint };
 }
 
-export function resolvePlaybackSegmentSource(
-  segment: NvrTimelineSegment,
-  preferAudio: boolean = true,
-): NvrPlaybackSourcePlan {
-  const hasAudio = Boolean(segment.audioCodec);
-  if (preferAudio && hasAudio && isG711AudioCodec(segment.audioCodec) && segment.aacHlsUrl) {
-    return {
-      kind: 'hls',
-      relativeUrl: segment.aacHlsUrl,
-      fallbackRelativeUrl: segment.playUrl || null,
-      isTranscodedAudio: true,
-      hasAudio: true,
-    };
-  }
-  return {
-    kind: 'mp4',
-    relativeUrl: segment.playUrl,
-    fallbackRelativeUrl: null,
-    isTranscodedAudio: false,
-    hasAudio,
-  };
-}
-
-export function findSegmentAtDaySeconds(
-  segments: readonly NvrTimelineSegment[],
-  dayStartMs: number,
-  targetSec: number,
-): { segment: NvrTimelineSegment; offsetSec: number } | null {
-  if (!segments.length || !Number.isFinite(dayStartMs) || !Number.isFinite(targetSec)) {
-    return null;
-  }
-  const targetMs = dayStartMs + Math.max(0, Math.min(86400, targetSec)) * 1000;
-  for (const seg of segments) {
-    const startMs = Date.parse(seg.startTime);
-    const endMs = Date.parse(seg.endTime);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
-      continue;
-    }
-    if (targetMs >= startMs && targetMs <= endMs) {
-      return {
-        segment: seg,
-        offsetSec: Math.max(0, (targetMs - startMs) / 1000),
-      };
-    }
-  }
-  // If landed in a gap, advance to the nearest segment starting after targetMs.
-  for (const seg of segments) {
-    const startMs = Date.parse(seg.startTime);
-    if (Number.isFinite(startMs) && startMs >= targetMs) {
-      return { segment: seg, offsetSec: 0 };
-    }
-  }
-  return null;
-}
-
-export function findNextSegmentAfter(
-  segments: readonly NvrTimelineSegment[],
-  currentSegmentId: string,
-): NvrTimelineSegment | null {
-  const idx = segments.findIndex((seg) => seg.id === currentSegmentId);
-  if (idx < 0 || idx + 1 >= segments.length) {
-    return null;
-  }
-  return segments[idx + 1] ?? null;
-}
-
 export function formatDurationHms(rawSec: number): string {
   const sec = Math.max(0, Math.floor(Number.isFinite(rawSec) ? rawSec : 0));
   const h = Math.floor(sec / 3600);
@@ -918,17 +1005,6 @@ export function resolveRtspEditPasswordPolicy(options: {
   };
 }
 
-export function extractLocalCalendarDate(dateObj: Date = new Date()): string {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-  const d = String(dateObj.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-export function extractLocalCalendarMonth(dateStr: string): string {
-  return /^\d{4}-\d{2}/.test(dateStr) ? dateStr.slice(0, 7) : extractLocalCalendarDate().slice(0, 7);
-}
-
 /** Resolve an exact local time, or the first instant of a calendar day for playback. */
 function recordingZonedInstant(wallMs: number, timeZone: string, dayBoundary: boolean): number | null {
   const formatter = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit',
@@ -1019,6 +1095,15 @@ export function buildSaveCameraRequestBody(
   };
   if (editingCamera) {
     body.id = editingCamera.id;
+  }
+  const retentionRaw = (draft.retentionDays ?? '').trim();
+  if (retentionRaw === '') {
+    body.retentionDays = null;
+  } else {
+    const parsedRetention = Number(retentionRaw);
+    if (Number.isInteger(parsedRetention) && parsedRetention >= 1 && parsedRetention <= 3650) {
+      body.retentionDays = parsedRetention;
+    }
   }
 
   const mainUrlTrimmed = draft.mainUrl.trim();

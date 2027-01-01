@@ -9,11 +9,34 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from plugin_sdk import cli as sdk_cli
 from plugin_sdk import runtime as sdk_runtime
 from scripts.build_plugin_sdk import build
 
 
 class PluginSdkInitTests(unittest.TestCase):
+    def test_standalone_cli_reports_version(self):
+        expected = (Path(__file__).resolve().parents[1] / "plugin_sdk/VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            sdk = root / "xmhub-plugin.pyz"
+            build(sdk)
+            cli = [sys.executable, "-X", "utf8", str(sdk)]
+            for flag in ("--version", "-V", "version"):
+                with self.subTest(flag=flag):
+                    result = subprocess.run([*cli, flag], cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected + "\n")
+                    self.assertEqual(result.stderr, "")
+            for args in (["--help"], ["init", "--help"], ["version", "--help"]):
+                subprocess.run([*cli, *args], cwd=root, capture_output=True, check=True)
+            invalid = subprocess.run([*cli, "invalid-command"], cwd=root, capture_output=True)
+            self.assertEqual(invalid.returncode, 2)
+            with patch.object(sdk_cli.resources, "files", return_value=root):
+                self.assertEqual(sdk_cli.sdk_version(), "unknown")
+                (root / "VERSION").write_text("\n", encoding="ascii")
+                self.assertEqual(sdk_cli.sdk_version(), "unknown")
+
     def test_standalone_templates_build_and_protect_existing_sources(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -30,6 +53,7 @@ class PluginSdkInitTests(unittest.TestCase):
                     subprocess.run(init, cwd=project, check=True, capture_output=True)
                     self.assertIn("/.xmhub-dev/", (project / ".gitignore").read_text(encoding="utf-8"))
                     self.assertIn("https://github.com/example/formats", (project / "README.md").read_text(encoding="utf-8"))
+                    self.assertFalse((project / ".github/workflows/release.yml").exists())
                     subprocess.run([*cli, "pack", ".", "--unsigned", "--out", "out"],
                                    cwd=project, check=True, capture_output=True)
                     with zipfile.ZipFile(project / "out/formats-0.1.0.mihub") as asset:
@@ -97,6 +121,13 @@ class PluginSdkInitTests(unittest.TestCase):
                     self.assertEqual(json.loads(bundle.read("manifest.json"))["media"], "media.file.v1")
                     self.assertIn("runtime/backend/app.py", bundle.namelist())
                     self.assertEqual(bundle.read("runtime/ui/xmhub-media.js"), bundle.read("ui/xmhub-media.js"))
+            subprocess.run(
+                [*cli, "catalog", str(root / "out/gallery-0.1.0.mihub"),
+                 "--key", str(root / "key.pem"), "--out", str(root / "catalog")],
+                check=True, capture_output=True,
+            )
+            catalog = json.loads((root / "catalog/catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(catalog["packages"][0]["media"], "media.file.v1")
             data["minHubVersion"] = "1.6.1"
             meta.write_text(json.dumps(data), encoding="utf-8")
             self.assertNotEqual(subprocess.run(pack, capture_output=True).returncode, 0)
@@ -204,3 +235,31 @@ class PluginSdkInitTests(unittest.TestCase):
             "<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true",
             "<3>[xmhub-quicknote] event=wsgi_error_response method=POST status=503",
         ])
+
+    def test_reusable_publish_extension_workflow_contract(self) -> None:
+        from scripts.download_plugin_sdk import PUBLIC_KEY_SHA256
+
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/publish-extension.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflow_call:", workflow)
+        self.assertIn("sdk_version:", workflow)
+        self.assertIn("PLUGIN_SOURCE_SIGNING_KEY:", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn(PUBLIC_KEY_SHA256, workflow)
+        self.assertIn("openssl dgst -sha256 -verify", workflow)
+        self.assertIn("plugin_sdk/VERSION", workflow)
+        self.assertIn("plugin_sdk/MIN_HUB_VERSION", workflow)
+        self.assertNotIn("build_plugin_sdk.py", workflow)
+        self.assertNotIn("ref:", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("umask 077", workflow)
+        self.assertIn("trap 'rm -rf -- \"$work\"' EXIT", workflow)
+        self.assertIn("trap 'rm -f -- \"$key\"' EXIT", workflow)
+        self.assertLess(workflow.index("openssl dgst"), workflow.index("secrets.PLUGIN_SOURCE_SIGNING_KEY"))
+        self.assertIn('publish . --key "$key"', workflow)
+        # Top-level permissions stay read-only; write is scoped to the publish job.
+        top_part, jobs_part = workflow.split("\njobs:\n", 1)
+        self.assertIn("contents: read", top_part)
+        self.assertNotIn("contents: write", top_part)
+        self.assertIn("contents: write", jobs_part)

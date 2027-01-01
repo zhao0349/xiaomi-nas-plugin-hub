@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 
 ## 开发自己的插件
 
-如果只需要纯网页前端工具，可以从 SDK 的 `static` 模板起步；若还需要后端查询接口或 NAS 侧处理逻辑，则选用 `wsgi` 模板。两种模板都支持先在开发机本地预览效果，确认无误后打包成 `.mihub` 上传到开启开发者模式的 NAS 上试装。当你准备向其他机主公开发布插件时，再使用自己仓库的签名密钥发布独立软件源即可。[从创建项目到首次安装](docs/EXTENSION_DEVELOPMENT.md#创建预览和首次安装) · [软件源管理](docs/PLUGIN_SOURCES.md)
+如果只需要纯网页前端工具，可以从 SDK 的 `static` 模板起步；若还需要后端查询接口或 NAS 侧处理逻辑，则选用 `wsgi` 模板；如需在相册或播放器插件中受控直读本地 MP4/MOV 原片，则选用 `media` 模板。模板均支持先在开发机本地预览界面，确认无误后打包成 `.mihub` 上传到开启开发者模式的 NAS 上试装。当你准备向其他机主公开发布插件时，再使用自己仓库的签名密钥发布独立软件源即可。[从创建项目到首次安装](docs/EXTENSION_DEVELOPMENT.md#创建预览和首次安装) · [原片播放接口](docs/EXTENSION_MEDIA.md) · [软件源管理](docs/PLUGIN_SOURCES.md)
 
 ## 升级、修复、卸载与排障
 
@@ -112,12 +112,12 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 ```
 
 - **部署与使用参考**：[`docs/INSTALL.md`](docs/INSTALL.md)（首次安装指南）、[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)（完整部署/升级/回退手册）、[`docs/PLUGIN_SOURCES.md`](docs/PLUGIN_SOURCES.md)（软件源订阅与发布）、[`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)（PC 备份伴侣安全与排查）、[`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)（随包依赖与素材来源许可）
-- **架构与开发文档**：[`SECURITY.md`](SECURITY.md)（安全政策与漏洞报告）、[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/EXTENSION_DEVELOPMENT.md`](docs/EXTENSION_DEVELOPMENT.md)（独立插件开发与 SDK 发布）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`tests/README.md`](tests/README.md)（测试目录导览）、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
+- **架构与开发文档**：[`SECURITY.md`](SECURITY.md)（安全政策与漏洞报告）、[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/EXTENSION_DEVELOPMENT.md`](docs/EXTENSION_DEVELOPMENT.md)（独立插件开发与 SDK 发布）、[`docs/EXTENSION_MEDIA.md`](docs/EXTENSION_MEDIA.md)（第三方插件原片播放接口）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`tests/README.md`](tests/README.md)（测试目录导览）、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
 - **维护交接与智能体规范**：[`docs/HANDOFF.md`](docs/HANDOFF.md)（当前有效状态快照）、[`AGENTS.md`](AGENTS.md)（Coding Agent 行为总纲）
 
 ## 许可证
 
-项目原创代码、文档和九枚自绘图标采用 GNU General Public License 第 3 版（`GPL-3.0-only`）。第三方组件、上游补丁和素材各自的许可与署名随包提供。[许可全文](LICENSE) · [适用范围](COPYING.md) · [第三方来源](docs/UPSTREAMS.md)
+项目原创代码、文档和十枚自绘图标采用 GNU General Public License 第 3 版（`GPL-3.0-only`）。第三方组件、上游补丁和素材各自的许可与署名随包提供。[许可全文](LICENSE) · [适用范围](COPYING.md) · [第三方来源](docs/UPSTREAMS.md)
 
 ## 致谢
 

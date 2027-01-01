@@ -23,7 +23,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import nvr_transport
-from ..media_file import CHUNK, send_file_range
+from ..media_file import CHUNK as CHUNK, send_file_range
 from ..security import SecurityBoundaryError
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular

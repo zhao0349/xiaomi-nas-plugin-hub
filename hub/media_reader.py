@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 
 def parts(value):
@@ -85,8 +86,10 @@ class OwnerReader:
     def __init__(self):
         self.lock = threading.Lock()
         self.worker = self.sock = self.identity = None
+        self.identity_cache = None
 
     def _stop(self):
+        self.identity_cache = None
         if self.sock is not None:
             self.sock.close()
             self.sock = None
@@ -100,21 +103,34 @@ class OwnerReader:
         with self.lock:
             self._stop()
 
-    def open(self, pool, owner, root, relative=None):
+    def _resolve_owner_identity(self, pool, owner):
         from .security import resolve_data_owner_identity
 
+        data_root = pool / owner / "data"
+        st = os.lstat(data_root)
+        cache_key = (pool, owner, st.st_dev, st.st_ino, st.st_uid, st.st_gid)
+        now = time.monotonic()
+        cached = self.identity_cache
+        if cached is not None and cached[0] == cache_key and now < cached[2]:
+            return cached[1]
+        ids = resolve_data_owner_identity(data_root)
+        if not ids or min(ids[:2]) <= 0:
+            self.identity_cache = None
+            raise PermissionError
+        self.identity_cache = (cache_key, ids, now + 5.0)
+        return ids
+
+    def open(self, pool, owner, root, relative=None):
         parts(root)
         if relative is not None:
             parts(relative)
         if len(parts(owner)) != 1 or not pool.is_mount() or pool.is_symlink():
             raise PermissionError
-        ids = resolve_data_owner_identity(pool / owner / "data")
-        if not ids or min(ids[:2]) <= 0:
-            raise PermissionError
         raw = json.dumps([root, relative], ensure_ascii=False).encode()
         if len(raw) > 16000:
             raise ValueError
         with self.lock:
+            ids = self._resolve_owner_identity(pool, owner)
             identity = (pool, owner, ids)
             for attempt in range(2):
                 try:
@@ -125,8 +141,9 @@ class OwnerReader:
                         self.sock.settimeout(4)
                         with peer:
                             self.worker = subprocess.Popen(
-                                [sys.executable, "-I", "-S", str(Path(__file__).resolve()),
+                                [sys.executable, "-I", "-S", "-X", "utf8", str(Path(__file__).resolve()),
                                  str(peer.fileno()), str(pool), owner],
+                                cwd="/",
                                 user=uid, group=gid, extra_groups=groups, pass_fds=(peer.fileno(),),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             )

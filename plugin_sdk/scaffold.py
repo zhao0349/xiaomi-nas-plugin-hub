@@ -35,6 +35,12 @@ def init_project(args):
         (stage / "LICENSE").write_bytes(default_license.read_bytes())
         (stage / "icon.png").write_bytes(template.joinpath("icon.png").read_bytes())
         (stage / ".gitignore").write_bytes(template.joinpath("gitignore.txt").read_bytes())
+        # Only release builds carry a caller bound to the workflow on their own tag.
+        caller = template.joinpath("release.yml")
+        if caller.is_file():
+            workflow = stage / ".github/workflows/release.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_bytes(caller.read_bytes())
         readme = template.joinpath("README.md.tmpl").read_text(encoding="utf-8")
         backend_hint = "查询由 `backend/app.py` 处理。" if args.template == "wsgi" else "查询在浏览器中完成。"
         if media:

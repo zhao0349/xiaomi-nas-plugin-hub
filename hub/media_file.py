@@ -1,8 +1,52 @@
 """Byte delivery for an already authorized, open regular file."""
 
+import errno
+import os
 import re
+import socket
+import ssl
 
 CHUNK = 64 * 1024
+SENDFILE_CHUNK = 256 * 1024
+_SENDFILE_FALLBACK_ERRNOS = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF)
+
+
+def _sendfile_stream(handler, f, start, length, allowed):
+    conn = getattr(handler, "connection", None)
+    if (
+        not hasattr(os, "sendfile")
+        or not isinstance(conn, socket.socket)
+        or isinstance(conn, ssl.SSLSocket)
+    ):
+        return False
+    try:
+        out_fd = conn.fileno()
+        in_fd = f.fileno()
+    except (OSError, ValueError):
+        return False
+    if hasattr(handler.wfile, "flush"):
+        handler.wfile.flush()
+    offset = start
+    remaining = length
+    while remaining:
+        if allowed is not None and not allowed():
+            handler.close_connection = True
+            return True
+        want = min(SENDFILE_CHUNK, remaining)
+        try:
+            sent = os.sendfile(out_fd, in_fd, offset, want)
+        except InterruptedError:
+            continue
+        except OSError as exc:
+            if offset == start and exc.errno in _SENDFILE_FALLBACK_ERRNOS:
+                return False
+            raise
+        if sent == 0:
+            handler.close_connection = True
+            return True
+        offset += sent
+        remaining -= sent
+    return True
 
 
 def send_file_range(handler, f, mime, disposition, value, *, allowed=None):
@@ -24,6 +68,8 @@ def send_file_range(handler, f, mime, disposition, value, *, allowed=None):
             handler.send_header("Content-Range", f"bytes */{size}")
             handler.send_header("Accept-Ranges", "bytes")
             handler.send_header("Content-Length", "0")
+            handler.send_header("Cache-Control", "private, no-store")
+            handler.send_header("X-Content-Type-Options", "nosniff")
             handler.end_headers()
             return
     length = end + 1 - start
@@ -38,6 +84,8 @@ def send_file_range(handler, f, mime, disposition, value, *, allowed=None):
         handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
     handler.end_headers()
     if handler.command == "HEAD":
+        return
+    if _sendfile_stream(handler, f, start, length, allowed):
         return
     f.seek(start)
     while length:

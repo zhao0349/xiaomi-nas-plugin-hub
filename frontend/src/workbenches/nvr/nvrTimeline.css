@@ -127,10 +127,17 @@ button.nvr-inline-play:focus-visible {
   border: 0;
   background: transparent;
   cursor: pointer;
-  outline: none;
   appearance: none;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+}
+.nvr-fs-backdrop:focus:not(:focus-visible) {
+  outline: none;
+}
+.nvr-fs-backdrop:focus-visible {
+  outline: 2px solid #93C5FD;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 2px rgba(0, 0, 0, 0.85);
 }
 .nvr-fs-center-btn {
   --nvr-center-btn-bg: rgba(11, 17, 28, 0.84);
@@ -879,7 +886,7 @@ button.nvr-inline-play:focus-visible {
   background: var(--accent-primary);
 }
 
-.hg-nvr-dates-rail button[aria-pressed=true] { color: var(--accent-primary); }
+.hg-nvr-dates-rail button[aria-pressed=true] { color: var(--accent-primary-text); }
 .hg-nvr-dates-rail button[aria-pressed=true]::before {
   content: '';
   position: absolute;
@@ -900,8 +907,10 @@ button.nvr-inline-play:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.hg-nvr-axis-clocks time { flex-shrink: 0; }
-.hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary); }
+.hg-nvr-axis-clocks time,
+.hg-nvr-axis-clocks .hg-nvr-axis-clock { flex-shrink: 0; }
+.hg-nvr-axis-clocks time:not(:first-child),
+.hg-nvr-axis-clocks .hg-nvr-axis-clock-target { color: var(--accent-primary-text); }
 .hg-nvr-axis-clocks small {
   color: var(--text-secondary);
   font-size: 12px;
@@ -951,6 +960,24 @@ button.nvr-inline-play:focus-visible {
   background: var(--accent-primary);
   opacity: .72;
 }
+.hg-nvr-axis-band .hg-nvr-motion-marker {
+  position: absolute;
+  inset-block: 0;
+  min-width: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: #F59E0B;
+  opacity: .94;
+  cursor: pointer;
+  z-index: 1;
+}
+.hg-nvr-axis-band .hg-nvr-motion-marker:hover,
+.hg-nvr-axis-band .hg-nvr-motion-marker:focus-visible {
+  background: #FBBF24;
+  outline: 1px solid #FEF3C7;
+  z-index: 2;
+}
 .hg-nvr-axis-tick {
   position: absolute;
   top: 0;
@@ -987,9 +1014,11 @@ button.nvr-inline-play:focus-visible {
   padding: 4px 2px 0;
   font-size: 11px;
   color: var(--text-muted);
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .hg-nvr-axis-tools span,
-.hg-nvr-axis-tools div { display: flex; align-items: center; gap: 6px; }
+.hg-nvr-axis-tools div { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .hg-nvr-axis-tools i {
   width: 12px;
   height: 6px;
@@ -997,8 +1026,13 @@ button.nvr-inline-play:focus-visible {
   background: var(--accent-primary);
   opacity: .72;
 }
+.hg-nvr-axis-tools i.is-motion {
+  background: #F59E0B;
+  opacity: .95;
+}
 .hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
-.hg-nvr-axis-tools .hg-nvr-axis-latest { width: auto; padding: 0 8px; font-size: 12px; }
+.hg-nvr-axis-tools .hg-nvr-axis-latest,
+.hg-nvr-axis-tools .hg-nvr-axis-motion-btn { width: auto; padding: 0 8px; font-size: 12px; }
 @media (max-width: 639px) {
   .hg-nvr-axis-clocks { min-height: 44px; }
 }
