@@ -1774,7 +1774,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     }
 
     if (m === 'POST' && (p === '/api/tasks/run' || p === '/api/tasks/retry-failed')) {
-      const body = req.bodyJson<{ taskId?: string }>();
+      const body = req.bodyJson<{ taskId?: string; retryFailedOnly?: boolean }>();
       const task = this.tasks.find((t) => t.id === body.taskId);
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
       const runConflict = findDemoDirConflict(
@@ -1791,6 +1791,17 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         );
       }
       if (task.rebuildPending) {
+        if (p === '/api/tasks/retry-failed' && body.retryFailedOnly === true) {
+          return jsonResponse({
+            ok: true,
+            queued: false,
+            skipped: true,
+            rebuildPending: true,
+            reason: 'rebuild_pending',
+            taskId: task.id,
+            mode: 'retry_failed',
+          });
+        }
         if (task.runtimeState === 'running') return jsonResponse({ ok: true, queued: false, alreadyRunning: true, taskId: task.id });
         if (task.runtimeState === 'queued') return jsonResponse({ ok: true, queued: false, alreadyQueued: true,
           queuedMode: 'rebuild_sync', taskId: task.id });

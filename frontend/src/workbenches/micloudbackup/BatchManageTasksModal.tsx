@@ -202,7 +202,8 @@ export function BatchManageTasksModal({
 
     const syncClasses = (mode: MiCloudBatchToolbarMode) => {
       toolbarEl.classList.toggle('is-left-compact', mode !== 'full');
-      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both');
+      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both' || mode === 'stack-compact');
+      toolbarEl.classList.toggle('is-stacked', mode === 'stack-compact');
     };
 
     const measureAndApply = () => {
@@ -211,17 +212,19 @@ export function BatchManageTasksModal({
       const rightEl = rightGroupRef.current;
       if (!leftEl || !rightEl) return;
 
-      toolbarEl.classList.remove('is-left-compact', 'is-right-compact');
+      toolbarEl.classList.remove('is-left-compact', 'is-right-compact', 'is-stacked');
       const fullLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
       const fullRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
-      toolbarEl.classList.add('is-left-compact');
+      toolbarEl.classList.add('is-left-compact', 'is-right-compact');
       const compactLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
+      const compactRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
       const metrics: MiCloudBatchToolbarMetrics = {
         fullLeftWidth,
         compactLeftWidth,
         fullRightWidth,
+        compactRightWidth,
         minGap: currentGap(),
       };
       metricsRef.current = metrics;
@@ -456,9 +459,27 @@ export function BatchManageTasksModal({
             queued?: boolean;
             alreadyRunning?: boolean;
             alreadyQueued?: boolean;
-          }>('tasks/retry-failed', { taskId: task.id });
-          if (resp.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
+            rebuildPending?: boolean;
+            skipped?: boolean;
+            reason?: string;
+            mode?: string;
+          }>('tasks/retry-failed', { taskId: task.id, retryFailedOnly: true });
+          if (resp.queued === false && (resp.rebuildPending || resp.reason === 'rebuild_pending')) {
+            skippedRebuildPending += 1;
+          } else if (resp.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
             skippedActive += 1;
+          } else if (resp.queued === false) {
+            failures.push({
+              taskId: task.id,
+              taskName: task.name,
+              message: '未能加入失败项重试队列',
+            });
+          } else if (resp.mode && resp.mode !== 'retry_failed') {
+            failures.push({
+              taskId: task.id,
+              taskName: task.name,
+              message: '后端未按普通失败项重试入队，请刷新任务状态后检查是否已转为待重建',
+            });
           } else {
             succeeded += 1;
           }
@@ -535,7 +556,7 @@ export function BatchManageTasksModal({
       <div className="mcb-batch-shell">
         <div
           ref={setToolbarEl}
-          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' ? ' is-right-compact' : ''}`}
+          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' || toolbarMode === 'stack-compact' ? ' is-right-compact' : ''}${toolbarMode === 'stack-compact' ? ' is-stacked' : ''}`}
           data-toolbar-mode={toolbarMode}
           role="toolbar"
           aria-label="批量选择与操作"

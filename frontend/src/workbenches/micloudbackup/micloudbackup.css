@@ -1439,6 +1439,20 @@
   height: 16px;
 }
 
+.mcb-batch-toolbar.is-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mcb-batch-toolbar.is-stacked .mcb-batch-select-group {
+  justify-content: flex-start;
+}
+
+.mcb-batch-toolbar.is-stacked .mcb-batch-action-group {
+  justify-content: flex-end;
+}
+
 .mcb-batch-inline-panel {
   margin: 0;
   display: flex;

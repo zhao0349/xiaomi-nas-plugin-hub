@@ -810,12 +810,13 @@ export function formatBatchTaskActionToast(
   return parts.length > 0 ? parts.join('，') : '未执行任何任务操作';
 }
 
-export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both';
+export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both' | 'stack-compact';
 
 export interface MiCloudBatchToolbarMetrics {
   fullLeftWidth: number;
   compactLeftWidth: number;
   fullRightWidth: number;
+  compactRightWidth?: number;
   minGap: number;
 }
 
@@ -831,6 +832,13 @@ export function resolveBatchToolbarMode(
   }
   if (availableWidth >= metrics.compactLeftWidth + metrics.fullRightWidth + metrics.minGap) {
     return 'collapse-left';
+  }
+  if (
+    typeof metrics.compactRightWidth === 'number' &&
+    Number.isFinite(metrics.compactRightWidth) &&
+    availableWidth < metrics.compactLeftWidth + metrics.compactRightWidth + metrics.minGap
+  ) {
+    return 'stack-compact';
   }
   return 'collapse-both';
 }

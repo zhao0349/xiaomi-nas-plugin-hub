@@ -3122,6 +3122,18 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(resolveBatchToolbarMode(344, toolbarMetrics), 'collapse-both');
   assert.equal(resolveBatchToolbarMode(0, toolbarMetrics), 'full');
   assert.equal(resolveBatchToolbarMode(Number.NaN, toolbarMetrics), 'full');
+
+  const narrowToolbarMetrics = {
+    fullLeftWidth: 280,
+    compactLeftWidth: 159,
+    fullRightWidth: 310,
+    compactRightWidth: 159,
+    minGap: 8,
+  };
+  assert.equal(resolveBatchToolbarMode(348, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(326, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(325, narrowToolbarMetrics), 'stack-compact');
+  assert.equal(resolveBatchToolbarMode(278, narrowToolbarMetrics), 'stack-compact');
 });
 
 test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {

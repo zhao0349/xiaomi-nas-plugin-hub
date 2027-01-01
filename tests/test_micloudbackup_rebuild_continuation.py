@@ -302,3 +302,62 @@ class ContinuedRebuildTest(unittest.TestCase):
                 self.assertEqual(contacts.inspect_contact_snapshots(root, exclude=preserve),([],[]))
                 self.assertEqual(contacts.prune_contact_snapshots(root, 1, preserve=preserve),0)
             self.assertEqual(len(list(root.iterdir())),2)
+
+    def test_retry_failed_only_skips_task_after_transition_to_rebuild_pending_and_preserves_cancelled(self):
+        mcb_app = f.mcb_app
+
+        with f._isolated_micloud_fixture(lambda *_: self.fail("must not hit cloud")) as (svc, _, _, aid):
+            tid = svc.save_task(dict(
+                accountId=aid,
+                name="gallery-retry-guard",
+                taskType="gallery",
+                selectedAlbumIds=["album_1"],
+                targetDir=ROOT,
+                schedule="manual",
+            ))["task"]["id"]
+            book = svc._get_ledger(aid)
+            book.record_failed_item(
+                task_id=tid,
+                item_id="ordinary_1",
+                album_id="album_1",
+                is_shared=False,
+                file_name="IMG_0001.jpg",
+                error_code="NETWORK_ERROR",
+                error_message="temporary",
+                attempts=1,
+                item_json="{}",
+            )
+
+            # Before transitioning to rebuildPending, retryFailedOnly enqueues retry_failed normally.
+            res_ok = mcb_app._dispatch_post(svc, "/api/tasks/retry-failed", {"taskId": tid, "retryFailedOnly": True})
+            self.assertEqual(res_ok, {"queued": True, "taskId": tid, "mode": "retry_failed"})
+            self.assertEqual(len(svc._queue), 1)
+            self.assertEqual(svc._queue[0]["mode"], "retry_failed")
+            svc.stop_task(tid)
+            self.assertEqual(len(svc._queue), 0)
+
+            # Transition the task to rebuildPending with a cancelled rebuild state.
+            with svc._lock:
+                updated = dict(
+                    svc._tasks[tid],
+                    rebuildPending=True,
+                    lastRunStatus="cancelled",
+                    lastRunMessage="原位重建已取消",
+                )
+                svc._persist_task_locked(tid, updated, reset_target=False)
+
+            res_skip = mcb_app._dispatch_post(svc, "/api/tasks/retry-failed", {"taskId": tid, "retryFailedOnly": True})
+            self.assertEqual(res_skip["queued"], False)
+            self.assertEqual(res_skip["skipped"], True)
+            self.assertEqual(res_skip["rebuildPending"], True)
+            self.assertEqual(res_skip["reason"], "rebuild_pending")
+            self.assertEqual(res_skip["mode"], "retry_failed")
+            self.assertEqual(len(svc._queue), 0)
+            self.assertEqual(svc._tasks[tid]["lastRunStatus"], "cancelled")
+            self.assertEqual(svc._tasks[tid]["lastRunMessage"], "原位重建已取消")
+
+            # Existing default behavior (without retryFailedOnly) remains backwards-compatible.
+            res_legacy = mcb_app._dispatch_post(svc, "/api/tasks/retry-failed", {"taskId": tid})
+            self.assertEqual(res_legacy, {"queued": True, "taskId": tid, "mode": "rebuild_sync"})
+            self.assertEqual(len(svc._queue), 1)
+            self.assertEqual(svc._queue[0]["mode"], "rebuild_sync")
