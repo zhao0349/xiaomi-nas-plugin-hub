@@ -1,7 +1,9 @@
 """An author can initialize and package either starter with the standalone SDK."""
 import io
 import json
+import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -112,6 +114,12 @@ class PluginSdkInitTests(unittest.TestCase):
             meta = project / "plugin.json"
             data = json.loads(meta.read_text(encoding="utf-8"))
             self.assertEqual(data["media"], "media.file.v1")
+            resolve = runpy.run_path(str(project / "backend/app.py"))["resolve_media"]
+            with patch.dict(os.environ, NAS_USER_ID="u10001"):
+                self.assertEqual(resolve("u10001", "sample")["path"], "sample.mp4")
+                self.assertEqual(resolve("u10001", "sample-mov")["path"], "sample.mov")
+                self.assertIsNone(resolve("u10002", "sample-mov"))
+                self.assertIsNone(resolve("u10001", "other"))
             subprocess.run([*cli, "keygen", "--private", str(root / "key.pem"),
                             "--public", str(root / "pub.pem")], check=True, capture_output=True)
             pack = [*cli, "pack", str(project), "--key", str(root / "key.pem"), "--out", str(root / "out")]

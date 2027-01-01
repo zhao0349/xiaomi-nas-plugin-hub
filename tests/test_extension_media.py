@@ -1,5 +1,6 @@
 """Exercise actual Hub HTTP handlers and the SDK adapter with isolated socket pairs."""
 
+from contextlib import closing
 import copy
 import errno
 import http.client
@@ -11,6 +12,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -26,9 +28,12 @@ from plugin_sdk.runtime import Request, plugin_application
 from tests.test_nvr_media import SAMPLE_MP4
 
 
-def pair(server, handler):
+def pair(server, handler, *, send_buffer=None):
     client, peer = socket.socketpair()
     client.settimeout(5)
+    if send_buffer is not None:
+        peer.settimeout(3)
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
 
     def run():
         with peer:
@@ -187,6 +192,31 @@ class ExtensionPlayback(unittest.TestCase):
         finally:
             for _ in held:
                 em.stream_slots.release()
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "sendfile"), "Linux sendfile")
+    def test_slow_range_reader_resumes_without_repeating_a_prefix(self):
+        data = bytes(range(251)) * 8192
+        self.movie.write_bytes(data)
+        url = self.grant()
+        blocked = threading.Event()
+        sendfile = os.sendfile
+
+        def observe(*args):
+            try:
+                return sendfile(*args)
+            except BlockingIOError:
+                blocked.set()
+                raise
+
+        # The Hub sets a request timeout, which makes the fd nonblocking.
+        # Withhold reads until the real socket buffer has filled.
+        with patch("os.sendfile", observe), closing(http.client.HTTPConnection("localhost")) as conn:
+            conn.sock = pair(self.lan, HubRequestHandler, send_buffer=4096)
+            conn.request("GET", url, headers={**self.read, "Range": "bytes=37-2000000"})
+            self.assertTrue(blocked.wait(2))
+            response = conn.getresponse()
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.read(), data[37:2000001])
 
     def test_shared_server_and_health_only_isolation(self):
         shared = HubWebServer(("127.0.0.1", 0), self.lan.installer, shared_security_from=self.lan)
@@ -374,6 +404,12 @@ class MediaFileAndHelperTests(unittest.TestCase):
                             send_file_range(h_fb, f, "video/mp4", "inline", "bytes=0-11")
                     self.assertEqual(h_fb.status, 206)
                     self.assertEqual(h_fb.wfile.getvalue(), SAMPLE_MP4[:12])
+                    # A filesystem may stop supporting sendfile partway through a range.
+                    h_part = StubHandler(sender)
+                    with patch("os.sendfile", side_effect=[4, OSError(errno.EINVAL, "fallback")]):
+                        with open(tmp.name, "rb") as f:
+                            send_file_range(h_part, f, "video/mp4", "inline", "bytes=2-15")
+                    self.assertEqual(h_part.wfile.getvalue(), SAMPLE_MP4[6:16])
                 finally:
                     sender.close()
                     receiver.close()
@@ -417,7 +453,7 @@ function makeEnv({ baseURI, publicPath, prefix, fetchImpl }) {
     fetch: fetchImpl,
   };
   vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
-  return { api: win.xmhubMedia, doc, docListeners, winListeners, timers };
+  return { api: win.xmhubMedia, ctx, doc, docListeners, winListeners, timers };
 }
 
 function makeVideo() {
@@ -511,7 +547,109 @@ function makeVideo() {
   await new Promise(r => setImmediate(r));
   assert.equal(sessionCount, 3);
   stop2();
+
+  // 3. Leave the actual sample UI while a grant is in flight, then reopen it.
+  const prefix = '/apps/gallery';
+  const pending = [], requested = [];
+  const closed = [];
+  const sample = makeEnv({
+    baseURI: 'https://nas.local/apps/gallery/', prefix,
+    fetchImpl: async (url, opts) => {
+      const reply = json => ({ ok: true, json: async () => json });
+      if (url.pathname.endsWith('/context')) return reply({ csrf: 'tok', lan: true });
+      const body = JSON.parse(opts.body);
+      if (body.close) { closed.push(body.playId); return reply({ ok: true }); }
+      requested.push(body.assetId);
+      return new Promise(resolve => pending.push((playId, ttlSec = 600) => resolve(reply({
+        playId, src: prefix + '/_hub/media/' + playId + '/file', ttlSec,
+        expiresAt: Math.floor(Date.now() / 1000) + ttlSec,
+      }))));
+    },
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const ui = { video: makeVideo(), output: {}, '#open': {}, '#close': {}, '#sample': { value: 'sample' }, a: {} };
+  const query = sample.doc.querySelector;
+  sample.doc.querySelector = sel => ui[sel] || query(sel);
+  vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sample.ctx);
+  const opening = ui['#open'].onclick();
+  await tick();
+  sample.winListeners.get('pagehide')();
+  pending.shift()('4'.repeat(32));
+  await opening;
+  assert.equal(ui.video.src, '', 'late grant after pagehide must not attach the video');
+  assert.deepEqual(closed, ['4'.repeat(32)]);
+  assert.equal(ui['#close'].disabled, true);
+  assert.equal(ui['#open'].disabled, false);
+  assert.ok(sample.timers.every(t => t.cleared));
+
+  const again = ui['#open'].onclick();
+  await tick();
+  assert.equal(ui['#close'].disabled, false);
+  ui['#close'].onclick();
+  assert.equal(ui['#sample'].disabled, false);
+  ui['#sample'].value = 'sample-mov';
+  const reopened = ui['#open'].onclick();
+  await tick();
+  assert.deepEqual(requested, ['sample', 'sample', 'sample-mov']);
+  pending.pop()('6'.repeat(32));
+  await reopened;
+  pending.shift()('5'.repeat(32));
+  await again;
+  assert.match(ui.video.src, /6{32}\/file$/);
+  ui['#close'].onclick();
+  assert.deepEqual(closed, ['4'.repeat(32), '5'.repeat(32), '6'.repeat(32)]);
+  const expiring = sample.api.prepare(ui.video, 'sample');
+  await tick();
+  pending.shift()('7'.repeat(32), 5);
+  await assert.rejects(expiring);
+  assert.equal(closed.at(-1), '7'.repeat(32), 'unusable grant must be released');
+
+  // 4. A client clock behind the NAS must not let the first context expire mid-play.
+  let now = 100000, contexts = 0, csrfExpiry, denied = false, failure;
+  const long = makeEnv({
+    baseURI: 'https://nas.local/apps/gallery/', prefix,
+    fetchImpl: async (url, opts) => {
+      if (url.pathname.endsWith('/context')) {
+        csrfExpiry = now + 3600;
+        contexts++;
+        return { ok: true, json: async () => ({ csrf: String(contexts), csrfExpiresAt: csrfExpiry }) };
+      }
+      const body = JSON.parse(opts.body);
+      if (body.close) return { ok: true, json: async () => ({ ok: true }) };
+      if (denied || now >= csrfExpiry) return { ok: false, status: 403 };
+      assert.equal(opts.headers['X-CSRF-Token'], String(contexts));
+      const playId = '8'.repeat(32);
+      if (now > 100000) assert.equal(body.playId, playId);
+      const ttlSec = Math.min(csrfExpiry - now, 600);
+      return { ok: true, json: async () => ({
+        playId, src: prefix + '/_hub/media/' + playId + '/file', ttlSec, expiresAt: now + ttlSec,
+      }) };
+    },
+  });
+  long.ctx.Date = { now: () => (now - 300) * 1000 };
+  const movie = makeVideo();
+  await long.api.prepare(movie, 'clip', error => { failure = error; });
+  async function advance() {
+    const timer = long.timers.find(t => !t.cleared);
+    assert.ok(timer, 'playback should still be renewing');
+    timer.cleared = true;
+    now += timer.ms / 1000;
+    timer.fn();
+    await tick();
+  }
+  while (now < 103600 && !failure) await advance();
+  assert.equal(failure, undefined);
+  assert.equal(contexts, 2);
+  assert.match(movie.src, /8{32}\/file$/);
+  denied = true;
+  await advance();
+  assert.equal(failure?.status, 403, 'revoked playback is not a transient error');
+  assert.equal(movie.src, '');
+  assert.ok(long.timers.every(t => t.cleared));
 })();
 """
-        proc = subprocess.run(["node", "-e", harness, str(script_path)], capture_output=True, text=True)
+        template = script_path.parent / "templates/media.js"
+        proc = subprocess.run(
+            ["node", "-e", harness, str(script_path), str(template)], capture_output=True, text=True, timeout=30,
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)

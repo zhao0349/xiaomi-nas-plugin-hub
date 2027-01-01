@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 (() => {
   const video = document.querySelector('video');
+  const sample = document.querySelector('#sample');
   const output = document.querySelector('output');
   const open = document.querySelector('#open');
   const close = document.querySelector('#close');
   const access = document.querySelector('a');
-  let release;
+  let selection = 0;
   function stop(message) {
-    release?.();
-    release = null;
+    selection++;
+    window.xmhubMedia.stop(video);
+    sample.disabled = false;
     open.disabled = false;
     close.disabled = true;
     output.textContent = message;
@@ -23,16 +25,20 @@
       access.href = url;
       access.hidden = false;
     }
-  }).catch(() => { output.textContent = '获取播放环境失败，请重新打开插件。'; });
+  }).catch(() => {
+    if (!selection) output.textContent = '获取播放环境失败，请重新打开插件。';
+  });
   open.onclick = async () => {
+    const current = ++selection;
+    sample.disabled = true;
     open.disabled = true;
+    close.disabled = false;
     output.textContent = '正在检查原片权限…';
     try {
-      release = await window.xmhubMedia.prepare(video, 'sample', err => stop(err.message));
-      close.disabled = false;
-      output.textContent = '请使用播放器的播放按钮开始。';
+      await window.xmhubMedia.prepare(video, sample.value, err => stop(err.message));
+      if (current === selection) output.textContent = '请使用播放器的播放按钮开始。';
     } catch (err) {
-      stop(err.message);
+      if (current === selection) stop(err.message);
     }
   };
   close.onclick = () => stop('已关闭原片。');

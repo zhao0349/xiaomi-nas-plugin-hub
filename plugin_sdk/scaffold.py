@@ -30,7 +30,7 @@ def init_project(args):
             "minHubVersion": sdk.joinpath("MIN_HUB_VERSION").read_text(encoding="ascii").strip(),
             "architecture": "any",
             **({"media": "media.file.v1", "minHubVersion": "1.6.2", "category": "media",
-                "summary": "在授权目录中播放 sample.mp4 合成原片。"} if media else {}),
+                "summary": "在授权目录中播放 MP4 或 MOV 合成测试片。"} if media else {}),
         })
         (stage / "LICENSE").write_bytes(default_license.read_bytes())
         (stage / "icon.png").write_bytes(template.joinpath("icon.png").read_bytes())
@@ -45,7 +45,8 @@ def init_project(args):
         backend_hint = "查询由 `backend/app.py` 处理。" if args.template == "wsgi" else "查询在浏览器中完成。"
         if media:
             readme = ("# {name}\n\n用独立密钥签名打包。在 Hub 安装后，从局域网面板打开插件，"
-                      "点击「管理原片目录授权」，仅授权存放 sample.mp4 的测试目录。返回后点击「准备原片」。"
+                      "点击「管理原片目录授权」，仅授权存放 sample.mp4 或 sample.mov 的测试目录。"
+                      "返回后选中对应的文件名，再点击「准备原片」。"
                       "本地 dev 仅预览界面。详见[开发指南](https://github.com/zhao0349/"
                       "xiaomi-nas-plugin-hub/blob/main/docs/EXTENSION_MEDIA.md)。\n")
         (stage / "README.md").write_text(readme.format(name=name, source=args.source, backend=backend_hint),

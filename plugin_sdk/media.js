@@ -31,6 +31,8 @@
   async function prepare(video, assetId, onError) {
     active.get(video)?.();
     let timer, play, csrf, csrfExpiresAt = 0, stopped = false, refreshing = false;
+    let clockOffset = 0;
+    const serverNow = () => Date.now() / 1000 + clockOffset;
     function onVisibility() {
       if (!document.hidden) maybeRenew();
     }
@@ -59,9 +61,9 @@
       stop();
       onError?.(Error('当前设备无法播放原片，请检查媒体授权、网络和解码支持。'));
     }
-    async function ensureContext() {
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (csrf && (!csrfExpiresAt || nowSec < csrfExpiresAt - 90)) return;
+    async function ensureContext(force = false) {
+      const nowSec = Math.floor(serverNow());
+      if (!force && csrf && (!csrfExpiresAt || nowSec < csrfExpiresAt - 90)) return;
       const ctx = await api('context');
       if (stopped) return;
       csrf = ctx.csrf;
@@ -81,10 +83,8 @@
       try {
         next = await api('session', csrf, { assetId, playId: play?.playId });
       } catch (err) {
-        if (err && err.status === 403 && play && !stopped && (!csrfExpiresAt || Date.now() / 1000 >= csrfExpiresAt - 120)) {
-          csrf = null;
-          csrfExpiresAt = 0;
-          await ensureContext();
+        if (err && err.status === 403 && play && !stopped && (!csrfExpiresAt || serverNow() >= csrfExpiresAt - 120)) {
+          await ensureContext(true);
           if (stopped) return null;
           next = await api('session', csrf, { assetId, playId: play.playId });
         } else {
@@ -92,10 +92,14 @@
         }
       }
       if (stopped) { close(next); return null; }
-      if (typeof next.ttlSec !== 'number' || next.ttlSec <= 5) {
+      play = next;
+      if (!Number.isFinite(next.ttlSec) || next.ttlSec <= 5) {
         throw Error('播放授权即将到期，请重新打开原片。');
       }
-      play = next;
+      // Both expiry timestamps are on the NAS clock. A phone may be minutes off.
+      if (Number.isFinite(next.expiresAt)) {
+        clockOffset = next.expiresAt - next.ttlSec - Date.now() / 1000;
+      }
       schedule(next);
       return next;
     }
@@ -104,9 +108,9 @@
       refreshing = true;
       refresh().catch(error => {
         if (stopped) return;
-        const nowSec = Date.now() / 1000;
-        const hasTime = play && typeof play.expiresAt === 'number' && nowSec < play.expiresAt - 10;
-        if (attempt < 2 && hasTime) {
+        const hasTime = play && Number.isFinite(play.expiresAt) && serverNow() < play.expiresAt - 10;
+        const transient = !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+        if (transient && attempt < 2 && hasTime) {
           clearTimeout(timer);
           timer = setTimeout(() => runRefresh(attempt + 1), attempt === 0 ? 2000 : 5000);
           return;
@@ -117,7 +121,7 @@
     }
     function maybeRenew() {
       if (stopped || refreshing || !play || typeof play.expiresAt !== 'number') return;
-      if (Date.now() / 1000 >= play.expiresAt - 90) {
+      if (serverNow() >= play.expiresAt - 90) {
         clearTimeout(timer);
         runRefresh(0);
       }
@@ -136,6 +140,7 @@
       video.src = src.href;
       return stop;
     } catch (error) {
+      if (stopped) return stop;
       stop();
       throw error;
     }
@@ -146,5 +151,6 @@
     return ctx.lan ? endpoint('access').href : null;
   }
 
-  window.xmhubMedia = { prepare, accessUrl };
+  // Also cancel a pending prepare(), before its per-session closer is available.
+  window.xmhubMedia = { prepare, accessUrl, stop: video => active.get(video)?.() };
 })();

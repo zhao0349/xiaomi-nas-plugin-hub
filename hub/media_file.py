@@ -3,27 +3,49 @@
 import errno
 import os
 import re
+import selectors
 import socket
 import ssl
+import time
 
 CHUNK = 64 * 1024
 SENDFILE_CHUNK = 256 * 1024
 _SENDFILE_FALLBACK_ERRNOS = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF)
 
 
+def _wait_writable(conn, allowed):
+    # settimeout() makes the underlying fd nonblocking. Unlike socket.sendall,
+    # os.sendfile does not wait for buffer space on our behalf.
+    timeout = conn.gettimeout()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with getattr(selectors, "PollSelector", selectors.SelectSelector)() as poller:
+        poller.register(conn, selectors.EVENT_WRITE)
+        while True:
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                raise TimeoutError("media send timed out")
+            if allowed is not None:
+                wait = 2.0 if wait is None else min(2.0, wait)
+            if poller.select(wait):
+                return True
+            if allowed is not None and not allowed():
+                return False
+
+
 def _sendfile_stream(handler, f, start, length, allowed):
+    """Return the first unsent offset for buffered fallback, or None when done."""
     conn = getattr(handler, "connection", None)
     if (
         not hasattr(os, "sendfile")
         or not isinstance(conn, socket.socket)
         or isinstance(conn, ssl.SSLSocket)
     ):
-        return False
+        return start
     try:
         out_fd = conn.fileno()
         in_fd = f.fileno()
-    except (OSError, ValueError):
-        return False
+    except (AttributeError, OSError, ValueError):
+        return start
     if hasattr(handler.wfile, "flush"):
         handler.wfile.flush()
     offset = start
@@ -31,22 +53,27 @@ def _sendfile_stream(handler, f, start, length, allowed):
     while remaining:
         if allowed is not None and not allowed():
             handler.close_connection = True
-            return True
+            return None
         want = min(SENDFILE_CHUNK, remaining)
         try:
             sent = os.sendfile(out_fd, in_fd, offset, want)
         except InterruptedError:
             continue
+        except BlockingIOError:
+            if not _wait_writable(conn, allowed):
+                handler.close_connection = True
+                return None
+            continue
         except OSError as exc:
-            if offset == start and exc.errno in _SENDFILE_FALLBACK_ERRNOS:
-                return False
+            if exc.errno in _SENDFILE_FALLBACK_ERRNOS:
+                return offset
             raise
         if sent == 0:
             handler.close_connection = True
-            return True
+            return None
         offset += sent
         remaining -= sent
-    return True
+    return None
 
 
 def send_file_range(handler, f, mime, disposition, value, *, allowed=None):
@@ -85,9 +112,11 @@ def send_file_range(handler, f, mime, disposition, value, *, allowed=None):
     handler.end_headers()
     if handler.command == "HEAD":
         return
-    if _sendfile_stream(handler, f, start, length, allowed):
+    offset = _sendfile_stream(handler, f, start, length, allowed)
+    if offset is None:
         return
-    f.seek(start)
+    f.seek(offset)
+    length = end + 1 - offset
     while length:
         if allowed is not None and not allowed():
             handler.close_connection = True

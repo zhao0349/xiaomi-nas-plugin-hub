@@ -14,13 +14,22 @@ python ./xmhub-plugin.pyz pack ./sample-player --key ./author.pem --out ./dist
 
 私钥必须保存在插件项目目录之外。按[开发指南](EXTENSION_DEVELOPMENT.md)发布软件源或手动安装签名包，并在安装时核对发布者指纹。开发机上的 `dev` 命令可以预览界面和加载 `/xmhub-media.js`，但不会模拟 NAS 登录、目录授权和原片读取；未签名开发包也不具备原片播放权限。
 
-1. 用 FFmpeg 生成一份不含个人素材的测试视频，放入机主 `data` 目录下新建的 `MediaTest` 文件夹。
+1. 用下面的 FFmpeg 命令生成 `sample.mp4` 或 `sample.mov`，放入机主 `data` 目录下新建的 `MediaTest` 文件夹。可以只放其中一份，也可以同时放入两份做对照。
 2. 登录独立的 Hub 局域网 HTTPS 面板，打开示例插件并点击「管理原片目录授权」，填入 `MediaTest` 后保存。每款插件同一时间只能授权一个目录（含其子目录），因此请只选择专门用于存放媒体的目录。
-3. 返回插件点击「准备原片」，待状态提示就绪后再点击播放器的播放按钮，并可在小米 App 的社区市场入口和已固定图标中分别测试。如果播放失败，依次检查文件名、登录状态、目录授权、存储池挂载以及终端解码支持。
+3. 返回插件，在「测试片」中选中对应的文件名，再点击「准备原片」，待状态提示就绪后再点击播放器的播放按钮，并可在小米 App 的社区市场入口和已固定图标中分别测试。如果播放失败，依次检查文件名、登录状态、目录授权、存储池挂载以及终端解码支持。
 4. 点击「关闭原片」会立即注销本次播放授权并清除对应路径的 Cookie。如需收回整个目录的读取权限，请回到局域网授权页点击「撤销授权」；撤销授权、更新或重装插件后都需要重新授权，且不会删除原片文件。
+
+以下命令生成 H.264 对照样片。
 
 ```sh
 ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=30 -f lavfi -i anullsrc=r=48000:cl=stereo -t 15 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart sample.mp4
+```
+
+如需测试高码率 MOV，请在装有 10 位 libx265 编码器的开发机上执行下面的命令。它以 108 Mb/s 为目标码率生成 4K60 HEVC Main 10 测试图，实际码率以 ffprobe 输出为准。请确认 `color_transfer` 为 `arib-std-b67`。HLG 标记用于检查格式识别，合成测试图无法验证真实 HDR 亮度。
+
+```sh
+ffmpeg -f lavfi -i "testsrc2=size=3840x2160:rate=60,format=yuv420p10le" -f lavfi -i anullsrc=r=48000:cl=stereo -t 15 -c:v libx265 -preset ultrafast -b:v 108M -tag:v hvc1 -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" -color_primaries:v bt2020 -color_trc:v arib-std-b67 -colorspace:v bt2020nc -c:a aac -movflags +faststart sample.mov
+ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,profile,codec_tag_string,width,height,r_frame_rate,color_transfer,bit_rate sample.mov
 ```
 
 ## 接入已有相册
@@ -45,21 +54,30 @@ def resolve_media(owner, asset_id):
 const video = document.querySelector('video');
 const status = document.querySelector('output');
 const report = error => { status.textContent = error.message; };
-let close;
+let selection = 0;
 async function selectMovie(assetId) {
+  const current = ++selection;
   try {
-    close = await window.xmhubMedia.prepare(video, assetId, report);
-    status.textContent = '请点击播放';
+    await window.xmhubMedia.prepare(video, assetId, report);
+    if (current === selection) status.textContent = '请点击播放';
   } catch (error) {
-    report(error);
+    if (current === selection) report(error);
   }
 }
-document.querySelector('#close').onclick = () => close?.();
+function stopMovie() {
+  selection++;
+  window.xmhubMedia.stop(video);
+  status.textContent = '已关闭原片';
+}
+document.querySelector('#close').onclick = stopMovie;
+window.addEventListener('pagehide', stopMovie);
 ```
 
 调用 `await window.xmhubMedia.accessUrl()` 在独立局域网 HTTPS 面板中会返回授权页地址，在小米 App 内则返回 `null`，插件可据此在新窗口打开授权页（参见 `media` 模板）。插件自身无法代替机主决定允许读取哪个目录。
 
-`xmhub-media.js` 会在后台自动维护会话续签：连续播放超过 1 小时且接近 `csrf` 过期时会自动重新获取上下文，遇到短暂网络抖动会按退避间隔重试，从后台返回或网络恢复时若剩余有效期不足 90 秒也会立即续签。调用 `close()` 时会附带 `keepalive: true` 发送关闭请求，方便在切换视频或离开页面时及时释放授权和对应 Cookie。
+`prepare` 成功后会返回关闭本次播放的函数。准备期间若要取消，或需要关闭该播放器当前的原片，可直接调用 `window.xmhubMedia.stop(video)`。即使授权随后才返回，助手也会发出关闭请求，不会把旧视频挂回播放器。关闭请求使用 `keepalive: true`，便于离开页面时释放授权。断网时若请求未送达，原授权仍会按期失效。
+
+播放器会用 Hub 返回的 `expiresAt` 和 `ttlSec` 估算 NAS 时间，提前续签并在 `csrf` 临近过期时自动刷新上下文。从后台返回或网络恢复时若剩余有效期不足 90 秒，也会立即尝试续签。短暂网络错误会在授权有效期内退避重试。若 Hub 确认拒绝续签，播放器会停止并报告错误。
 
 ## 请求协议与有效期
 
@@ -73,7 +91,7 @@ document.querySelector('#close').onclick = () => close?.();
 | `GET` / `HEAD _hub/media/<playId>/file` | `GET` 支持单段 `bytes` 范围（含开放尾端与后缀），完整响应返回 `200`，局部区间返回 `206`，越界返回 `416`。`HEAD` 忽略 `Range` 并返回全长空体；多段区间、未知单位及无法核验的 `If-Range` 按完整文件返回。 |
 | `GET` / `POST _hub/media/access` | 仅在独立局域网 HTTPS 面板中管理目录授权，写入操作同时要求有效的 Hub 登录会话与 Hub CSRF。 |
 
-在 App 入口下，每次读片请求仍会经固件 FastCGI 验证机主身份，再由轻量 shell CGI 核对 `USER` 后通过固定 `X-Accel-Redirect` 转入常驻 Hub 服务；在独立局域网面板下则逐次核验面板会话。Hub 每次都会重新检查安装标识、入口、固定投影、授权目录、插件权限回调与文件身份。独立低权限读取进程以机主 UID、主组和附属组通过 UTF-8 环境逐层打开目录与普通文件（禁用符号链接），并将只读文件描述符传回 Hub；在明文本地套接字路径上 Hub 会优先使用 `os.sendfile` 分块零拷贝发送，在 TLS 或不支持的环境中自动回退到常规缓冲读取。长流每隔约 2 秒复查一次权限，但已经送达客户端缓冲区的内容无法收回。
+在 App 入口下，每次读片请求仍会经固件 FastCGI 验证机主身份，再由轻量 shell CGI 核对 `USER` 后通过固定 `X-Accel-Redirect` 转入常驻 Hub 服务；在独立局域网面板下则逐次核验面板会话。Hub 每次都会重新检查安装标识、入口、固定投影、授权目录、插件权限回调与文件身份。独立低权限读取进程以机主 UID、主组和附属组通过 UTF-8 环境逐层打开目录与普通文件（禁用符号链接），并将只读文件描述符传回 Hub；在明文本地套接字路径上 Hub 会优先使用 `os.sendfile` 分块零拷贝发送，接收端暂时读慢时会等待套接字可写并从已发送的位置继续。在 TLS 或不支持零拷贝的环境中，Hub 会使用常规缓冲读取。长流每隔约 2 秒复查一次权限，但已经送达客户端缓冲区的内容无法收回。
 
 未授权请求统一返回 `403`，并发流或控制请求达到上限（各 8 路，短暂排队 0.5 秒）时返回 `503`；关闭请求释放后立即清除对应播放 Cookie，避免相册连续切视频时占满 WebView 同域名 Cookie 配额。播放器报错后不要自动回退到匿名 URL 或另开监听端口。本能力沿用 Hub 的单机主与可信安装前提，不构成对高权限第三方代码的隔离沙箱。
 
