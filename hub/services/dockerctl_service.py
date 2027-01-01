@@ -46,7 +46,8 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, Mapping
+from typing import Any
+from collections.abc import Callable, Collection, Iterator, Mapping
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
 from ..notification_reporter import HubNotificationReporter
