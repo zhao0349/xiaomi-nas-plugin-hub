@@ -422,6 +422,286 @@ class PcBackupBackendTest(unittest.TestCase):
             b.commit_incremental_sync(job_id=jid, session_id=p3["sessionId"])
             self.assertTrue((t_dir / "node").is_file() and (t_dir / "node.dir.del/c.txt.del").read_bytes() == child_b)
 
+    def test_batch_mode_file_to_dir_transitions_tombstone_prune_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            st_dir = root / "batch-f2d-st"
+            b = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b.create_job(pc_name="BatchPC", source_path=r"D:\B", nas_target_path="/nas/pool0/u10001/data/BatchDom")["id"]
+            t_dir = pool_mount / "u10001" / "data" / "BatchDom"
+
+            def _entry(rel: str, data: bytes) -> dict[str, Any]:
+                return {"relPath": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+            v1, v2, v3, v4 = b"report-v1", b"report-v2-child", b"report-v3-sibling", b"report-v4-file"
+            p1 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[_entry("report", v1), _entry("edited", v1), _entry("mid_edit", v1), _entry("crash_node", v1)],
+                mode="batch",
+            )
+            for rel in ("report", "edited", "mid_edit", "crash_node"):
+                b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path=rel, offset=0, chunk_bytes=v1)
+            b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
+
+            # 1. Owned file -> dir transition in batch mode archives ancestor to .del and prunes manifest.
+            p2 = b.plan_incremental_sync(job_id=jid, files=[_entry("report/v2.txt", v2)], mode="batch")
+            self.assertEqual(p2["deletedPaths"], [])
+            self.assertEqual(p2["uploadPaths"], ["report/v2.txt"])
+            b.upload_chunk(job_id=jid, session_id=p2["sessionId"], rel_path="report/v2.txt", offset=0, chunk_bytes=v2)
+            b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])
+            self.assertEqual((t_dir / "report/v2.txt").read_bytes(), v2)
+            self.assertEqual((t_dir / "report.del").read_bytes(), v1)
+
+            reloaded = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertNotIn("report", reloaded._manifests[jid])
+            self.assertIn("report/v2.txt", reloaded._manifests[jid])
+            self.assertEqual(reloaded._tombstones[jid]["files"]["report"]["path"], "report.del")
+
+            # 2. Repeated batch syncs and dir -> file round-trip succeed cleanly.
+            p3 = reloaded.plan_incremental_sync(
+                job_id=jid,
+                files=[_entry("report/v2.txt", v2), _entry("report/v3.txt", v3)],
+                mode="batch",
+            )
+            self.assertEqual(p3["uploadPaths"], ["report/v3.txt"])
+            reloaded.upload_chunk(job_id=jid, session_id=p3["sessionId"], rel_path="report/v3.txt", offset=0, chunk_bytes=v3)
+            reloaded.commit_incremental_sync(job_id=jid, session_id=p3["sessionId"])
+            self.assertEqual((t_dir / "report/v3.txt").read_bytes(), v3)
+
+            p4 = reloaded.plan_incremental_sync(job_id=jid, files=[_entry("report", v4)], mode="batch")
+            reloaded.upload_chunk(job_id=jid, session_id=p4["sessionId"], rel_path="report", offset=0, chunk_bytes=v4)
+            reloaded.commit_incremental_sync(job_id=jid, session_id=p4["sessionId"])
+            self.assertEqual((t_dir / "report").read_bytes(), v4)
+            self.assertEqual((t_dir / "report.dir.del/v2.txt").read_bytes(), v2)
+            self.assertFalse((t_dir / "report.del").exists())
+
+            # 3. Foreign, externally modified, and symlink ancestor files are rejected.
+            (t_dir / "foreign").write_bytes(b"foreign-local")
+            with self.assertRaises(SecurityBoundaryError) as ctx_for:
+                reloaded.plan_incremental_sync(job_id=jid, files=[_entry("foreign/a.txt", v2)], mode="batch")
+            self.assertEqual((ctx_for.exception.code, ctx_for.exception.status), ("PATH_TYPE_CONFLICT", 409))
+            self.assertEqual((t_dir / "foreign").read_bytes(), b"foreign-local")
+
+            (t_dir / "edited").write_bytes(b"nas-user-edit")
+            with self.assertRaises(SecurityBoundaryError) as ctx_ed:
+                reloaded.plan_incremental_sync(job_id=jid, files=[_entry("edited/a.txt", v2)], mode="batch")
+            self.assertEqual((ctx_ed.exception.code, ctx_ed.exception.status), ("PATH_TYPE_CONFLICT", 409))
+            self.assertEqual((t_dir / "edited").read_bytes(), b"nas-user-edit")
+
+            p_mid = reloaded.plan_incremental_sync(job_id=jid, files=[_entry("mid_edit/a.txt", v2)], mode="batch")
+            reloaded.upload_chunk(job_id=jid, session_id=p_mid["sessionId"], rel_path="mid_edit/a.txt", offset=0, chunk_bytes=v2)
+            (t_dir / "mid_edit").write_bytes(b"nas-mid-edit")
+            with self.assertRaises(SecurityBoundaryError) as ctx_mid:
+                reloaded.commit_incremental_sync(job_id=jid, session_id=p_mid["sessionId"])
+            self.assertEqual((ctx_mid.exception.code, ctx_mid.exception.status), ("PATH_TYPE_CONFLICT", 409))
+            self.assertEqual((t_dir / "mid_edit").read_bytes(), b"nas-mid-edit")
+
+            outside = root / "outside-dir"
+            outside.mkdir()
+            try:
+                (t_dir / "sym_anc").symlink_to(outside)
+                has_sym = True
+            except OSError:
+                has_sym = False
+            if has_sym:
+                with self.assertRaises(SecurityBoundaryError) as ctx_sym:
+                    reloaded.plan_incremental_sync(job_id=jid, files=[_entry("sym_anc/a.txt", v2)], mode="batch")
+                self.assertEqual(ctx_sym.exception.code, "SYMLINK_TARGET_DENIED")
+
+            # 4. Crash after Step 2 archives the ancestor file retries idempotently after restart.
+            p_cr = reloaded.plan_incremental_sync(job_id=jid, files=[_entry("crash_node/child.txt", v2)], mode="batch")
+            reloaded.upload_chunk(job_id=jid, session_id=p_cr["sessionId"], rel_path="crash_node/child.txt", offset=0, chunk_bytes=v2)
+            with mock.patch.object(
+                reloaded,
+                "_stream_atomic_replace",
+                side_effect=OSError(errno.ENOSPC, "disk full"),
+            ):
+                with self.assertRaises(OSError):
+                    reloaded.commit_incremental_sync(job_id=jid, session_id=p_cr["sessionId"])
+            self.assertEqual((t_dir / "crash_node.del").read_bytes(), v1)
+            restarted = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+            res_cr = restarted.commit_incremental_sync(job_id=jid, session_id=p_cr["sessionId"])
+            self.assertTrue(res_cr["ok"])
+            self.assertEqual((t_dir / "crash_node/child.txt").read_bytes(), v2)
+            self.assertEqual((t_dir / "crash_node.del").read_bytes(), v1)
+            self.assertNotIn("crash_node", restarted._manifests[jid])
+            self.assertIn("crash_node/child.txt", restarted._manifests[jid])
+
+    def test_batch_mode_file_to_dir_versioning_on_and_off_repeat_sync_and_retry(self) -> None:
+        def _entry(rel: str, data: bytes) -> dict[str, Any]:
+            return {"relPath": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        v1 = b"ancestor-report-v1"
+        v2 = b"child-report-v2"
+        v2b = b"child-report-v2-edited"
+        v3 = b"child-report-v3-sibling"
+        c1 = b"crash-ancestor-v1"
+        c2 = b"crash-child-v2"
+
+        for mode_label, retention_policy in (
+            ("off", {"mode": "off"}),
+            ("count", {"mode": "count", "maxVersions": 5}),
+        ):
+            with self.subTest(retention_mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                (pool_mount / "u10001" / "data").mkdir(parents=True)
+                st_dir = root / f"batch-f2d-ver-{mode_label}"
+                b = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+                jid = b.create_job(
+                    pc_name=f"BatchVerPC-{mode_label}",
+                    source_path=r"D:\BatchVer",
+                    nas_target_path=f"/nas/pool0/u10001/data/BatchVer-{mode_label}",
+                    retention_policy=retention_policy,
+                )["id"]
+                t_dir = pool_mount / "u10001" / "data" / f"BatchVer-{mode_label}"
+                versions_dir = t_dir / ".xiaomi-pcbackup-versions"
+                ver_on = mode_label != "off"
+
+                # Initial batch commit with two regular files that will transition to directories.
+                p1 = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[_entry("report", v1), _entry("crash_node", c1)],
+                    mode="batch",
+                )
+                b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path="report", offset=0, chunk_bytes=v1)
+                b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path="crash_node", offset=0, chunk_bytes=c1)
+                b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
+
+                # 1. File -> Dir transition in batch mode.
+                p2 = b.plan_incremental_sync(job_id=jid, files=[_entry("report/v2.txt", v2)], mode="batch")
+                self.assertEqual(p2["deletedPaths"], [])
+                self.assertEqual(p2["uploadPaths"], ["report/v2.txt"])
+                b.upload_chunk(job_id=jid, session_id=p2["sessionId"], rel_path="report/v2.txt", offset=0, chunk_bytes=v2)
+                res2 = b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])
+                self.assertTrue(res2["ok"])
+                self.assertEqual((t_dir / "report/v2.txt").read_bytes(), v2)
+                self.assertEqual((t_dir / "report.del").read_bytes(), v1)
+
+                reloaded = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+                self.assertNotIn("report", reloaded._manifests[jid])
+                self.assertIn("report/v2.txt", reloaded._manifests[jid])
+                self.assertEqual(reloaded._tombstones[jid]["files"]["report"]["path"], "report.del")
+                rep_vers = reloaded.list_file_versions(job_id=jid, rel_path="report")["versions"]
+                if ver_on:
+                    self.assertEqual(len(rep_vers), 1)
+                    self.assertEqual(rep_vers[0]["reason"], "deleted")
+                    self.assertEqual(rep_vers[0]["sha256"], hashlib.sha256(v1).hexdigest())
+                    self.assertEqual(rep_vers[0]["size"], len(v1))
+                    self.assertTrue(rep_vers[0]["available"])
+                    self.assertEqual(res2["job"]["versionArchiveCount"], 1)
+                    self.assertEqual(res2["job"]["versionArchiveBytes"], len(v1))
+                    ver_blobs_1 = list(versions_dir.glob("*.ver"))
+                    self.assertEqual(len(ver_blobs_1), 1)
+                    self.assertEqual(ver_blobs_1[0].read_bytes(), v1)
+                    restore_dir = pool_mount / "u10001" / "data" / f"RestoreOut-{mode_label}"
+                    restore_dir.mkdir(parents=True)
+                    rest_res = reloaded.restore_file_version(
+                        job_id=jid,
+                        rel_path="report",
+                        version_id=rep_vers[0]["versionId"],
+                        target_mode="custom",
+                        target_dir=f"/nas/pool0/u10001/data/RestoreOut-{mode_label}",
+                    )
+                    self.assertTrue(rest_res["ok"])
+                    self.assertEqual((restore_dir / "report").read_bytes(), v1)
+                else:
+                    self.assertEqual(rep_vers, [])
+                    self.assertFalse(versions_dir.exists())
+                    self.assertEqual(res2["job"]["versionArchiveCount"], 0)
+                    self.assertEqual(res2["job"]["versionArchiveBytes"], 0)
+
+                # 2. Repeated batch sync: modify child + add sibling; ancestor old content & history stay intact.
+                p3 = reloaded.plan_incremental_sync(
+                    job_id=jid,
+                    files=[_entry("report/v2.txt", v2b), _entry("report/v3.txt", v3)],
+                    mode="batch",
+                )
+                self.assertEqual(sorted(p3["uploadPaths"]), ["report/v2.txt", "report/v3.txt"])
+                reloaded.upload_chunk(job_id=jid, session_id=p3["sessionId"], rel_path="report/v2.txt", offset=0, chunk_bytes=v2b)
+                reloaded.upload_chunk(job_id=jid, session_id=p3["sessionId"], rel_path="report/v3.txt", offset=0, chunk_bytes=v3)
+                res3 = reloaded.commit_incremental_sync(job_id=jid, session_id=p3["sessionId"])
+                self.assertTrue(res3["ok"])
+                self.assertEqual((t_dir / "report/v2.txt").read_bytes(), v2b)
+                self.assertEqual((t_dir / "report/v3.txt").read_bytes(), v3)
+                self.assertEqual((t_dir / "report.del").read_bytes(), v1)
+
+                after_repeat = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+                self.assertNotIn("report", after_repeat._manifests[jid])
+                self.assertEqual(after_repeat._manifests[jid]["report/v2.txt"]["sha256"], hashlib.sha256(v2b).hexdigest())
+                self.assertEqual(after_repeat._manifests[jid]["report/v3.txt"]["sha256"], hashlib.sha256(v3).hexdigest())
+                if ver_on:
+                    rep_vers_after = after_repeat.list_file_versions(job_id=jid, rel_path="report")["versions"]
+                    child_vers_after = after_repeat.list_file_versions(job_id=jid, rel_path="report/v2.txt")["versions"]
+                    self.assertEqual(len(rep_vers_after), 1)
+                    self.assertEqual(rep_vers_after[0]["sha256"], hashlib.sha256(v1).hexdigest())
+                    self.assertEqual(len(child_vers_after), 1)
+                    self.assertEqual(child_vers_after[0]["reason"], "modified")
+                    self.assertEqual(child_vers_after[0]["sha256"], hashlib.sha256(v2).hexdigest())
+                    self.assertEqual(res3["job"]["versionArchiveCount"], 2)
+                    self.assertEqual(res3["job"]["versionArchiveBytes"], len(v1) + len(v2))
+                else:
+                    self.assertEqual(after_repeat.list_file_versions(job_id=jid, rel_path="report")["versions"], [])
+                    self.assertEqual(after_repeat.list_file_versions(job_id=jid, rel_path="report/v2.txt")["versions"], [])
+                    self.assertFalse(versions_dir.exists())
+                    self.assertEqual(res3["job"]["versionArchiveCount"], 0)
+                    self.assertEqual(res3["job"]["versionArchiveBytes"], 0)
+
+                # 3. Interrupted commit after Step 2 archiving retries idempotently on restart without duplicating history.
+                p_cr = after_repeat.plan_incremental_sync(
+                    job_id=jid,
+                    files=[_entry("crash_node/child.txt", c2)],
+                    mode="batch",
+                )
+                after_repeat.upload_chunk(
+                    job_id=jid,
+                    session_id=p_cr["sessionId"],
+                    rel_path="crash_node/child.txt",
+                    offset=0,
+                    chunk_bytes=c2,
+                )
+                with mock.patch.object(
+                    after_repeat,
+                    "_stream_atomic_replace",
+                    side_effect=OSError(errno.ENOSPC, "disk full"),
+                ):
+                    with self.assertRaises(OSError):
+                        after_repeat.commit_incremental_sync(job_id=jid, session_id=p_cr["sessionId"])
+                self.assertEqual((t_dir / "crash_node.del").read_bytes(), c1)
+                blobs_before_retry = sorted(p.name for p in versions_dir.glob("*.ver")) if ver_on else []
+                if ver_on:
+                    self.assertEqual(len(blobs_before_retry), 3)
+
+                restarted = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+                res_cr = restarted.commit_incremental_sync(job_id=jid, session_id=p_cr["sessionId"])
+                self.assertTrue(res_cr["ok"])
+                self.assertEqual((t_dir / "crash_node/child.txt").read_bytes(), c2)
+                self.assertEqual((t_dir / "crash_node.del").read_bytes(), c1)
+
+                final = PcBackupBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001")
+                self.assertNotIn("crash_node", final._manifests[jid])
+                self.assertIn("crash_node/child.txt", final._manifests[jid])
+                self.assertIn("report/v2.txt", final._manifests[jid])
+                self.assertIn("report/v3.txt", final._manifests[jid])
+                self.assertEqual(final._tombstones[jid]["files"]["crash_node"]["path"], "crash_node.del")
+                crash_vers = final.list_file_versions(job_id=jid, rel_path="crash_node")["versions"]
+                if ver_on:
+                    self.assertEqual(len(crash_vers), 1)
+                    self.assertEqual(crash_vers[0]["reason"], "deleted")
+                    self.assertEqual(crash_vers[0]["sha256"], hashlib.sha256(c1).hexdigest())
+                    self.assertTrue(crash_vers[0]["available"])
+                    blobs_after_retry = sorted(p.name for p in versions_dir.glob("*.ver"))
+                    self.assertEqual(blobs_after_retry, blobs_before_retry)
+                    self.assertEqual(res_cr["job"]["versionArchiveCount"], 3)
+                    self.assertEqual(res_cr["job"]["versionArchiveBytes"], len(v1) + len(v2) + len(c1))
+                else:
+                    self.assertEqual(crash_vers, [])
+                    self.assertFalse(versions_dir.exists())
+                    self.assertEqual(res_cr["job"]["versionArchiveCount"], 0)
+                    self.assertEqual(res_cr["job"]["versionArchiveBytes"], 0)
+
     def test_offline_pool_delete_reclaims_staging_and_commit_in_progress_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.security.resolve_data_owner_ids", return_value=(10001, 10001)):
             root = Path(tmp)
