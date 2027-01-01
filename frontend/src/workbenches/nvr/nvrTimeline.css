@@ -886,7 +886,7 @@ button.nvr-inline-play:focus-visible {
   background: var(--accent-primary);
 }
 
-.hg-nvr-dates-rail button[aria-pressed=true] { color: var(--accent-primary); }
+.hg-nvr-dates-rail button[aria-pressed=true] { color: var(--accent-primary-text); }
 .hg-nvr-dates-rail button[aria-pressed=true]::before {
   content: '';
   position: absolute;
@@ -908,7 +908,7 @@ button.nvr-inline-play:focus-visible {
 }
 
 .hg-nvr-axis-clocks time { flex-shrink: 0; }
-.hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary); }
+.hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary-text); }
 .hg-nvr-axis-clocks small {
   color: var(--text-secondary);
   font-size: 12px;
