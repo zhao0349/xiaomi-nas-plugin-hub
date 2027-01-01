@@ -31,6 +31,7 @@ from hub.auto_updater import AutoUpdater, HostLoadSampler, IdleProfile, probe_pl
 from hub.deploy import deploy_install
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
+from hub.notification_reporter import HubNotificationReporter
 from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
@@ -878,12 +879,15 @@ class PluginHealthzContractTests(unittest.TestCase):
             self.assertTrue(pc_backend.update_readiness()[0])
 
             # DockerCtl / Download / CloudSync / WebDAV / NVR readiness checks.
+            dk_rep = HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False)
+            self.addCleanup(dk_rep.close, 2.0)
             dk = DockerCtlBackend(
                 state_dir=root / "dk-state",
                 pool_mount=pool,
                 compose_dir=root / "dk-compose",
                 owner_id="u10001",
                 cmd_runner=lambda *a, **k: (0, "", ""),
+                notification_reporter=dk_rep,
             )
             self.addCleanup(dk.close)
             self.assertFalse(dk.update_readiness()[0])
@@ -891,13 +895,17 @@ class PluginHealthzContractTests(unittest.TestCase):
                 dk._operations["dk-op-1"] = {"status": "running"}
             self.assertTrue(dk.update_readiness()[0])
 
+            dl_rep = HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False)
+            self.addCleanup(dl_rep.close, 2.0)
             dl = DownloadBackend(
                 provider_id="qbittorrent",
                 state_dir=root / "dl-state",
                 pool_mount=pool,
                 owner_id="u10001",
                 cmd_runner=lambda *a, **k: (0, "", ""),
+                notification_reporter=dl_rep,
             )
+            self.addCleanup(dl.close)
             self.assertFalse(dl.update_readiness()[0])
             with dl._engine_ops_lock:
                 dl._engine_operations["dl-op-1"] = {
