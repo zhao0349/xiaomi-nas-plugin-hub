@@ -1000,6 +1000,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait(f'{select(add)}?.getAttribute("aria-label")==="新建备份任务"')
         # A filtered account keeps the accent border when expanded or keyboard-focused.
         account_filter = '[data-testid=mcb-account-filter-trigger]'
+        wait(f'!!{select(account_filter)}')
         focus(account_filter)
         press('Enter')
         wait("!!q('[data-testid=mcb-account-filter-option-a]')")
@@ -1057,6 +1058,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait(f'{select(limit)}.textContent.includes("100")')
         check_focus(limit)
         click_tab('小米云备份视图', '备份任务')
+        wait(f'!!{select(add)} && !{select(add)}.disabled')
         js(f'{select(add)}.click()')
         save = '[data-testid=mcb-task-save-btn]'
         wait(f'!!{select(save)} && !{select(save)}.disabled')
