@@ -49,7 +49,8 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Protocol
+from typing import Any, BinaryIO, Protocol
+from collections.abc import Callable, Iterator
 
 from ..security import (
     DataPoolSandbox,
@@ -81,7 +82,7 @@ def _cs_log(
     exc_info: Any = False,
     **fields: Any,
 ) -> None:
-    if _cs_log_utils is not None and provider_id in _cs_log_utils.SERVICE_LOG_FILENAMES:
+    if _cs_log_utils is not None and _cs_log_utils.persistent_log_filename(provider_id):
         _cs_log_utils.log_event(
             _cs_log_utils.get_service_logger(provider_id),
             level,
