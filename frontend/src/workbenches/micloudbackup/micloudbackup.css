@@ -535,6 +535,29 @@
   font-size: 14px;
 }
 
+.mcb-top-error-banner {
+  margin-top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+.mcb-top-error-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcb-top-error-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .mcb-field-row {
   display: flex;
   flex-wrap: wrap;

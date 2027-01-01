@@ -4,6 +4,94 @@ export type MiCloudWorkbenchPanelMode = 'loading' | 'load_error' | 'ready';
 
 export type MiCloudTaskPrimaryCtaMode = 'create_task' | 'add_account_first';
 
+export type MiCloudReadErrorScope = 'state' | 'tasks' | 'accounts';
+
+export interface MiCloudReadErrorState {
+  state: string;
+  tasks: string;
+  accounts: string;
+  lastScope: MiCloudReadErrorScope | null;
+}
+
+export interface MiCloudActiveReadError {
+  scope: MiCloudReadErrorScope;
+  message: string;
+}
+
+export function createEmptyMiCloudReadErrors(): MiCloudReadErrorState {
+  return {
+    state: '',
+    tasks: '',
+    accounts: '',
+    lastScope: null,
+  };
+}
+
+export function applyMiCloudReadFailure(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+  message: string,
+): MiCloudReadErrorState {
+  const normalized = message.trim() || '无法读取小米云备份状态';
+  return {
+    ...prev,
+    [scope]: normalized,
+    lastScope: scope,
+  };
+}
+
+export function applyMiCloudReadSuccess(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+): MiCloudReadErrorState {
+  if (scope === 'state') {
+    return createEmptyMiCloudReadErrors();
+  }
+  const next: MiCloudReadErrorState = {
+    ...prev,
+    [scope]: '',
+  };
+  if (next.lastScope === scope) {
+    next.lastScope = next.state
+      ? 'state'
+      : next.tasks
+        ? 'tasks'
+        : next.accounts
+          ? 'accounts'
+          : null;
+  }
+  return next;
+}
+
+export function getActiveMiCloudReadError(
+  errors: MiCloudReadErrorState,
+): MiCloudActiveReadError | null {
+  if (errors.lastScope) {
+    const lastMsg = errors[errors.lastScope].trim();
+    if (lastMsg.length > 0) {
+      return { scope: errors.lastScope, message: lastMsg };
+    }
+  }
+  for (const scope of ['state', 'tasks', 'accounts'] as const) {
+    const msg = errors[scope].trim();
+    if (msg.length > 0) {
+      return { scope, message: msg };
+    }
+  }
+  return null;
+}
+
+export function resolveMiCloudRetryScope(
+  activeError: MiCloudActiveReadError | null,
+  currentTab: 'tasks' | 'accounts' | 'runs',
+  hasState: boolean,
+): MiCloudReadErrorScope {
+  if (!hasState || !activeError) return 'state';
+  if (activeError.scope === 'state') return 'state';
+  if (activeError.scope === currentTab) return activeError.scope;
+  return 'state';
+}
+
 export interface MiCloudWorkbenchViewStateInput {
   state: Pick<MiCloudStateResponse, 'accounts' | 'tasks' | 'recentRuns'> | null;
   loading: boolean;

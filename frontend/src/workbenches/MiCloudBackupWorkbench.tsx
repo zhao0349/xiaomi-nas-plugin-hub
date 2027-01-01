@@ -24,7 +24,16 @@ import {
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
-import { deriveMiCloudWorkbenchViewState } from './micloudbackup/workbenchViewState';
+import {
+  applyMiCloudReadFailure,
+  applyMiCloudReadSuccess,
+  createEmptyMiCloudReadErrors,
+  deriveMiCloudWorkbenchViewState,
+  getActiveMiCloudReadError,
+  resolveMiCloudRetryScope,
+  type MiCloudReadErrorScope,
+  type MiCloudReadErrorState,
+} from './micloudbackup/workbenchViewState';
 import {
   MICLOUD_RUN_HISTORY_LIMITS,
   classifyRunStatusBucket,
@@ -130,7 +139,9 @@ export function MiCloudBackupWorkbench() {
   const [tab, setTab] = useState<MainTab>('tasks');
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [readErrors, setReadErrors] = useState<MiCloudReadErrorState>(createEmptyMiCloudReadErrors);
+  const activeReadError = useMemo(() => getActiveMiCloudReadError(readErrors), [readErrors]);
+  const error = activeReadError?.message ?? '';
   const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
   const [taskTypeFilter, setTaskTypeFilter] = useState<'all' | MiCloudTaskType>('all');
@@ -216,11 +227,11 @@ export function MiCloudBackupWorkbench() {
 
   const refreshState = useCallback(async (quiet = false): Promise<MiCloudStateResponse | null> => {
     const ctrl = beginRefresh();
-    if (!quiet) setError('');
+    if (!quiet) setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
     try {
       const resp = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
       if (!ctrl.signal.aborted) {
-        setError('');
+        setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
         setState(resp);
         setTasksSnapshotStale(false);
         setLoading(false);
@@ -228,7 +239,8 @@ export function MiCloudBackupWorkbench() {
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        setError(e instanceof Error ? e.message : '无法读取小米云备份状态');
+        const msg = e instanceof Error ? e.message : '无法读取小米云备份状态';
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, 'state', msg));
         setLoading(false);
       }
     } finally {
@@ -270,19 +282,26 @@ export function MiCloudBackupWorkbench() {
     const ctrl = beginRefresh();
     tabRefreshAbortRef.current = ctrl;
     setTabRefreshing(true);
+    const readScope: MiCloudReadErrorScope =
+      tab === 'tasks' ? 'tasks' : tab === 'accounts' ? 'accounts' : 'state';
     try {
       if (tab === 'tasks') {
         await refreshTasksOnly(ctrl.signal);
+        if (!ctrl.signal.aborted) {
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'tasks'));
+        }
       } else if (tab === 'accounts') {
         const resp = await mcbGet<{ accounts: MiCloudAccountSummary[] }>('accounts', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState((prev) => (prev ? { ...prev, accounts: resp.accounts } : prev));
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'accounts'));
         }
       } else {
         const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState(next);
           setTasksSnapshotStale(false);
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
         }
       }
     } catch (e) {
@@ -293,7 +312,9 @@ export function MiCloudBackupWorkbench() {
             : tab === 'accounts'
               ? '刷新小米账号失败'
               : '刷新运行记录失败';
-        toast(e instanceof Error ? e.message : fallback);
+        const msg = e instanceof Error ? e.message : fallback;
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, readScope, msg));
+        toast(msg);
       }
     } finally {
       finishRefresh(ctrl);
@@ -303,6 +324,21 @@ export function MiCloudBackupWorkbench() {
       }
     }
   }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, tab, tabRefreshing, toast]);
+
+  const handleRetryReadError = useCallback(async () => {
+    const retryScope = resolveMiCloudRetryScope(activeReadError, tab, state !== null);
+    if (retryScope === 'state') {
+      if (tabRefreshing) return;
+      setTabRefreshing(true);
+      try {
+        await refreshState(true);
+      } finally {
+        setTabRefreshing(false);
+      }
+      return;
+    }
+    await handleRefreshCurrentTab();
+  }, [activeReadError, handleRefreshCurrentTab, refreshState, state, tab, tabRefreshing]);
 
   useLayoutEffect(() => {
     // Changing pages cancels that page's explicit read, not a global poll.
@@ -446,6 +482,7 @@ export function MiCloudBackupWorkbench() {
           if (!ctrl.signal.aborted) {
             setState(next);
             setTasksSnapshotStale(false);
+            setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
           }
         } catch {
           // Keep the updated runs/limit already applied above; if unmatched task IDs
@@ -808,7 +845,31 @@ export function MiCloudBackupWorkbench() {
         </div>
       </div>
 
-      {viewState.showTopErrorAlert ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
+      {viewState.showTopErrorAlert ? (
+        <div
+          role="alert"
+          className="hg-modal-danger-box mcb-top-error-banner"
+          data-testid="mcb-top-error-banner"
+        >
+          <span className="mcb-top-error-banner-text" data-testid="mcb-top-error-message">
+            {error}
+          </span>
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm mcb-top-error-retry"
+            disabled={tabRefreshing}
+            onClick={() => void handleRetryReadError()}
+            data-testid="mcb-top-error-retry-btn"
+          >
+            <HyperGlassIcon
+              name="refresh"
+              size={14}
+              className={`mcb-toolbar-btn-icon${tabRefreshing ? ' is-spinning' : ''}`}
+            />
+            <span>重试</span>
+          </button>
+        </div>
+      ) : null}
 
       {viewState.panelMode !== 'ready' ? (
         <>
