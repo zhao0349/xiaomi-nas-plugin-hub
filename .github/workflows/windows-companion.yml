@@ -113,11 +113,49 @@ jobs:
           path: ${{ runner.temp }}/companion-venv
           key: companion-venv-${{ runner.os }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('companion/pcbackup/requirements-build.txt') }}
 
-      - name: Install pinned Windows companion build dependencies
-        if: ${{ success() && !cancelled() && steps.companion_venv_cache.outputs.cache-hit != 'true' }}
+      - name: Prepare Windows companion build virtualenv
+        if: ${{ success() && !cancelled() }}
+        env:
+          VENV_CACHE_HIT: ${{ steps.companion_venv_cache.outputs.cache-hit }}
+          VENV_DIR: ${{ runner.temp }}/companion-venv
         run: |
-          python -m venv "${{ runner.temp }}/companion-venv"
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
+          $venvDir = $env:VENV_DIR
+          $venvPython = Join-Path $venvDir "Scripts/python.exe"
+          $venvReady = $false
+
+          if ($env:VENV_CACHE_HIT -eq "true" -and (Test-Path -LiteralPath $venvPython)) {
+            try {
+              $expectedBase = (& python -c "import sys; print(sys.base_prefix)").Trim()
+              if ($LASTEXITCODE -eq 0 -and $expectedBase) {
+                $probeScript = 'import os, sys, PyInstaller, PyInstaller.__main__, pystray, PIL; eb = os.path.normcase(os.path.realpath(sys.argv[1])); ab = os.path.normcase(os.path.realpath(sys.base_prefix)); ep = os.path.normcase(os.path.realpath(sys.argv[2])); ap = os.path.normcase(os.path.realpath(sys.prefix)); assert ab == eb, f"base_prefix mismatch: {ab} != {eb}"; assert ap == ep, f"prefix mismatch: {ap} != {ep}"'
+                & $venvPython -X utf8 -c $probeScript $expectedBase $venvDir
+                if ($LASTEXITCODE -eq 0) {
+                  $venvReady = $true
+                  Write-Host "Reusing verified cached Windows companion virtualenv."
+                } else {
+                  Write-Warning "Cached Windows companion virtualenv failed health check (exit code $LASTEXITCODE); recreating."
+                }
+              } else {
+                Write-Warning "Failed to resolve host Python base_prefix; recreating virtualenv."
+              }
+            } catch {
+              Write-Warning "Cached Windows companion virtualenv probe threw an error ($_); recreating."
+            }
+          }
+
+          if (-not $venvReady) {
+            if (Test-Path -LiteralPath $venvDir) {
+              Remove-Item -LiteralPath $venvDir -Recurse -Force
+            }
+            & python -m venv $venvDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create companion virtualenv (exit code $LASTEXITCODE)."
+            }
+            & $venvPython -m pip install -r companion/pcbackup/requirements-build.txt
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install pinned companion build dependencies (exit code $LASTEXITCODE)."
+            }
+          }
 
       - name: Run companion unit and live TLS E2E tests on Windows
         if: ${{ success() && !cancelled() }}

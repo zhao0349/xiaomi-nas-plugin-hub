@@ -21,8 +21,7 @@ from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sd
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
 from scripts.verify_release import VerificationError
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from tests._helpers import REPO_ROOT
 
 
 class ReleaseCommandTest(unittest.TestCase):

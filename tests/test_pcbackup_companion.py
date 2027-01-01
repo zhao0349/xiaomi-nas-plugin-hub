@@ -43,7 +43,7 @@ from companion.pcbackup.tls_client import (
     TlsPinMismatchError,
 )
 from hub.native_entry import page_request
-from hub.tls import create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import CompanionVerificationError, _scan_companion_zip, verify_companion_release
 from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas

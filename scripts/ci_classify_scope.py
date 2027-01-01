@@ -18,25 +18,14 @@ WINDOWS_FILES = frozenset(
         "COPYING.md",
         "LICENSE",
         "adapters/devicemanager/assets/devicemanager.png",
-        "hub/VERSION",
-        "hub/__init__.py",
-        "hub/http_delivery.py",
-        "hub/log_utils.py",
-        "hub/manifest.py",
-        "hub/native_entry.py",
-        "hub/official-release-key.sha256",
-        "hub/registry.py",
-        "hub/security.py",
         "hub/services/__init__.py",
         "hub/services/pcbackup_service.py",
-        "hub/signing.py",
-        "hub/tls.py",
-        "hub/version.py",
         "scripts/build_pcbackup_companion.py",
         "scripts/ci_classify_scope.py",
         "scripts/download_plugin_sdk.py",
         "scripts/e2e_pcbackup_windows_exe.py",
         "scripts/verify_pcbackup_companion.py",
+        "tests/_helpers.py",
         "tests/_pcbackup_tls.py",
         "tests/test_pcbackup_companion.py",
         "tests/test_release_command.py",
@@ -123,6 +112,10 @@ def needs_windows(path: str) -> bool:
         return True
     if path.startswith("adapters/pcbackup/"):
         return not path.startswith("adapters/pcbackup/ui/")
+    # Shared Hub core modules & metadata under hub/ (excluding hub/web/
+    # and unrelated plugin services under hub/services/).
+    if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
+        return True
     return False
 
 

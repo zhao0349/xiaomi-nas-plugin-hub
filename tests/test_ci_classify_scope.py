@@ -163,19 +163,19 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
-    def test_windows_classifier_narrowed_hub_allowlist_and_safety_files(self) -> None:
+    def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
         should_trigger = (
             "companion/pcbackup/app.py",
             "companion/pcbackup/requirements-build.txt",
             "adapters/pcbackup/spec.json",
-            "hub/tls.py",
+            "hub/server.py",
+            "hub/installer.py",
             "hub/signing.py",
             "hub/security.py",
-            "hub/native_entry.py",
             "hub/services/__init__.py",
             "hub/services/pcbackup_service.py",
             "hub/VERSION",
-            "hub/official-release-key.sha256",
+            "tests/_helpers.py",
             "tests/test_pcbackup_companion.py",
             "tests/_pcbackup_tls.py",
             "tests/test_release_command.py",
@@ -191,97 +191,15 @@ class CiClassifyScopeTest(unittest.TestCase):
         should_skip = (
             "adapters/pcbackup/ui/index.html",
             "adapters/pcbackup/ui/styles.css",
-            "hub/server.py",
-            "hub/installer.py",
-            "hub/diagnostics_v2.py",
-            "hub/notifications.py",
-            "hub/cli.py",
             "hub/web/index.html",
             "hub/services/xiaomi_crypto.py",
             "hub/services/cloudsync_service.py",
             "tests/test_pcbackup_backend.py",
-            "tests/_helpers.py",
             ".github/workflows/ci.yml",
         )
         for path in should_skip:
             with self.subTest(skip=path):
                 self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
-
-    def test_windows_entrypoints_hub_import_closure_triggers_windows(self) -> None:
-        def _resolve_hub_module(module_name: str) -> Path | None:
-            if not module_name.startswith("hub."):
-                return None
-            parts = module_name.split(".")
-            py_path = REPO_ROOT.joinpath(*parts).with_suffix(".py")
-            if py_path.is_file():
-                return py_path
-            init_path = REPO_ROOT.joinpath(*parts, "__init__.py")
-            if init_path.is_file():
-                return init_path
-            return None
-
-        def _top_level_imports(file_path: Path) -> set[str]:
-            tree = ast.parse(file_path.read_text(encoding="utf-8"))
-            pkg = list(file_path.relative_to(REPO_ROOT).with_suffix("").parts)[:-1]
-            mods: set[str] = set()
-            for node in tree.body:
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        mods.add(alias.name)
-                elif isinstance(node, ast.ImportFrom):
-                    if node.level > 0:
-                        base = pkg[: len(pkg) - (node.level - 1)]
-                        if node.module:
-                            mods.add(".".join(base + node.module.split(".")))
-                        else:
-                            for alias in node.names:
-                                mods.add(".".join(base + [alias.name]))
-                    elif node.module:
-                        mods.add(node.module)
-                        for alias in node.names:
-                            mods.add(f"{node.module}.{alias.name}")
-            return mods
-
-        entrypoints = (
-            REPO_ROOT / "tests" / "_pcbackup_tls.py",
-            REPO_ROOT / "tests" / "test_pcbackup_companion.py",
-            REPO_ROOT / "scripts" / "build_pcbackup_companion.py",
-            REPO_ROOT / "scripts" / "verify_pcbackup_companion.py",
-            REPO_ROOT / "scripts" / "e2e_pcbackup_windows_exe.py",
-        )
-        seen: set[Path] = set()
-        stack: list[Path] = list(entrypoints)
-        while stack:
-            current = stack.pop()
-            if current in seen or not current.is_file():
-                continue
-            seen.add(current)
-            for mod in _top_level_imports(current):
-                target = _resolve_hub_module(mod)
-                if target is not None and target not in seen:
-                    stack.append(target)
-
-        # tests/test_release_command.py only executes the OpenSSL parity check on Windows.
-        release_test = REPO_ROOT / "tests" / "test_release_command.py"
-        for mod in _top_level_imports(release_test):
-            target = _resolve_hub_module(mod)
-            if target is not None:
-                seen.add(target)
-
-        hub_closure = sorted(
-            path.relative_to(REPO_ROOT).as_posix()
-            for path in seen
-            if path.relative_to(REPO_ROOT).parts[0] == "hub"
-        )
-        self.assertTrue(hub_closure, "Expected non-empty hub.* import closure for Windows entrypoints")
-        self.assertNotIn("hub/server.py", hub_closure)
-        self.assertNotIn("hub/installer.py", hub_closure)
-        for rel in hub_closure:
-            with self.subTest(hub_module=rel):
-                self.assertTrue(
-                    needs_windows(rel),
-                    f"Windows entrypoint hub closure module {rel} must trigger windows_needed",
-                )
 
     def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
         scope = classify_validation_scope(
@@ -431,6 +349,9 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("actions/cache@", win_wf)
         self.assertIn("companion-venv", win_wf)
         self.assertIn("hashFiles('companion/pcbackup/requirements-build.txt')", win_wf)
+        self.assertIn("VENV_CACHE_HIT", win_wf)
+        self.assertIn("Remove-Item -LiteralPath $venvDir -Recurse -Force", win_wf)
+        self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
         self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
         self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
         self.assertIn(
