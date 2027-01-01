@@ -1,3 +1,4 @@
+import { formatByteSize } from './byteFormat';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 
 export const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
@@ -425,22 +426,11 @@ export function buildDiagnosticsDownloadEndpoint(
 }
 
 export function formatDiagnosticsBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) {
-    return '0 B';
-  }
-  if (bytes === 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KiB`;
-  }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB'],
+    invalidFallback: '0 B',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatUptimeDuration(seconds?: number | null): string | null {
