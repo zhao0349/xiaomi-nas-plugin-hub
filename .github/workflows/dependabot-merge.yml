@@ -19,6 +19,7 @@ jobs:
       group: merge-windows-dependabot-main
       queue: max
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -44,5 +45,5 @@ jobs:
             exit 0
           fi
 
-          gh pr checks "$PR_NUMBER" --watch --fail-fast --interval 15
+          timeout 10m gh pr checks "$PR_NUMBER" --watch --fail-fast --interval 15
           gh pr merge "$PR_NUMBER" --merge --match-head-commit "$TESTED_SHA"
