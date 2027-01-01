@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
@@ -43,6 +44,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import Request as _UrlRequest, urlopen as _url_open
 
 _dm_resolved = Path(__file__).resolve()
 _dm_candidates = [_dm_resolved.parent / "_vendor"]
@@ -58,6 +60,11 @@ try:
     from hub import log_utils as _dm_log_utils
 except ImportError:  # pragma: no cover - fallback when vendored log_utils is absent
     _dm_log_utils = None  # type: ignore[assignment]
+
+try:
+    from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
+except ImportError:  # pragma: no cover - fallback when vendored notification_reporter is absent
+    _HubNotificationReporter = None  # type: ignore[assignment]
 
 from hub import http_delivery as _dm_http_delivery
 from hub.security import (
@@ -112,6 +119,16 @@ UPS_SUPPLY_MODES = ("ADAPTER", "UPS", "DISABLE")
 UPS_TICKET_TTL_SECONDS = 15 * 60
 PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
 VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
+SMART_TEST_ACTIONS = ("short", "long", "abort")
+SMART_SCHEDULE_FREQUENCIES = ("daily", "weekly", "monthly")
+SMART_HISTORY_MAX_ITEMS = 100
+ALERT_RECENT_EVENTS_MAX = 50
+ALERT_COOLDOWN_MIN_SEC = 60
+ALERT_COOLDOWN_MAX_SEC = 86400
+ALERT_DEFAULT_COOLDOWN_SEC = 900
+WEBHOOK_MAX_TIMEOUT_SEC = 5.0
+WEBHOOK_MAX_CONCURRENT = 4
+WEBHOOK_URL_MAX_LEN = 512
 
 
 def prepare_unix_socket_path(
@@ -653,19 +670,51 @@ def _extract_ata_attr(smart_payload: dict[str, Any], attr_id: int) -> int | None
     return None
 
 
-def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
-    power_mode = str(smart_payload.get("power_mode") or "").lower()
-    if "standby" in power_mode or "sleep" in power_mode:
-        return True
+def _parse_smart_power_state(rc: int, smart_payload: dict[str, Any]) -> str:
+    """Classify drive power state strictly from semantic smartctl JSON fields.
+
+    Returns one of: 'standby', 'active', or 'unknown'.
+    Supports both smartmontools 7.5 structured ``power_mode.name`` objects and
+    legacy plain string ``power_mode`` values. Never scans raw serialized stdout
+    or command metadata (e.g. ``smartctl.argv``).
+    """
+    _ = rc
+    if not isinstance(smart_payload, dict) or not smart_payload:
+        return "unknown"
+    raw_power_mode = smart_payload.get("power_mode")
+    if isinstance(raw_power_mode, dict):
+        raw_power_mode = raw_power_mode.get("name")
+    if isinstance(raw_power_mode, str):
+        pm = raw_power_mode.strip().lower()
+        if pm:
+            if "standby" in pm or "sleep" in pm:
+                return "standby"
+            if "active" in pm or "idle" in pm:
+                return "active"
+            return "unknown"
     messages = _as_dict(smart_payload.get("smartctl")).get("messages")
     if isinstance(messages, list):
         for msg in messages:
-            text = str(msg.get("string") if isinstance(msg, dict) else msg).lower()
+            text = str(msg.get("string") if isinstance(msg, dict) else msg).strip().lower()
+            if not text:
+                continue
+            if (
+                "not implemented" in text
+                or "unsupported" in text
+                or "unknown" in text
+                or "incomplete response" in text
+            ):
+                return "unknown"
             if "standby" in text or "sleep" in text:
-                return True
-    if "standby" in stdout.lower() and not _as_dict(smart_payload.get("smart_status")):
-        return True
-    return False
+                return "standby"
+            if "active" in text or "idle" in text:
+                return "active"
+    return "unknown"
+
+
+def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
+    _ = stdout
+    return _parse_smart_power_state(rc, smart_payload) == "standby"
 
 
 class UpsMonitor:
@@ -1176,6 +1225,1548 @@ class UpsMonitorPairing:
         return bool(binding and hmac.compare_digest(match[2], self._signature(binding, int(match[1]))))
 
 
+class StandbyConfirmRequiredError(Exception):
+    """Raised when an on-demand SMART self-test targets a standby or unknown-power-state drive without confirmWake=True."""
+
+    def __init__(self, device: str, power_state: str = "standby") -> None:
+        self.device = device
+        self.power_state = power_state if power_state in ("standby", "unknown") else "standby"
+        if self.power_state == "unknown":
+            msg = f"硬盘 {device} 当前电源状态未知（可能处于休眠态），请确认后继续启动 SMART 自检"
+        else:
+            msg = f"硬盘 {device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检"
+        super().__init__(msg)
+
+
+class SmartTestConflictError(Exception):
+    """Raised when a SMART self-test is already running on the target physical drive."""
+
+    def __init__(self, device: str) -> None:
+        self.device = device
+        super().__init__(f"硬盘 {device} 已有正在进行的 SMART 自检任务")
+
+
+def _normalize_physical_disk_name(raw_device: Any) -> str:
+    if not isinstance(raw_device, str):
+        raise ValueError("Field 'device' must be a string")
+    cleaned = raw_device.strip()
+    if cleaned.startswith("/dev/"):
+        cleaned = cleaned[5:]
+    if not PHYSICAL_DISK_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid physical disk device: {raw_device!r}")
+    return cleaned
+
+
+def _validate_webhook_url(raw_url: Any, *, required: bool) -> str:
+    if not isinstance(raw_url, str):
+        raise ValueError("Field 'webhook.url' must be a string")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        if required:
+            raise ValueError("启用 Webhook 时必须提供有效的 HTTP 或 HTTPS 地址")
+        return ""
+    if len(cleaned) > WEBHOOK_URL_MAX_LEN:
+        raise ValueError(f"Webhook URL length must be <= {WEBHOOK_URL_MAX_LEN}")
+    if any(ord(c) <= 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError("Webhook URL contains invalid control or whitespace characters")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Webhook URL scheme must be http or https")
+    if not parsed.hostname:
+        raise ValueError("Webhook URL must include a valid hostname")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("Webhook URL port out of range")
+    return cleaned
+
+
+def _default_webhook_sender(url: str, payload: dict[str, Any], timeout_sec: float = WEBHOOK_MAX_TIMEOUT_SEC) -> bool:
+    bounded_timeout = max(0.5, min(WEBHOOK_MAX_TIMEOUT_SEC, float(timeout_sec)))
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    req = _UrlRequest(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "xiaomi-device-manager",
+        },
+    )
+    try:
+        with _url_open(req, timeout=bounded_timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 0) or 0) < 400
+    except Exception:
+        return False
+
+
+def _default_smart_schedule() -> dict[str, Any]:
+    return {
+        "quick": {
+            "enabled": False,
+            "frequency": "weekly",
+            "dayOfWeek": 6,
+            "dayOfMonth": 1,
+            "hour": 3,
+            "minute": 0,
+        },
+        "extended": {
+            "enabled": False,
+            "frequency": "monthly",
+            "dayOfWeek": 6,
+            "dayOfMonth": 1,
+            "hour": 4,
+            "minute": 0,
+        },
+        "skipStandby": True,
+        "devices": [],
+        "lastRunSlots": {},
+    }
+
+
+def _validate_schedule_entry(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Field '{label}' must be an object")
+    unexpected = set(raw.keys()) - {"enabled", "frequency", "dayOfWeek", "dayOfMonth", "hour", "minute"}
+    if unexpected:
+        raise ValueError(f"Unexpected fields in '{label}': {', '.join(sorted(unexpected))}")
+    enabled = raw.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError(f"Field '{label}.enabled' must be a boolean")
+    frequency = raw.get("frequency")
+    if not isinstance(frequency, str) or frequency not in SMART_SCHEDULE_FREQUENCIES:
+        raise ValueError(f"Field '{label}.frequency' must be one of {', '.join(SMART_SCHEDULE_FREQUENCIES)}")
+    day_of_week = raw.get("dayOfWeek", 0)
+    if type(day_of_week) is not int or not (0 <= day_of_week <= 6):
+        raise ValueError(f"Field '{label}.dayOfWeek' must be an integer between 0 and 6")
+    day_of_month = raw.get("dayOfMonth", 1)
+    if type(day_of_month) is not int or not (1 <= day_of_month <= 28):
+        raise ValueError(f"Field '{label}.dayOfMonth' must be an integer between 1 and 28")
+    hour = raw.get("hour", 3)
+    if type(hour) is not int or not (0 <= hour <= 23):
+        raise ValueError(f"Field '{label}.hour' must be an integer between 0 and 23")
+    minute = raw.get("minute", 0)
+    if type(minute) is not int or not (0 <= minute <= 59):
+        raise ValueError(f"Field '{label}.minute' must be an integer between 0 and 59")
+    return {
+        "enabled": enabled,
+        "frequency": frequency,
+        "dayOfWeek": day_of_week,
+        "dayOfMonth": day_of_month,
+        "hour": hour,
+        "minute": minute,
+    }
+
+
+def _ata_log_entry_matches_test_type(entry: dict[str, Any], test_type: str) -> bool | None:
+    """Return True if an ATA self-test log entry matches test_type ('short'|'long'),
+    False if it explicitly belongs to a different test type, or None if type metadata is absent."""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    raw_type = entry.get("type")
+    if isinstance(raw_type, dict):
+        type_str = str(raw_type.get("string") or "").strip().lower()
+        type_val = raw_type.get("value")
+    elif isinstance(raw_type, str):
+        type_str = raw_type.strip().lower()
+        type_val = None
+    else:
+        return None
+
+    if type_str:
+        is_short = "short" in type_str
+        is_extended = "extended" in type_str or "long" in type_str
+        if test_type == "short":
+            if is_short:
+                return True
+            if is_extended or "conveyance" in type_str or "selective" in type_str:
+                return False
+            return None
+        if test_type == "long":
+            if is_extended:
+                return True
+            if is_short or "conveyance" in type_str or "selective" in type_str:
+                return False
+            return None
+    if isinstance(type_val, int) and not isinstance(type_val, bool):
+        if test_type == "short":
+            if type_val in (1, 129):
+                return True
+            if type_val in (2, 3, 4, 130, 131, 132):
+                return False
+        elif test_type == "long":
+            if type_val in (2, 130):
+                return True
+            if type_val in (1, 3, 4, 129, 131, 132):
+                return False
+    return None
+
+
+def _nvme_log_entry_matches_test_type(entry: dict[str, Any], test_type: str) -> bool | None:
+    """Return True if an NVMe self-test log entry matches test_type ('short'|'long'),
+    False if it explicitly belongs to a different test type, or None if type metadata is absent."""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    raw_code = entry.get("self_test_code")
+    if isinstance(raw_code, dict):
+        code_str = str(raw_code.get("string") or "").strip().lower()
+        code_val = raw_code.get("value")
+    elif isinstance(raw_code, str):
+        code_str = raw_code.strip().lower()
+        code_val = None
+    else:
+        return None
+
+    if code_str:
+        if test_type == "short":
+            if "short" in code_str:
+                return True
+            if "extended" in code_str or "long" in code_str:
+                return False
+        elif test_type == "long":
+            if "extended" in code_str or "long" in code_str:
+                return True
+            if "short" in code_str:
+                return False
+    if isinstance(code_val, int) and not isinstance(code_val, bool):
+        if test_type == "short":
+            if code_val == 1:
+                return True
+            if code_val == 2:
+                return False
+        elif test_type == "long":
+            if code_val == 2:
+                return True
+            if code_val == 1:
+                return False
+    return None
+
+
+def _extract_selftest_log_fingerprint(smart_payload: dict[str, Any]) -> str | None:
+    """Return a canonical fingerprint of the latest ATA or NVMe self-test log table state,
+    or None if no self-test log section is present in smart_payload."""
+    ata_std = _as_dict(_as_dict(smart_payload.get("ata_smart_self_test_log")).get("standard"))
+    if "table" in ata_std or "count" in ata_std:
+        table = ata_std.get("table")
+        if isinstance(table, list) and table and isinstance(table[0], dict):
+            first = table[0]
+            sig = {
+                "kind": "ata",
+                "count": ata_std.get("count", len(table)),
+                "len": len(table),
+                "type": first.get("type"),
+                "status": first.get("status"),
+                "lifetime_hours": first.get("lifetime_hours"),
+                "lba_of_first_error": first.get("lba_of_first_error"),
+            }
+            return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+        return json.dumps({"kind": "ata", "count": ata_std.get("count", 0), "len": 0}, sort_keys=True)
+
+    nvme_log = _as_dict(smart_payload.get("nvme_self_test_log"))
+    if nvme_log and ("table" in nvme_log or "current_self_test_operation" in nvme_log):
+        nvme_table = nvme_log.get("table")
+        if isinstance(nvme_table, list) and nvme_table and isinstance(nvme_table[0], dict):
+            first = nvme_table[0]
+            sig = {
+                "kind": "nvme",
+                "len": len(nvme_table),
+                "self_test_code": first.get("self_test_code"),
+                "self_test_result": first.get("self_test_result"),
+                "power_on_hours": first.get("power_on_hours"),
+                "nsid": first.get("nsid"),
+                "failing_lba": first.get("failing_lba"),
+            }
+            return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+        return json.dumps({"kind": "nvme", "len": 0}, sort_keys=True)
+
+    return None
+
+
+def _parse_smart_selftest_progress(
+    smart_payload: dict[str, Any],
+    test_type: str,
+    started_at_ms: int,
+    now_ms: int,
+    estimated_duration_sec: int,
+    *,
+    read_failed: bool = False,
+    observed_running: bool = False,
+    baseline_log_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Parse ATA or NVMe self-test execution progress and completion status from smartctl -j output.
+
+    Only attributes a completion ('passed') to the current round when either:
+    - a running -> completed transition was observed in this round (observed_running=True), or
+    - a newly added log entry compared to baseline_log_fingerprint explicitly matches test_type.
+    Explicit current ATA interruption/abort/failure always takes precedence over older log entries.
+    """
+    current_fp = _extract_selftest_log_fingerprint(smart_payload)
+    log_changed = (
+        baseline_log_fingerprint is not None
+        and current_fp is not None
+        and current_fp != baseline_log_fingerprint
+    )
+
+    # Check ATA self-test status first
+    ata_status = _as_dict(_as_dict(smart_payload.get("ata_smart_data")).get("self_test")).get("status")
+    if isinstance(ata_status, dict):
+        rem_pct = ata_status.get("remaining_percent")
+        status_str = str(ata_status.get("string") or "").strip()
+        status_lower = status_str.lower()
+        passed = ata_status.get("passed")
+        val = ata_status.get("value")
+        # ATA: remaining_percent present and > 0 (or value 240..255 means in-progress)
+        in_progress = (
+            (isinstance(rem_pct, (int, float)) and not isinstance(rem_pct, bool) and 0 < float(rem_pct) <= 100)
+            or (isinstance(val, int) and not isinstance(val, bool) and 240 <= val <= 255)
+            or "in progress" in status_lower
+        )
+        if in_progress:
+            rem_f = float(rem_pct) if isinstance(rem_pct, (int, float)) and not isinstance(rem_pct, bool) else 50.0
+            progress = max(0, min(99, int(round(100.0 - rem_f))))
+            rem_sec = max(1, int(round(estimated_duration_sec * (rem_f / 100.0))))
+            return {
+                "running": True,
+                "observedRunning": True,
+                "progressPercent": progress,
+                "remainingSec": rem_sec,
+                "status": "running",
+                "detail": status_str or f"正在执行（已完成 {progress}%）",
+            }
+        # Current ata_smart_data.self_test.status interruption/abort/failure ALWAYS takes
+        # precedence over older entries in ata_smart_self_test_log.standard.table.
+        # ATA status codes: 0x10..0x1F (16..31) aborted by host, 0x20..0x2F (32..47) interrupted by reset.
+        if (
+            (isinstance(val, int) and not isinstance(val, bool) and 16 <= val <= 47)
+            or "aborted" in status_lower
+            or "interrupted" in status_lower
+            or "reset" in status_lower
+        ):
+            return {
+                "running": False,
+                "observedRunning": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "aborted",
+                "detail": status_str or "自检已中止或被中断",
+            }
+        if (
+            passed is False
+            or (isinstance(val, int) and not isinstance(val, bool) and 48 <= val <= 143)
+            or "failed" in status_lower
+            or "fatal" in status_lower
+        ):
+            return {
+                "running": False,
+                "observedRunning": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "failed",
+                "detail": status_str or "SMART 自检未通过",
+            }
+
+        # Check latest log entry ONLY when it explicitly matches test_type (True, not False/None)
+        # AND is attributable to this round (newly added vs pre-start baseline or observed running).
+        table = _as_dict(_as_dict(smart_payload.get("ata_smart_self_test_log")).get("standard")).get("table")
+        latest_entry = table[0] if isinstance(table, list) and table and isinstance(table[0], dict) else {}
+        latest_type_match = _ata_log_entry_matches_test_type(latest_entry, test_type)
+        latest_attributable = bool(latest_entry) and latest_type_match is True and (observed_running or log_changed)
+
+        if latest_attributable:
+            latest_status = _as_dict(latest_entry.get("status"))
+            latest_passed = latest_status.get("passed")
+            latest_val = latest_status.get("value")
+            latest_str = str(latest_status.get("string") or "").strip()
+            latest_lower = latest_str.lower()
+            if latest_status:
+                if (
+                    (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 16 <= latest_val <= 47)
+                    or "aborted" in latest_lower
+                    or "interrupted" in latest_lower
+                    or "reset" in latest_lower
+                ):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "aborted",
+                        "detail": latest_str or "自检已中止或被中断",
+                    }
+                if (
+                    latest_passed is False
+                    or (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 48 <= latest_val <= 143)
+                    or "failed" in latest_lower
+                    or "fatal" in latest_lower
+                ):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "failed",
+                        "detail": latest_str or "SMART 自检未通过",
+                    }
+                if latest_passed is True or "completed without error" in latest_lower:
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "passed",
+                        "detail": latest_str or status_str or "自检完成，未发现错误",
+                    }
+
+        # ATA status value=0/passed=true also means "no self-test has ever been run" (ataprint.cpp),
+        # so only accept it without a new matching log entry when we observed running -> completed
+        # in this round and there is no conflicting/untyped log entry.
+        ata_explicit_pass = passed is True or "completed without error" in status_lower
+        if observed_running and ata_explicit_pass and not latest_entry:
+            return {
+                "running": False,
+                "observedRunning": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "passed",
+                "detail": status_str or "自检完成，未发现错误",
+            }
+
+    # Check NVMe self-test log
+    nvme_log = _as_dict(smart_payload.get("nvme_self_test_log"))
+    if nvme_log:
+        cur_op = _as_dict(nvme_log.get("current_self_test_operation"))
+        op_val = cur_op.get("value")
+        if isinstance(op_val, int) and op_val in (1, 2):
+            raw_comp = nvme_log.get("current_self_test_completion_percent")
+            progress = (
+                max(0, min(99, int(raw_comp)))
+                if isinstance(raw_comp, (int, float)) and not isinstance(raw_comp, bool)
+                else 0
+            )
+            rem_sec = max(1, int(round(estimated_duration_sec * ((100 - progress) / 100.0))))
+            return {
+                "running": True,
+                "observedRunning": True,
+                "progressPercent": progress,
+                "remainingSec": rem_sec,
+                "status": "running",
+                "detail": str(cur_op.get("string") or f"NVMe 自检进行中（{progress}%）"),
+            }
+        nvme_table = nvme_log.get("table")
+        if isinstance(nvme_table, list) and nvme_table and isinstance(nvme_table[0], dict):
+            nvme_type_match = _nvme_log_entry_matches_test_type(nvme_table[0], test_type)
+            if nvme_type_match is True and (observed_running or log_changed):
+                res_dict = _as_dict(nvme_table[0].get("self_test_result"))
+                res_val = res_dict.get("value")
+                res_str = str(res_dict.get("string") or "").strip()
+                if res_val == 0:
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "passed",
+                        "detail": res_str or "NVMe 自检完成，未发现错误",
+                    }
+                if res_val in (1, 2):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "aborted",
+                        "detail": res_str or "NVMe 自检已中止",
+                    }
+                if isinstance(res_val, int):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "failed",
+                        "detail": res_str or "NVMe 自检异常",
+                    }
+
+    # Fallback: keep waiting until estimated duration elapses when no attributable round result yet
+    elapsed_sec = max(0.0, (now_ms - started_at_ms) / 1000.0)
+    if elapsed_sec < max(5.0, float(estimated_duration_sec)):
+        progress = max(0, min(95, int((elapsed_sec / max(1.0, float(estimated_duration_sec))) * 100)))
+        rem_sec = max(1, int(estimated_duration_sec - elapsed_sec))
+        return {
+            "running": True,
+            "observedRunning": False,
+            "progressPercent": progress,
+            "remainingSec": rem_sec,
+            "status": "running",
+            "detail": f"正在执行 {'快速' if test_type == 'short' else '扩展'}自检",
+        }
+    return {
+        "running": False,
+        "observedRunning": False,
+        "progressPercent": 100,
+        "remainingSec": 0,
+        "status": "unknown",
+        "detail": "无法读取自检结果（结果未确认）" if read_failed else "未识别到本轮自检结果（结果未确认）",
+    }
+
+
+def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
+    """Return True only when smartctl -n standby,0,2 (STATUS2) can guarantee non-waking
+    exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only.
+    Missing or empty transport metadata is treated as unknown (never guessed from device name)."""
+    del disk_name
+    raw_tran = blk.get("tran")
+    tran = raw_tran.strip().lower() if isinstance(raw_tran, str) else ""
+    return tran in ("sata", "ata")
+
+
+class SmartSelfTestManager:
+    """Manages on-demand and scheduled SMART self-tests, progress polling, and persistent history."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        smartctl_bin: str = "/usr/sbin/smartctl",
+        cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
+        wall_clock: Callable[[], float] = time.time,
+        notifier: Any = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.smartctl_bin = smartctl_bin
+        self.cmd_runner = cmd_runner
+        self.wall_clock = wall_clock
+        self.notifier = notifier
+        self.logger = logger
+        self.schedule_file = state_dir / "smart-schedule.json"
+        self.history_file = state_dir / "smart-history.json"
+
+        self._state_lock = threading.Lock()
+        self._launch_lock = threading.Lock()
+        self._active_tests: dict[str, dict[str, Any]] = {}
+        self._schedule: dict[str, Any] = self._load_schedule()
+        self._history: list[dict[str, Any]] = self._load_history()
+
+    def _load_schedule(self) -> dict[str, Any]:
+        default = _default_smart_schedule()
+        try:
+            raw_bytes = _read_regular_file_bytes(self.schedule_file, max_bytes=32768)
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(parsed, dict):
+                quick = _validate_schedule_entry(parsed.get("quick", default["quick"]), "quick")
+                extended = _validate_schedule_entry(parsed.get("extended", default["extended"]), "extended")
+                skip_standby = bool(parsed.get("skipStandby", True))
+                raw_devices = parsed.get("devices", [])
+                devices: list[str] = []
+                if isinstance(raw_devices, list):
+                    for d in raw_devices:
+                        try:
+                            devices.append(f"/dev/{_normalize_physical_disk_name(d)}")
+                        except ValueError:
+                            continue
+                raw_slots = parsed.get("lastRunSlots", {})
+                slots = (
+                    {str(k): str(v) for k, v in raw_slots.items() if k in ("quick", "extended") and isinstance(v, str)}
+                    if isinstance(raw_slots, dict)
+                    else {}
+                )
+                return {
+                    "quick": quick,
+                    "extended": extended,
+                    "skipStandby": skip_standby,
+                    "devices": sorted(set(devices)),
+                    "lastRunSlots": slots,
+                }
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            pass
+        return default
+
+    def _save_schedule_locked(self) -> None:
+        _atomic_write_json(self.schedule_file, self._schedule, mode=0o600)
+
+    def _load_history(self) -> list[dict[str, Any]]:
+        try:
+            raw_bytes = _read_regular_file_bytes(self.history_file, max_bytes=256 * 1024)
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)][:SMART_HISTORY_MAX_ITEMS]
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            pass
+        return []
+
+    def _save_history_locked(self) -> None:
+        try:
+            _atomic_write_json(self.history_file, self._history[:SMART_HISTORY_MAX_ITEMS], mode=0o600)
+        except OSError:
+            pass
+
+    def _discover_physical_disks(self) -> dict[str, dict[str, Any]]:
+        rc, out, _err = self.cmd_runner(
+            ["lsblk", "-b", "-J", "-o", "NAME,TYPE,MODEL,SERIAL,TRAN"],
+            5.0,
+        )
+        if rc != 0 or not out.strip():
+            return {}
+        try:
+            parsed = json.loads(out)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return {}
+        block_devices = parsed.get("blockdevices") if isinstance(parsed, dict) else None
+        if not isinstance(block_devices, list):
+            return {}
+        disks: dict[str, dict[str, Any]] = {}
+        for blk in block_devices:
+            if not isinstance(blk, dict):
+                continue
+            name = str(blk.get("name") or "")
+            if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
+                continue
+            disk_info: dict[str, Any] = {
+                "model": str(blk.get("model") or "").strip() or "未知型号",
+                "serial": str(blk.get("serial") or "").strip(),
+                "supportsStrictAtaNocheck": _supports_strict_ata_nocheck(name, blk),
+            }
+            if "tran" in blk:
+                disk_info["tran"] = str(blk.get("tran") or "").strip().lower()
+            disks[name] = disk_info
+        return disks
+
+    def _probe_drive_power_state(self, disk_name: str) -> str:
+        # Specify STATUS2=2 so smartctl exits immediately if the device does not
+        # support CHECK POWER MODE or returns an unknown power mode (smartctl(8) -n).
+        rc, out, _err = self.cmd_runner(
+            [self.smartctl_bin, "-n", "standby,0,2", "-i", "-j", f"/dev/{disk_name}"],
+            8.0,
+        )
+        try:
+            payload = json.loads(out) if out.strip() else {}
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        return _parse_smart_power_state(rc, payload)
+
+    def _probe_selftest_log_baseline(self, device_path: str) -> str | None:
+        rc, out, _err = self.cmd_runner(
+            [self.smartctl_bin, "-n", "standby,0,2", "-l", "selftest", "-j", device_path],
+            8.0,
+        )
+        if rc != 0 or not out.strip():
+            return None
+        try:
+            payload = json.loads(out)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return _extract_selftest_log_fingerprint(payload)
+
+    @staticmethod
+    def _public_active_record(rec: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in rec.items() if not k.startswith("_")}
+
+    def _notify_test(
+        self,
+        disk_name: str,
+        test_type: str,
+        status: str,
+        *,
+        percent: float | None = None,
+        detail: str = "",
+        error: str | None = None,
+    ) -> None:
+        if self.notifier is None:
+            return
+        type_label = "快速自检" if test_type == "short" else "扩展自检"
+        self.notifier.upsert(
+            f"smart-test:{disk_name}",
+            title=f"硬盘 /dev/{disk_name} SMART {type_label}",
+            status=status,
+            stage=status,
+            percent=percent,
+            detail=detail,
+            error=error,
+        )
+
+    def _record_history_locked(self, entry: dict[str, Any]) -> None:
+        self._history.insert(0, entry)
+        del self._history[SMART_HISTORY_MAX_ITEMS:]
+        self._save_history_locked()
+
+    def start_test(
+        self,
+        raw_device: Any,
+        test_type: str,
+        *,
+        confirm_wake: bool = False,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        if test_type not in ("short", "long"):
+            raise ValueError("Field 'action' must be 'short', 'long', or 'abort'")
+        disk_name = _normalize_physical_disk_name(raw_device)
+        device_path = f"/dev/{disk_name}"
+
+        with self._launch_lock:
+            discovered = self._discover_physical_disks()
+            if disk_name not in discovered:
+                raise ValueError(f"Physical disk {device_path} was not found by lsblk")
+
+            with self._state_lock:
+                if device_path in self._active_tests:
+                    raise SmartTestConflictError(device_path)
+                skip_standby = bool(self._schedule.get("skipStandby", True)) if source == "scheduled" else False
+
+            if source == "scheduled" and skip_standby and not discovered[disk_name].get("supportsStrictAtaNocheck", False):
+                power_state = "unknown"
+            else:
+                power_state = self._probe_drive_power_state(disk_name)
+
+            if power_state != "active":
+                if source == "scheduled":
+                    if skip_standby:
+                        _dm_log(
+                            self.logger,
+                            logging.INFO,
+                            "smart_scheduled_test_skipped_non_active",
+                            device=device_path,
+                            test_type=test_type,
+                            power_state=power_state,
+                        )
+                        return {
+                            "skipped": True,
+                            "reason": power_state,
+                            "powerState": power_state,
+                            "device": device_path,
+                        }
+                elif not confirm_wake:
+                    raise StandbyConfirmRequiredError(device_path, power_state=power_state)
+
+            baseline_fp = self._probe_selftest_log_baseline(device_path) if power_state == "active" else None
+
+            rc, out, err = self.cmd_runner([self.smartctl_bin, "-t", test_type, device_path], 10.0)
+            if rc != 0:
+                detail_msg = (err or out or f"smartctl exited with code {rc}").strip()[:240]
+                raise RuntimeError(f"启动 {device_path} SMART 自检失败：{detail_msg}")
+
+            # Estimate duration (2 min for short, 60 min for long unless output specifies minutes)
+            est_sec = 120 if test_type == "short" else 3600
+            m = re.search(r"Please wait\s+(\d+)\s+minutes?", out, re.IGNORECASE)
+            if m:
+                try:
+                    est_sec = max(60, int(m.group(1)) * 60)
+                except ValueError:
+                    pass
+
+            now_ms = int(self.wall_clock() * 1000)
+            active_record = {
+                "id": f"st-{now_ms}-{secrets.token_hex(3)}",
+                "device": device_path,
+                "model": discovered[disk_name]["model"],
+                "testType": test_type,
+                "source": source,
+                "status": "running",
+                "startedAtMs": now_ms,
+                "updatedAtMs": now_ms,
+                "progressPercent": 0,
+                "estimatedDurationSec": est_sec,
+                "remainingSec": est_sec,
+                "detail": f"已启动 {'快速' if test_type == 'short' else '扩展'}自检",
+                "_observedRunning": False,
+                "_baselineLogFingerprint": baseline_fp,
+            }
+            with self._state_lock:
+                self._active_tests[device_path] = active_record
+
+            self._notify_test(
+                disk_name,
+                test_type,
+                "running",
+                percent=0.0,
+                detail=active_record["detail"],
+            )
+            _dm_log(
+                self.logger,
+                logging.INFO,
+                "smart_test_started",
+                device=device_path,
+                test_type=test_type,
+                source=source,
+                persist=True,
+            )
+            return {"skipped": False, "test": copy_snapshot(self._public_active_record(active_record))}
+
+    def abort_test(self, raw_device: Any) -> dict[str, Any]:
+        disk_name = _normalize_physical_disk_name(raw_device)
+        device_path = f"/dev/{disk_name}"
+
+        with self._launch_lock:
+            discovered = self._discover_physical_disks()
+            if disk_name not in discovered:
+                raise ValueError(f"Physical disk {device_path} was not found by lsblk")
+
+            rc, out, err = self.cmd_runner([self.smartctl_bin, "-X", device_path], 10.0)
+            if rc != 0:
+                detail_msg = (err or out or f"smartctl exited with code {rc}").strip()[:240]
+                raise RuntimeError(f"中止 {device_path} SMART 自检失败：{detail_msg}")
+
+            now_ms = int(self.wall_clock() * 1000)
+            aborted_entry: dict[str, Any] | None = None
+            with self._state_lock:
+                active = self._active_tests.pop(device_path, None)
+                if active is not None:
+                    aborted_entry = {
+                        "id": active["id"],
+                        "device": device_path,
+                        "model": active.get("model", discovered[disk_name]["model"]),
+                        "testType": active["testType"],
+                        "source": active.get("source", "manual"),
+                        "status": "aborted",
+                        "startedAtMs": active["startedAtMs"],
+                        "finishedAtMs": now_ms,
+                        "detail": "已由管理员手动中止",
+                    }
+                    self._record_history_locked(aborted_entry)
+
+            if aborted_entry is not None:
+                self._notify_test(
+                    disk_name,
+                    aborted_entry["testType"],
+                    "interrupted",
+                    detail=aborted_entry["detail"],
+                )
+            _dm_log(
+                self.logger,
+                logging.INFO,
+                "smart_test_aborted",
+                device=device_path,
+                persist=True,
+            )
+            return {"aborted": True, "device": device_path}
+
+    def poll_active_tests(self) -> None:
+        with self._state_lock:
+            active_items = [dict(v) for v in self._active_tests.values()]
+        if not active_items:
+            return
+
+        for item in active_items:
+            device_path = str(item["device"])
+            disk_name = device_path.removeprefix("/dev/")
+            rc, out, _err = self.cmd_runner(
+                [self.smartctl_bin, "-n", "standby,0,2", "-c", "-l", "selftest", "-j", device_path],
+                8.0,
+            )
+            try:
+                smart_payload = json.loads(out) if out.strip() else {}
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                smart_payload = {}
+            if not isinstance(smart_payload, dict):
+                smart_payload = {}
+
+            now_ms = int(self.wall_clock() * 1000)
+            parsed = _parse_smart_selftest_progress(
+                smart_payload,
+                item["testType"],
+                int(item["startedAtMs"]),
+                now_ms,
+                int(item.get("estimatedDurationSec") or 120),
+                read_failed=(rc != 0),
+                observed_running=bool(item.get("_observedRunning", False)),
+                baseline_log_fingerprint=item.get("_baselineLogFingerprint"),
+            )
+            if parsed["running"]:
+                with self._state_lock:
+                    cur = self._active_tests.get(device_path)
+                    if cur is not None and cur.get("id") == item["id"]:
+                        cur["progressPercent"] = parsed["progressPercent"]
+                        cur["remainingSec"] = parsed["remainingSec"]
+                        cur["updatedAtMs"] = now_ms
+                        cur["detail"] = parsed["detail"]
+                        if parsed.get("observedRunning"):
+                            cur["_observedRunning"] = True
+                self._notify_test(
+                    disk_name,
+                    item["testType"],
+                    "running",
+                    percent=float(parsed["progressPercent"]),
+                    detail=parsed["detail"],
+                )
+            else:
+                terminal_status = parsed["status"]
+                history_entry = {
+                    "id": item["id"],
+                    "device": device_path,
+                    "model": item.get("model", "未知型号"),
+                    "testType": item["testType"],
+                    "source": item.get("source", "manual"),
+                    "status": terminal_status,
+                    "startedAtMs": item["startedAtMs"],
+                    "finishedAtMs": now_ms,
+                    "detail": parsed["detail"],
+                }
+                with self._state_lock:
+                    cur = self._active_tests.get(device_path)
+                    if cur is not None and cur.get("id") == item["id"]:
+                        self._active_tests.pop(device_path, None)
+                        self._record_history_locked(history_entry)
+                notif_status = (
+                    "succeeded"
+                    if terminal_status == "passed"
+                    else "interrupted"
+                    if terminal_status in ("aborted", "unknown")
+                    else "failed"
+                )
+                self._notify_test(
+                    disk_name,
+                    item["testType"],
+                    notif_status,
+                    percent=100.0 if notif_status == "succeeded" else None,
+                    detail=parsed["detail"],
+                    error=parsed["detail"] if notif_status == "failed" else None,
+                )
+
+    def update_schedule(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("Schedule payload must be a JSON object")
+        unexpected = set(body.keys()) - {"quick", "extended", "skipStandby", "devices"}
+        if unexpected:
+            raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected))}")
+        quick = _validate_schedule_entry(body.get("quick"), "quick")
+        extended = _validate_schedule_entry(body.get("extended"), "extended")
+        skip_standby = body.get("skipStandby")
+        if not isinstance(skip_standby, bool):
+            raise ValueError("Field 'skipStandby' must be a boolean")
+        raw_devices = body.get("devices", [])
+        if not isinstance(raw_devices, list) or len(raw_devices) > 32:
+            raise ValueError("Field 'devices' must be a list of up to 32 disk paths")
+        devices = sorted({f"/dev/{_normalize_physical_disk_name(d)}" for d in raw_devices})
+
+        with self._state_lock:
+            prev_slots = dict(self._schedule.get("lastRunSlots") or {})
+            self._schedule = {
+                "quick": quick,
+                "extended": extended,
+                "skipStandby": skip_standby,
+                "devices": devices,
+                "lastRunSlots": prev_slots,
+            }
+            self._save_schedule_locked()
+            return copy_snapshot(self._schedule)
+
+    def tick_schedule(self) -> list[dict[str, Any]]:
+        now_dt = datetime.fromtimestamp(self.wall_clock())
+        slot_key = now_dt.strftime("%Y-%m-%dT%H:%M")
+        due_kinds: list[tuple[str, str]] = []
+        configured_devices: list[str] = []
+
+        with self._state_lock:
+            slots = self._schedule.setdefault("lastRunSlots", {})
+            for kind, test_type in (("quick", "short"), ("extended", "long")):
+                cfg = self._schedule.get(kind)
+                if not isinstance(cfg, dict) or not cfg.get("enabled"):
+                    continue
+                if slots.get(kind) == slot_key:
+                    continue
+                if int(cfg.get("hour", -1)) != now_dt.hour or int(cfg.get("minute", -1)) != now_dt.minute:
+                    continue
+                freq = cfg.get("frequency")
+                matched = False
+                if freq == "daily":
+                    matched = True
+                elif freq == "weekly" and int(cfg.get("dayOfWeek", -1)) == now_dt.weekday():
+                    matched = True
+                elif freq == "monthly" and int(cfg.get("dayOfMonth", -1)) == now_dt.day:
+                    matched = True
+                if matched:
+                    slots[kind] = slot_key
+                    due_kinds.append((kind, test_type))
+            if due_kinds:
+                configured_devices = list(self._schedule.get("devices") or [])
+                try:
+                    self._save_schedule_locked()
+                except OSError:
+                    pass
+
+        if not due_kinds:
+            return []
+
+        discovered = self._discover_physical_disks()
+        if not discovered:
+            return []
+        if configured_devices:
+            allowed_names = {d.removeprefix("/dev/") for d in configured_devices}
+            targets = [name for name in sorted(discovered) if name in allowed_names]
+        else:
+            targets = sorted(discovered)
+
+        results: list[dict[str, Any]] = []
+        for _kind, test_type in due_kinds:
+            for disk_name in targets:
+                try:
+                    res = self.start_test(disk_name, test_type, confirm_wake=False, source="scheduled")
+                    results.append(res)
+                except (SmartTestConflictError, StandbyConfirmRequiredError, RuntimeError, ValueError) as exc:
+                    _dm_log(
+                        self.logger,
+                        logging.WARNING,
+                        "smart_scheduled_test_skipped",
+                        device=f"/dev/{disk_name}",
+                        test_type=test_type,
+                        reason=str(exc),
+                    )
+        return results
+
+    def status(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "active": copy.deepcopy(
+                    {k: self._public_active_record(v) for k, v in self._active_tests.items()}
+                ),
+                "history": copy.deepcopy(self._history),
+                "schedule": copy.deepcopy(self._schedule),
+            }
+
+    def summary(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "activeCount": len(self._active_tests),
+                "activeDevices": sorted(self._active_tests.keys()),
+            }
+
+
+def _default_alert_rules() -> dict[str, Any]:
+    return {
+        "cooldownSec": ALERT_DEFAULT_COOLDOWN_SEC,
+        "webhook": {
+            "enabled": False,
+            "url": "",
+        },
+        "rules": {
+            "driveTemp": {"enabled": True, "warn": 50, "critical": 60},
+            "sensorTemp": {"enabled": True, "warn": 75, "critical": 85},
+            "badSectors": {"enabled": True, "warn": 1, "critical": 10},
+            "smartHealth": {"enabled": True},
+            "storageUsage": {"enabled": True, "warn": 80, "critical": 90},
+        },
+    }
+
+
+def _validate_threshold_rule(
+    raw: Any,
+    name: str,
+    *,
+    min_val: float,
+    max_val: float,
+    integer_only: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Rule '{name}' must be an object")
+    unexpected = set(raw.keys()) - {"enabled", "warn", "critical"}
+    if unexpected:
+        raise ValueError(f"Unexpected fields in rule '{name}': {', '.join(sorted(unexpected))}")
+    enabled = raw.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError(f"Field 'rules.{name}.enabled' must be a boolean")
+    warn = raw.get("warn")
+    crit = raw.get("critical")
+    if integer_only:
+        if type(warn) is not int or type(crit) is not int:
+            raise ValueError(f"Rule '{name}' thresholds must be integers")
+    else:
+        if (
+            not isinstance(warn, (int, float))
+            or isinstance(warn, bool)
+            or not math.isfinite(float(warn))
+            or not isinstance(crit, (int, float))
+            or isinstance(crit, bool)
+            or not math.isfinite(float(crit))
+        ):
+            raise ValueError(f"Rule '{name}' thresholds must be finite numbers")
+    if float(warn) < min_val or float(crit) > max_val or float(warn) >= float(crit):
+        raise ValueError(
+            f"Rule '{name}' thresholds must satisfy {min_val} <= warn < critical <= {max_val}"
+        )
+    return {
+        "enabled": enabled,
+        "warn": int(warn) if integer_only else round(float(warn), 1),
+        "critical": int(crit) if integer_only else round(float(crit), 1),
+    }
+
+
+def _validate_alert_rules_payload(body: Any) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("Alert rules payload must be a JSON object")
+    unexpected = set(body.keys()) - {"cooldownSec", "webhook", "rules"}
+    if unexpected:
+        raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected))}")
+
+    cooldown_sec = body.get("cooldownSec")
+    if type(cooldown_sec) is not int or not (ALERT_COOLDOWN_MIN_SEC <= cooldown_sec <= ALERT_COOLDOWN_MAX_SEC):
+        raise ValueError(
+            f"Field 'cooldownSec' must be an integer between {ALERT_COOLDOWN_MIN_SEC} and {ALERT_COOLDOWN_MAX_SEC}"
+        )
+
+    raw_webhook = body.get("webhook")
+    if not isinstance(raw_webhook, dict):
+        raise ValueError("Field 'webhook' must be an object")
+    wh_unexpected = set(raw_webhook.keys()) - {"enabled", "url"}
+    if wh_unexpected:
+        raise ValueError(f"Unexpected fields in 'webhook': {', '.join(sorted(wh_unexpected))}")
+    wh_enabled = raw_webhook.get("enabled")
+    if not isinstance(wh_enabled, bool):
+        raise ValueError("Field 'webhook.enabled' must be a boolean")
+    wh_url = _validate_webhook_url(raw_webhook.get("url", ""), required=wh_enabled)
+
+    raw_rules = body.get("rules")
+    if not isinstance(raw_rules, dict):
+        raise ValueError("Field 'rules' must be an object")
+    expected_rule_keys = {"driveTemp", "sensorTemp", "badSectors", "smartHealth", "storageUsage"}
+    rules_unexpected = set(raw_rules.keys()) - expected_rule_keys
+    if rules_unexpected:
+        raise ValueError(f"Unexpected rules: {', '.join(sorted(rules_unexpected))}")
+
+    raw_smart_health = raw_rules.get("smartHealth")
+    if not isinstance(raw_smart_health, dict) or not isinstance(raw_smart_health.get("enabled"), bool):
+        raise ValueError("Rule 'smartHealth' must be an object with boolean 'enabled'")
+    if set(raw_smart_health.keys()) - {"enabled"}:
+        raise ValueError("Unexpected fields in rule 'smartHealth'")
+
+    return {
+        "cooldownSec": cooldown_sec,
+        "webhook": {"enabled": wh_enabled, "url": wh_url},
+        "rules": {
+            "driveTemp": _validate_threshold_rule(raw_rules.get("driveTemp"), "driveTemp", min_val=20, max_val=100),
+            "sensorTemp": _validate_threshold_rule(raw_rules.get("sensorTemp"), "sensorTemp", min_val=30, max_val=120),
+            "badSectors": _validate_threshold_rule(
+                raw_rules.get("badSectors"), "badSectors", min_val=1, max_val=100000, integer_only=True
+            ),
+            "smartHealth": {"enabled": raw_smart_health["enabled"]},
+            "storageUsage": _validate_threshold_rule(raw_rules.get("storageUsage"), "storageUsage", min_val=10, max_val=100),
+        },
+    }
+
+
+class HardwareAlertManager:
+    """Evaluates hardware threshold rules with hysteresis, cooldowns, Hub notifications, and webhooks."""
+
+    _HYSTERESIS = {
+        "driveTemp": 2.0,
+        "sensorTemp": 3.0,
+        "badSectors": 0.0,
+        "storageUsage": 2.0,
+    }
+    _SEVERITY_RANK = {"ok": 0, "warning": 1, "critical": 2}
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        wall_clock: Callable[[], float] = time.time,
+        notifier: Any = None,
+        webhook_sender: Callable[[str, dict[str, Any], float], bool] | None = None,
+        webhook_timeout_sec: float = WEBHOOK_MAX_TIMEOUT_SEC,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.wall_clock = wall_clock
+        self.notifier = notifier
+        self.webhook_sender = webhook_sender or _default_webhook_sender
+        self.webhook_timeout_sec = max(0.5, min(WEBHOOK_MAX_TIMEOUT_SEC, float(webhook_timeout_sec)))
+        self.logger = logger
+        self.rules_file = state_dir / "alert-rules.json"
+        self.state_file = state_dir / "alert-state.json"
+
+        self._lock = threading.Lock()
+        self._webhook_sem = threading.Semaphore(WEBHOOK_MAX_CONCURRENT)
+        self._rules: dict[str, Any] = self._load_rules()
+        self._state: dict[str, Any] = self._load_state()
+        self._active_alerts: dict[str, dict[str, Any]] = {}
+
+    def _load_rules(self) -> dict[str, Any]:
+        try:
+            raw_bytes = _read_regular_file_bytes(self.rules_file, max_bytes=32768)
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            return _validate_alert_rules_payload(parsed)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return _default_alert_rules()
+
+    def _load_state(self) -> dict[str, Any]:
+        try:
+            raw_bytes = _read_regular_file_bytes(self.state_file, max_bytes=256 * 1024)
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(parsed, dict):
+                entries = parsed.get("entries")
+                events = parsed.get("recentEvents")
+                return {
+                    "entries": entries if isinstance(entries, dict) else {},
+                    "recentEvents": [e for e in events if isinstance(e, dict)][:ALERT_RECENT_EVENTS_MAX]
+                    if isinstance(events, list)
+                    else [],
+                }
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            pass
+        return {"entries": {}, "recentEvents": []}
+
+    def _save_state_locked(self) -> None:
+        try:
+            _atomic_write_json(self.state_file, self._state, mode=0o600)
+        except OSError:
+            pass
+
+    def update_rules(self, body: Any) -> dict[str, Any]:
+        validated = _validate_alert_rules_payload(body)
+        with self._lock:
+            self._rules = validated
+            _atomic_write_json(self.rules_file, self._rules, mode=0o600)
+            return self._status_locked()
+
+    def _classify_with_hysteresis(
+        self,
+        rule_key: str,
+        value: float,
+        warn: float,
+        critical: float,
+        prev_severity: str,
+    ) -> str:
+        hyst = self._HYSTERESIS.get(rule_key, 0.0)
+        if value >= critical:
+            return "critical"
+        if prev_severity == "critical" and value >= (critical - hyst):
+            return "critical"
+        if value >= warn:
+            return "warning"
+        if prev_severity in ("warning", "critical") and value >= (warn - hyst):
+            return "warning"
+        return "ok"
+
+    def _dispatch_webhook_async(self, url: str, event: dict[str, Any]) -> None:
+        if not self._webhook_sem.acquire(blocking=False):
+            _dm_log(self.logger, logging.WARNING, "alert_webhook_dropped_busy")
+            return
+
+        def _worker() -> None:
+            try:
+                ok = self.webhook_sender(url, event, self.webhook_timeout_sec)
+                if not ok:
+                    _dm_log(self.logger, logging.WARNING, "alert_webhook_delivery_failed", rule=event.get("rule"))
+            except Exception as exc:
+                _dm_log(
+                    self.logger,
+                    logging.WARNING,
+                    "alert_webhook_exception",
+                    rule=event.get("rule"),
+                    exc_type=type(exc).__name__,
+                )
+            finally:
+                self._webhook_sem.release()
+
+        threading.Thread(target=_worker, name="dm-alert-webhook", daemon=True).start()
+
+    def evaluate(
+        self,
+        live_snapshot: dict[str, Any] | None,
+        drives_snapshot: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        now_wall = float(self.wall_clock())
+        now_ms = int(now_wall * 1000)
+
+        with self._lock:
+            rules_cfg = copy_snapshot(self._rules)
+            entries: dict[str, Any] = self._state.setdefault("entries", {})
+            recent_events: list[dict[str, Any]] = self._state.setdefault("recentEvents", [])
+            cooldown_sec = int(rules_cfg["cooldownSec"])
+            rules = rules_cfg["rules"]
+
+            # Build list of observations: (alert_key, rule_key, target, severity, title, detail, value, threshold)
+            observations: list[tuple[str, str, str, str, str, str, Any, Any]] = []
+            seen_keys: set[str] = set()
+
+            if isinstance(live_snapshot, dict):
+                # 1. System temperature sensors
+                st_rule = rules["sensorTemp"]
+                if st_rule["enabled"]:
+                    for temp in _as_dict(live_snapshot.get("sensors")).get("temperatures") or []:
+                        if not isinstance(temp, dict):
+                            continue
+                        celsius = temp.get("celsius")
+                        if not isinstance(celsius, (int, float)) or isinstance(celsius, bool) or not math.isfinite(float(celsius)):
+                            continue
+                        target = str(temp.get("id") or temp.get("label") or "sensor")
+                        label = str(temp.get("label") or target)
+                        key = f"sensorTemp:{target}"
+                        seen_keys.add(key)
+                        prev_sev = str(_as_dict(entries.get(key)).get("severity") or "ok")
+                        sev = self._classify_with_hysteresis(
+                            "sensorTemp", float(celsius), float(st_rule["warn"]), float(st_rule["critical"]), prev_sev
+                        )
+                        thresh = st_rule["critical"] if sev == "critical" else st_rule["warn"]
+                        observations.append((
+                            key,
+                            "sensorTemp",
+                            label,
+                            sev,
+                            f"{'严重' if sev == 'critical' else '警告'}：温度传感器 {label} 过高",
+                            f"{label} 当前温度 {float(celsius):.1f}°C（阈值 {thresh}°C）",
+                            round(float(celsius), 1),
+                            thresh,
+                        ))
+
+                # 2. /nas/pool0 storage usage
+                su_rule = rules["storageUsage"]
+                if su_rule["enabled"]:
+                    storage = _as_dict(live_snapshot.get("storage"))
+                    pct = storage.get("percent")
+                    mount = str(storage.get("mount") or "/nas/pool0")
+                    if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)):
+                        key = f"storageUsage:{mount}"
+                        seen_keys.add(key)
+                        prev_sev = str(_as_dict(entries.get(key)).get("severity") or "ok")
+                        sev = self._classify_with_hysteresis(
+                            "storageUsage", float(pct), float(su_rule["warn"]), float(su_rule["critical"]), prev_sev
+                        )
+                        thresh = su_rule["critical"] if sev == "critical" else su_rule["warn"]
+                        observations.append((
+                            key,
+                            "storageUsage",
+                            mount,
+                            sev,
+                            f"{'严重' if sev == 'critical' else '警告'}：存储池 {mount} 空间不足",
+                            f"{mount} 已使用 {float(pct):.1f}%（阈值 {thresh}%）",
+                            round(float(pct), 1),
+                            thresh,
+                        ))
+
+            # 3. Drive rules (temperature, bad sectors, SMART health)
+            drives_fresh = (
+                isinstance(drives_snapshot, dict)
+                and bool(drives_snapshot.get("available"))
+                and drives_snapshot.get("stale") is not True
+            )
+            if drives_fresh:
+                cached_at_ms = drives_snapshot.get("cachedAtMs")
+                raw_ttl_sec = drives_snapshot.get("ttlSec")
+                max_age_ms = (
+                    float(raw_ttl_sec) * 1000.0
+                    if isinstance(raw_ttl_sec, (int, float))
+                    and not isinstance(raw_ttl_sec, bool)
+                    and math.isfinite(float(raw_ttl_sec))
+                    and float(raw_ttl_sec) > 0
+                    else 300_000.0
+                )
+                if (
+                    isinstance(cached_at_ms, (int, float))
+                    and not isinstance(cached_at_ms, bool)
+                    and math.isfinite(float(cached_at_ms))
+                    and (now_ms - float(cached_at_ms)) > max_age_ms
+                ):
+                    drives_fresh = False
+
+            if drives_fresh:
+                dt_rule = rules["driveTemp"]
+                bs_rule = rules["badSectors"]
+                sh_rule = rules["smartHealth"]
+                for drv in drives_snapshot.get("items") or []:
+                    if (
+                        not isinstance(drv, dict)
+                        or drv.get("standby")
+                        or drv.get("powerState") in ("standby", "unknown")
+                        or drv.get("smartAvailable") is False
+                    ):
+                        continue
+                    device = str(drv.get("device") or "")
+                    if not device:
+                        continue
+
+                    if dt_rule["enabled"]:
+                        dtemp = drv.get("temperatureCelsius")
+                        if isinstance(dtemp, (int, float)) and not isinstance(dtemp, bool) and math.isfinite(float(dtemp)):
+                            key = f"driveTemp:{device}"
+                            seen_keys.add(key)
+                            prev_sev = str(_as_dict(entries.get(key)).get("severity") or "ok")
+                            sev = self._classify_with_hysteresis(
+                                "driveTemp", float(dtemp), float(dt_rule["warn"]), float(dt_rule["critical"]), prev_sev
+                            )
+                            thresh = dt_rule["critical"] if sev == "critical" else dt_rule["warn"]
+                            observations.append((
+                                key,
+                                "driveTemp",
+                                device,
+                                sev,
+                                f"{'严重' if sev == 'critical' else '警告'}：硬盘 {device} 温度过高",
+                                f"硬盘 {device} 温度 {float(dtemp):.0f}°C（阈值 {thresh}°C）",
+                                round(float(dtemp), 1),
+                                thresh,
+                            ))
+
+                    if bs_rule["enabled"]:
+                        reallocated = drv.get("reallocatedSectors")
+                        pending = drv.get("pendingSectors")
+                        uncorr = drv.get("offlineUncorrectable")
+                        if any(isinstance(v, int) and not isinstance(v, bool) for v in (reallocated, pending, uncorr)):
+                            total_bad = sum(
+                                int(v) for v in (reallocated, pending, uncorr) if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                            )
+                            key = f"badSectors:{device}"
+                            seen_keys.add(key)
+                            prev_sev = str(_as_dict(entries.get(key)).get("severity") or "ok")
+                            sev = self._classify_with_hysteresis(
+                                "badSectors", float(total_bad), float(bs_rule["warn"]), float(bs_rule["critical"]), prev_sev
+                            )
+                            thresh = bs_rule["critical"] if sev == "critical" else bs_rule["warn"]
+                            observations.append((
+                                key,
+                                "badSectors",
+                                device,
+                                sev,
+                                f"{'严重' if sev == 'critical' else '警告'}：硬盘 {device} 检测到坏道扇区",
+                                f"硬盘 {device} 异常扇区合计 {total_bad}（阈值 {thresh}）",
+                                total_bad,
+                                thresh,
+                            ))
+
+                    if sh_rule["enabled"] and drv.get("smartPassed") is not None:
+                        key = f"smartHealth:{device}"
+                        seen_keys.add(key)
+                        sev = "critical" if drv.get("smartPassed") is False else "ok"
+                        observations.append((
+                            key,
+                            "smartHealth",
+                            device,
+                            sev,
+                            f"严重：硬盘 {device} SMART 健康检测失败",
+                            f"硬盘 {device} SMART 整体状态异常，请尽快备份数据并排查硬盘故障",
+                            False if sev == "critical" else True,
+                            True,
+                        ))
+
+            emitted: list[dict[str, Any]] = []
+            state_dirty = False
+            next_active: dict[str, dict[str, Any]] = {}
+
+            for key, rule_key, target, sev, title, detail, value, threshold in observations:
+                prev_entry = _as_dict(entries.get(key))
+                prev_sev = str(prev_entry.get("severity") or "ok")
+                last_notified = prev_entry.get("lastNotifiedAt")
+                last_notified_f = float(last_notified) if isinstance(last_notified, (int, float)) else None
+
+                if sev == "ok":
+                    if prev_sev != "ok":
+                        entries[key] = {
+                            "severity": "ok",
+                            "lastNotifiedAt": last_notified_f,
+                            "updatedAtMs": now_ms,
+                        }
+                        state_dirty = True
+                    continue
+
+                alert_item = {
+                    "key": key,
+                    "rule": rule_key,
+                    "target": target,
+                    "severity": sev,
+                    "title": title,
+                    "detail": detail,
+                    "value": value,
+                    "threshold": threshold,
+                    "updatedAtMs": now_ms,
+                }
+                next_active[key] = alert_item
+
+                escalated = self._SEVERITY_RANK[sev] > self._SEVERITY_RANK.get(prev_sev, 0)
+                cooldown_elapsed = last_notified_f is None or (now_wall - last_notified_f) >= cooldown_sec
+                if escalated or cooldown_elapsed:
+                    event = {
+                        "id": f"al-{now_ms}-{secrets.token_hex(3)}",
+                        "source": "devicemanager",
+                        "event": "hardware_alert",
+                        "key": key,
+                        "rule": rule_key,
+                        "target": target,
+                        "severity": sev,
+                        "title": title,
+                        "detail": detail,
+                        "value": value,
+                        "threshold": threshold,
+                        "timestampMs": now_ms,
+                    }
+                    entries[key] = {
+                        "severity": sev,
+                        "lastNotifiedAt": now_wall,
+                        "updatedAtMs": now_ms,
+                    }
+                    recent_events.insert(0, event)
+                    del recent_events[ALERT_RECENT_EVENTS_MAX:]
+                    emitted.append(event)
+                    state_dirty = True
+                elif prev_sev != sev:
+                    entries[key] = {
+                        "severity": sev,
+                        "lastNotifiedAt": last_notified_f,
+                        "updatedAtMs": now_ms,
+                    }
+                    state_dirty = True
+
+            # Preserve active alerts only for live-snapshot rules when live_snapshot was omitted.
+            # Stale/unavailable drive snapshots or standby/unknown drives are never kept as current facts.
+            for old_key, old_alert in self._active_alerts.items():
+                if old_key not in seen_keys:
+                    rk = old_alert.get("rule")
+                    if rk in rules and rules[rk].get("enabled"):
+                        if rk in ("sensorTemp", "storageUsage") and live_snapshot is None:
+                            next_active[old_key] = old_alert
+
+            self._active_alerts = next_active
+            if state_dirty:
+                self._save_state_locked()
+
+            webhook_cfg = rules_cfg["webhook"]
+
+        # Perform Hub Notification Center & Webhook dispatches outside self._lock
+        for event in emitted:
+            if self.notifier is not None:
+                self.notifier.upsert(
+                    f"alert:{event['key']}",
+                    title=event["title"],
+                    status="failed" if event["severity"] == "critical" else "interrupted",
+                    stage=event["severity"],
+                    detail=event["detail"],
+                    error=event["detail"] if event["severity"] == "critical" else None,
+                )
+            if webhook_cfg["enabled"] and webhook_cfg["url"]:
+                self._dispatch_webhook_async(webhook_cfg["url"], event)
+
+        return emitted
+
+    def _status_locked(self) -> dict[str, Any]:
+        active_list = sorted(
+            self._active_alerts.values(),
+            key=lambda item: (0 if item.get("severity") == "critical" else 1, str(item.get("key") or "")),
+        )
+        return {
+            "rules": copy.deepcopy(self._rules),
+            "activeAlerts": copy.deepcopy(active_list),
+            "recentEvents": copy.deepcopy(self._state.get("recentEvents") or []),
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._status_locked()
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            active_list = sorted(
+                self._active_alerts.values(),
+                key=lambda item: (0 if item.get("severity") == "critical" else 1, str(item.get("key") or "")),
+            )
+            crit = sum(1 for a in active_list if a.get("severity") == "critical")
+            warn = sum(1 for a in active_list if a.get("severity") == "warning")
+            return {
+                "activeCount": len(active_list),
+                "criticalCount": crit,
+                "warningCount": warn,
+                "activeAlerts": copy_snapshot(active_list),
+            }
+
+
 class DeviceMonitorBackend:
     """Unified collector, cache manager, history recorder, and UPS coordinator."""
 
@@ -1199,6 +2790,8 @@ class DeviceMonitorBackend:
         history_interval_sec: int = 60,
         max_history_points: int = 1440,
         logger: logging.Logger | None = None,
+        notification_reporter: Any = None,
+        webhook_sender: Callable[[str, dict[str, Any], float], bool] | None = None,
     ) -> None:
         self.state_dir = state_dir
         self.logger = logger
@@ -1235,6 +2828,8 @@ class DeviceMonitorBackend:
         self._drive_cache: dict[str, Any] | None = None
         self._drive_cache_clock: float | None = None
         self._drive_refreshing: bool = False
+        self._bg_drive_cache: dict[str, Any] | None = None
+        self._bg_drive_cache_clock: float | None = None
 
         self._docker_lock = threading.Lock()
         self._docker_probe_lock = threading.Lock()
@@ -1266,6 +2861,59 @@ class DeviceMonitorBackend:
             shutdown_executor=shutdown_executor,
             logger=logger,
         )
+        self._owns_notifier = notification_reporter is None and _HubNotificationReporter is not None
+        self.notifier = (
+            notification_reporter
+            if notification_reporter is not None
+            else (_HubNotificationReporter("devicemanager", "设备管家") if _HubNotificationReporter is not None else None)
+        )
+        self.smart_tests = SmartSelfTestManager(
+            state_dir=state_dir,
+            smartctl_bin=smartctl_bin,
+            cmd_runner=cmd_runner,
+            wall_clock=wall_clock,
+            notifier=self.notifier,
+            logger=logger,
+        )
+        self.alerts = HardwareAlertManager(
+            state_dir=state_dir,
+            wall_clock=wall_clock,
+            notifier=self.notifier,
+            webhook_sender=webhook_sender,
+            logger=logger,
+        )
+
+    def close(self) -> None:
+        if self._owns_notifier and self.notifier is not None:
+            try:
+                self.notifier.close(timeout=1.5)
+            except Exception:
+                pass
+
+    def get_cached_drives(self) -> dict[str, Any] | None:
+        now_bt = self.clock()
+        with self._drive_lock:
+            if (
+                self._drive_cache is not None
+                and self._drive_cache_clock is not None
+                and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+            ):
+                return copy_snapshot(self._drive_cache)
+            if (
+                self._bg_drive_cache is not None
+                and self._bg_drive_cache_clock is not None
+                and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+            ):
+                return copy_snapshot(self._bg_drive_cache)
+            return None
+
+    def run_diagnostics_tick(self) -> None:
+        """Poll active SMART self-tests, evaluate schedules, and run alert rules with strict non-waking drive cache."""
+        self.smart_tests.poll_active_tests()
+        self.smart_tests.tick_schedule()
+        snap = self.get_live_snapshot()
+        drives_snap = self.collect_drives(force=False, strict_nocheck=True)
+        self.alerts.evaluate(snap, drives_snap)
 
     def _load_history(self) -> list[dict[str, Any]]:
         if self.max_history_points <= 0:
@@ -1452,6 +3100,8 @@ class DeviceMonitorBackend:
                 "diskIo": disk_io,
                 "sensors": sensors,
                 "ups": ups_status,
+                "alertSummary": self.alerts.summary(),
+                "smartTestSummary": self.smart_tests.summary(),
             }
             self._latest_snapshot = snapshot
             return copy_snapshot(snapshot)
@@ -1466,6 +3116,8 @@ class DeviceMonitorBackend:
             ):
                 snap = copy_snapshot(self._latest_snapshot)
                 snap["ups"] = self.ups.snapshot()
+                snap["alertSummary"] = self.alerts.summary()
+                snap["smartTestSummary"] = self.smart_tests.summary()
                 return snap
         return self.sample_live_snapshot()
 
@@ -1573,21 +3225,41 @@ class DeviceMonitorBackend:
                 "points": points,
             }
 
-    def _probe_single_drive(self, name: str, blk: dict[str, Any]) -> dict[str, Any]:
-        s_rc, s_out, _s_err = self.cmd_runner(
-            [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
-            8.0,
-        )
-        try:
-            smart = json.loads(s_out) if s_out.strip() else {}
-        except (json.JSONDecodeError, ValueError, RecursionError):
-            smart = {}
-        if not isinstance(smart, dict):
-            smart = {}
+    _supports_strict_ata_nocheck = staticmethod(_supports_strict_ata_nocheck)
 
-        standby = _is_smart_standby(s_rc, s_out, smart)
-        if not standby and s_rc not in (0, 2) and not smart:
-            _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
+    def _probe_single_drive(
+        self,
+        name: str,
+        blk: dict[str, Any],
+        *,
+        strict_nocheck: bool = False,
+    ) -> dict[str, Any]:
+        nocheck_arg = "standby,0,2" if strict_nocheck else "standby,0"
+        if strict_nocheck and not self._supports_strict_ata_nocheck(name, blk):
+            # Non-ATA transports (e.g. NVMe/USB/unknown) have no smartctl STATUS2
+            # non-waking guarantee; skip deep SMART read during unattended background sampling.
+            smart: dict[str, Any] = {}
+            power_state = "unknown"
+            standby = False
+            ignore_smart = True
+        else:
+            s_rc, s_out, _s_err = self.cmd_runner(
+                [self.smartctl_bin, "-n", nocheck_arg, "-H", "-A", "-i", "-j", f"/dev/{name}"],
+                8.0,
+            )
+            try:
+                smart = json.loads(s_out) if s_out.strip() else {}
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                smart = {}
+            if not isinstance(smart, dict):
+                smart = {}
+
+            power_state = _parse_smart_power_state(s_rc, smart)
+            standby = power_state == "standby"
+            ignore_smart = standby or (strict_nocheck and power_state != "active")
+            if not standby and s_rc not in (0, 2) and not smart:
+                _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
+
         raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
         if raw_cap is None:
             raw_cap = blk.get("size")
@@ -1602,7 +3274,7 @@ class DeviceMonitorBackend:
         else:
             cap_bytes = None
 
-        raw_temp = _as_dict(smart.get("temperature")).get("current")
+        raw_temp = None if ignore_smart else _as_dict(smart.get("temperature")).get("current")
         temp_c: float | None = (
             float(raw_temp)
             if isinstance(raw_temp, (int, float))
@@ -1610,7 +3282,7 @@ class DeviceMonitorBackend:
             and math.isfinite(float(raw_temp))
             else None
         )
-        if temp_c is None:
+        if temp_c is None and not ignore_smart:
             nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
             if (
                 isinstance(nvme_temp, (int, float))
@@ -1619,14 +3291,14 @@ class DeviceMonitorBackend:
             ):
                 temp_c = float(nvme_temp)
 
-        raw_passed = None if standby else _as_dict(smart.get("smart_status")).get("passed")
+        raw_passed = None if ignore_smart else _as_dict(smart.get("smart_status")).get("passed")
         smart_passed = raw_passed if type(raw_passed) is bool else None
-        smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
+        smart_avail = bool(not ignore_smart and (smart_passed is not None or temp_c is not None))
 
         raw_rot = smart.get("rotation_rate")
         rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
 
-        raw_poh = None if standby else _as_dict(smart.get("power_on_time")).get("hours")
+        raw_poh = None if ignore_smart else _as_dict(smart.get("power_on_time")).get("hours")
         if isinstance(raw_poh, bool):
             poh_hours: int | None = None
         elif isinstance(raw_poh, int):
@@ -1636,6 +3308,15 @@ class DeviceMonitorBackend:
         else:
             poh_hours = None
 
+        effective_power_state = (
+            "standby"
+            if standby
+            else (
+                "active"
+                if (power_state == "active" or (not strict_nocheck and smart_avail))
+                else "unknown"
+            )
+        )
         return {
             "device": f"/dev/{name}",
             "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
@@ -1643,14 +3324,15 @@ class DeviceMonitorBackend:
             "capacityBytes": cap_bytes,
             "rotationRate": rot_rate,
             "standby": standby,
+            "powerState": effective_power_state,
             "smartAvailable": smart_avail,
             "smartPassed": smart_passed,
             "temperatureCelsius": temp_c,
             "powerOnHours": poh_hours,
-            "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
-            "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
-            "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
-            "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+            "reallocatedSectors": _extract_ata_attr(smart, 5) if not ignore_smart else None,
+            "pendingSectors": _extract_ata_attr(smart, 197) if not ignore_smart else None,
+            "offlineUncorrectable": _extract_ata_attr(smart, 198) if not ignore_smart else None,
+            "crcErrors": _extract_ata_attr(smart, 199) if not ignore_smart else None,
         }
 
     def _drive_unavailable_payload(self) -> dict[str, Any]:
@@ -1662,14 +3344,23 @@ class DeviceMonitorBackend:
             "items": [],
         }
 
-    def _record_drive_failure(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _record_drive_failure(
+        self,
+        payload: dict[str, Any],
+        *,
+        strict_nocheck: bool = False,
+    ) -> dict[str, Any]:
         with self._drive_lock:
-            if self._drive_cache is not None:
+            if strict_nocheck:
+                if self._bg_drive_cache is not None:
+                    self._bg_drive_cache = payload
+                    self._bg_drive_cache_clock = None
+            elif self._drive_cache is not None:
                 self._drive_cache = payload
                 self._drive_cache_clock = None
         return payload
 
-    def _refresh_drives(self, force: bool = False) -> dict[str, Any]:
+    def _refresh_drives(self, force: bool = False, *, strict_nocheck: bool = False) -> dict[str, Any]:
         with self._drive_probe_lock:
             if not force:
                 now_bt = self.clock()
@@ -1680,24 +3371,40 @@ class DeviceMonitorBackend:
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
                         return self._drive_cache
+                    if (
+                        strict_nocheck
+                        and self._bg_drive_cache is not None
+                        and self._bg_drive_cache_clock is not None
+                        and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+                    ):
+                        return self._bg_drive_cache
 
             rc, out, _err = self.cmd_runner(
-                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
+                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN"],
                 5.0,
             )
             if rc != 0 or not out.strip():
                 _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="lsblk", rc=rc)
-                return self._record_drive_failure(self._drive_unavailable_payload())
+                return self._record_drive_failure(
+                    self._drive_unavailable_payload(),
+                    strict_nocheck=strict_nocheck,
+                )
 
             try:
                 parsed_lsblk = json.loads(out)
             except (json.JSONDecodeError, ValueError, RecursionError):
-                return self._record_drive_failure(self._drive_unavailable_payload())
+                return self._record_drive_failure(
+                    self._drive_unavailable_payload(),
+                    strict_nocheck=strict_nocheck,
+                )
             block_devices = parsed_lsblk.get("blockdevices") if isinstance(parsed_lsblk, dict) else None
             if block_devices is None:
                 block_devices = []
             if not isinstance(block_devices, list):
-                return self._record_drive_failure(self._drive_unavailable_payload())
+                return self._record_drive_failure(
+                    self._drive_unavailable_payload(),
+                    strict_nocheck=strict_nocheck,
+                )
 
             disks: list[tuple[str, dict[str, Any]]] = []
             for blk in block_devices:
@@ -1711,11 +3418,16 @@ class DeviceMonitorBackend:
             if not disks:
                 items: list[dict[str, Any]] = []
             elif len(disks) == 1:
-                items = [self._probe_single_drive(disks[0][0], disks[0][1])]
+                items = [self._probe_single_drive(disks[0][0], disks[0][1], strict_nocheck=strict_nocheck)]
             else:
                 max_workers = min(4, len(disks))
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    items = list(executor.map(lambda pair: self._probe_single_drive(pair[0], pair[1]), disks))
+                    items = list(
+                        executor.map(
+                            lambda pair: self._probe_single_drive(pair[0], pair[1], strict_nocheck=strict_nocheck),
+                            disks,
+                        )
+                    )
 
             finish_bt = self.clock()
             cached_at_ms = int(self.wall_clock() * 1000)
@@ -1727,8 +3439,12 @@ class DeviceMonitorBackend:
                 "items": items,
             }
             with self._drive_lock:
-                self._drive_cache = payload
-                self._drive_cache_clock = finish_bt
+                if strict_nocheck:
+                    self._bg_drive_cache = payload
+                    self._bg_drive_cache_clock = finish_bt
+                else:
+                    self._drive_cache = payload
+                    self._drive_cache_clock = finish_bt
             return payload
 
     def _start_drive_refresh_thread(self) -> None:
@@ -1752,7 +3468,13 @@ class DeviceMonitorBackend:
                 self._drive_refreshing = False
             raise
 
-    def collect_drives(self, force: bool = False, *, wait_if_stale: bool = False) -> dict[str, Any]:
+    def collect_drives(
+        self,
+        force: bool = False,
+        *,
+        wait_if_stale: bool = False,
+        strict_nocheck: bool = False,
+    ) -> dict[str, Any]:
         if not force:
             now_bt = self.clock()
             stale_payload: dict[str, Any] | None = None
@@ -1764,17 +3486,24 @@ class DeviceMonitorBackend:
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
                         return self._drive_cache
-                    if not wait_if_stale:
+                    if not wait_if_stale and not strict_nocheck:
                         stale_payload = self._drive_cache
                         if not self._drive_refreshing:
                             self._drive_refreshing = True
                             start_refresh = True
+                if (
+                    strict_nocheck
+                    and self._bg_drive_cache is not None
+                    and self._bg_drive_cache_clock is not None
+                    and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+                ):
+                    return self._bg_drive_cache
             if stale_payload is not None:
                 if start_refresh:
                     self._start_drive_refresh_thread()
                 return stale_payload
 
-        return self._refresh_drives(force=force)
+        return self._refresh_drives(force=force, strict_nocheck=strict_nocheck)
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
         now_bt = self.clock()
@@ -2057,6 +3786,8 @@ class DeviceMonitorBackend:
             "drives": drives,
             "docker": docker,
             "history": self.get_history(cursor=history_cursor),
+            "smartTests": self.smart_tests.status(),
+            "alerts": self.alerts.status(),
         }
 
 
@@ -3039,7 +4770,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             _base_prefix, sub_path = normalize_plugin_route(self.path)
-            if sub_path not in ("/api/ups/policy", "/api/ups/pairing"):
+            if sub_path not in (
+                "/api/ups/policy",
+                "/api/ups/pairing",
+                "/api/smart/test",
+                "/api/smart/schedule",
+                "/api/alerts/rules",
+            ):
                 self._drain_small_request_body()
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
@@ -3063,7 +4800,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     raise ValueError("Invalid request body length")
                 length = int(raw_cl)
-                if length <= 0 or length > 2048:
+                max_body_bytes = 8192 if sub_path in ("/api/smart/schedule", "/api/alerts/rules") else 2048
+                if length <= 0 or length > max_body_bytes:
                     if length > 0:
                         self._drain_small_request_body(max_bytes=65536)
                     self.close_connection = True
@@ -3073,6 +4811,57 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     body = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                     raise ValueError("Invalid JSON request body") from exc
+                if sub_path == "/api/smart/test":
+                    if not isinstance(body, dict):
+                        raise ValueError("Request body must be a JSON object")
+                    unexpected_fields = set(body.keys()) - {"device", "action", "confirmWake"}
+                    if unexpected_fields:
+                        raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
+                    action = body.get("action")
+                    if not isinstance(action, str) or action not in SMART_TEST_ACTIONS:
+                        raise ValueError("Field 'action' must be 'short', 'long', or 'abort'")
+                    confirm_wake = body.get("confirmWake", False)
+                    if not isinstance(confirm_wake, bool):
+                        raise ValueError("Field 'confirmWake' must be a boolean")
+                    if action == "abort":
+                        res = self.dm_server.backend.smart_tests.abort_test(body.get("device"))
+                    else:
+                        res = self.dm_server.backend.smart_tests.start_test(
+                            body.get("device"),
+                            action,
+                            confirm_wake=confirm_wake,
+                            source="manual",
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "result": res,
+                            "smartTests": self.dm_server.backend.smart_tests.status(),
+                        },
+                    )
+                    return
+                if sub_path == "/api/smart/schedule":
+                    schedule = self.dm_server.backend.smart_tests.update_schedule(body)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "schedule": schedule,
+                            "smartTests": self.dm_server.backend.smart_tests.status(),
+                        },
+                    )
+                    return
+                if sub_path == "/api/alerts/rules":
+                    alerts_state = self.dm_server.backend.alerts.update_rules(body)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "alerts": alerts_state,
+                        },
+                    )
+                    return
                 if sub_path == "/api/ups/pairing":
                     result = self.dm_server.backend.ups_pairing.configure(body, self.headers.get("Host", ""))
                     _dm_log(
@@ -3124,13 +4913,37 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {"ok": True, "applied": True, "ups": ups_state},
                 )
+            except StandbyConfirmRequiredError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "errorCode": "STANDBY_CONFIRM_REQUIRED",
+                        "standby": exc.power_state == "standby",
+                        "powerState": exc.power_state,
+                        "device": exc.device,
+                        "error": str(exc),
+                    },
+                )
+            except SmartTestConflictError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "errorCode": "SMART_TEST_CONFLICT",
+                        "device": exc.device,
+                        "error": str(exc),
+                    },
+                )
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
             except OSError:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     {"ok": False, "error": ("持久化 UPS 配对失败，配置目录不可写" if sub_path == "/api/ups/pairing"
-                                             else "持久化 UPS 策略失败，配置目录不可写")},
+                                             else "持久化配置失败，配置目录不可写")},
                 )
         except Exception:
             _dm_log(
@@ -3152,8 +4965,9 @@ def start_background_workers(
     backend: DeviceMonitorBackend,
     stop_event: threading.Event,
     live_interval_sec: float = 1.0,
+    diagnostics_interval_sec: float = 5.0,
 ) -> list[threading.Thread]:
-    """Start independent live/history sampler and UPS monitor threads."""
+    """Start independent live/history sampler, UPS monitor, and diagnostics/alert threads."""
 
     def sampler_loop() -> None:
         last_history_bt: float | None = None
@@ -3179,9 +4993,25 @@ def start_background_workers(
                 _dm_log(backend.logger, logging.ERROR, "worker_loop_error", worker="ups", exc_type=type(exc).__name__, exc_info=True)
             stop_event.wait(1.0)
 
+    def diagnostics_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                backend.run_diagnostics_tick()
+            except Exception as exc:
+                _dm_log(
+                    backend.logger,
+                    logging.ERROR,
+                    "worker_loop_error",
+                    worker="diagnostics",
+                    exc_type=type(exc).__name__,
+                    exc_info=True,
+                )
+            stop_event.wait(diagnostics_interval_sec)
+
     threads = [
         threading.Thread(target=sampler_loop, name="dm-shared-sampler", daemon=True),
         threading.Thread(target=ups_loop, name="dm-ups-monitor", daemon=True),
+        threading.Thread(target=diagnostics_loop, name="dm-diagnostics-worker", daemon=True),
     ]
     for t in threads:
         t.start()
@@ -3396,6 +5226,7 @@ def main(argv: list[str] | None = None) -> int:
             stop_event.set()
             for wt in worker_threads:
                 wt.join(timeout=3.0)
+            backend.close()
 
 
 if __name__ == "__main__":
