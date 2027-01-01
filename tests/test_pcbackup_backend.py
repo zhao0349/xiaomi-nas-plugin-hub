@@ -24,7 +24,6 @@ from unittest import mock
 
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_service
-from hub.services.cloudsync_service import _collect_local_regular_files
 from hub.services.pcbackup_service import (
     PcBackupBackend,
     PcBackupHTTPServer,
@@ -34,6 +33,28 @@ from hub.services.pcbackup_service import (
 from tests._helpers import start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+_INTERNAL_STAGING_DIR_NAMES = frozenset({
+    ".xiaomi-plugin-hub-staging",
+    ".xiaomi-pcbackup-staging",
+    ".pcbackup-staging",
+    ".webdav-history",
+})
+
+
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
+def _list_regular_files_excluding_staging(root_dir: Path) -> list[str]:
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_raise_walk_error):
+        dirnames[:] = sorted(d for d in dirnames if d not in _INTERNAL_STAGING_DIR_NAMES)
+        for name in sorted(filenames):
+            candidate = Path(dirpath) / name
+            if stat.S_ISREG(os.lstat(candidate).st_mode):
+                found.append(candidate.relative_to(root_dir).as_posix())
+    return found
 
 
 def _bootstrap_http_tokens(port: int) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -578,7 +599,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path=r, offset=0, chunk_bytes=data)
             self.assertTrue((stg_root / p1["sessionId"]).is_dir())
             self.assertFalse(any(".xiaomi-pcbackup-staging" in d for d in b.sandbox.list_directories("/nas/pool0/u10001/data/WorkDocs")))
-            self.assertEqual(_collect_local_regular_files(pool_mount / "u10001" / "data"), [])
+            self.assertEqual(_list_regular_files_excluding_staging(pool_mount / "u10001" / "data"), [])
 
             b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
             self.assertFalse(stg_root.exists())
