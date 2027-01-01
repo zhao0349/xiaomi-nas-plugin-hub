@@ -620,3 +620,90 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
 
                     backend._state["activeAccountId"] = None
                     self.assertFalse(backend._is_job_pausing_flush_allowed_locked(epoch, "demo", tid, run_seq))
+
+    def test_close_join_timeout_persists_only_confirmed_checkpoint(self):
+        for scenario in ("no_prior_ckpt", "with_confirmed_ckpt"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                pool = root / "pool"
+                (pool / "u10001/data/upload").mkdir(parents=True)
+                gateway = StubCloudGateway()
+                args = dict(
+                    provider_id="115sync",
+                    state_dir=root / "state",
+                    pool_mount=pool,
+                    gateway=gateway,
+                    start_workers=True,
+                )
+                ready = threading.Event()
+                release = threading.Event()
+
+                def execute(**kw):
+                    guard, factory = kw["io_guard"], kw["upload_state_factory"]
+                    ledger = cloud._ShardedTransferLedger(
+                        direction="upload",
+                        guard=guard,
+                        upload_state_factory=factory,
+                        completed_files={},
+                        partial_files=set(),
+                    )
+                    with guard.bind_transfer_ledger(ledger):
+                        if scenario == "with_confirmed_ckpt":
+                            ledger.record_completed("confirmed.bin", {"size": 200})
+                            self.assertTrue(ledger.flush())
+                            self.assertTrue(kw["progress_callback"](20, 200, False))
+                        ledger.record_completed("pending.bin", {"size": 300})
+                        self.assertTrue(kw["progress_callback"](50, 500, False))
+                        ready.set()
+                        release.wait(timeout=10.0)
+                    return {"completed": False}
+
+                gateway.execute_resumable_sync = execute
+                backend = cloud.CloudSyncBackend(**args)
+                try:
+                    _connect_stub(backend, gateway, account_id="demo")
+                    task = backend.create_task(
+                        name="Upload",
+                        direction="upload",
+                        schedule="manual",
+                        nas_path="/nas/pool0/u10001/data/upload",
+                        cloud_path="/Album",
+                    )
+                    tid = task["id"]
+                    work = backend._account_work_dir("demo")
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    self.assertTrue(ready.wait(timeout=5.0))
+
+                    with backend._lock:
+                        backend._state["accounts"]["demo"]["tokenPersistPending"] = True
+
+                    with patch.object(
+                        cloud,
+                        "_append_bounded_private_bytes",
+                        side_effect=OSError(errno.EIO, "synthetic shutdown flush failure"),
+                    ):
+                        backend.close()
+
+                    self.assertIsNotNone(backend._worker_thread)
+                    self.assertTrue(backend._worker_thread.is_alive())
+
+                    def path(key):
+                        return work / "partials" / f"{tid}-{key}.upload-session.json"
+
+                    persisted_ledger = cloud.TransferIoGuard().read_transfer_ledger(upload_state_factory=path)
+                    with contextlib.closing(cloud.CloudSyncBackend(**{**args, "start_workers": False})) as reopened:
+                        restored_task = reopened.get_status()["tasks"][0]
+                        self.assertEqual(restored_task["status"], "paused")
+                        if scenario == "no_prior_ckpt":
+                            self.assertEqual(persisted_ledger["completedFiles"], {})
+                            self.assertEqual(restored_task["checkpointOffsetBytes"], 0)
+                            self.assertEqual(restored_task["percent"], 0)
+                        else:
+                            self.assertEqual(persisted_ledger["completedFiles"], {"confirmed.bin": {"size": 200}})
+                            self.assertEqual(restored_task["checkpointOffsetBytes"], 200)
+                            self.assertEqual(restored_task["percent"], 20)
+                finally:
+                    release.set()
+                    if backend._worker_thread is not None and backend._worker_thread.is_alive():
+                        backend._worker_thread.join(timeout=5.0)
+                    backend.close()
