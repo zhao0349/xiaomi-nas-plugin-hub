@@ -29,7 +29,7 @@ import time
 from ..security import SecurityBoundaryError
 from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
-from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
+from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, open_regular
 
 try:
     from .. import log_utils as _log_utils
