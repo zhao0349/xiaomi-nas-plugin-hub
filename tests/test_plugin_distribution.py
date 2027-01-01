@@ -23,7 +23,6 @@ from hub.distribution import PluginDistribution, RAW_CATALOG
 from hub.installer import HubInstaller
 from hub.mirror_transport import (
     CNB_RAW_CATALOG,
-    CNB_REPOSITORY_URL,
     apply_github_mirror_prefix,
     cnb_release_asset_url,
 )
@@ -605,7 +604,6 @@ class MarketInstallTest(unittest.TestCase):
 
     def test_manual_data_version_preview_downgrade_force_and_clean_data_http_flows(self):
         with patch.object(self.server.developer_mode, "is_enabled", return_value=True) as dev_mode:
-            key = self.installer.root / "ext-author.key"
             # 1. Install v2.0.0 (dataVersion=2, minDataVersion=1) with residual state on disk
             pkg_v2 = self.developer_package("ext-author", version="2.0.0", plugin_id="ext-demo", data_version=2, min_data_version=1)
             prev_v2 = self.preview_package(pkg_v2)

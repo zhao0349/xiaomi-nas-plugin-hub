@@ -5,7 +5,6 @@ import errno
 import hashlib
 import json
 import os
-import sqlite3
 import threading
 import unittest
 from contextlib import ExitStack

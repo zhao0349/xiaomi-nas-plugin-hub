@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from hub import native_entry
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_service
 from hub.services.cloudsync_service import _collect_local_regular_files
@@ -417,7 +416,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 b.mutate_job(job_id=jid2, action="delete")
                 self.assertTrue(stg_dir.exists())
                 mounted[0] = True
-                b_rem = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
+                PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
                 self.assertFalse(stg_dir.exists())
 
             with self.subTest("commit_in_progress_rejects_late_chunk_with_409"):

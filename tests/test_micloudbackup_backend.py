@@ -5737,7 +5737,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), content)
 
     def test_drive_service_three_sync_modes_history_relocate_and_no_local_delete(self) -> None:
-        import drive
 
         for sync_mode in ("smart", "append_only", "strict"):
             with self.subTest(sync_mode=sync_mode), tempfile.TemporaryDirectory() as tmp:
@@ -8358,7 +8357,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_cross_type_dir_isolation_and_case_insensitive_overlap(self) -> None:
-        import drive
 
         self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Backup", "/nas/pool0/u100/data/backup"))
         self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Café", "/nas/pool0/u100/data/Cafe\u0301/sub"))
@@ -9619,7 +9617,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 created_ids: dict[str, str] = {}
                 for tt, extra in type_specs:
                     with self.assertRaises(service.MiCloudError) as ctx_ne:
-                        svc.save_task({"name": f"ne_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/nonempty_dir", **extra})
+                        svc.save_task({"name": f"ne_{tt}", "accountId": aid, "taskType": tt, "targetDir": "/nas/pool0/u100/data/nonempty_dir", **extra})
                     self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
                     created_ids[tt] = svc.save_task({"name": f"ok_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/d_{tt}", **extra})["task"]["id"]
 

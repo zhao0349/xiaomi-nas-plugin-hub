@@ -2,7 +2,6 @@ from __future__ import annotations
 import contextlib
 import asyncio
 import base64
-import hashlib
 import gzip
 import tarfile
 import http.server
@@ -30,7 +29,7 @@ from hub.server import HubRequestHandler, HubWebServer
 from hub.updater import HubUpdater, _unpack, HubUpdateError
 from hub.deploy import DeployError
 from hub.web_apps import _resolve_same_loopback_redirect
-from hub.webapp_proxy import WebAppProxyServer, _rewrite_location_header, rewrite_html_base_href, _rewrite_upstream_set_cookie, _filter_upstream_cookies
+from hub.webapp_proxy import WebAppProxyServer, _rewrite_location_header, _rewrite_upstream_set_cookie, _filter_upstream_cookies
 from hub import mirror_transport as mt
 from hub.web_apps import WebAppStore, WEB_APP_COOKIE_PREFIX
 from tests.test_web_apps import _MockTargetHandler

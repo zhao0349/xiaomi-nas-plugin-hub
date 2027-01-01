@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -754,7 +755,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     self.assertTrue(json.loads(r_app.read().decode("utf-8"))["ok"])
 
                 # Static MIME fallback keeps JS/CSS explicit under nosniff
-                with patch.object(dm.mimetypes, "guess_type", return_value=(None, None)):
+                with patch.object(mimetypes, "guess_type", return_value=(None, None)):
                     with open_url(Request(f"{base}/styles.css"), timeout=5) as r_css:
                         self.assertEqual(r_css.headers.get("Content-Type"), "text/css; charset=utf-8")
                         self.assertEqual(r_css.headers.get("X-Content-Type-Options"), "nosniff")

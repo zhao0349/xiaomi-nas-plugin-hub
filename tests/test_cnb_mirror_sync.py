@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import zipfile
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from hub.manifest import catalog_document
-from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
+from hub.signing import ensure_signing_key, sign_detached
 from hub.stable_release import build_stable_release
 from scripts import cnb_mirror_sync as sync
 from tests._helpers import REPO_ROOT, start_test_server

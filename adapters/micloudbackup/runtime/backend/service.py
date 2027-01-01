@@ -158,7 +158,7 @@ from sms import (
     fetch_sms_threads_messages,
     list_locked_sms,
     list_sms_threads,
-    list_thread_messages,
+    list_thread_messages as list_thread_messages,
     merge_sms_records,
     render_sms_csv,
     sms_thread_fingerprint,

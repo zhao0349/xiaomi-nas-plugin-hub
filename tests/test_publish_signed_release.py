@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hub.signing import ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached
+from hub.signing import ensure_signing_key, sign_detached
 from scripts import publish_signed_release as workflow
 from scripts.build_catalog import PLUGINS_RELEASE_TAG, build_plugin_bundle
 from scripts.prepare_catalog_branch import make_candidate

@@ -1,7 +1,6 @@
 target-version = "py310"
 force-exclude = true
 extend-exclude = [
-    "adapters",
     "artifacts",
     "demo",
     "frontend",
@@ -9,7 +8,4 @@ extend-exclude = [
 ]
 
 [lint]
-select = ["E9", "F821", "F841", "F401"]
-
-[lint.per-file-ignores]
-"tests/**" = ["F841", "F401"]
+select = ["E9", "F"]
