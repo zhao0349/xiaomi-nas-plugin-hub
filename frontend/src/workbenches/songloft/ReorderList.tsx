@@ -11,6 +11,7 @@ interface Props<T extends { id: number; title: string }> {
   items: T[];
   editing: boolean;
   disabled: boolean;
+  isActive?: (item: T) => boolean;
   render: (item: T, index: number) => ReactNode;
   onMove: (move: Move) => void;
 }
@@ -25,7 +26,7 @@ function scrollParent(node: HTMLElement): HTMLElement {
   return document.scrollingElement as HTMLElement;
 }
 
-export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, render, onMove }: Props<T>) {
+export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, isActive, render, onMove }: Props<T>) {
   const list = useRef<HTMLUListElement>(null);
   const drag = useRef<{ pointer: number; move: (y: number) => void; finish: (save: boolean) => void } | null>(null);
   const keyboardHandle = useRef<HTMLButtonElement | null>(null);
@@ -115,21 +116,24 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
     frame = requestAnimationFrame(scroll);
   }
 
-  return <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => <li key={item.id}>
-    {render(item, index)}
-    {editing && <button type="button" className="sl-grip" disabled={disabled || items.length < 2}
-      aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
-      onPointerDown={event => start(event, index)}
-      onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
-      onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
-      onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-      onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-      onKeyDown={event => {
-        if (event.key === 'Escape') drag.current?.finish(false);
-        if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-        event.preventDefault();
-        const to = index + (event.key === 'ArrowUp' ? -1 : 1);
-        if (items[to]) { keyboardHandle.current = event.currentTarget; move(index, to); }
-      }}><HyperGlassIcon name="menu-lines" size={19} /></button>}
-  </li>)}</ul>;
+  return <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => {
+    const active = isActive?.(item) ?? false;
+    return <li key={item.id} className={active ? 'sl-track-active' : undefined} aria-current={active ? 'true' : undefined}>
+      {render(item, index)}
+      {editing && <button type="button" className="sl-grip" disabled={disabled || items.length < 2}
+        aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
+        onPointerDown={event => start(event, index)}
+        onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
+        onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
+        onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+        onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+        onKeyDown={event => {
+          if (event.key === 'Escape') drag.current?.finish(false);
+          if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+          event.preventDefault();
+          const to = index + (event.key === 'ArrowUp' ? -1 : 1);
+          if (items[to]) { keyboardHandle.current = event.currentTarget; move(index, to); }
+        }}><HyperGlassIcon name="menu-lines" size={19} /></button>}
+    </li>;
+  })}</ul>;
 }

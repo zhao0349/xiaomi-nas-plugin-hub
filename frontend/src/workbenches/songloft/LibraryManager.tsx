@@ -10,6 +10,8 @@ import {
 } from '../../components/SegmentedControl';
 import { post, read, useAction, useRead } from './client';
 import { ReorderList, type Move } from './ReorderList';
+import { isTrackRowActive, resolveTrackRowState } from './trackRowState';
+import type { Playback } from './TransportControls';
 import './library-manager.css';
 
 interface Track { id: number; title: string; artist: string; album?: string }
@@ -22,6 +24,9 @@ interface Props {
   onSelectPlaylist: (id: number) => void;
   onPlay: (playlistId: number, songId?: number) => void;
   canPlay: boolean;
+  playback?: Playback | null;
+  onToggle?: () => void;
+  toggling?: boolean;
   starting?: Record<string, unknown>;
 }
 type Dialog = 'create' | 'add' | 'rename' | 'delete' | 'remove';
@@ -208,7 +213,7 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
   </HyperGlassModal>;
 }
 
-function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlaylist, onPlay, canPlay, starting }: Props & { list: Playlist; libraryId: number; playlists: Playlist[] }) {
+function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlaylist, onPlay, canPlay, playback, onToggle, toggling, starting }: Props & { list: Playlist; libraryId: number; playlists: Playlist[] }) {
   const [editing, setEditing] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [chosen, setChosen] = useState<number[]>([]);
@@ -265,19 +270,38 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
     </div>}
     <TrackSearch tracks={tracks} disabled={interactionDisabled} />
     {(error || tracks.error) && <p className="hg-modal-danger-box" role="alert">{error || tracks.error}</p>}
-    {songs?.length ? <ReorderList items={songs} editing={editing} disabled={interactionDisabled} onMove={reorder} render={(track, index) => <>
-      {editing ? (
-        <HyperGlassCheckbox
-          ariaLabel={`选择《${track.title}》`}
-          checked={chosen.includes(track.id)}
-          disabled={interactionDisabled}
-          onChange={() => setChosen(ids => toggleId(ids, track.id))}
-        />
-      ) : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
-      <TrackTitle track={track} />
-      <button type="button" className="hg-btn hg-btn-sm" disabled={!canPlay} aria-label={`从《${track.title}》开始播放`}
-        onClick={() => onPlay(list.id, track.id)}>{startingHere && starting?.songId === track.id ? '正在点播…' : <HyperGlassIcon name="play" size={16} />}</button>
-    </>} /> : tracks.data ? <p>{tracks.query ? '没有找到匹配的歌曲。' : '列表中还没有歌曲。'}</p>
+    {songs?.length ? <ReorderList items={songs} editing={editing} disabled={interactionDisabled}
+      isActive={track => isTrackRowActive(playback, list, track)}
+      onMove={reorder} render={(track, index) => {
+        const row = resolveTrackRowState({
+          playback, list, track, starting, toggling, canToggle: Boolean(onToggle),
+        });
+        return <>
+          {editing ? (
+            <HyperGlassCheckbox
+              ariaLabel={`选择《${track.title}》`}
+              checked={chosen.includes(track.id)}
+              disabled={interactionDisabled}
+              onChange={() => setChosen(ids => toggleId(ids, track.id))}
+            />
+          ) : row.playing ? (
+            <span className="sl-number sl-playing-indicator" aria-hidden="true">
+              <HyperGlassIcon name="volume-on" size={16} />
+            </span>
+          ) : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
+          <TrackTitle track={track} />
+          <button
+            type="button"
+            className={`hg-btn hg-btn-sm${row.active ? ' hg-btn-primary sl-track-toggle' : ''}`}
+            disabled={!canPlay}
+            aria-busy={row.pendingPlay || row.pendingToggle || undefined}
+            aria-label={row.pendingText ? `${row.pendingText}（${track.title}）` : row.actionLabel}
+            onClick={() => (row.action === 'toggle' && onToggle ? onToggle() : onPlay(list.id, track.id))}
+          >
+            {row.pendingText || <HyperGlassIcon name={row.actionIcon} size={16} />}
+          </button>
+        </>;
+      }} /> : tracks.data ? <p>{tracks.query ? '没有找到匹配的歌曲。' : '列表中还没有歌曲。'}</p>
       : !tracks.error && <p role="status">正在读取歌曲…</p>}
     {!editing && <Pages tracks={tracks} disabled={interactionDisabled} />}
     {dialog && <LibraryDialog kind={dialog} list={list} libraryId={libraryId} revision={revision} removeIds={chosen}

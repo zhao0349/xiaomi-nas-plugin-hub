@@ -148,6 +148,8 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, spea
     </section>
     <LibraryManager revision={revision} onChanged={refresh} current={selectedList} data={lists.data} error={lists.error}
       onSelectPlaylist={setPlaylistId} onPlay={play} canPlay={Boolean(device) && !busy}
+      playback={playing} onToggle={() => { void control('toggle'); }}
+      toggling={current.pending?.name === 'toggle'}
       starting={current.pending?.name === 'play' ? current.pending.body : undefined} />
     {current.takeoverPrompt && (() => {
       const promptOther = current.takeoverPrompt.otherPlayback;
