@@ -17,11 +17,8 @@ import {
   createNotificationBroadcastChannel,
   getToastAnnouncementPoliteness,
   isNotificationActive,
-  isToastPersistent,
-  readKeepToastsOpenPreference,
   resolveToastDurationMs,
   summarizeNotifications,
-  writeKeepToastsOpenPreference,
   type GlobalToastHost,
   type LiveAnnouncementPoliteness,
   type NotificationItem,
@@ -45,8 +42,6 @@ export interface NotificationCenterContextValue {
   toast: (message: string, options?: ToastOptions) => void;
   announce: (message: string, politeness?: LiveAnnouncementPoliteness) => void;
   dismissToast: () => void;
-  keepToastsOpen: boolean;
-  setKeepToastsOpen: (next: boolean) => void;
   setToastHoverPaused: (paused: boolean) => void;
   setToastFocusPaused: (paused: boolean) => void;
   publish: (input: NotificationPublishInput) => Promise<NotificationPublishResult>;
@@ -131,10 +126,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   });
   const [politeAnnouncement, setPoliteAnnouncement] = useState<string>('');
   const [assertiveAnnouncement, setAssertiveAnnouncement] = useState<string>('');
-  const [keepToastsOpen, setKeepToastsOpenState] = useState<boolean>(() =>
-    readKeepToastsOpenPreference(),
-  );
-  const keepToastsOpenRef = useRef<boolean>(keepToastsOpen);
   const politeAnnouncementRef = useRef<string>('');
   const assertiveAnnouncementRef = useRef<string>('');
   const politeAnnounceTimerRef = useRef<number | null>(null);
@@ -244,15 +235,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     [],
   );
 
-  const setKeepToastsOpen = useCallback((next: boolean) => {
-    keepToastsOpenRef.current = next;
-    setKeepToastsOpenState(next);
-    writeKeepToastsOpenPreference(next);
-    if (next) {
-      toastControllerRef.current?.setPersistent(true);
-    }
-  }, []);
-
   const setToastHoverPaused = useCallback((paused: boolean) => {
     toastControllerRef.current?.setPausedReason('hover', paused);
   }, []);
@@ -275,9 +257,8 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       const tone: ToastTone = options?.tone ?? 'info';
       const politeness = getToastAnnouncementPoliteness(tone);
       announce(clean, politeness);
-      const persistent = isToastPersistent(tone, options, keepToastsOpenRef.current);
       const durationMs = resolveToastDurationMs(options);
-      toastControllerRef.current?.start(durationMs, persistent);
+      toastControllerRef.current?.start(durationMs);
       setToastState((prev) => ({ message: clean, tone, key: prev.key + 1 }));
     },
     [announce],
@@ -480,8 +461,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       toast,
       announce,
       dismissToast,
-      keepToastsOpen,
-      setKeepToastsOpen,
       setToastHoverPaused,
       setToastFocusPaused,
       publish,
@@ -502,13 +481,11 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       clearFinished,
       dismiss,
       dismissToast,
-      keepToastsOpen,
       notifications,
       panelOpen,
       publish,
       refresh,
       remove,
-      setKeepToastsOpen,
       setToastFocusPaused,
       setToastHoverPaused,
       summary,
@@ -588,8 +565,6 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     toast: () => {},
     announce: () => {},
     dismissToast: () => {},
-    keepToastsOpen: false,
-    setKeepToastsOpen: () => {},
     setToastHoverPaused: () => {},
     setToastFocusPaused: () => {},
     publish: async () => 'failed',

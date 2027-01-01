@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   formatNotificationRelativeTime,
   isNotificationActive,
+  isPlainTextNotification,
   type NotificationItem,
 } from '../lib/notificationCenter';
 import { CountBadge } from './CountBadge';
@@ -11,9 +12,8 @@ import { useNotificationCenter } from './NotificationCenterProvider';
 import { ProgressBar } from './ProgressBar';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
-const STATUS_BADGE_MAP: Record<
-  NotificationItem['status'],
-  { label: string; pillClass: string }
+const STATUS_BADGE_MAP: Partial<
+  Record<NotificationItem['status'], { label: string; pillClass: string }>
 > = {
   queued: { label: '排队中', pillClass: 'hg-pill-system' },
   running: { label: '进行中', pillClass: 'hg-pill-system' },
@@ -41,15 +41,12 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     clearFinished,
     cancelHubDownload,
     cancelHubBatchUpdate,
-    keepToastsOpen,
-    setKeepToastsOpen,
   } = useNotificationCenter();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const baseId = useId();
   const panelId = `hg-notification-panel-${baseId}`;
-  const keepToastsId = `hg-keep-toasts-open-${baseId}`;
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState<boolean>(false);
@@ -187,26 +184,6 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
             ) : null}
           </div>
 
-          <label
-            className="hg-notif-toast-pref"
-            htmlFor={keepToastsId}
-            title="开启后，所有消息提示将保持显示直到手动关闭"
-          >
-            <span className="hg-notif-toast-pref-label">保持提示常驻</span>
-            <span className="hg-ups-switch-control hg-notif-toast-pref-switch">
-              <input
-                id={keepToastsId}
-                data-testid="hg-keep-toasts-open-toggle"
-                type="checkbox"
-                role="switch"
-                className="hg-ups-checkbox"
-                checked={keepToastsOpen}
-                onChange={(event) => setKeepToastsOpen(event.target.checked)}
-              />
-              <span className="hg-ups-slider" aria-hidden="true" />
-            </span>
-          </label>
-
           <div className="hg-notif-list">
             {notifications.length === 0 ? (
               <div className="hg-notif-empty" data-testid="hg-notification-empty">
@@ -215,9 +192,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
             ) : (
               notifications.map((item) => {
                 const active = isNotificationActive(item);
+                const isNotice = isPlainTextNotification(item);
                 const badge = STATUS_BADGE_MAP[item.status];
                 const isDeterminate =
-                  item.progressMode === 'determinate' && item.percent !== null;
+                  !isNotice && item.progressMode === 'determinate' && item.percent !== null;
                 const canCancelDownload =
                   active &&
                   item.actionKind === 'hub_cancel_download' &&
@@ -243,12 +221,15 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                     className={`hg-op-progress-card hg-notif-item is-${item.status}`}
                     data-testid={item.testId || `notification-item-${item.id}`}
                     data-notification-id={item.id}
-                    data-operation-status={item.status}
+                    data-notification-kind={isNotice ? 'notice' : 'task'}
+                    data-operation-status={isNotice ? undefined : item.status}
                   >
                     <div className="hg-op-progress-head">
                       <div className="hg-op-progress-title-row">
                         {active ? (
                           <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                        ) : isNotice ? (
+                          <HyperGlassIcon name="info-circle" size={15} />
                         ) : item.status === 'succeeded' ? (
                           <HyperGlassIcon name="check-circle" size={15} />
                         ) : (
@@ -259,9 +240,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
                       <div className="hg-notif-item-badges">
                         <span className="hg-notif-owner-chip">{item.ownerLabel}</span>
-                        <span className={`hg-dm-status-pill ${badge.pillClass}`}>
-                          {badge.label}
-                        </span>
+                        {badge ? (
+                          <span className={`hg-dm-status-pill ${badge.pillClass}`}>
+                            {badge.label}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 

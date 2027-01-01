@@ -2,31 +2,31 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { NotificationBell } from '../components/NotificationBell.tsx';
 import { NotificationCenterProvider } from '../components/NotificationCenterProvider.tsx';
 import { ToastBanner } from '../components/ToastBanner.tsx';
 import {
   NotificationSyncController,
   TOAST_AUTO_DISMISS_MS,
-  TOAST_PERSIST_STORAGE_KEY,
   ToastAutoDismissController,
   bindGlobalToastHandler,
   formatNotificationRelativeTime,
   formatNotificationTransitionAnnouncement,
   getToastAnnouncementPoliteness,
-  isToastPersistent,
+  isNotificationActive,
+  isPlainTextNotification,
   mergeNotificationItem,
   normalizeNotificationItem,
-  readKeepToastsOpenPreference,
   resolveHubNotificationsBase,
   resolveToastDurationMs,
   sanitizeNotificationLinkAction,
   sortNotifications,
   summarizeNotifications,
-  writeKeepToastsOpenPreference,
   type GlobalToastHost,
   type NotificationItem,
   type NotificationSyncClient,
   type ToastOptions,
+  type ToastTone,
 } from './notificationCenter.ts';
 import { NVR_NOTIFICATION_STAGES } from './nvrState.ts';
 
@@ -624,25 +624,12 @@ test('NotificationCenterProvider mounts dual persistent polite and assertive hid
   assert.equal((html.match(/aria-live="assertive"/g) ?? []).length, 1);
 });
 
-test('toast politeness routing, persistence defaults, duration resolution, and localStorage preference', () => {
+test('all four toast tones route politeness properly and auto-dismiss by default', () => {
+  const tones: ToastTone[] = ['info', 'success', 'warn', 'error'];
   assert.equal(getToastAnnouncementPoliteness('info'), 'polite');
   assert.equal(getToastAnnouncementPoliteness('success'), 'polite');
   assert.equal(getToastAnnouncementPoliteness('warn'), 'assertive');
   assert.equal(getToastAnnouncementPoliteness('error'), 'assertive');
-
-  // Warn and error default to persistent; info and success auto-dismiss by default
-  assert.equal(isToastPersistent('info'), false);
-  assert.equal(isToastPersistent('success'), false);
-  assert.equal(isToastPersistent('warn'), true);
-  assert.equal(isToastPersistent('error'), true);
-
-  // Explicit per-toast persistent override works when global keepToastsOpen is off
-  assert.equal(isToastPersistent('info', { persistent: true }, false), true);
-  assert.equal(isToastPersistent('error', { persistent: false }, false), false);
-
-  // Global keepToastsOpen preference keeps all tones persistent
-  assert.equal(isToastPersistent('info', undefined, true), true);
-  assert.equal(isToastPersistent('success', { persistent: false }, true), true);
 
   // Custom durationMs falls back to TOAST_AUTO_DISMISS_MS for invalid values
   assert.equal(resolveToastDurationMs(), TOAST_AUTO_DISMISS_MS);
@@ -651,77 +638,41 @@ test('toast politeness routing, persistence defaults, duration resolution, and l
   assert.equal(resolveToastDurationMs({ durationMs: -100 }), TOAST_AUTO_DISMISS_MS);
   assert.equal(resolveToastDurationMs({ durationMs: Number.NaN }), TOAST_AUTO_DISMISS_MS);
 
-  // Storage round-trip and error resilience
-  const backing = new Map<string, string>();
-  const fakeStorage = {
-    getItem: (k: string) => backing.get(k) ?? null,
-    setItem: (k: string, v: string) => {
-      backing.set(k, v);
-    },
-  };
-  assert.equal(readKeepToastsOpenPreference(fakeStorage), false);
-  writeKeepToastsOpenPreference(true, fakeStorage);
-  assert.equal(backing.get(TOAST_PERSIST_STORAGE_KEY), '1');
-  assert.equal(readKeepToastsOpenPreference(fakeStorage), true);
-  writeKeepToastsOpenPreference(false, fakeStorage);
-  assert.equal(readKeepToastsOpenPreference(fakeStorage), false);
-
-  const throwingStorage = {
-    getItem: () => {
-      throw new Error('blocked');
-    },
-    setItem: () => {
-      throw new Error('quota');
-    },
-  };
-  assert.equal(readKeepToastsOpenPreference(throwingStorage), false);
-  assert.doesNotThrow(() => writeKeepToastsOpenPreference(true, throwingStorage));
-});
-
-test('restricted window.localStorage getter throwing degrades gracefully without breaking provider or helpers', () => {
-  const prevWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  let getterCalls = 0;
-  const restrictedWindow = {};
-  Object.defineProperty(restrictedWindow, 'localStorage', {
-    configurable: true,
-    get() {
-      getterCalls += 1;
-      throw new Error('SecurityError: storage disabled');
-    },
-  });
-
-  Object.defineProperty(globalThis, 'window', {
-    value: restrictedWindow,
-    configurable: true,
-    writable: true,
-  });
-  try {
-    assert.equal(readKeepToastsOpenPreference(), false);
-    assert.doesNotThrow(() => writeKeepToastsOpenPreference(true));
-    assert.equal(getterCalls, 2);
-
-    const html = renderToStaticMarkup(
-      React.createElement(NotificationCenterProvider, {
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        pollSuspended: true,
-        children: React.createElement('div', null, 'restricted-child'),
-      }),
-    );
-    assert.ok(html.includes('restricted-child'));
-    assert.ok(html.includes('data-testid="hg-live-announcer"'));
-    assert.ok(html.includes('data-testid="hg-live-announcer-assertive"'));
-    assert.equal(getterCalls, 3);
-  } finally {
-    if (prevWindowDescriptor) {
-      Object.defineProperty(globalThis, 'window', prevWindowDescriptor);
-    } else {
-      delete (globalThis as { window?: unknown }).window;
+  // Every tone (info/success/warn/error) auto-dismisses cleanly when started with default duration
+  for (const tone of tones) {
+    let nowMs = 0;
+    let nextTimerId = 1;
+    let expired = 0;
+    const timers = new Map<number, { fn: () => void; fireAt: number }>();
+    const ctrl = new ToastAutoDismissController({
+      now: () => nowMs,
+      onExpire: () => {
+        expired += 1;
+      },
+      scheduleTimer: (fn, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, fireAt: nowMs + delayMs });
+        return id;
+      },
+      clearTimer: (id) => {
+        timers.delete(id);
+      },
+    });
+    const duration = resolveToastDurationMs({ tone });
+    ctrl.start(duration);
+    assert.equal(timers.size, 1, `Expected auto-dismiss timer for tone=${tone}`);
+    nowMs += duration;
+    for (const [id, entry] of Array.from(timers.entries())) {
+      if (entry.fireAt <= nowMs) {
+        timers.delete(id);
+        entry.fn();
+      }
     }
+    assert.equal(expired, 1, `Expected tone=${tone} to auto-dismiss after ${duration}ms`);
   }
 });
 
-test('ToastAutoDismissController pauses on hover, focus, and visibility change and resumes remaining time', () => {
+test('ToastAutoDismissController pauses on hover, focus, and visibility change, resumes remaining time, and supports manual stop', () => {
   let nowMs = 1000;
   let nextTimerId = 1;
   const timers = new Map<number, { fn: () => void; fireAt: number }>();
@@ -752,8 +703,8 @@ test('ToastAutoDismissController pauses on hover, focus, and visibility change a
     }
   };
 
-  // Start a 5000ms non-persistent toast
-  ctrl.start(5000, false);
+  // Start a 5000ms toast
+  ctrl.start(5000);
   assert.equal(timers.size, 1);
 
   // Advance 2000ms, then hover -> pauses with 3000ms remaining
@@ -782,7 +733,7 @@ test('ToastAutoDismissController pauses on hover, focus, and visibility change a
   assert.equal(expiredCount, 1);
 
   // Page visibility hidden pauses countdown and resumes when visible
-  ctrl.start(4000, false);
+  ctrl.start(4000);
   advance(1500);
   ctrl.setPausedReason('hidden', true);
   assert.equal(timers.size, 0);
@@ -793,19 +744,136 @@ test('ToastAutoDismissController pauses on hover, focus, and visibility change a
   advance(2500);
   assert.equal(expiredCount, 2);
 
-  // Persistent toast never schedules auto-dismiss
-  ctrl.start(5000, true);
-  assert.equal(timers.size, 0);
-  advance(60_000);
-  assert.equal(expiredCount, 2);
-
-  // Upgrading an active non-persistent toast to persistent cancels its timer
-  ctrl.start(5000, false);
+  // Manual stop (dismiss button / Escape / click) cancels pending timer immediately
+  ctrl.start(5000);
   assert.equal(timers.size, 1);
-  ctrl.setPersistent(true);
+  ctrl.stop();
   assert.equal(timers.size, 0);
-  advance(60_000);
+  assert.equal(ctrl.getRemainingMs(), 0);
+  advance(10_000);
   assert.equal(expiredCount, 2);
+});
+
+test('stateless plain-text notice notifications retain independently without fabricated task status and can be dismissed', async () => {
+  const notice = normalizeNotificationItem({
+    id: 'hub:notice:disk-warn',
+    ownerPluginId: 'hub',
+    title: '存储空间提醒',
+    status: 'notice',
+    detail: '数据池剩余空间低于 10%，建议及时清理。',
+    percent: 42,
+    progressMode: 'determinate',
+    actionKind: 'hub_open_update_center',
+    actionTarget: 'b-1',
+    leaseMs: 30_000,
+    finishedAtMs: 9999,
+    createdAtMs: 2000,
+    updatedAtMs: 2000,
+  });
+  assert.ok(notice);
+  assert.equal(notice.status, 'notice');
+  assert.equal(isPlainTextNotification(notice), true);
+  assert.equal(isNotificationActive(notice), false);
+  assert.equal(notice.percent, null);
+  assert.equal(notice.progressMode, 'indeterminate');
+  assert.equal(notice.actionKind, null);
+  assert.equal(notice.actionTarget, null);
+  assert.equal(notice.leaseMs, null);
+  assert.equal(notice.finishedAtMs, null);
+
+  // Summary counts notice as clearable without marking it active or error
+  const summary = summarizeNotifications([notice]);
+  assert.equal(summary.totalCount, 1);
+  assert.equal(summary.badgeText, '1');
+  assert.equal(summary.activeCount, 0);
+  assert.equal(summary.hasError, false);
+  assert.equal(summary.badgeTone, 'primary');
+  assert.equal(summary.hasClearable, true);
+
+  // Transition announcement announces new notice once without fake task status label
+  assert.equal(
+    formatNotificationTransitionAnnouncement([], [notice]),
+    '存储空间提醒：数据池剩余空间低于 10%，建议及时清理。',
+  );
+  assert.equal(formatNotificationTransitionAnnouncement([notice], [notice]), null);
+
+  // SyncController retains notice alongside active task and supports individual dismissal
+  const activeTask = makeItem({ id: 'nvr:op:run', status: 'running', updatedAtMs: 3000 });
+  let serverItems: NotificationItem[] = [activeTask];
+  const dismissedIds: string[] = [];
+  const client: NotificationSyncClient = {
+    fetchList: async () => ({ ok: true, notifications: serverItems }),
+    upsert: async (input) => {
+      const normalized = normalizeNotificationItem({
+        ...input,
+        createdAtMs: 4000,
+        updatedAtMs: 4000,
+      });
+      if (normalized) {
+        serverItems = mergeNotificationItem(serverItems, normalized);
+      }
+      return { ok: true, notifications: serverItems };
+    },
+    heartbeat: async () => ({ ok: true, alive: true }),
+    remove: async () => ({ ok: true, notifications: serverItems }),
+    dismiss: async (opts) => {
+      if (opts.id) {
+        dismissedIds.push(opts.id);
+        serverItems = serverItems.filter((item) => item.id !== opts.id);
+        return { ok: true, dismissedCount: 1, notifications: serverItems };
+      }
+      return { ok: true, dismissedCount: 0, notifications: serverItems };
+    },
+  };
+
+  let observed: NotificationItem[] = [];
+  const announcements: string[] = [];
+  const ctrl = new NotificationSyncController({
+    ownerPluginId: 'hub',
+    ownerLabel: '插件中心',
+    client,
+    onNotificationsChange: (items) => {
+      observed = items;
+    },
+    onAnnounce: (msg) => announcements.push(msg),
+  });
+
+  await ctrl.refresh();
+  assert.equal(observed.length, 1);
+
+  const pubRes = await ctrl.publish({
+    id: 'hub:notice:disk-warn',
+    title: '存储空间提醒',
+    status: 'notice',
+    detail: '数据池剩余空间低于 10%，建议及时清理。',
+  });
+  assert.equal(pubRes, 'ok');
+  assert.deepEqual(
+    observed.map((i) => i.id),
+    ['nvr:op:run', 'hub:notice:disk-warn'],
+  );
+  assert.deepEqual(announcements, ['存储空间提醒：数据池剩余空间低于 10%，建议及时清理。']);
+
+  // Active task cannot be dismissed; stateless notice can be dismissed independently
+  assert.equal(await ctrl.dismiss('nvr:op:run'), false);
+  assert.equal(await ctrl.dismiss('hub:notice:disk-warn'), true);
+  assert.deepEqual(dismissedIds, ['hub:notice:disk-warn']);
+  assert.deepEqual(
+    observed.map((i) => i.id),
+    ['nvr:op:run'],
+  );
+
+  // NotificationBell no longer renders the removed global keep-toasts-open switch
+  const bellHtml = renderToStaticMarkup(
+    React.createElement(NotificationCenterProvider, {
+      ownerPluginId: 'hub',
+      ownerLabel: '插件中心',
+      pollSuspended: true,
+      children: React.createElement(NotificationBell),
+    }),
+  );
+  assert.ok(!bellHtml.includes('hg-keep-toasts-open-toggle'));
+  assert.ok(!bellHtml.includes('保持提示常驻'));
 });
 
 test('formatNotificationTransitionAnnouncement announces terminal transitions without progress chatter', () => {

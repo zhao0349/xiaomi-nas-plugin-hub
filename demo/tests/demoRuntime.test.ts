@@ -2429,6 +2429,50 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   const staleResendBody = (await staleResend.json()) as { notifications: unknown[] };
   assert.equal(staleResendBody.notifications.length, 0);
 
+  // Stateless plain-text notice: no task status/progress/finishedAtMs, heartbeat false, independently dismissible
+  const noticeUpsert = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'hub:notice:plain-1',
+      ownerPluginId: 'hub',
+      ownerLabel: '插件中心',
+      title: '系统提醒',
+      status: 'notice',
+      detail: '这是一条不依赖任务状态的普通文本通知',
+      percent: 80,
+      progressMode: 'determinate',
+    }),
+  });
+  assert.equal(noticeUpsert.status, 200);
+  const noticeBody = (await noticeUpsert.json()) as {
+    notification: { status: string; percent: number | null; finishedAtMs: number | null };
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(noticeBody.notification.status, 'notice');
+  assert.equal(noticeBody.notification.percent, null);
+  assert.equal(noticeBody.notification.finishedAtMs, null);
+  assert.ok(noticeBody.notifications.some((n) => n.id === 'hub:notice:plain-1'));
+
+  const noticeHb = (await (
+    await router.handleFetch('./api/notifications/heartbeat', {
+      method: 'POST',
+      bodyText: JSON.stringify({ id: 'hub:notice:plain-1', ownerPluginId: 'hub' }),
+    })
+  ).json()) as { ok: boolean; alive: boolean };
+  assert.equal(noticeHb.alive, false);
+
+  const dismissNotice = await router.handleFetch('./api/notifications/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'hub:notice:plain-1' }),
+  });
+  assert.equal(dismissNotice.status, 200);
+  const dismissNoticeBody = (await dismissNotice.json()) as {
+    dismissedCount: number;
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(dismissNoticeBody.dismissedCount, 1);
+  assert.equal(dismissNoticeBody.notifications.length, 0);
+
   // Hub install & uninstall: uninstalling nvr evicts nvr-owned notifications & emits hub notification
   await router.handleFetch('./api/notifications/upsert', {
     method: 'POST',
