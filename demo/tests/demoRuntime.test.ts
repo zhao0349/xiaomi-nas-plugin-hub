@@ -2228,10 +2228,20 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
         schedule: '24h',
       }),
     })
-  ).json()) as { ok: boolean; job: { nasTargetPath: string; scheduleLabel: string } };
+  ).json()) as {
+    ok: boolean;
+    job: {
+      nasTargetPath: string;
+      scheduleLabel: string;
+      retentionPolicy?: { mode: string };
+      retentionLabel?: string;
+    };
+  };
   assert.equal(pcbJobRes.ok, true);
   assert.equal(pcbJobRes.job.nasTargetPath, '/nas/pool0/u10001/data/PCBackups/Workstation');
   assert.equal(pcbJobRes.job.scheduleLabel, '每 24 小时增量同步');
+  assert.equal(pcbJobRes.job.retentionPolicy?.mode, 'off');
+  assert.equal(pcbJobRes.job.retentionLabel, '未开启历史版本');
 
   const pcbJobsFull = await router.handleFetch('/demo/pcbackup/api/jobs');
   assert.equal(pcbJobsFull.status, 200);
