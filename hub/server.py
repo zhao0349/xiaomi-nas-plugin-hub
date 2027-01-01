@@ -44,6 +44,7 @@ from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
+from .extension_media import ExtensionMedia
 from .manifest import (
     MAX_PACKAGE_BYTES,
     PLUGIN_ID_RE,
@@ -463,6 +464,12 @@ class HubWebServer(ThreadingHTTPServer):
         logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
+        self._owns_extension_media = shared_security_from is None and not health_only
+        self.extension_media = (
+            shared_security_from.extension_media
+            if shared_security_from is not None and not health_only
+            else (None if health_only else ExtensionMedia())
+        )
         self.pool_mount = (
             shared_security_from.pool_mount
             if shared_security_from is not None
@@ -839,6 +846,8 @@ class HubWebServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            if getattr(self, "_owns_extension_media", False) and getattr(self, "extension_media", None) is not None:
+                self.extension_media.reader.close()
             if getattr(self, "_owns_update_center", False) and getattr(self, "update_center", None) is not None:
                 self.update_center.stop()
             if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
@@ -1377,6 +1386,12 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         path_parts = req_path.split("/", 3)
         app_id = path_parts[2] if len(path_parts) > 2 else ""
         subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+        if self._is_lan_panel() and (subpath == "/_hub/media" or subpath.startswith("/_hub/media/")):
+            if self.hub_server.extension_media is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "MEDIA_FORBIDDEN"})
+                return
+            self.hub_server.extension_media.handle(self)
+            return
         app_manifest = self._load_installed_manifest(app_id)
         bridge_cfg = resolve_manifest_bridge(app_manifest, app_id=app_id) if app_manifest is not None else None
         lan_cfg = resolve_manifest_lan_routing(app_manifest, app_id=app_id) if app_manifest is not None else None
@@ -1928,6 +1943,12 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 pass
 
     def do_HEAD(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            if self.hub_server.extension_media is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "MEDIA_FORBIDDEN"})
+                return
+            self.hub_server.extension_media.handle(self)
+            return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -2061,6 +2082,12 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('OPTIONS')")
 
     def do_GET(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            if self.hub_server.extension_media is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "MEDIA_FORBIDDEN"})
+                return
+            self.hub_server.extension_media.handle(self)
+            return
         if internal_bridge := self._find_internal_socket_bridge(self.path):
             self._serve_internal_socket_bridge(*internal_bridge)
             return
@@ -2481,6 +2508,12 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             return
 
     def do_POST(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            if self.hub_server.extension_media is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "MEDIA_FORBIDDEN"})
+                return
+            self.hub_server.extension_media.handle(self)
+            return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._drain_small_request_body()
             self._send_json(
@@ -3297,6 +3330,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             )
             try:
                 if sess["channel"] == "app_proxy":
+                    if self.hub_server.extension_media is not None:
+                        self.hub_server.extension_media.logout()
                     for pid, state_file, manifest in self._iter_installed_manifests():
                         media_relay = resolve_manifest_lan_routing(manifest, app_id=pid)["mediaRelay"]
                         if media_relay and media_relay.get("revokeNativeMediaOnLogout"):

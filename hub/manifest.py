@@ -90,7 +90,14 @@ DECLARATIVE_MANIFEST_KEYS = frozenset({
     "diagnostics",
     "logging",
 })
-OPTIONAL_MANIFEST_KEYS = LEGACY_V16_OPTIONAL_MANIFEST_KEYS | DECLARATIVE_MANIFEST_KEYS
+EXTENSION_MEDIA_MANIFEST_KEYS = frozenset({
+    "media",
+})
+OPTIONAL_MANIFEST_KEYS = (
+    LEGACY_V16_OPTIONAL_MANIFEST_KEYS
+    | DECLARATIVE_MANIFEST_KEYS
+    | EXTENSION_MEDIA_MANIFEST_KEYS
+)
 MANIFEST_FORMAT_COMPAT = "compat"
 MANIFEST_FORMAT_DECLARATIVE = "declarative"
 MANIFEST_FORMATS = (MANIFEST_FORMAT_COMPAT, MANIFEST_FORMAT_DECLARATIVE)
@@ -1229,6 +1236,12 @@ def validate_manifest(data: Any, *, for_install: bool = False) -> dict[str, Any]
         if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
             raise SignatureError("Invalid extension compatibility fields")
 
+    if "media" in data:
+        if data["media"] != "media.file.v1" or not is_extension:
+            raise SignatureError("Only external plugins can declare media.file.v1")
+        if compare_semver(data["extension"]["minHubVersion"], "1.6.2") < 0:
+            raise SignatureError("media.file.v1 requires extension.minHubVersion >= 1.6.2")
+
     _validate_data_version_fields(data, context="manifest")
     _validate_update_policy_fields(data, context="manifest")
     _validate_bridge_section(data, is_extension=is_extension)
@@ -1321,6 +1334,8 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             nav = pkg["navigation"]
             if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
                 raise SignatureError(f"Invalid package navigation for {pkg_id}")
+        if "media" in pkg and pkg["media"] != "media.file.v1":
+            raise SignatureError(f"Invalid package media capability for {pkg_id}: {pkg['media']!r}")
         _validate_data_version_fields(pkg, context=f"catalog package {pkg_id}")
         _validate_update_policy_fields(pkg, context=f"catalog package {pkg_id}")
     return catalog

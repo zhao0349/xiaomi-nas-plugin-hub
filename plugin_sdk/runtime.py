@@ -307,7 +307,7 @@ def _negotiate_wsgi_response(status_line, headers, result, accept_encoding):
     return out_headers, result
 
 
-def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None):
+def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None, resolve_media=None):
     prefix = "/plugin/" + owner + "/" + plugin_id + "/"
     ui_root = Path(ui).resolve()
     ui_root_norm = os.path.normpath(str(ui_root))
@@ -349,6 +349,35 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 path=_safe_ext_route(path),
             )
             return response(start, "403 Forbidden", b"Forbidden")
+        # Deliberately outside the public /plugin/<owner>/<id>/ namespace.
+        if path == "/_xmhub/resolve" and method == "POST" and callable(resolve_media):
+            try:
+                length = int(environ.get("CONTENT_LENGTH") or "0")
+                if not 0 < length <= 128:
+                    return response(start, "403 Forbidden", b"Forbidden")
+                asset = environ["wsgi.input"].read(length).decode("ascii")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", asset):
+                    return response(start, "403 Forbidden", b"Forbidden")
+            except (ValueError, UnicodeDecodeError):
+                return response(start, "403 Forbidden", b"Forbidden")
+            try:
+                value = resolve_media(owner, asset)
+            except Exception as exc:
+                _emit_ext_log("<4>", plugin_id, "resolve_media_failed", exc_type=type(exc).__name__)
+                return response(start, "403 Forbidden", b"Forbidden")
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"path", "version"}
+                or not isinstance(value["path"], str)
+                or not isinstance(value["version"], str)
+            ):
+                return response(start, "403 Forbidden", b"Forbidden")
+            encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            if len(encoded) > 4096:
+                return response(start, "403 Forbidden", b"Forbidden")
+            with activity_lock:
+                last_user_activity_at[0] = time.time()
+            return response(start, "200 OK", encoded, "application/json")
         if not path.startswith(prefix):
             return response(start, "404 Not Found", b"Not found")
         route = path[len(prefix):]
@@ -575,7 +604,7 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
 def load_backend(root: Path):
     backend_dir = root / "backend"
     if not (backend_dir / "app.py").is_file():
-        return None, None, None, None
+        return None, None, None, None, None
     sys.path.insert(0, str(backend_dir))
     backend_mod = importlib.import_module("app")
     return (
@@ -583,6 +612,7 @@ def load_backend(root: Path):
         getattr(backend_mod, "defer_update", None),
         getattr(backend_mod, "begin_shutdown", None),
         getattr(backend_mod, "shutdown", None),
+        getattr(backend_mod, "resolve_media", None),
     )
 
 
@@ -634,10 +664,17 @@ def run_server(
 
     started = False
     try:
-        backend, defer_update, backend_begin_shutdown, backend_shutdown = load_backend(backend_root)
+        loaded = load_backend(backend_root)
+        backend, defer_update, backend_begin_shutdown, backend_shutdown = loaded[:4]
+        resolve_media = loaded[4] if len(loaded) > 4 else None
         if stopping:
             return
-        with server_factory(backend, defer_update) as server:
+        server_ctx = (
+            server_factory(backend, defer_update, resolve_media=resolve_media)
+            if resolve_media is not None
+            else server_factory(backend, defer_update)
+        )
+        with server_ctx as server:
             try:
                 if stopping:
                     return
@@ -676,7 +713,7 @@ def main():
     if not token:
         raise ValueError("Missing plugin gateway token")
 
-    def create_server(backend, defer_update):
+    def create_server(backend, defer_update, *, resolve_media=None):
         app = plugin_application(
             plugin_id,
             os.environ["NAS_USER_ID"],
@@ -684,6 +721,7 @@ def main():
             program / "ui",
             backend,
             defer_update=defer_update,
+            resolve_media=resolve_media,
         )
         if socket_path.is_socket():
             socket_path.unlink()

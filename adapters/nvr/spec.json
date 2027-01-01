@@ -1,7 +1,7 @@
 {
   "id": "nvr",
   "name": "摄像头录像",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "category": "media",
   "summary": "管理 RTSP 摄像头、录像存储与回放",
   "pluginId": 11005,
@@ -38,6 +38,7 @@
     "hub/notification_reporter.py",
     "hub/operations.py",
     "hub/nvr_transport.py",
+    "hub/media_file.py",
     "hub/services/nvr_sqlite.py",
     "hub/services/nvr_alerts.py",
     "hub/services/nvr_quota.py",
@@ -155,7 +156,7 @@
     ]
   },
   "registry": {
-    "icon": "/icon/nvr.icon?v=0.1.6",
+    "icon": "/icon/nvr.icon?v=0.1.7",
     "frontend": {
       "title": "摄像头录像",
       "desc": "RTSP 实时视频与录像",

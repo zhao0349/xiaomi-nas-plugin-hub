@@ -23,6 +23,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import nvr_transport
+from ..media_file import CHUNK as CHUNK, send_file_range
 from ..security import SecurityBoundaryError
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
@@ -48,7 +49,6 @@ ID = r"[A-Za-z0-9_-]{1,96}"
 HLS_ASSET = r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,170}\.(?:m3u8|m4s|mp4|ts)"
 VOD_NATIVE = r"(?:init\.mp4|f\d+-\d+\.m4s)"
 VOD_CACHE = r"(aac|none)-(init\.mp4|seg\d+\.m4s)"
-CHUNK = 64 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 UTC = timezone.utc
 _RECORD = ("SELECT id,camera_id,file_path,format,"
@@ -165,47 +165,9 @@ def _stream_file(handler, path, mime, download=False, *, expected=None):
     with stream as f:
         if expected is not None:
             inspect_mp4(f, expected)
-        size = f.seek(0, 2)
-        start, end = 0, size - 1
-        value = handler.headers.get("Range")
-        if value is not None:
-            match = re.fullmatch(r"bytes=(\d{0,19})-(\d{0,19})", value.strip())
-            if match and match[1]:
-                start = int(match[1])
-                if match[2]:
-                    end = min(end, int(match[2]))
-            elif match and match[2] and int(match[2]) > 0:
-                start = max(0, size - int(match[2]))
-            else:
-                start = size
-            if start > end:
-                handler.send_response(416)
-                handler.send_header("Content-Range", f"bytes */{size}")
-                handler.send_header("Accept-Ranges", "bytes")
-                handler.send_header("Content-Length", "0")
-                handler.end_headers()
-                return
-        length = end + 1 - start
-        handler.send_response(206 if value is not None else 200)
-        handler.send_header("Content-Type", mime)
-        handler.send_header("Accept-Ranges", "bytes")
-        handler.send_header("Content-Length", str(length))
-        handler.send_header("Cache-Control", "private, no-store")
         disposition = "attachment" if download else "inline"
-        handler.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quote(path.name, safe='')}")
-        if value is not None:
-            handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        handler.end_headers()
-        if handler.command == "HEAD":
-            return
-        f.seek(start)
-        while length:
-            chunk = f.read(min(CHUNK, length))
-            if not chunk:
-                handler.close_connection = True
-                break
-            handler.wfile.write(chunk)
-            length -= len(chunk)
+        name = f"{disposition}; filename*=UTF-8''{quote(path.name, safe='')}"
+        send_file_range(handler, f, mime, name, handler.headers.get("Range"))
 
 
 class _BatchStopped(Exception):

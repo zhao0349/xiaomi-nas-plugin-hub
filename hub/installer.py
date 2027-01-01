@@ -1454,13 +1454,19 @@ class HubInstaller:
                     dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
                 )
-                for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                for cgi_name in ('native-api.cgi', 'native-page.cgi', 'native-media.cgi'):
                     cgi_path = native_dst / cgi_name
                     if cgi_path.is_file() and not cgi_path.is_symlink():
                         try:
                             os.chmod(cgi_path, 0o755)
                         except OSError:
                             pass
+            media_reader_dst = hub_release / 'hub' / 'media_reader.py'
+            if media_reader_dst.is_file() and not media_reader_dst.is_symlink():
+                try:
+                    os.chmod(media_reader_dst, 0o644)
+                except OSError:
+                    pass
             for sub_dir in (
                 hub_release,
                 *(p for p in hub_release.rglob("*") if p.is_dir() and not p.is_symlink()),
@@ -2354,6 +2360,10 @@ class HubInstaller:
                     "release": str(release_dir),
                     "nativeProjected": prev_native_projected,
                 }
+                if manifest.get("media") == "media.file.v1":
+                    state_payload["mediaInstallId"] = secrets.token_hex(16)
+                elif previous_state and previous_state.get("mediaInstallId"):
+                    (self.security_state_dir / f"media-{package_id}.json").unlink(missing_ok=True)
                 atomic_write_json(state_file, state_payload, mode=0o600)
                 icon_file = staging_dir / "icon"
                 icon_bytes = (
@@ -2643,6 +2653,8 @@ class HubInstaller:
 
         self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
         _remove_path(state_file)
+        if manifest.get("media") == "media.file.v1" or state.get("mediaInstallId"):
+            (self.security_state_dir / f"media-{package_id}.json").unlink(missing_ok=True)
         lifecycle_cfg = resolve_manifest_lifecycle(manifest, plugin_id=package_id)
         for state_suffix in lifecycle_cfg["uninstallStateSuffixes"]:
             state_file.with_suffix(state_suffix).unlink(missing_ok=True)
@@ -3138,6 +3150,8 @@ class HubInstaller:
                 status_code=400,
             )
         updated = {**state, "nativeProjected": enabled}
+        if state.get("mediaInstallId") and enabled != bool(state.get("nativeProjected")):
+            updated["mediaPinId"] = secrets.token_hex(16)
         proj_epoch_key = resolve_manifest_lifecycle(manifest, plugin_id=package_id)["projectionEpochKey"]
         if proj_epoch_key and enabled != bool(state.get("nativeProjected")):
             updated[proj_epoch_key] = secrets.token_hex(16)

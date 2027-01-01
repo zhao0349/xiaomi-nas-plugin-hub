@@ -435,6 +435,42 @@ def render_nginx(user_id: str) -> str:
     proxy_pass http://unix:/run/xiaomi-nvr/http.sock;
 }}
 location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
+    # Keep firmware identity verification on every read. Only the tiny CGI
+    # dispatches each range. Python page_request handles only the control calls.
+    blocks.append(f'''location ~ "^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/[a-z0-9][a-z0-9-]{{2,39}}|xmhubapp[0-9]+)/_hub/media/[0-9a-f]{{32}}/file$" {{
+    include /etc/nginx/fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME {runtime}/native-media.cgi;
+    fastcgi_param XMHUB_MEDIA_OWNER {user_id[1:]};
+    fastcgi_param NAS_AUTH_METHOD "3";
+    fastcgi_param NAS_SET_USER "0";
+    fastcgi_buffering off;
+    client_max_body_size 1k;
+    fastcgi_pass unix:/var/run/fcgi.sock;
+}}
+location = /__xmhub_sdk_file {{
+    internal;
+    set $xmhub_media_path "";
+    if ($request_uri ~ "^([^?]+)") {{ set $xmhub_media_path $1; }}
+    proxy_pass_request_headers off;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Host localhost;
+    proxy_set_header X-Xmhub-Media-Path $xmhub_media_path;
+    proxy_set_header Cookie "xmhub_media=$cookie_xmhub_media";
+    proxy_set_header Range $http_range;
+    proxy_set_header If-Range $http_if_range;
+    proxy_http_version 1.1;
+    proxy_set_header Connection close;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_intercept_errors on;
+    error_page 502 504 =403 /__xmhub_sdk_unavailable;
+    gzip off;
+    proxy_pass http://unix:{SOCKET}:/__xmhub_sdk_file;
+}}
+location = /__xmhub_sdk_unavailable {{ internal; return 403; }}''')
     # Static single reverse-proxy rule for all custom Docker/loopback Web apps (zero reload on CRUD).
     blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/xmhubweb[0-9]+/app(?:/|$) {{
     set $xmhub_web_upgrade "";
@@ -820,6 +856,19 @@ def page_request(
         loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
+    media_control = False
+    if app_manifest and app_manifest.get('entry') and (subpath == '/_hub/media' or subpath.startswith('/_hub/media/')):
+        media_control = bool(
+            app_manifest.get('media') == 'media.file.v1'
+            and subpath in ('/_hub/media/context', '/_hub/media/session')
+        )
+        if not media_control:
+            return 403, [], b'Media gateway required'
+        if lan_market_prefix is not None or _norm_uid(account) != owner_u or not proxy_token:
+            return 403, [], b'Media gateway required'
+        # Only Hub may issue media cookies. Never send its token to the extension.
+        socket_path = SOCKET
+        cookie_name = 'xmhub_media'
     media_relay = lan_cfg.get('mediaRelay') if lan_cfg else None
     if media_relay and subpath.startswith(media_relay['pathPrefix']):
         return 403, [], b'Media gateway required'
@@ -910,7 +959,11 @@ def page_request(
             headers[entry_hdrs['entry']] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
         if entry_hdrs.get('prefix'):
             headers[entry_hdrs['prefix']] = public_prefix
-    if app_id is not None:
+    if media_control:
+        effective_proxy_token = proxy_token or ''
+        headers['X-Xmhub-Media-Path'] = public_prefix + subpath
+        headers['X-CSRF-Token'] = _clean_single_line(env.get('HTTP_X_CSRF_TOKEN'), 128)
+    elif app_id is not None:
         effective_proxy_token = app_proxy_token or ''
     else:
         effective_proxy_token = (
@@ -943,7 +996,7 @@ def page_request(
                 headers['X-Xiaomi-LAN-TLS-Cert-SHA256'] = cert_fp
                 headers['X-Xiaomi-LAN-TLS-Port'] = str(int(lan_tls_port))
         cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
-        if cookie_val is not None:
+        if cookie_val is not None and not media_control:
             headers['Cookie'] = cookie_name + '=' + cookie_val
         forward_header_map = [
             ('HTTP_ACCEPT_ENCODING', 'Accept-Encoding'),
@@ -965,6 +1018,8 @@ def page_request(
     else:
         forwarded_query = _sanitize_forwarded_query(query, app_id=app_id, bridge_cfg=bridge_cfg)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
+    if media_control:
+        upstream_uri = '/__xmhub_sdk_control'
     is_upload = app_id is None and method == 'POST' and subpath == '/api/install/preview'
     if is_upload:
         # FastCGI supplies a bounded stdin. Relay chunks without buffering a plugin in RAM.
@@ -1019,7 +1074,7 @@ def page_request(
             if kl == 'set-cookie':
                 if cookie_name is None:
                     continue
-                if is_web_app and not v.startswith(cookie_name + '='):
+                if (is_web_app or media_control) and not v.startswith(cookie_name + '='):
                     continue
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
                 if bridge_cfg and bridge_cfg['partitionedSecureCookies'] and '; Secure' in v:
@@ -1214,7 +1269,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     elif not proj_file.exists():
         atomic_write_json(proj_file, {}, mode=0o644)
     atomic_write_json(runtime / 'hub/web/config', entry['frontend'], mode=0o644)
-    for name in ('native-api.cgi', 'native-page.cgi'):
+    for name in ('native-api.cgi', 'native-page.cgi', 'native-media.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
     for name, generator in (
         ('session-signing.key', lambda: secrets.token_bytes(32)),

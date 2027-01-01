@@ -54,6 +54,7 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
         },
         **({"firstPartySocketBridge": manifest["firstPartySocketBridge"]} if "firstPartySocketBridge" in manifest else {}),
         **({"entry": manifest["entry"], "extension": manifest["extension"]} if "entry" in manifest else {}),
+        **({"media": manifest["media"]} if "media" in manifest else {}),
         **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
         **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
         **({"autoUpdate": False} if manifest.get("autoUpdate") is False else {}),
@@ -99,7 +100,7 @@ def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: st
             if external:
                 validated_bundle_entries(archive)
             manifest = validate_manifest(json.loads(archive.read("manifest.json")))
-            if manifest_format == MANIFEST_FORMAT_COMPAT:
+            if not external and manifest_format == MANIFEST_FORMAT_COMPAT:
                 validate_legacy_v16_manifest_keys(manifest)
             icon = archive.read("icon")
         legacy_tag = f"plugin-{manifest['id']}-v{manifest['version']}"

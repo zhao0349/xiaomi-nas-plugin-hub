@@ -15,10 +15,11 @@ PUBLISH_WORKFLOW = ".github/workflows/publish-extension.yml"
 CALLER_TEMPLATE = "plugin_sdk/templates/release.yml.tmpl"
 CALLER_MEMBER = CALLER_TEMPLATE.removesuffix(".tmpl")
 FILES = (
-    "plugin_sdk/__init__.py", "plugin_sdk/cli.py", "plugin_sdk/runtime.py",
+    "plugin_sdk/__init__.py", "plugin_sdk/cli.py", "plugin_sdk/runtime.py", "plugin_sdk/media.js",
     "plugin_sdk/publisher.py", "plugin_sdk/preview.py", "plugin_sdk/scaffold.py",
     VERSION_PATH, MIN_HUB_PATH,
     "plugin_sdk/templates/index.html", "plugin_sdk/templates/static.js", "plugin_sdk/templates/wsgi.js",
+    "plugin_sdk/templates/media.html", "plugin_sdk/templates/media.js", "plugin_sdk/templates/media_app.py",
     "plugin_sdk/templates/app.py", "plugin_sdk/templates/icon.png",
     "plugin_sdk/templates/gitignore.txt", "plugin_sdk/templates/README.md.tmpl", CALLER_TEMPLATE,
     "hub/http_delivery.py", "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",

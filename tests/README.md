@@ -61,7 +61,8 @@
 | :--- | :--- |
 | `test_frontend_build_gate.py` | Node 工具链、TypeScript 类型检查、前端单测、构建产物新鲜度、公共表单原语禁原生标签门禁与 UI 严格巡检规则校验 |
 | `test_docs_hygiene.py` | `scripts/check_docs_hygiene.py` 回归检查，约束长期文档不写入 PR 编号、提交 SHA 与覆盖表越界内容 |
-| `test_plugin_sdk_init.py` | 独立插件 SDK `static` 与 `wsgi` 模板初始化及构建校验 |
+| `test_plugin_sdk_init.py` | 独立插件 SDK `static`、`wsgi` 与 `media` 模板初始化、打包及签名目录校验 |
+| `test_extension_media.py` | 第三方插件 `media.file.v1` 原片 Range/sendfile 传输、Cookie 清理、并发槽隔离、长播续签、网关与路径防逃逸及 `media.js` 生命周期 |
 | `test_bootstrap_release.py` | 首次安装离线归档的公钥绑定、空目录启动与单插件精确构建 |
 | `test_catalog_candidate.py` | 单插件与滚动 `plugins` 批量候选发布、幂等重试与跨版本签名目录兼容校验 |
 | `test_publish_signed_release.py` | 基于本地裸 Git 仓库的 `hub-stable` / `catalog` 分支晋级、防回退与公开附件摘要校验 |
