@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import heapq
+import inspect
 import json
 import os
 import stat
@@ -39,6 +40,13 @@ PREVIEW_TIMEOUT = 12.0
 LEVELS = ("critical", "error", "warning", "info", "debug", "unknown")
 PRIORITY = {"0": "critical", "1": "critical", "2": "critical", "3": "error",
             "4": "warning", "5": "info", "6": "info", "7": "debug"}
+LEVEL_PRIORITY_RANGE = {
+    "critical": "0..2",
+    "error": "3..3",
+    "warning": "4..4",
+    "info": "5..6",
+    "debug": "7..7",
+}
 CORE_TARGETS = {
     "hub": "xiaomi-plugin-hub.service",
     "hub-restore": "xiaomi-plugin-hub-restore.service",
@@ -191,21 +199,53 @@ def _lines(chunks: Iterable[bytes], budget: RawBudget, *,
 
 
 def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
-                    since: int | None = None, max_entries: int | None = None) -> Iterator[bytes]:
+                    since: int | None = None, until: int | None = None,
+                    priority: str | None = None, max_entries: int | None = None) -> Iterator[bytes]:
     if not legacy._is_allowed_log_target(target):
         raise DiagnosticsError("不受支持的日志来源")
+    until_epoch = captured + 1 if until is None else until
     args = ["journalctl", "--no-pager", "--quiet", "--output=json", "--all",
-            "--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP", f"--until=@{captured + 1}"]
+            "--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP", f"--until=@{until_epoch}"]
     if target == legacy.BOOT_RESTORE_SYSLOG_TARGET:
         args.append(f"--identifier={legacy.BOOT_RESTORE_SYSLOG_TAG}")
     else:
         args.append(f"--unit={target}")
     if since is not None or window:
         args.append(f"--since=@{since if since is not None else captured - window * 60}")
+    if priority:
+        args.extend(["-p", priority])
     if max_entries is not None:
         args.extend(["-n", str(max_entries)])
     end = min(deadline, time.monotonic() + JOURNAL_TIMEOUT)
     yield from legacy._journal_output_chunks(args, end)
+
+
+def _invoke_journal_chunks(journal_chunks: Callable[..., Iterable[bytes]], unit: str, window: int,
+                           capture: int, deadline: float, *,
+                           since: int | None = None, until: int | None = None,
+                           priority: str | None = None) -> Iterable[bytes]:
+    kwargs: dict[str, Any] = {}
+    if since is not None:
+        kwargs["since"] = since
+    if until is not None:
+        kwargs["until"] = until
+    if priority is not None:
+        kwargs["priority"] = priority
+    if kwargs:
+        try:
+            params = inspect.signature(journal_chunks).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not accepts_var_kw:
+            kwargs = {
+                k: v for k, v in kwargs.items()
+                if k in params and params[k].kind in (
+                    inspect.Parameter.KEYWORD_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            }
+    return journal_chunks(unit, window, capture, deadline, **kwargs)
 
 
 def record_initial_install_failure(logger, plugin_id: str, unit: str, started_at: int) -> None:
@@ -355,15 +395,55 @@ def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: st
     return targets, persistent
 
 
+def _matches_metadata(source: str, timestamp: str, priority: str, filters: dict) -> bool:
+    level = PRIORITY.get(priority, "unknown")
+    return ((filters["level"] == "all" or level == filters["level"])
+            and (not filters["source"] or source == filters["source"])
+            and (not filters["from"] or _sort_timestamp(timestamp) >= _sort_timestamp(filters["from"]))
+            and (not filters["to"] or bool(timestamp) and _sort_timestamp(timestamp) <= _sort_timestamp(filters["to"], end=True)))
+
+
 def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: set[str],
                   capture: int, budget: RawBudget, spool: SortedRuns, execute: bool,
-                  journal_chunks: Callable[..., Iterable[bytes]], capture_timeout: float) -> None:
+                  journal_chunks: Callable[..., Iterable[bytes]], capture_timeout: float, *,
+                  preview_filters: dict | None = None) -> None:
     logs = report["logs"]
     window = report["options"]["windowMinutes"]
-    start = datetime.fromtimestamp(capture - window * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if window else ""
+    window_since = capture - window * 60 if window else None
     stop = datetime.fromtimestamp(capture + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.monotonic() + capture_timeout
     logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | persistent)]
+
+    active_targets = targets
+    active_persistent = persistent
+    effective_since = window_since
+    effective_end_epoch = capture + 1
+    effective_end = stop
+    journal_since: int | None = None
+    journal_until: int | None = None
+    journal_priority: str | None = None
+
+    if preview_filters is not None:
+        source_filter = preview_filters.get("source", "")
+        if source_filter:
+            active_targets = {source_filter: targets[source_filter]} if source_filter in targets else {}
+            active_persistent = {source_filter} if source_filter in persistent else set()
+        filter_from = preview_filters.get("from", "")
+        filter_to = preview_filters.get("to", "")
+        from_epoch = int(_timestamp(filter_from).timestamp()) if filter_from else None
+        to_epoch = int(_timestamp(filter_to).timestamp()) if filter_to else None
+        if from_epoch is not None:
+            effective_since = max(window_since, from_epoch) if window_since is not None else from_epoch
+            journal_since = effective_since
+        if to_epoch is not None:
+            effective_end_epoch = min(capture + 1, to_epoch)
+            effective_end = min(stop, filter_to)
+            journal_until = min(capture + 1, to_epoch + 1)
+        journal_priority = LEVEL_PRIORITY_RANGE.get(preview_filters.get("level", "all"))
+
+    effective_start = (datetime.fromtimestamp(effective_since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                       if effective_since is not None else "")
+    empty_range = effective_since is not None and effective_since > effective_end_epoch
 
     def add(record):
         if record is None:
@@ -372,17 +452,24 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
             logs["truncatedRecordCount"] += int(record["truncated"])
             spool.add(record)
 
-    if execute:
-        for source, unit in targets.items():
+    if not execute:
+        report["sectionStatus"]["logs"] = "skipped_offline"
+    elif not empty_range:
+        for source, unit in active_targets.items():
             if time.monotonic() >= deadline:
                 logs["omittedUnits"].append({"unit": unit, "reason": "total_deadline_exceeded"})
                 continue
             logs["unitsQueried"].append(unit)
             try:
-                chunks = iter(journal_chunks(unit, window, capture, deadline))
+                chunks = iter(_invoke_journal_chunks(
+                    journal_chunks, unit, window, capture, deadline,
+                    since=journal_since, until=journal_until, priority=journal_priority,
+                ))
                 try:
                     for raw, overflow, _raw_size in _lines(chunks, budget):
                         if overflow:
+                            if preview_filters is not None and not _matches_metadata(source, "", "", preview_filters):
+                                continue
                             add(_record(source, "", "", None, True))
                             continue
                         try:
@@ -395,20 +482,21 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                             continue
                         raw_priority = obj.get("PRIORITY")
                         priority = raw_priority if isinstance(raw_priority, str) and raw_priority in PRIORITY else ""
-                        add(_record(source, _journal_timestamp(obj.get("__REALTIME_TIMESTAMP")), priority, obj.get("MESSAGE")))
+                        timestamp = _journal_timestamp(obj.get("__REALTIME_TIMESTAMP"))
+                        if preview_filters is not None and not _matches_metadata(source, timestamp, priority, preview_filters):
+                            continue
+                        add(_record(source, timestamp, priority, obj.get("MESSAGE")))
                 finally:
                     close = getattr(chunks, "close", None)
                     if close:
                         close()
             except (OSError, subprocess.SubprocessError) as exc:
                 logs["omittedUnits"].append({"unit": unit, "reason": type(exc).__name__})
-    else:
-        report["sectionStatus"]["logs"] = "skipped_offline"
 
     scan_budget = RawBudget(PERSISTENT_SCAN_LIMIT)
     logs_dir = root / "data/plugin/plugin-hub/logs"
-    if persistent and legacy._has_non_symlink_ancestors(logs_dir, root):
-        for source in sorted(persistent):
+    if not empty_range and active_persistent and legacy._has_non_symlink_ancestors(logs_dir, root):
+        for source in sorted(active_persistent):
             base = SERVICE_LOG_FILENAMES[source]
             for name in (base + ".1", base):
                 path = logs_dir / name
@@ -425,7 +513,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                             match = legacy._PERSISTENT_LINE_RE.match(line)
                             if match:
                                 timestamp, level, _, body = match.groups()
-                                if (start and timestamp < start) or timestamp > stop:
+                                if (effective_start and timestamp < effective_start) or timestamp > effective_end:
                                     continue
                                 priority = legacy._LEVEL_TO_PRIORITY.get(level, "")
                             else:
@@ -433,6 +521,8 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                                 if window:
                                     logs["unknownTimestampCount"] += 1
                                     continue
+                            if preview_filters is not None and not _matches_metadata(source, timestamp, priority, preview_filters):
+                                continue
                             budget.consume(raw_size)
                             add(_record(source, timestamp, priority, body, overflow, origin=name))
                     finally:
@@ -442,7 +532,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                     logs["persistentOmittedFiles"].append({"file": name, "reason": "scan_limit"})
                 except OSError as exc:
                     logs["persistentOmittedFiles"].append({"file": name, "reason": type(exc).__name__})
-    elif persistent:
+    elif not empty_range and active_persistent:
         logs["persistentOmittedFiles"].append({"file": "logs", "reason": "unsafe_symlink"})
     logs["rawBytes"] = budget.used
     logs["scannedPersistentBytes"] = scan_budget.used
@@ -460,8 +550,10 @@ def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str
                         export_parent: Path | None = None, export_boundary: Path | None = None):
     if installer is not None:
         root, user_id, execute_system = installer.root, installer.user_id, installer.execute_system
+    raw_root = root
     root = root.resolve()
     uid = user_id if user_id.startswith("u") else f"u{user_id}"
+    eff_execute = bool(execute_system) and not raw_root.is_symlink() and root == Path("/").resolve()
     if scope == "plugins":
         # Resolve each selector to its owned, validated state before any collection.
         selected = {}
@@ -470,11 +562,28 @@ def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str
             if state is None:
                 raise DiagnosticsError("插件未安装或不属于当前用户", 404, "PLUGIN_NOT_FOUND")
             selected[pid] = state
+        allowed_units: list[str] = []
+        unit_info: dict[str, tuple[str, bool]] = {}
+        for pid in plugin_ids:
+            unit = selected[pid][1]["service"]
+            unit_allowed = unit == legacy.PLUGIN_DIAGNOSTIC_UNITS.get(pid, f"xmhub-{pid}.service")
+            unit_info[pid] = (unit, unit_allowed)
+            if unit_allowed:
+                allowed_units.append(unit)
+        statuses = legacy._batch_inspect_services(allowed_units, eff_execute) if allowed_units else {}
         packages = []
         for pid in plugin_ids:
-            one = legacy.collect_diagnostics(installer=installer, root=root, user_id=uid,
-                                              execute_system=execute_system, plugin_id=pid)
-            packages.extend(one["plugins"]["packages"])
+            unit, unit_allowed = unit_info[pid]
+            status = (statuses.get(unit, legacy._make_service_status(unit)) if unit_allowed
+                      else legacy._make_service_status(unit, allowed=False))
+            packages.append({
+                "id": pid,
+                "installedVersion": selected[pid][1]["version"],
+                "service": unit,
+                "serviceStatus": status,
+                "managed": True,
+                "status": "installed",
+            })
         report = {"hub": {"version": legacy.HUB_VERSION}, "plugins": {"packages": packages},
                   "sectionStatus": {"plugins": "ok", "logs": "ok"}, "truncated": False, "truncationReasons": []}
     else:
@@ -497,9 +606,10 @@ def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str
                 report["sectionStatus"]["logs"] = "ok"
                 targets, persistent = _source_meta(report, selected, scope)
                 _log_snapshot(report, root, targets, persistent, now, RawBudget(RAW_LIMIT), spool,
-                              bool(execute_system and root == Path("/")) or journal_chunks is not None,
+                              eff_execute or journal_chunks is not None,
                               journal_chunks or _journal_chunks,
-                              PREVIEW_TIMEOUT if preview_filters is not None else CAPTURE_TIMEOUT)
+                              PREVIEW_TIMEOUT if preview_filters is not None else CAPTURE_TIMEOUT,
+                              preview_filters=preview_filters)
 
         if preview_filters is not None:
             spool = PreviewRows(report, preview_filters)
