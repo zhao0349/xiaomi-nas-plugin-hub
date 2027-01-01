@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import json
@@ -3380,16 +3381,16 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(alive_jobs[0]["pendingCommand"]["status"], "running")
             self.assertEqual(alive_jobs[0]["status"], "transferring")
 
-            # Active transfer call prevents expiration even past TTL.
+            # Active transfer call for this job prevents expiration even past TTL.
             now[0] += 30.0  # 75s since heartbeat > 60s TTL
             with b._transfer_guard_lock:
-                b._active_transfer_calls = 1
+                b._active_transfer_calls_by_job[jid] = 1
             try:
                 still_alive = b.list_jobs()
                 self.assertEqual(still_alive[0]["pendingCommand"]["status"], "running")
             finally:
                 with b._transfer_guard_lock:
-                    b._active_transfer_calls = 0
+                    b._active_transfer_calls_by_job.pop(jid, None)
 
             # Once active transfer ends and idle TTL is exceeded, reconcile rejects command,
             # marks stalled job failed, and releases uncommitted session + staging.
@@ -3400,6 +3401,172 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertIsNone(b._find_job_locked(jid).get("activeSessionId"))
             self.assertNotIn(sid, b._sessions)
             self.assertFalse((stg_root / sid).exists())
+
+            # 3) Activity on another job (job B) MUST NOT extend job A's command TTL.
+            jid_b = b.create_job(
+                device_id=dev_id,
+                source_id="src-t",
+                nas_target_path="/nas/pool0/u10001/data/TtlSyncB",
+                schedule="manual",
+            )["id"]
+            trig_a = b.mutate_job(job_id=jid, action="trigger")["job"]
+            self.assertEqual(trig_a["pendingCommand"]["status"], "dispatched")
+
+            now[0] += 61.0  # past 60s TTL for job A
+            payload_b = b"job-b-plan-payload"
+            sha_b = hashlib.sha256(payload_b).hexdigest()
+            b.plan_incremental_sync(
+                job_id=jid_b,
+                files=[{"relPath": "b.bin", "size": len(payload_b), "sha256": sha_b}],
+                mode="batch",
+                run_id="run-job-b",
+                auth_device_id=dev_id,
+            )
+
+            jobs_by_id = {j["id"]: j for j in b.list_jobs()}
+            self.assertEqual(jobs_by_id[jid]["pendingCommand"]["status"], "rejected")
+            self.assertEqual(jobs_by_id[jid]["status"], "failed")
+            self.assertEqual(jobs_by_id[jid_b]["status"], "transferring")
+
+    def test_stale_failed_report_does_not_clear_newer_resumable_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                require_pool_ready=True,
+                require_pool_mount=False,
+            )
+            dev_id = self._pair_test_device(
+                b,
+                label="PC-StaleRun",
+                source_id="src-sr",
+                source_path=r"C:\Docs",
+            )
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-sr",
+                nas_target_path="/nas/pool0/u10001/data/StaleRunSync",
+                schedule="manual",
+            )["id"]
+            host_target = pool / "u10001" / "data" / "StaleRunSync"
+
+            full_payload = b"ABCD"
+            full_sha = hashlib.sha256(full_payload).hexdigest()
+            plan = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "resume.bin", "size": len(full_payload), "sha256": full_sha}],
+                mode="full",
+                run_id="run-new",
+                auth_device_id=dev_id,
+            )
+            sid_new = plan["sessionId"]
+            # Upload first 1 byte for run-new.
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid_new,
+                rel_path="resume.bin",
+                offset=0,
+                chunk_bytes=full_payload[:1],
+                chunk_sha256=hashlib.sha256(full_payload[:1]).hexdigest(),
+                auth_device_id=dev_id,
+            )
+
+            # Late failed report from run-old arrives -> must not alter run-new state or clear activeSessionId.
+            resp = b.report_job_state(
+                job_id=jid,
+                auth_device_id=dev_id,
+                phase="failed",
+                last_sync_at="旧轮次迟到失败报告",
+                run_id="run-old",
+            )
+            self.assertTrue(resp.get("ignored"))
+            job_raw = b._find_job_locked(jid)
+            self.assertEqual(job_raw.get("activeSessionId"), sid_new)
+            self.assertEqual(job_raw.get("runId"), "run-new")
+            self.assertEqual(job_raw.get("status"), "transferring")
+
+            resumable = b.get_resumable_session(job_id=jid, auth_device_id=dev_id)["session"]
+            self.assertIsNotNone(resumable)
+            self.assertEqual(resumable["sessionId"], sid_new)
+            self.assertEqual(resumable["uploadedOffsets"].get("resume.bin"), 1)
+
+            # New session can continue uploading from offset 1 and commit cleanly.
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid_new,
+                rel_path="resume.bin",
+                offset=1,
+                chunk_bytes=full_payload[1:],
+                chunk_sha256=hashlib.sha256(full_payload[1:]).hexdigest(),
+                file_sha256=full_sha,
+                auth_device_id=dev_id,
+            )
+            committed = b.commit_incremental_sync(job_id=jid, session_id=sid_new, auth_device_id=dev_id)
+            self.assertEqual(committed["manifestGeneration"], 1)
+            self.assertEqual((host_target / "resume.bin").read_bytes(), full_payload)
+
+    def test_companion_heartbeat_reconcile_respects_lock_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            now = [20_000.0]
+            b = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                wall_clock=lambda: now[0],
+                require_pool_ready=True,
+                require_pool_mount=False,
+                command_idle_ttl_sec=60,
+            )
+            dev_id = self._pair_test_device(
+                b,
+                label="PC-LockOrder",
+                source_id="src-lo",
+                source_path=r"C:\Docs",
+            )
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-lo",
+                nas_target_path="/nas/pool0/u10001/data/LockOrderSync",
+                schedule="manual",
+            )["id"]
+            b.mutate_job(job_id=jid, action="trigger")
+            now[0] += 61.0  # expire command
+
+            orig_job_lock = b._job_lock
+            lock_held_before_job_lock: list[bool] = []
+
+            @contextlib.contextmanager
+            def _spy_job_lock(target_jid: str):
+                # Probe from a second thread whether the calling thread currently holds b._lock.
+                probe_acquired = [False]
+
+                def _probe() -> None:
+                    if b._lock.acquire(blocking=False):
+                        probe_acquired[0] = True
+                        b._lock.release()
+
+                t = threading.Thread(target=_probe)
+                t.start()
+                t.join(timeout=2.0)
+                lock_held_before_job_lock.append(not probe_acquired[0])
+                with orig_job_lock(target_jid):
+                    yield
+
+            with mock.patch.object(b, "_job_lock", side_effect=_spy_job_lock):
+                hb = b.companion_heartbeat(device_id=dev_id)
+
+            self.assertTrue(hb["ok"])
+            self.assertEqual(len(hb["jobs"]), 1)
+            self.assertEqual(hb["jobs"][0]["pendingCommand"]["status"], "rejected")
+            self.assertEqual(hb["jobs"][0]["status"], "failed")
+            self.assertEqual(lock_held_before_job_lock, [False])
 
 
 if __name__ == "__main__":

@@ -171,15 +171,29 @@ SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 def _tracked_transfer_call(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(self: PcBackupBackend, *args: Any, **kwargs: Any) -> Any:
+        raw_job_id = kwargs.get("job_id")
+        job_id = raw_job_id if isinstance(raw_job_id, str) and raw_job_id else None
+        now_start = float(self.wall_clock())
         with self._transfer_guard_lock:
             self._active_transfer_calls += 1
-            self._last_transfer_activity_at = float(self.wall_clock())
+            self._last_transfer_activity_at = now_start
+            if job_id is not None:
+                self._active_transfer_calls_by_job[job_id] = self._active_transfer_calls_by_job.get(job_id, 0) + 1
+                self._last_transfer_activity_by_job[job_id] = now_start
         try:
             return fn(self, *args, **kwargs)
         finally:
+            now_end = float(self.wall_clock())
             with self._transfer_guard_lock:
                 self._active_transfer_calls = max(0, self._active_transfer_calls - 1)
-                self._last_transfer_activity_at = float(self.wall_clock())
+                self._last_transfer_activity_at = now_end
+                if job_id is not None:
+                    remaining = self._active_transfer_calls_by_job.get(job_id, 0) - 1
+                    if remaining > 0:
+                        self._active_transfer_calls_by_job[job_id] = remaining
+                    else:
+                        self._active_transfer_calls_by_job.pop(job_id, None)
+                    self._last_transfer_activity_by_job[job_id] = now_end
 
     return wrapper
 
@@ -257,6 +271,8 @@ class PcBackupBackend:
         self._transfer_guard_lock = threading.Lock()
         self._active_transfer_calls = 0
         self._last_transfer_activity_at: float | None = None
+        self._active_transfer_calls_by_job: dict[str, int] = {}
+        self._last_transfer_activity_by_job: dict[str, float] = {}
         self._state = self._load_state()
         if self._reclaim_orphan_staging_locked():
             self._persist_locked()
@@ -1153,10 +1169,8 @@ class PcBackupBackend:
 
     def _reconcile_stale_commands(self, *, device_id: str | None = None) -> None:
         with self._transfer_guard_lock:
-            active_calls = self._active_transfer_calls
-            last_transfer_at = self._last_transfer_activity_at
-        if active_calls > 0:
-            return
+            active_by_job = dict(self._active_transfer_calls_by_job)
+            last_transfer_by_job = dict(self._last_transfer_activity_by_job)
         now_ts = float(self.wall_clock())
         candidate_ids: list[str] = []
         with self._lock:
@@ -1165,21 +1179,24 @@ class PcBackupBackend:
                     continue
                 if device_id is not None and job.get("deviceId") != device_id:
                     continue
+                jid = str(job["id"])
+                if active_by_job.get(jid, 0) > 0:
+                    continue
                 expired, _, _ = self._command_is_expired_locked(
-                    job, now_ts=now_ts, last_transfer_at=last_transfer_at
+                    job, now_ts=now_ts, last_transfer_at=last_transfer_by_job.get(jid)
                 )
                 if expired:
-                    candidate_ids.append(str(job["id"]))
+                    candidate_ids.append(jid)
         if not candidate_ids:
             return
 
         for jid in sorted(set(candidate_ids)):
             with self._job_lock(jid):
                 with self._transfer_guard_lock:
-                    active_calls = self._active_transfer_calls
-                    last_transfer_at = self._last_transfer_activity_at
-                if active_calls > 0:
-                    return
+                    job_active_calls = self._active_transfer_calls_by_job.get(jid, 0)
+                    job_last_transfer_at = self._last_transfer_activity_by_job.get(jid)
+                if job_active_calls > 0:
+                    continue
                 cleanup_item: tuple[str, str | None] | None = None
                 with self._lock:
                     job = next((j for j in self._state.get("jobs") or [] if j.get("id") == jid), None)
@@ -1187,7 +1204,7 @@ class PcBackupBackend:
                         continue
                     now_inner = float(self.wall_clock())
                     expired, pending_cmd, merged = self._command_is_expired_locked(
-                        job, now_ts=now_inner, last_transfer_at=last_transfer_at
+                        job, now_ts=now_inner, last_transfer_at=job_last_transfer_at
                     )
                     if not expired or pending_cmd is None:
                         continue
@@ -1586,13 +1603,14 @@ class PcBackupBackend:
                 dirty = True
             if dirty:
                 self._persist_locked()
-            return {
-                "ok": True,
-                "serverTime": now_ts,
-                "deviceId": device_id,
-                "pollIntervalSec": 30,
-                "jobs": self.list_jobs_for_device(device_id),
-            }
+        jobs = self.list_jobs_for_device(device_id)
+        return {
+            "ok": True,
+            "serverTime": now_ts,
+            "deviceId": device_id,
+            "pollIntervalSec": 30,
+            "jobs": jobs,
+        }
 
     def revoke_device(self, *, device_id: str) -> dict[str, Any]:
         if not SAFE_STATE_ID_RE.fullmatch(device_id or ""):
@@ -4750,6 +4768,18 @@ class PcBackupBackend:
                     elif eff_phase == "completed" and skipped > 0:
                         eff_phase = "completed_with_warnings"
 
+                incoming_run_id = str(run_id).strip() if isinstance(run_id, str) else ""
+                if not nas_paused and eff_phase == "failed":
+                    active_sid = str(job.get("activeSessionId") or "")
+                    active_sess = self._sessions.get(active_sid) if active_sid else None
+                    active_sess_run_id = (
+                        str(active_sess.get("runId") or "").strip()
+                        if isinstance(active_sess, dict) and active_sess.get("jobId") == job_id
+                        else ""
+                    )
+                    if active_sess_run_id and incoming_run_id != active_sess_run_id:
+                        return {"ok": True, "job": self._public_job_view(job), "ignored": True}
+
                 updates: dict[str, Any] = {"phase": eff_phase}
                 if run_id is not None and SAFE_STATE_ID_RE.fullmatch(str(run_id).strip()):
                     updates["runId"] = str(run_id).strip()
@@ -4855,10 +4885,12 @@ class PcBackupBackend:
                     active_sid = str(job.get("activeSessionId") or "")
                     if active_sid:
                         sess = self._sessions.get(active_sid)
+                        sess_run_id = str(sess.get("runId") or "").strip() if isinstance(sess, dict) else ""
                         if (
                             isinstance(sess, dict)
                             and sess.get("jobId") == job_id
                             and not sess.get("commitStarted")
+                            and (not sess_run_id or incoming_run_id == sess_run_id)
                         ):
                             updates["activeSessionId"] = None
                             detach_sid = active_sid
@@ -4919,6 +4951,8 @@ class PcBackupBackend:
                     self._manifest_base_hash.pop(job_id, None)
                     self._manifest_encoded_meta.pop(job_id, None)
                     self._tombstones.pop(job_id, None)
+                with self._transfer_guard_lock:
+                    self._last_transfer_activity_by_job.pop(job_id, None)
                 for sid, resolved_tp in detached_sids:
                     self._finish_session_artifact_cleanup(sid, resolved_tp, remove_empty_parent=False)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
