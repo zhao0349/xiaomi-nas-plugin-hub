@@ -447,7 +447,6 @@ export function formatWebAppSectionSubCopy(params: {
     ? '正在读取已保存的自定义 Web 应用卡片…'
     : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面';
 }
-
 function estimateBase64DecodedLength(b64: string): number {
   const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
   return Math.floor((b64.length * 3) / 4) - padding;
