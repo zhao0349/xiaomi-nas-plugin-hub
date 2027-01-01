@@ -622,7 +622,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertFalse(backend._is_job_pausing_flush_allowed_locked(epoch, "demo", tid, run_seq))
 
     def test_close_join_timeout_persists_only_confirmed_checkpoint(self):
-        for scenario in ("no_prior_ckpt", "with_confirmed_ckpt"):
+        for scenario in ("flush_succeeds", "no_prior_ckpt", "with_confirmed_ckpt"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 pool = root / "pool"
@@ -648,7 +648,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                         partial_files=set(),
                     )
                     with guard.bind_transfer_ledger(ledger):
-                        if scenario == "with_confirmed_ckpt":
+                        if scenario in ("flush_succeeds", "with_confirmed_ckpt"):
                             ledger.record_completed("confirmed.bin", {"size": 200})
                             self.assertTrue(ledger.flush())
                             self.assertTrue(kw["progress_callback"](20, 200, False))
@@ -674,15 +674,18 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     backend.mutate_task(task_id=tid, action="run_now")
                     self.assertTrue(ready.wait(timeout=5.0))
 
-                    with backend._lock:
-                        backend._state["accounts"]["demo"]["tokenPersistPending"] = True
-
-                    with patch.object(
-                        cloud,
-                        "_append_bounded_private_bytes",
-                        side_effect=OSError(errno.EIO, "synthetic shutdown flush failure"),
-                    ):
+                    if scenario == "flush_succeeds":
                         backend.close()
+                    else:
+                        with backend._lock:
+                            backend._state["accounts"]["demo"]["tokenPersistPending"] = True
+
+                        with patch.object(
+                            cloud,
+                            "_append_bounded_private_bytes",
+                            side_effect=OSError(errno.EIO, "synthetic shutdown flush failure"),
+                        ):
+                            backend.close()
 
                     self.assertIsNotNone(backend._worker_thread)
                     self.assertTrue(backend._worker_thread.is_alive())
@@ -694,7 +697,14 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     with contextlib.closing(cloud.CloudSyncBackend(**{**args, "start_workers": False})) as reopened:
                         restored_task = reopened.get_status()["tasks"][0]
                         self.assertEqual(restored_task["status"], "paused")
-                        if scenario == "no_prior_ckpt":
+                        if scenario == "flush_succeeds":
+                            self.assertEqual(
+                                persisted_ledger["completedFiles"],
+                                {"confirmed.bin": {"size": 200}, "pending.bin": {"size": 300}},
+                            )
+                            self.assertEqual(restored_task["checkpointOffsetBytes"], 500)
+                            self.assertEqual(restored_task["percent"], 50)
+                        elif scenario == "no_prior_ckpt":
                             self.assertEqual(persisted_ledger["completedFiles"], {})
                             self.assertEqual(restored_task["checkpointOffsetBytes"], 0)
                             self.assertEqual(restored_task["percent"], 0)

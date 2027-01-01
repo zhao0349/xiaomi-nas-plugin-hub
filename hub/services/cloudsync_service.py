@@ -5443,7 +5443,8 @@ class CloudSyncBackend:
                 th.join(timeout=2.0)
 
         # One final best-effort attempt for provider-rotated credentials and
-        # unconfirmed checkpoint rollback if a worker did not exit within join timeout.
+        # confirmed checkpoint persistence (or rollback) if a worker did not
+        # exit within join timeout.
         # If a lifecycle operation is already committing the state, let it finish.
         if self._lifecycle_lock.acquire(blocking=False):
             try:
@@ -5452,6 +5453,7 @@ class CloudSyncBackend:
                         acct.get("tokenPersistPending") for acct in self._state["accounts"].values()
                     )
                     rolled_back = False
+                    persist_confirmed_progress = False
                     active_job = getattr(self, "_active_job", None)
                     if isinstance(active_job, tuple) and len(active_job) == 4:
                         worker_epoch, account_id, task_id, run_seq = active_job
@@ -5464,14 +5466,16 @@ class CloudSyncBackend:
                                 or active_guard.has_unflushed_ledger_failure()
                                 or active_guard.has_pending_ledger_changes()
                             )
-                        _, rolled_back = self._guard_unconfirmed_shutdown_checkpoint_locked(
+                        matched, rolled_back = self._guard_unconfirmed_shutdown_checkpoint_locked(
                             worker_epoch,
                             account_id,
                             task_id,
                             run_seq,
                             ledger_unflushed=ledger_unflushed,
                         )
-                    if has_pending_token or rolled_back:
+                        if matched and not ledger_unflushed:
+                            persist_confirmed_progress = True
+                    if has_pending_token or rolled_back or persist_confirmed_progress:
                         try:
                             self._persist_locked()
                         except (OSError, SecurityBoundaryError):
