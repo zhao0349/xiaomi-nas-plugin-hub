@@ -17,7 +17,7 @@ FILES = (
     "plugin_sdk/templates/index.html", "plugin_sdk/templates/static.js", "plugin_sdk/templates/wsgi.js",
     "plugin_sdk/templates/app.py", "plugin_sdk/templates/icon.png",
     "plugin_sdk/templates/gitignore.txt", "plugin_sdk/templates/README.md.tmpl",
-    "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",
+    "hub/http_delivery.py", "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",
 )
 
 

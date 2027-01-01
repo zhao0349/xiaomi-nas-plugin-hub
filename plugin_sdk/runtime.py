@@ -24,6 +24,34 @@ _EXT_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
 _EXT_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
 
 
+def _load_http_delivery():
+    """Load shared hub/http_delivery.py from runtime/_vendor or the repo root in development."""
+    resolved = Path(__file__).resolve()
+    candidates = [resolved.parent / "_vendor"]
+    if len(resolved.parents) > 1:
+        candidates.append(resolved.parents[1])
+    for cand in candidates:
+        if (cand / "hub" / "http_delivery.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    try:
+        from hub import http_delivery
+    except ImportError:
+        return None
+    return http_delivery
+
+
+_http_delivery = _load_http_delivery()
+
+
+class _CloseableBody(list):
+    """Lightweight WSGI body list exposing a no-op close() for callers expecting FileWrapper."""
+
+    def close(self):
+        return None
+
+
 def _redact_ext_queries(text: str) -> str:
     """Linear-time route/URL query string redaction without regex backtracking."""
     if "?" not in text:
@@ -189,8 +217,83 @@ def _evaluate_defer_update(defer_update, *, plugin_id: str = "plugin"):
     return bool(raw), ""
 
 
+def _negotiate_wsgi_response(status_line, headers, result, accept_encoding):
+    if _http_delivery is None:
+        return headers, result
+    try:
+        status_code = int(str(status_line)[:3])
+    except ValueError:
+        return headers, result
+    if not all(isinstance(chunk, (bytes, bytearray, memoryview)) for chunk in result):
+        return headers, result
+    raw_body = b"".join(result)
+    content_type = ""
+    extra_headers = {}
+    vary_parts = []
+    has_content_encoding = False
+    for key, val in headers:
+        lower = key.lower()
+        if lower == "content-type" and not content_type:
+            content_type = val
+        elif lower == "vary":
+            vary_parts.append(val)
+        elif lower in ("set-cookie", "content-encoding"):
+            extra_headers[key] = val
+            if lower == "content-encoding":
+                has_content_encoding = True
+    if vary_parts:
+        extra_headers["Vary"] = ", ".join(vary_parts)
+    body_out, negotiated = _http_delivery.negotiate_payload_delivery(
+        status_code,
+        raw_body,
+        content_type,
+        extra_headers,
+        accept_encoding,
+    )
+    out_headers = list(headers)
+    negotiated_vary = None
+    negotiated_encoding = None
+    for key, val in negotiated.items():
+        lower = key.lower()
+        if lower == "vary":
+            negotiated_vary = val
+        elif lower == "content-encoding":
+            negotiated_encoding = val
+    if negotiated_vary is not None:
+        replaced_vary = False
+        updated_headers = []
+        for key, val in out_headers:
+            if key.lower() == "vary":
+                if not replaced_vary:
+                    updated_headers.append(("Vary", negotiated_vary))
+                    replaced_vary = True
+            else:
+                updated_headers.append((key, val))
+        if not replaced_vary:
+            updated_headers.append(("Vary", negotiated_vary))
+        out_headers = updated_headers
+    if negotiated_encoding is not None and not has_content_encoding:
+        out_headers.append(("Content-Encoding", negotiated_encoding))
+        replaced_len = False
+        updated_headers = []
+        for key, val in out_headers:
+            if key.lower() == "content-length":
+                if not replaced_len:
+                    updated_headers.append(("Content-Length", str(len(body_out))))
+                    replaced_len = True
+            else:
+                updated_headers.append((key, val))
+        if not replaced_len:
+            updated_headers.append(("Content-Length", str(len(body_out))))
+        out_headers = updated_headers
+        return out_headers, [body_out]
+    return out_headers, result
+
+
 def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None):
     prefix = "/plugin/" + owner + "/" + plugin_id + "/"
+    ui_root = Path(ui).resolve()
+    static_cache = _http_delivery.StaticAssetCache() if _http_delivery is not None else None
     activity_lock = threading.Lock()
     last_user_activity_at = [None]
 
@@ -237,16 +340,41 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
             environ["SCRIPT_NAME"] = prefix.rstrip("/")
             environ["PATH_INFO"] = "/" + route
             environ["REMOTE_USER"] = owner
+            accept_encoding = environ.get("HTTP_ACCEPT_ENCODING")
             for name in tuple(environ):
-                if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"):
+                if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE", "HTTP_ACCEPT_ENCODING"):
                     del environ[name]
             started = [False]
+            flushed = [False]
+            pending_start = [None]
+            real_write = [None]
             error_response_logged = False
+
+            def _flush_start(override_headers=None):
+                if flushed[0] or pending_start[0] is None:
+                    return real_write[0]
+                status_line, hdrs, exc_info = pending_start[0]
+                out_headers = hdrs if override_headers is None else override_headers
+                flushed[0] = True
+                writer = start(status_line, out_headers, exc_info) if exc_info is not None else start(status_line, out_headers)
+                real_write[0] = writer
+                return writer
+
+            def _deferred_write(data):
+                writer = _flush_start()
+                if writer is not None:
+                    return writer(data)
+                return None
 
             def _tracked_start(status_line, headers, exc_info=None):
                 nonlocal error_response_logged
                 started[0] = True
-                result = start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                if flushed[0]:
+                    result = start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                    real_write[0] = result
+                else:
+                    pending_start[0] = (status_line, list(headers), exc_info)
+                    result = _deferred_write
                 # A handled 5xx is not an exception. Record only its status (not the
                 # reason phrase, URL, headers, or body); the author owns business details.
                 status_code = status_line[:3]
@@ -263,8 +391,17 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
 
             try:
                 result = backend(environ, _tracked_start)
-                # Preserve normal single-block Content-Length handling for eager responses.
-                return result if type(result) in (list, tuple) else _GuardedStream(result, _record_stream_error)
+                # Preserve normal single-block Content-Length handling for eager responses
+                # and negotiate gzip without buffering streaming iterators.
+                if type(result) in (list, tuple):
+                    if not flushed[0] and pending_start[0] is not None:
+                        status_line, hdrs, _ = pending_start[0]
+                        if method != "HEAD":
+                            hdrs, result = _negotiate_wsgi_response(status_line, hdrs, result, accept_encoding)
+                        _flush_start(hdrs)
+                    return result
+                _flush_start()
+                return _GuardedStream(result, _record_stream_error)
             except Exception as exc:
                 if started[0]:
                     _record_stream_error(exc)
@@ -286,9 +423,52 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 )
         if method not in ("GET", "HEAD"):
             return response(start, "405 Method Not Allowed", b"Method not allowed")
-        file = (ui / (route or "index.html")).resolve()
-        if not file.is_relative_to(ui) or not file.is_file():
+        file = (ui_root / (route or "index.html")).resolve()
+        if not file.is_relative_to(ui_root) or not file.is_file():
             return response(start, "404 Not Found", b"Not found")
+        if static_cache is not None:
+            override_ct = "image/png" if file.suffix.lower() == ".png" else None
+            asset = static_cache.get(file, content_type=override_ct)
+            if asset is None:
+                return response(start, "404 Not Found", b"Not found")
+            query_string = environ.get("QUERY_STRING", "")
+            raw_path = f"{path}?{query_string}" if query_string else path
+            cache_control = (
+                _http_delivery.IMMUTABLE_CACHE_CONTROL
+                if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
+                else _http_delivery.REVALIDATE_CACHE_CONTROL
+            )
+            use_gzip = (
+                asset.gzip_bytes is not None
+                and asset.gzip_etag is not None
+                and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
+            )
+            selected_etag = asset.gzip_etag if use_gzip else asset.etag
+            if_none_match = environ.get("HTTP_IF_NONE_MATCH")
+            if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
+                start(
+                    "304 Not Modified",
+                    [
+                        ("Cache-Control", cache_control),
+                        ("ETag", selected_etag),
+                        ("Vary", "Accept-Encoding"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                )
+                return _CloseableBody()
+            body = asset.gzip_bytes if use_gzip else asset.raw_bytes
+            headers = [
+                ("Content-Type", asset.content_type),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", cache_control),
+                ("ETag", selected_etag),
+                ("Vary", "Accept-Encoding"),
+                ("X-Content-Type-Options", "nosniff"),
+            ]
+            if use_gzip:
+                headers.append(("Content-Encoding", "gzip"))
+            start("200 OK", headers)
+            return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
         suffix = file.suffix.lower()
         if suffix == ".svg":
             mime_type = "image/svg+xml"
