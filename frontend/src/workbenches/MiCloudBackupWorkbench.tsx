@@ -33,6 +33,7 @@ import {
   MICLOUD_RUN_HISTORY_LIMITS,
   classifyRunStatusBucket,
   deriveAccountFilterState,
+  deriveMiCloudToolbarState,
   dirPresetLabel,
   driveSyncModeLabel,
   filterRunsByAccount,
@@ -105,6 +106,26 @@ function BatchManageIcon() {
       <line x1="13.5" y1="8.25" x2="20" y2="8.25" />
       <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" />
       <line x1="13.5" y1="16.75" x2="20" y2="16.75" />
+    </svg>
+  );
+}
+
+function LoadErrorAlertIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="24"
+      height="24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="10" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
     </svg>
   );
 }
@@ -251,6 +272,7 @@ export function MiCloudBackupWorkbench() {
 
   const handleRefreshCurrentTab = useCallback(async () => {
     if (!state) {
+      if (stateRefreshing || tabRefreshing) return;
       await refreshState(false);
       return;
     }
@@ -296,7 +318,7 @@ export function MiCloudBackupWorkbench() {
         setTabRefreshing(false);
       }
     }
-  }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, tab, toast]);
+  }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, stateRefreshing, tab, tabRefreshing, toast]);
 
   useLayoutEffect(() => {
     // Changing pages cancels that page's explicit read, not a global poll.
@@ -683,6 +705,9 @@ export function MiCloudBackupWorkbench() {
     }
   };
 
+  const toolbarState = useMemo(() => deriveMiCloudToolbarState(state), [state]);
+  const isRefreshing = stateRefreshing || tabRefreshing;
+
   return (
     <div ref={workbenchRef} className="mcb-workbench" data-testid="mcb-workbench">
       <div className="mcb-toolbar">
@@ -690,9 +715,9 @@ export function MiCloudBackupWorkbench() {
           role="tablist"
           idPrefix="mcb-main"
           options={[
-            { id: 'tasks', label: '备份任务', count: tasks.length },
-            { id: 'accounts', label: '小米账号', count: accounts.length },
-            { id: 'runs', label: '运行记录', count: recentRuns.length },
+            { id: 'tasks', label: '备份任务', ...(toolbarState.showTabCounts ? { count: tasks.length } : {}) },
+            { id: 'accounts', label: '小米账号', ...(toolbarState.showTabCounts ? { count: accounts.length } : {}) },
+            { id: 'runs', label: '运行记录', ...(toolbarState.showTabCounts ? { count: recentRuns.length } : {}) },
           ]}
           value={tab}
           onChange={(next) => setTab(next as MainTab)}
@@ -702,7 +727,7 @@ export function MiCloudBackupWorkbench() {
           <button
             type="button"
             className="hg-btn mcb-toolbar-btn"
-            disabled={tabRefreshing}
+            disabled={isRefreshing}
             aria-label={
               tab === 'tasks'
                 ? '刷新备份任务'
@@ -723,7 +748,7 @@ export function MiCloudBackupWorkbench() {
             <HyperGlassIcon
               name="refresh"
               size={16}
-              className={`mcb-toolbar-btn-icon${tabRefreshing ? ' is-spinning' : ''}`}
+              className={`mcb-toolbar-btn-icon${isRefreshing ? ' is-spinning' : ''}`}
             />
             <span className="mcb-toolbar-btn-label">刷新</span>
           </button>
@@ -732,10 +757,18 @@ export function MiCloudBackupWorkbench() {
               <button
                 type="button"
                 className="hg-btn mcb-toolbar-btn"
-                disabled={tasks.length === 0}
+                disabled={!toolbarState.canManageTasks}
                 aria-label="批量管理"
-                title={tasks.length === 0 ? '暂无备份任务可管理' : '批量管理'}
-                onClick={() => setBatchModalOpen(true)}
+                title={
+                  !state
+                    ? '状态未加载，暂不可管理'
+                    : tasks.length === 0
+                      ? '暂无备份任务可管理'
+                      : '批量管理'
+                }
+                onClick={() => {
+                  if (toolbarState.canManageTasks) setBatchModalOpen(true);
+                }}
                 data-testid="mcb-batch-manage-btn"
               >
                 <BatchManageIcon />
@@ -744,10 +777,16 @@ export function MiCloudBackupWorkbench() {
               <button
                 type="button"
                 className="hg-btn hg-btn-primary mcb-toolbar-btn"
-                aria-label={accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
-                title={accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
+                disabled={!toolbarState.canCreateTask}
+                aria-label={toolbarState.taskPrimaryCtaLabel}
+                title={
+                  toolbarState.canCreateTask
+                    ? toolbarState.taskPrimaryCtaLabel
+                    : '状态未加载，暂不可新建任务'
+                }
                 onClick={() => {
-                  if (accounts.length === 0) {
+                  if (!toolbarState.canCreateTask) return;
+                  if (toolbarState.taskPrimaryCtaMode === 'add_account_first') {
                     setTab('accounts');
                     setReloginAccount(null);
                     setLoginModalOpen(true);
@@ -760,7 +799,7 @@ export function MiCloudBackupWorkbench() {
               >
                 <HyperGlassIcon name="plus" size={16} className="mcb-toolbar-btn-icon" />
                 <span className="mcb-toolbar-btn-label">
-                  {accounts.length === 0 ? '先添加小米账号' : '新建备份任务'}
+                  {toolbarState.taskPrimaryCtaLabel}
                 </span>
               </button>
             </>
@@ -768,9 +807,11 @@ export function MiCloudBackupWorkbench() {
             <button
               type="button"
               className="hg-btn hg-btn-primary mcb-toolbar-btn"
+              disabled={!toolbarState.canAddAccount}
               aria-label="添加小米账号"
-              title="添加小米账号"
+              title={toolbarState.canAddAccount ? '添加小米账号' : '状态未加载，暂不可添加账号'}
               onClick={() => {
+                if (!toolbarState.canAddAccount) return;
                 setReloginAccount(null);
                 setLoginModalOpen(true);
               }}
@@ -820,11 +861,25 @@ export function MiCloudBackupWorkbench() {
               >
                 <WorkbenchErrorState
                   variant="panel"
+                  className="mcb-card mcb-empty mcb-load-error"
+                  icon={<LoadErrorAlertIcon />}
                   title="无法读取小米云备份状态"
+                  description="未能连接到备份服务，现有账号与任务配置未受影响。请检查服务状态后重试。"
                   message={viewState.message}
                   onRetry={() => void refreshState(false)}
-                  retrying={stateRefreshing || tabRefreshing}
+                  retrying={isRefreshing}
+                  retryLabel="重新读取"
+                  retryingLabel="正在读取…"
+                  retryClassName="mcb-load-error-retry"
+                  retryIcon={
+                    <HyperGlassIcon
+                      name="refresh"
+                      size={16}
+                      className={`mcb-toolbar-btn-icon${isRefreshing ? ' is-spinning' : ''}`}
+                    />
+                  }
                   testId="mcb-error-state"
+                  messageTestId="mcb-load-error-message"
                   retryTestId="mcb-error-retry-btn"
                 />
               </div>
@@ -843,7 +898,7 @@ export function MiCloudBackupWorkbench() {
                 variant="inline"
                 message={viewState.inlineError}
                 onRetry={() => void refreshState(false)}
-                retrying={stateRefreshing || tabRefreshing}
+                retrying={isRefreshing}
                 testId="mcb-error-banner"
                 retryTestId="mcb-error-retry-btn"
               />

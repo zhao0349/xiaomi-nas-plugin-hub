@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+
 export type WorkbenchLoadStatus = 'loading' | 'error' | 'ready';
 
 export type WorkbenchViewState =
@@ -24,6 +26,10 @@ export function resolveWorkbenchViewState(
 export interface WorkbenchErrorStateProps {
   message: string;
   title?: string;
+  description?: string;
+  icon?: ReactNode;
+  retryIcon?: ReactNode;
+  retryClassName?: string;
   variant?: 'inline' | 'panel';
   onRetry?: () => void;
   retrying?: boolean;
@@ -32,6 +38,7 @@ export interface WorkbenchErrorStateProps {
   retryButtonVariant?: 'primary' | 'glass';
   id?: string;
   className?: string;
+  messageTestId?: string;
   testId?: string;
   retryTestId?: string;
 }
@@ -39,6 +46,10 @@ export interface WorkbenchErrorStateProps {
 export function WorkbenchErrorState({
   message,
   title,
+  description,
+  icon,
+  retryIcon,
+  retryClassName,
   variant = 'inline',
   onRetry,
   retrying = false,
@@ -47,14 +58,57 @@ export function WorkbenchErrorState({
   retryButtonVariant,
   id,
   className,
+  messageTestId,
   testId,
   retryTestId,
 }: WorkbenchErrorStateProps) {
   const resolvedButtonVariant = retryButtonVariant ?? (variant === 'panel' ? 'primary' : 'glass');
-  const buttonClassName =
+  const baseButtonClassName =
     resolvedButtonVariant === 'primary' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-glass';
+  const buttonClassName = retryClassName
+    ? `${baseButtonClassName} ${retryClassName}`
+    : baseButtonClassName;
 
   if (variant === 'panel') {
+    const hasRichPanelLayout = Boolean(icon || description);
+    if (hasRichPanelLayout) {
+      return (
+        <section
+          id={id}
+          className={className ? `hg-state-panel ${className}` : 'hg-state-panel'}
+          data-testid={testId}
+        >
+          {icon ? (
+            <div className="mcb-load-error-icon" aria-hidden="true">
+              {icon}
+            </div>
+          ) : null}
+          {title ? <h2>{title}</h2> : null}
+          {description ? <p className="mcb-load-error-desc">{description}</p> : null}
+          <p
+            role="alert"
+            className="hg-modal-danger-box mcb-load-error-alert"
+            data-testid={messageTestId}
+          >
+            {message}
+          </p>
+          {onRetry ? (
+            <button
+              type="button"
+              className={buttonClassName}
+              style={{ maxWidth: '100%' }}
+              disabled={retrying}
+              onClick={onRetry}
+              data-testid={retryTestId}
+            >
+              {retryIcon}
+              <span>{retrying ? retryingLabel : retryLabel}</span>
+            </button>
+          ) : null}
+        </section>
+      );
+    }
+
     return (
       <section
         id={id}
@@ -77,6 +131,7 @@ export function WorkbenchErrorState({
           </h2>
         ) : null}
         <p
+          data-testid={messageTestId}
           style={{
             margin: 0,
             color: 'var(--status-danger-text)',
@@ -105,6 +160,7 @@ export function WorkbenchErrorState({
               onClick={onRetry}
               data-testid={retryTestId}
             >
+              {retryIcon}
               {retrying ? retryingLabel : retryLabel}
             </button>
           </div>

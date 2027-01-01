@@ -17,6 +17,7 @@ import {
   resolveDownloadSummaryError,
 } from '../workbenches/DownloadWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
+import { deriveMiCloudToolbarState } from '../workbenches/micloudbackup/types.ts';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
 import { normalizeDownloadEngineStatusPayload } from '../lib/pluginWorkbenches.ts';
 
@@ -80,6 +81,32 @@ describe('WorkbenchErrorState', () => {
     assert.match(html, /无法读取小米云备份状态/);
     assert.match(html, /Simulated backend failure/);
     assert.match(html, /class="hg-btn hg-btn-primary"/);
+  });
+
+  it('renders rich panel variant with icon, description, and single role="alert" danger box', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(WorkbenchErrorState, {
+        variant: 'panel',
+        className: 'mcb-card mcb-empty mcb-load-error',
+        icon: React.createElement('span', { className: 'test-icon' }, '!'),
+        title: '无法读取小米云备份状态',
+        description: '未能连接到备份服务，现有账号与任务配置未受影响。请检查服务状态后重试。',
+        message: 'Synthetic 503 error',
+        onRetry: () => {},
+        retrying: false,
+        retryLabel: '重新读取',
+        retryClassName: 'mcb-load-error-retry',
+        testId: 'mcb-error-state',
+        messageTestId: 'mcb-load-error-message',
+        retryTestId: 'mcb-error-retry-btn',
+      }),
+    );
+    assert.equal((html.match(/role="alert"/g) ?? []).length, 1);
+    assert.match(html, /mcb-load-error-icon/);
+    assert.match(html, /无法读取小米云备份状态/);
+    assert.match(html, /未能连接到备份服务，现有账号与任务配置未受影响/);
+    assert.match(html, /<p role="alert" class="hg-modal-danger-box mcb-load-error-alert" data-testid="mcb-load-error-message">Synthetic 503 error<\/p>/);
+    assert.match(html, /重新读取/);
   });
 });
 
@@ -199,6 +226,61 @@ describe('DockerWorkbench and MiCloudBackupWorkbench initial load state', () => 
     assert.deepEqual(
       resolveWorkbenchViewState('error', true, '刷新备份任务失败', '无法读取小米云备份状态'),
       { kind: 'ready', inlineError: '刷新备份任务失败' },
+    );
+  });
+
+  it('deriveMiCloudToolbarState keeps toolbar neutral and hides counts when unloaded, and distinguishes real zero accounts when loaded', () => {
+    assert.deepEqual(deriveMiCloudToolbarState(null), {
+      showTabCounts: false,
+      canManageTasks: false,
+      canCreateTask: false,
+      canAddAccount: false,
+      taskPrimaryCtaMode: 'create_task',
+      taskPrimaryCtaLabel: '新建备份任务',
+    });
+
+    assert.deepEqual(
+      deriveMiCloudToolbarState({ accounts: [], tasks: [], recentRuns: [] }),
+      {
+        showTabCounts: true,
+        canManageTasks: false,
+        canCreateTask: true,
+        canAddAccount: true,
+        taskPrimaryCtaMode: 'add_account_first',
+        taskPrimaryCtaLabel: '先添加小米账号',
+      },
+    );
+
+    assert.deepEqual(
+      deriveMiCloudToolbarState({
+        accounts: [{ accountId: 'acct-1' } as never],
+        tasks: [],
+        recentRuns: [],
+      }),
+      {
+        showTabCounts: true,
+        canManageTasks: false,
+        canCreateTask: true,
+        canAddAccount: true,
+        taskPrimaryCtaMode: 'create_task',
+        taskPrimaryCtaLabel: '新建备份任务',
+      },
+    );
+
+    assert.deepEqual(
+      deriveMiCloudToolbarState({
+        accounts: [{ accountId: 'acct-1' } as never],
+        tasks: [{ id: 'task-1' } as never],
+        recentRuns: [{ runId: 'run-1' } as never],
+      }),
+      {
+        showTabCounts: true,
+        canManageTasks: true,
+        canCreateTask: true,
+        canAddAccount: true,
+        taskPrimaryCtaMode: 'create_task',
+        taskPrimaryCtaLabel: '新建备份任务',
+      },
     );
   });
 });
