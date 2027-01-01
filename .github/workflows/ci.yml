@@ -579,10 +579,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Fail if workflow run was cancelled
+        if: ${{ always() && cancelled() }}
+        shell: python
+        run: |
+          raise SystemExit("Required Linux verification did not complete successfully: workflow was cancelled")
+
       - name: Require all verification jobs to succeed
-        if: ${{ always() }}
+        if: ${{ always() && !cancelled() }}
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FORCE_FULL: ${{ needs.changes.outputs.force_full }}
           UI_SMOKE_NEEDED: ${{ needs.changes.outputs.ui_smoke_needed }}
@@ -594,7 +599,6 @@ jobs:
         run: |
           import os
 
-          cancelled = os.environ.get("WORKFLOW_CANCELLED") == "true"
           force_full = os.environ.get("FORCE_FULL") == "true"
           ui_smoke_required = force_full or os.environ.get("UI_SMOKE_NEEDED") != "false"
 
@@ -606,13 +610,11 @@ jobs:
               "verify-e2e": os.environ.get("VERIFY_E2E_RESULT", ""),
           }
           print(
-              f"Gate summary (cancelled={cancelled}, ui_smoke_required={ui_smoke_required}): "
+              f"Gate summary (ui_smoke_required={ui_smoke_required}): "
               + ", ".join(f"{job}={res or 'missing'}" for job, res in results.items())
           )
 
           failures = []
-          if cancelled:
-              failures.append("workflow was cancelled")
           for job in ("changes", "verify-python", "verify-frontend", "verify-e2e"):
               if results[job] != "success":
                   failures.append(f"{job}={results[job] or 'missing'}")
