@@ -4,6 +4,11 @@ import { WebdavRemotePanel } from './WebdavRemotePanel';
 import { WebdavDownloadPicker } from './WebdavDownloadPicker';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
@@ -124,6 +129,7 @@ export const WebdavWorkbench: React.FC = () => {
   const remoteConnection = useRef<WebdavConnection | null>(null);
   const statusRequest = useRef(0);
   const mountedRef = useRef(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const statusControllerRef = useRef<AbortController | null>(null);
   const tasksControllerRef = useRef<AbortController | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(
@@ -573,6 +579,13 @@ export const WebdavWorkbench: React.FC = () => {
     if (!ctx) {
       return formatBackendUnavailableMessage(`删除远程连接 ${name}`);
     }
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(availableConnections, connectionId).map(
+        (id) => `webdav-delete-conn-${id}`,
+      ),
+      'webdav-open-conn-modal-btn',
+    ];
     setMutationBusy(true);
     setActionError(null);
     try {
@@ -586,6 +599,7 @@ export const WebdavWorkbench: React.FC = () => {
       }
       await fetchLiveStatus();
       toast(`已删除远程 WebDAV 连接：${name}`);
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
       return null;
     } finally {
       setMutationBusy(false);
@@ -601,6 +615,14 @@ export const WebdavWorkbench: React.FC = () => {
     if (!ctx) {
       return formatBackendUnavailableMessage(`操作 WebDAV 任务 ${taskName}`);
     }
+    const originEl = action === 'delete' ? getActiveElementInRoot(containerRef.current) : null;
+    const candidateIds =
+      action === 'delete'
+        ? [
+            ...resolveNeighborItemIds(savedTasks, taskId).map((id) => `webdav-delete-task-${id}`),
+            'webdav-open-task-modal-btn',
+          ]
+        : [];
     setMutationBusy(true);
     setActionError(null);
     try {
@@ -617,6 +639,9 @@ export const WebdavWorkbench: React.FC = () => {
       toast(
         action === 'run_now' ? `已触发后台同步任务：${taskName}` : `已删除 WebDAV 任务：${taskName}`,
       );
+      if (action === 'delete') {
+        scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      }
       return null;
     } finally {
       setMutationBusy(false);
@@ -716,7 +741,7 @@ export const WebdavWorkbench: React.FC = () => {
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="webdav-workbench">
+    <div ref={containerRef} className="hg-workbench-stack" data-testid="webdav-workbench">
       <SegmentedControl
         role="tablist"
         idPrefix="webdav-workbench"
