@@ -20,13 +20,26 @@
 
 [CI 工作流](../.github/workflows/ci.yml) 通过正向路径清单分别判定是否需要执行 Windows 伴侣验证与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定），`main` 推送与 PR 共用同一套路径分类逻辑：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
-Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；当变更命中 UI 巡检范围或强制全量运行时，运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查并上传巡检证据，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
+Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
+
+- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`。
+- `verify-frontend`：独立安装前端依赖并运行 `tests/test_frontend_build_gate.py`，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
+- `verify-ui-smoke`：仅在变更命中 UI 巡检范围或强制全量运行时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
+- `verify-e2e`：以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
+
+Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 如果本地容器禁止创建 Unix Socket，代理、安装后的跨进程通信以及部分测试启动器将无法运行。应在支持套接字的 Linux CI 中补验，不必因此占用 NAS；反过来，Linux 用例和 Windows 测试替身也不能代替 Windows 原生伴侣验证。
 
-并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E` 与 `Windows Companion PyInstaller Build & .exe E2E` 原名；路径分类失败会直接报错阻断，耗时步骤仅在前置检查成功且未取消时执行，末尾保护检查也会拒绝被取消或最终 E2E 未成功的结果（仅在范围判断明确许可时才跳过整项验证）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
+并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E`（由轻量汇总门禁作业 `verify` 承担）与 `Windows Companion PyInstaller Build & .exe E2E` 原名；`verify` 以 `always()` 监听 `changes` 与四个并行 Linux 子作业结果，在路径分类失败、任一必跑子作业未成功或运行被取消时都会失败阻断（仅在文档类变更被范围判断明确许可时才跳过整组验证；非 UI 变更跳过 `verify-ui-smoke` 时，其余子作业全部成功即通过）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 
-缓存方面，npm 下载缓存以 `package-lock.json` 定位，Windows pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。
+缓存方面，`verify-frontend` 与 `verify-ui-smoke` 的 npm 下载缓存以 `package-lock.json` 定位，`verify-python`、`verify-e2e` 与 `windows-companion-e2e` 的 pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。
+
+### SDK 版本与发行检查
+
+有比较基线时，`changes` 作业对 SDK 归档源文件、决定归档内容的构建脚本和标签下的可复用发布工作流执行版本检查。PR 以当前目标分支和检出的合并结果为准，防止并行改动重复占用相同版本。变更须同时递增 `plugin_sdk/VERSION`，版本号使用严格的三段数字格式。仅改 `COPYING.md` 也会执行这项轻量检查，因为它和 `LICENSE` 都打入 SDK。普通文档仍可跳过重作业。
+
+完整 Linux 验证使用临时密钥构建并验签 SDK，签名前和验签后都扫描归档成员。Windows 作业额外运行 OpenSSL 查找路径兼容测试。正式发布后的标签、附件与示例插件切换顺序见[部署手册](DEPLOYMENT.md#sdk-与示例插件的发布顺序)。
 
 ### 正式发行前的验证边界
 

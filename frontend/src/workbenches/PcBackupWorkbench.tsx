@@ -1,31 +1,44 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { ProgressBar } from '../components/ProgressBar';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
+  buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
+  buildPcBackupDeviceDisplayLabels,
+  DEFAULT_PCBACKUP_RETENTION_POLICY,
   EMPTY_NAS_DIRECTORIES,
+  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getSelectableDevices,
   getSelectableSourcesForDevice,
   mergeDirectoryOptions,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  PCBACKUP_RETENTION_MODE_OPTIONS,
   type AdaptivePickerOption,
+  type PcBackupBrowseEntry,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
+  type PcBackupFileVersionsResponse,
   type PcBackupJobItem,
+  type PcBackupRetentionMode,
+  type PcBackupRetentionPolicy,
   resolvePcBackupJobPresentation,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
@@ -84,6 +97,24 @@ function formatUnixTime(ts: number): string {
   }
 }
 
+function formatBytesHuman(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = safe;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+}
+
+function formatVersionReason(reason: string): string {
+  if (reason === 'deleted') return '删除前保留';
+  if (reason === 'pre_restore') return '恢复前保留';
+  return '修改前保留';
+}
+
 function OpenCompanionLink() {
   const [requested, setRequested] = useState(false);
   return (
@@ -106,6 +137,7 @@ function OpenCompanionLink() {
 }
 
 export const PcBackupWorkbench: React.FC = () => {
+  const confirmAction = useConfirmAction();
   const [devices, setDevices] = useState<PcBackupDeviceItem[]>([]);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>([]);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
@@ -118,9 +150,43 @@ export const PcBackupWorkbench: React.FC = () => {
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [nasTargetPath, setNasTargetPath] = useState<string>('');
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
+  const [retentionMode, setRetentionMode] = useState<PcBackupRetentionMode>(
+    DEFAULT_PCBACKUP_RETENTION_POLICY.mode,
+  );
+  const [retentionMaxVersions, setRetentionMaxVersions] = useState<number>(
+    DEFAULT_PCBACKUP_RETENTION_POLICY.maxVersions,
+  );
+  const [retentionDays, setRetentionDays] = useState<number>(
+    DEFAULT_PCBACKUP_RETENTION_POLICY.retentionDays,
+  );
   const [topbarHeight, setTopbarHeight] = useState(0);
   const maxMenuHeight = 240;
   const schedulePicker = usePickerPosition(maxMenuHeight + topbarHeight);
+
+  // Retention edit modal state
+  const [retentionEditJob, setRetentionEditJob] = useState<PcBackupJobItem | null>(null);
+  const [editRetentionMode, setEditRetentionMode] = useState<PcBackupRetentionMode>('off');
+  const [editRetentionMaxVersions, setEditRetentionMaxVersions] = useState<number>(10);
+  const [editRetentionDays, setEditRetentionDays] = useState<number>(30);
+  const [retentionModalBusy, setRetentionModalBusy] = useState<boolean>(false);
+  const [retentionModalError, setRetentionModalError] = useState<string | null>(null);
+
+  // Web Restore Browser modal state
+  const [restoreJob, setRestoreJob] = useState<PcBackupJobItem | null>(null);
+  const [browsePath, setBrowsePath] = useState<string>('');
+  const [includeDeleted, setIncludeDeleted] = useState<boolean>(false);
+  const [browseEntries, setBrowseEntries] = useState<PcBackupBrowseEntry[]>([]);
+  const [browseLoading, setBrowseLoading] = useState<boolean>(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [selectedFileRelPath, setSelectedFileRelPath] = useState<string | null>(null);
+  const [versionsData, setVersionsData] = useState<PcBackupFileVersionsResponse | null>(null);
+  const [versionsLoading, setVersionsLoading] = useState<boolean>(false);
+  const [restoreBusy, setRestoreBusy] = useState<boolean>(false);
+  const [restoreActionError, setRestoreActionError] = useState<string | null>(null);
+  const [customRestoreRequest, setCustomRestoreRequest] = useState<{
+    relPath: string;
+    versionId: string | null;
+  } | null>(null);
 
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [pairingModalOpen, setPairingModalOpen] = useState<boolean>(false);
@@ -176,6 +242,14 @@ export const PcBackupWorkbench: React.FC = () => {
   const companionDownloadUrl = companionRelease.available ? companionRelease.downloadUrl : null;
 
   const selectableDevices = useMemo(() => getSelectableDevices(devices), [devices]);
+  const deviceDisplayLabels = useMemo(
+    () => buildPcBackupDeviceDisplayLabels(devices),
+    [devices],
+  );
+  const deviceById = useMemo(
+    () => new Map(devices.map((dev) => [dev.deviceId, dev])),
+    [devices],
+  );
   const selectedDeviceObj = useMemo(
     () => selectableDevices.find((d) => d.deviceId === selectedDeviceId) ?? null,
     [selectableDevices, selectedDeviceId],
@@ -184,13 +258,21 @@ export const PcBackupWorkbench: React.FC = () => {
     () => getSelectableSourcesForDevice(selectedDeviceObj),
     [selectedDeviceObj],
   );
+  const selectedSourceObj = useMemo(
+    () => selectableSources.find((s) => s.sourceId === selectedSourceId) ?? null,
+    [selectableSources, selectedSourceId],
+  );
   const deviceOptions = useMemo<AdaptivePickerOption[]>(
-    () => selectableDevices.map((dev) => ({
-      value: dev.deviceId,
-      label: dev.deviceName,
-      description: `${dev.deviceId} · ${dev.online ? '在线' : '离线'}`,
-    })),
-    [selectableDevices],
+    () =>
+      selectableDevices.map((dev) => {
+        const authorizedCount = getSelectableSourcesForDevice(dev).length;
+        return {
+          value: dev.deviceId,
+          label: deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName,
+          description: `${dev.online ? '在线' : '离线'} · 已授权 ${authorizedCount} 个目录`,
+        };
+      }),
+    [selectableDevices, deviceDisplayLabels],
   );
   const sourceOptions = useMemo<AdaptivePickerOption[]>(
     () => selectableSources.map((src) => ({
@@ -513,8 +595,9 @@ export const PcBackupWorkbench: React.FC = () => {
       }
       setRevokeModalError(null);
       setRevokeTargetDevice(null);
+      const targetLabel = deviceDisplayLabels.get(target.deviceId) ?? target.deviceName;
       await fetchLiveStatus();
-      toast(`已吊销电脑「${target.deviceName}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
+      toast(`已吊销电脑「${targetLabel}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
     } finally {
       setMutationBusy(false);
     }
@@ -535,19 +618,32 @@ export const PcBackupWorkbench: React.FC = () => {
     setMutationBusy(true);
     setActionError(null);
     try {
+      const clampedMaxVersions = Math.max(1, Math.min(1000, Math.round(retentionMaxVersions || 10)));
+      const clampedDays = Math.max(1, Math.min(3650, Math.round(retentionDays || 30)));
+      const retentionPolicy: PcBackupRetentionPolicy = {
+        mode: retentionMode,
+        maxVersions: clampedMaxVersions,
+        retentionDays: clampedDays,
+      };
       const res = await workbenchApiPost<{ ok?: boolean; job?: PcBackupJobItem }>(ctx, '/api/jobs', {
         deviceId: dev.deviceId,
         sourceId: src.sourceId,
         nasTargetPath,
         schedule,
+        retentionPolicy,
       });
       if (!res.ok || !res.data?.job) {
         setActionError(res.error || '创建 PC 增量备份任务失败');
         return;
       }
       await fetchLiveStatus();
+      const createdDeviceLabel =
+        res.data.job.deviceId === dev.deviceId &&
+        dev.deviceName.trim() === res.data.job.pcName.trim()
+          ? (deviceDisplayLabels.get(dev.deviceId) ?? res.data.job.pcName)
+          : res.data.job.pcName;
       toast(
-        `已创建 PC 备份任务：${res.data.job.pcName} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
+        `已创建 PC 备份任务：${createdDeviceLabel} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
       );
     } finally {
       setMutationBusy(false);
@@ -557,10 +653,10 @@ export const PcBackupWorkbench: React.FC = () => {
   const handleJobAction = async (
     jobId: string,
     action: 'trigger' | 'full_verify' | 'pause' | 'resume' | 'delete',
-  ) => {
+  ): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      return;
+      return '缺少 PC 备份后端会话上下文，无法执行任务操作。';
     }
     setMutationBusy(true);
     setActionError(null);
@@ -570,8 +666,9 @@ export const PcBackupWorkbench: React.FC = () => {
         action,
       });
       if (!res.ok) {
-        setActionError(res.error || '操作 PC 备份任务失败');
-        return;
+        const errMsg = res.error || '操作 PC 备份任务失败';
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveJobsLight({ advanceSeq: true });
       const msgMap: Record<typeof action, string> = {
@@ -582,8 +679,242 @@ export const PcBackupWorkbench: React.FC = () => {
         delete: '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）',
       };
       toast(msgMap[action]);
+      return null;
     } finally {
       setMutationBusy(false);
+    }
+  };
+
+  const handleOpenRetentionModal = (job: PcBackupJobItem) => {
+    const policy = job.retentionPolicy ?? { mode: 'off', maxVersions: 10, retentionDays: 30 };
+    setEditRetentionMode(policy.mode);
+    setEditRetentionMaxVersions(policy.maxVersions || 10);
+    setEditRetentionDays(policy.retentionDays || 30);
+    setRetentionModalError(null);
+    setRetentionEditJob(job);
+  };
+
+  const handleSaveRetentionPolicy = async () => {
+    if (!retentionEditJob || retentionModalBusy) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      setRetentionModalError('当前未连接到 PC 备份服务端接口');
+      return;
+    }
+    setRetentionModalBusy(true);
+    setRetentionModalError(null);
+    try {
+      const policy: PcBackupRetentionPolicy = {
+        mode: editRetentionMode,
+        maxVersions: Math.max(1, Math.min(1000, Math.round(editRetentionMaxVersions || 10))),
+        retentionDays: Math.max(1, Math.min(3650, Math.round(editRetentionDays || 30))),
+      };
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        job?: PcBackupJobItem;
+        prunedCount?: number;
+      }>(ctx, '/api/jobs/retention', {
+        jobId: retentionEditJob.id,
+        retentionPolicy: policy,
+      });
+      if (!res.ok || !res.data?.job) {
+        setRetentionModalError(res.error || '更新版本保留策略失败');
+        return;
+      }
+      const updated = res.data.job;
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      const pruned = res.data.prunedCount ?? 0;
+      setRetentionEditJob(null);
+      toast(
+        pruned > 0
+          ? `已更新版本策略：${formatPcBackupRetentionLabel(policy)}，并清理了 ${pruned} 个过期历史版本`
+          : `已更新版本策略：${formatPcBackupRetentionLabel(policy)}`,
+      );
+    } finally {
+      setRetentionModalBusy(false);
+    }
+  };
+
+  const fetchBrowseDirectory = useCallback(
+    async (jobId: string, path: string, showDeleted: boolean) => {
+      const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+      if (!ctx) {
+        setBrowseError('当前未连接到 PC 备份服务端接口');
+        return;
+      }
+      setBrowseLoading(true);
+      setBrowseError(null);
+      try {
+        const params = new URLSearchParams({
+          jobId,
+          path,
+          includeDeleted: showDeleted ? '1' : '0',
+        });
+        const res = await workbenchApiGet<{
+          ok?: boolean;
+          entries?: PcBackupBrowseEntry[];
+        }>(ctx, `/api/jobs/browse?${params.toString()}`);
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setBrowseError(res.error || '读取备份文件列表失败');
+          setBrowseEntries([]);
+          return;
+        }
+        setBrowseEntries(Array.isArray(res.data.entries) ? res.data.entries : []);
+      } finally {
+        setBrowseLoading(false);
+      }
+    },
+    [],
+  );
+
+  const fetchFileVersions = useCallback(async (jobId: string, relPath: string) => {
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      setRestoreActionError('当前未连接到 PC 备份服务端接口');
+      return;
+    }
+    setSelectedFileRelPath(relPath);
+    setVersionsLoading(true);
+    setRestoreActionError(null);
+    try {
+      const params = new URLSearchParams({ jobId, relPath });
+      const res = await workbenchApiGet<PcBackupFileVersionsResponse>(
+        ctx,
+        `/api/jobs/versions?${params.toString()}`,
+      );
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setRestoreActionError(res.error || '获取文件历史版本失败');
+        setVersionsData(null);
+        return;
+      }
+      setVersionsData(res.data);
+    } finally {
+      setVersionsLoading(false);
+    }
+  }, []);
+
+  const handleOpenRestoreBrowser = (job: PcBackupJobItem) => {
+    setRestoreJob(job);
+    setBrowsePath('');
+    setIncludeDeleted(false);
+    setBrowseEntries([]);
+    setBrowseError(null);
+    setSelectedFileRelPath(null);
+    setVersionsData(null);
+    setRestoreActionError(null);
+    setCustomRestoreRequest(null);
+    void fetchBrowseDirectory(job.id, '', false);
+  };
+
+  const handleDownloadFile = async (
+    jobId: string,
+    relPath: string,
+    versionId?: string | null,
+  ) => {
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      setRestoreActionError('当前未连接到 PC 备份服务端接口');
+      return;
+    }
+    setRestoreBusy(true);
+    setRestoreActionError(null);
+    try {
+      const params = new URLSearchParams({ jobId, relPath });
+      if (versionId && versionId !== 'current') {
+        params.set('versionId', versionId);
+      }
+      const url = buildEndpointUrl(ctx.basePath, `/api/jobs/download?${params.toString()}`, ctx.assetBase);
+      const headers: Record<string, string> = {};
+      if (ctx.sessionToken) {
+        headers[ctx.sessionHeaderName] = ctx.sessionToken;
+      }
+      const resp = await fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers,
+      });
+      if (!resp.ok) {
+        let errText = `下载失败 (HTTP ${resp.status})`;
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (errJson?.error) errText = errJson.error;
+        } catch {
+          // ignore non-json error
+        }
+        setRestoreActionError(errText);
+        return;
+      }
+      const blob = await resp.blob();
+      const baseName = relPath.split('/').pop() || 'backup-file';
+      const dlName =
+        versionId && versionId !== 'current'
+          ? `${baseName.replace(/(\.[^.]+)?$/, `.${versionId}$1`)}`
+          : baseName;
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = objUrl;
+        anchor.download = dlName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+      }
+      toast(`已开始下载：${dlName}`);
+    } catch {
+      setRestoreActionError('下载文件时发生网络错误，请重试');
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
+
+  const handleRestoreVersion = async (
+    jobId: string,
+    relPath: string,
+    versionId: string | null,
+    targetMode: 'original' | 'custom',
+    targetDir?: string,
+  ) => {
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      setRestoreActionError('当前未连接到 PC 备份服务端接口');
+      return;
+    }
+    setRestoreBusy(true);
+    setRestoreActionError(null);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        restoredPath?: string;
+        job?: PcBackupJobItem;
+      }>(ctx, '/api/jobs/restore', {
+        jobId,
+        relPath,
+        versionId: versionId || 'current',
+        targetMode,
+        ...(targetMode === 'custom' && targetDir ? { targetDir } : {}),
+      });
+      if (!res.ok || !res.data?.ok) {
+        setRestoreActionError(res.error || '恢复文件失败');
+        return;
+      }
+      if (res.data.job) {
+        const updatedJob = res.data.job;
+        setJobs((prev) => prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)));
+        if (restoreJob && restoreJob.id === updatedJob.id) {
+          setRestoreJob(updatedJob);
+        }
+      }
+      toast(`已恢复文件至：${res.data.restoredPath || relPath}`);
+      if (targetMode === 'original') {
+        void fetchBrowseDirectory(jobId, browsePath, includeDeleted);
+        void fetchFileVersions(jobId, relPath);
+      }
+    } finally {
+      setRestoreBusy(false);
     }
   };
 
@@ -737,9 +1068,11 @@ export const PcBackupWorkbench: React.FC = () => {
                 >
                   <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                     <div className="hg-dm-drive-title-group" style={{ flex: '1 1 200px', minWidth: 0 }}>
-                      <span className="hg-dm-drive-dev">{dev.deviceName}</span>
+                      <span className="hg-dm-drive-dev">
+                        {deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName}
+                      </span>
                       <span className="hg-dm-drive-meta">
-                        {dev.deviceId} · v{dev.clientVersion}
+                        v{dev.clientVersion}
                       </span>
                     </div>
                     <div className="hg-wb-actions" style={{ minWidth: 0, maxWidth: '100%', flex: '0 1 auto' }}>
@@ -803,7 +1136,7 @@ export const PcBackupWorkbench: React.FC = () => {
                             className="hg-info-code"
                             style={{ textAlign: 'left', overflowWrap: 'anywhere', wordBreak: 'break-all' }}
                           >
-                            {src.displayPath} ({src.sourceId})
+                            {src.displayPath}
                           </span>
                         </div>
                       ))}
@@ -882,7 +1215,7 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               style={{ flex: '1 1 0', minWidth: 0 }}
               value={nasTargetPath}
-              placeholder="请点击右侧选择 NAS 目标备份目录"
+              placeholder="选择 NAS 目录"
             />
             <button
               id="pcbackup-choose-nas-btn"
@@ -900,38 +1233,157 @@ export const PcBackupWorkbench: React.FC = () => {
           </div>
         </div>
 
-        <div className="hg-wb-toolbar">
-          <div ref={schedulePicker.anchor}>
+        <div className="hg-wb-grid-2">
+          <div style={{ minWidth: 0 }}>
+            <label className="hg-field-label" htmlFor="pcbackup-retention-mode-picker">
+              4 · 历史版本保留策略（防误改与误删覆盖）
+            </label>
             <AdaptivePicker
-              label="4 · 自动备份计划"
-              sheetTitle="选择自动备份频率"
-              variant="wheel"
-              options={WEBDAV_SCHEDULE_OPTIONS}
-              value={schedule}
-              onChange={setSchedule}
-              onOpen={(event, mobile) => {
-                if (mobile) return;
-                const shell = event.currentTarget.closest('.hg-app-shell');
-                setTopbarHeight(shell?.querySelector<HTMLElement>('.hg-topbar')?.offsetHeight ?? 0);
-                schedulePicker.show(event);
-              }}
-              onClose={schedulePicker.hide}
-              desktopPosition={{ ...schedulePicker, availableHeight: Math.max(0, Math.min(maxMenuHeight,
-                schedulePicker.availableHeight - (schedulePicker.flip ? topbarHeight : 0))) }}
-              testId="pcbackup-schedule-picker"
+              id="pcbackup-retention-mode-picker"
+              sheetTitle="选择历史版本保留策略"
+              variant="dual-line"
+              options={PCBACKUP_RETENTION_MODE_OPTIONS}
+              value={retentionMode}
+              onChange={setRetentionMode}
+              testId="pcbackup-retention-mode-picker"
             />
           </div>
-          <button
-            type="button"
-            className="hg-btn hg-btn-primary"
-            disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
-            onClick={() => void handleCreateJob()}
-            data-testid="pcbackup-create-job-btn"
-          >
-            <HyperGlassIcon name="check-circle" size={15} />
-            <span>创建增量备份任务</span>
-          </button>
+          {retentionMode === 'count' ? (
+            <div style={{ minWidth: 0 }}>
+              <label className="hg-field-label" htmlFor="pcbackup-retention-max-versions">
+                保留最新历史版本数（1–1000）
+              </label>
+              <HyperGlassNumberInput
+                id="pcbackup-retention-max-versions"
+                stepperLabel="保留最新历史版本数"
+                min={1}
+                max={1000}
+                step={1}
+                inputClassName="hg-tabular-nums"
+                value={retentionMaxVersions}
+                onChange={(val) => setRetentionMaxVersions(Number(val) || 1)}
+                data-testid="pcbackup-retention-max-versions"
+              />
+            </div>
+          ) : retentionMode === 'days' ? (
+            <div style={{ minWidth: 0 }}>
+              <label className="hg-field-label" htmlFor="pcbackup-retention-days">
+                历史版本保留天数（1–3650 天）
+              </label>
+              <HyperGlassNumberInput
+                id="pcbackup-retention-days"
+                stepperLabel="历史版本保留天数"
+                min={1}
+                max={3650}
+                step={1}
+                unit="天"
+                inputClassName="hg-tabular-nums"
+                value={retentionDays}
+                onChange={(val) => setRetentionDays(Number(val) || 1)}
+                data-testid="pcbackup-retention-days"
+              />
+            </div>
+          ) : (
+            <div style={{ minWidth: 0, display: 'flex', alignItems: 'flex-end' }}>
+              <div className="hg-modal-info-box" style={{ width: '100%', padding: '8px 10px' }}>
+                默认关闭，仅保留最新镜像文件，不额外归档修改前历史版本；需要时可切换为按版本数量或按天数保留。
+              </div>
+            </div>
+          )}
         </div>
+
+        {(() => {
+          const pcBackupMissingHint = !selectedDeviceId
+            ? '请先在步骤 1 选择已配对 Windows 电脑，即可创建任务'
+            : !selectedSourceId
+              ? '请先在步骤 2 选择该电脑在本机已授权的目录，即可创建任务'
+              : !nasTargetPath.trim()
+                ? '请先在步骤 3 选择小米 NAS 目标目录，即可创建任务'
+                : null;
+          const selectedDeviceLabel = selectedDeviceObj
+            ? (deviceDisplayLabels.get(selectedDeviceObj.deviceId) ?? selectedDeviceObj.deviceName)
+            : '';
+          const pcBackupRouteSource =
+            selectedDeviceObj && selectedSourceObj
+              ? `${selectedDeviceLabel} · ${selectedSourceObj.displayPath}`
+              : selectedDeviceObj
+                ? `${selectedDeviceLabel} · 待选择`
+                : '待选择';
+          const pcBackupRouteDestination = nasTargetPath.trim()
+            ? `小米 NAS · ${nasTargetPath.trim()}`
+            : '小米 NAS · 待选择';
+          const pcBackupInlineHint = !selectedDeviceId
+            ? '请先选择已配对 Windows 电脑'
+            : !selectedSourceId
+              ? '请先选择已授权的本机目录'
+              : !nasTargetPath.trim()
+                ? '请先选择小米 NAS 目标目录'
+                : null;
+          return (
+            <>
+              <TransferRouteSummary
+                directionLabel="Windows → 小米 NAS（单向增量）"
+                source={pcBackupRouteSource}
+                destination={pcBackupRouteDestination}
+                sourcePending={!selectedDeviceObj || !selectedSourceObj}
+                destinationPending={!nasTargetPath.trim()}
+                statusHint={pcBackupMissingHint}
+                testId="pcbackup-route-summary"
+                directionTestId="pcbackup-summary-direction"
+                sourceTestId="pcbackup-summary-source"
+                destinationTestId="pcbackup-summary-destination"
+                statusHintTestId="pcbackup-route-summary-hint"
+              />
+
+              <div className="hg-wb-toolbar">
+                <div ref={schedulePicker.anchor}>
+                  <AdaptivePicker
+                    label="5 · 自动备份计划"
+                    sheetTitle="选择自动备份频率"
+                    variant="wheel"
+                    options={WEBDAV_SCHEDULE_OPTIONS}
+                    value={schedule}
+                    onChange={setSchedule}
+                    onOpen={(event, mobile) => {
+                      if (mobile) return;
+                      const shell = event.currentTarget.closest('.hg-app-shell');
+                      setTopbarHeight(shell?.querySelector<HTMLElement>('.hg-topbar')?.offsetHeight ?? 0);
+                      schedulePicker.show(event);
+                    }}
+                    onClose={schedulePicker.hide}
+                    desktopPosition={{ ...schedulePicker, availableHeight: Math.max(0, Math.min(maxMenuHeight,
+                      schedulePicker.availableHeight - (schedulePicker.flip ? topbarHeight : 0))) }}
+                    testId="pcbackup-schedule-picker"
+                  />
+                </div>
+                <div className="hg-submit-inline-wrap">
+                  {pcBackupInlineHint ? (
+                    <span
+                      id="pcbackup-create-job-hint"
+                      className="hg-submit-inline-hint"
+                      role="status"
+                      data-testid="pcbackup-create-job-hint"
+                    >
+                      <HyperGlassIcon name="info-circle" size={14} />
+                      <span>{pcBackupInlineHint}</span>
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-primary"
+                    disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
+                    aria-describedby={pcBackupInlineHint ? 'pcbackup-create-job-hint' : undefined}
+                    onClick={() => void handleCreateJob()}
+                    data-testid="pcbackup-create-job-btn"
+                  >
+                    <HyperGlassIcon name="check-circle" size={15} />
+                    <span>创建增量备份任务</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
       </section>
 
       {/* Panel 3: Active Backup Jobs, Progress & Recovery Guidance */}
@@ -969,6 +1421,11 @@ export const PcBackupWorkbench: React.FC = () => {
             const issues = summary?.issues ?? [];
             const issuesExpanded = Boolean(expandedIssuesJobs[job.id]);
             const canPauseResume = !job.deviceRevoked;
+            const matchedDevice = job.deviceId ? deviceById.get(job.deviceId) : undefined;
+            const jobDeviceLabel =
+              matchedDevice && matchedDevice.deviceName.trim() === job.pcName.trim()
+                ? (deviceDisplayLabels.get(matchedDevice.deviceId) ?? job.pcName)
+                : job.pcName;
             return (
               <div
                 key={job.id}
@@ -977,7 +1434,7 @@ export const PcBackupWorkbench: React.FC = () => {
               >
                 <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                   <div className="hg-dm-drive-title-group" style={{ flex: '1 1 220px', minWidth: 0 }}>
-                    <span className="hg-dm-drive-dev">{job.pcName}</span>
+                    <span className="hg-dm-drive-dev">{jobDeviceLabel}</span>
                     <span className="hg-dm-drive-model" title={job.sourcePath}>
                       {job.sourceName ? `${job.sourceName} (${job.sourcePath})` : job.sourcePath}
                     </span>
@@ -999,6 +1456,26 @@ export const PcBackupWorkbench: React.FC = () => {
                     >
                       {presentation.badgeLabel}
                     </span>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-primary"
+                      disabled={mutationBusy || !poolReady}
+                      onClick={() => handleOpenRestoreBrowser(job)}
+                      data-testid={`pcbackup-restore-${job.id}`}
+                    >
+                      <HyperGlassIcon name="rollback" size={14} />
+                      <span>浏览与恢复</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      disabled={mutationBusy}
+                      onClick={() => handleOpenRetentionModal(job)}
+                      data-testid={`pcbackup-retention-${job.id}`}
+                    >
+                      <HyperGlassIcon name="settings-gear" size={14} />
+                      <span>版本策略</span>
+                    </button>
                     <button
                       type="button"
                       className="hg-btn hg-btn-sm"
@@ -1029,10 +1506,23 @@ export const PcBackupWorkbench: React.FC = () => {
                       {job.status === 'paused' ? '继续' : '暂停'}
                     </button>
                     <button
+                      id={`pcbackup-delete-${job.id}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
-                      onClick={() => void handleJobAction(job.id, 'delete')}
+                      onClick={() => {
+                        confirmAction.requestConfirm({
+                          modalId: 'pcbackup-confirm-delete-job-modal',
+                          title: '删除 PC 备份任务',
+                          subtitle: `${job.pcName} · ${job.sourceName || job.sourcePath}`,
+                          warning:
+                            '删除后将移除该 PC 增量备份任务配置并停止后续自动同步；已经写入小米 NAS 存储池的历史备份文件会完整保留，不会被删除。',
+                          confirmLabel: '确认删除任务',
+                          busyLabel: '正在删除任务…',
+                          triggerElementId: `pcbackup-delete-${job.id}`,
+                          onConfirm: () => handleJobAction(job.id, 'delete'),
+                        });
+                      }}
                       data-testid={`pcbackup-delete-${job.id}`}
                     >
                       删除
@@ -1044,6 +1534,14 @@ export const PcBackupWorkbench: React.FC = () => {
                   <span>NAS 目标：{job.nasTargetPath}</span>
                   <span>·</span>
                   <span>计划：{job.scheduleLabel}</span>
+                  <span>·</span>
+                  <span data-testid={`pcbackup-job-retention-${job.id}`}>
+                    版本策略：{job.retentionLabel || formatPcBackupRetentionLabel(job.retentionPolicy)}
+                  </span>
+                  <span>·</span>
+                  <span data-testid={`pcbackup-job-archive-usage-${job.id}`}>
+                    历史归档：{job.versionArchiveBytesText || formatBytesHuman(job.versionArchiveBytes ?? 0)}（{job.versionArchiveCount ?? 0} 个版本）
+                  </span>
                   <span>·</span>
                   <span>已传输：{job.transferredBytesText}</span>
                 </div>
@@ -1284,7 +1782,11 @@ export const PcBackupWorkbench: React.FC = () => {
         isOpen={Boolean(revokeTargetDevice)}
         modalId="pcbackup-revoke-device-modal"
         title="吊销 Windows 电脑同步授权"
-        subtitle={revokeTargetDevice ? `${revokeTargetDevice.deviceName} (${revokeTargetDevice.deviceId})` : undefined}
+        subtitle={
+          revokeTargetDevice
+            ? (deviceDisplayLabels.get(revokeTargetDevice.deviceId) ?? revokeTargetDevice.deviceName)
+            : undefined
+        }
         closeDisabled={mutationBusy}
         dialogTestId="pcbackup-revoke-device-dialog"
         onClose={() => {
@@ -1327,6 +1829,501 @@ export const PcBackupWorkbench: React.FC = () => {
         </div>
       </HyperGlassModal>
 
+      {/* Retention Policy Settings Modal */}
+      <HyperGlassModal
+        isOpen={Boolean(retentionEditJob)}
+        modalId="pcbackup-retention-modal"
+        title="配置历史版本保留策略"
+        subtitle={
+          retentionEditJob
+            ? `${retentionEditJob.pcName} · ${retentionEditJob.nasTargetPath}`
+            : undefined
+        }
+        closeDisabled={retentionModalBusy}
+        dialogTestId="pcbackup-retention-dialog"
+        onClose={() => {
+          if (!retentionModalBusy) {
+            setRetentionModalError(null);
+            setRetentionEditJob(null);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" disabled={retentionModalBusy} onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={retentionModalBusy}
+              onClick={() => void handleSaveRetentionPolicy()}
+              data-testid="pcbackup-save-retention-btn"
+            >
+              {retentionModalBusy ? '正在保存…' : '保存保留策略'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <div>
+            <label className="hg-field-label" htmlFor="pcbackup-edit-retention-mode">
+              保留模式
+            </label>
+            <AdaptivePicker
+              id="pcbackup-edit-retention-mode"
+              sheetTitle="选择历史版本保留模式"
+              variant="dual-line"
+              options={PCBACKUP_RETENTION_MODE_OPTIONS}
+              value={editRetentionMode}
+              onChange={setEditRetentionMode}
+              testId="pcbackup-edit-retention-mode"
+            />
+          </div>
+          {editRetentionMode === 'count' ? (
+            <div>
+              <label className="hg-field-label" htmlFor="pcbackup-edit-retention-count">
+                每个文件最多保留历史版本数（1–1000）
+              </label>
+              <HyperGlassNumberInput
+                id="pcbackup-edit-retention-count"
+                stepperLabel="每个文件最多保留历史版本数"
+                min={1}
+                max={1000}
+                step={1}
+                inputClassName="hg-tabular-nums"
+                value={editRetentionMaxVersions}
+                disabled={retentionModalBusy}
+                onChange={(val) => setEditRetentionMaxVersions(Number(val) || 1)}
+                data-testid="pcbackup-edit-retention-count"
+              />
+            </div>
+          ) : editRetentionMode === 'days' ? (
+            <div>
+              <label className="hg-field-label" htmlFor="pcbackup-edit-retention-days">
+                历史版本保留天数（1–3650 天）
+              </label>
+              <HyperGlassNumberInput
+                id="pcbackup-edit-retention-days"
+                stepperLabel="历史版本保留天数"
+                min={1}
+                max={3650}
+                step={1}
+                unit="天"
+                inputClassName="hg-tabular-nums"
+                value={editRetentionDays}
+                disabled={retentionModalBusy}
+                onChange={(val) => setEditRetentionDays(Number(val) || 1)}
+                data-testid="pcbackup-edit-retention-days"
+              />
+            </div>
+          ) : (
+            <div className="hg-modal-info-box">
+              关闭历史版本后，后续备份提交将不再归档旧版本，已归档的历史版本仍保留在归档目录中可供恢复。
+            </div>
+          )}
+          <div className="hg-modal-info-box">
+            保存后，若选择按版本数或按天数保留，系统会立即按新规则清理已过期的历史版本，且不会触碰当前最新备份镜像。
+          </div>
+          {retentionModalError ? (
+            <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-retention-error">
+              {retentionModalError}
+            </div>
+          ) : null}
+        </div>
+      </HyperGlassModal>
+
+      {/* Web Restore File Browser Modal */}
+      <HyperGlassModal
+        isOpen={Boolean(restoreJob)}
+        modalId="pcbackup-restore-modal"
+        title="浏览与恢复备份文件"
+        subtitle={
+          restoreJob
+            ? `${restoreJob.pcName} · ${restoreJob.nasTargetPath} · 历史归档 ${restoreJob.versionArchiveBytesText || formatBytesHuman(restoreJob.versionArchiveBytes ?? 0)}`
+            : undefined
+        }
+        size="wide"
+        closeDisabled={restoreBusy}
+        dialogTestId="pcbackup-restore-dialog"
+        onClose={() => {
+          if (!restoreBusy) {
+            setRestoreJob(null);
+            setSelectedFileRelPath(null);
+            setVersionsData(null);
+            setRestoreActionError(null);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <button type="button" className="hg-btn" disabled={restoreBusy} onClick={onRequestClose}>
+            关闭
+          </button>
+        )}
+      >
+        {restoreJob ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            {/* Breadcrumb & Toolbar */}
+            <div
+              className="hg-wb-actions"
+              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+            >
+              <div className="hg-wb-actions" style={{ flexWrap: 'wrap', gap: 4 }}>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={browseLoading || browsePath === ''}
+                  onClick={() => {
+                    setBrowsePath('');
+                    setSelectedFileRelPath(null);
+                    setVersionsData(null);
+                    void fetchBrowseDirectory(restoreJob.id, '', includeDeleted);
+                  }}
+                  data-testid="pcbackup-restore-root-btn"
+                >
+                  <HyperGlassIcon name="folder" size={14} />
+                  <span>根目录</span>
+                </button>
+                {browsePath
+                  ? browsePath.split('/').map((seg, idx, arr) => {
+                      const target = arr.slice(0, idx + 1).join('/');
+                      const isLast = idx === arr.length - 1;
+                      return (
+                        <React.Fragment key={target}>
+                          <span style={{ color: 'var(--text-muted)' }}>/</span>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={browseLoading || isLast}
+                            onClick={() => {
+                              setBrowsePath(target);
+                              setSelectedFileRelPath(null);
+                              setVersionsData(null);
+                              void fetchBrowseDirectory(restoreJob.id, target, includeDeleted);
+                            }}
+                          >
+                            {seg}
+                          </button>
+                        </React.Fragment>
+                      );
+                    })
+                  : null}
+              </div>
+
+              <div className="hg-wb-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <HyperGlassCheckbox
+                  id="pcbackup-restore-include-deleted"
+                  checked={includeDeleted}
+                  disabled={browseLoading}
+                  onChange={(next) => {
+                    setIncludeDeleted(next);
+                    void fetchBrowseDirectory(restoreJob.id, browsePath, next);
+                  }}
+                  label="显示已删除项目"
+                  testId="pcbackup-restore-include-deleted"
+                />
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={browseLoading}
+                  onClick={() => void fetchBrowseDirectory(restoreJob.id, browsePath, includeDeleted)}
+                  data-testid="pcbackup-restore-refresh-btn"
+                >
+                  <HyperGlassIcon name="refresh" size={14} className={browseLoading ? 'hg-spin' : ''} />
+                  <span>刷新</span>
+                </button>
+              </div>
+            </div>
+
+            {browseError ? (
+              <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-browse-error">
+                {browseError}
+              </div>
+            ) : null}
+
+            {restoreActionError ? (
+              <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-restore-error">
+                {restoreActionError}
+              </div>
+            ) : null}
+
+            {/* Directory & File Entries */}
+            <div
+              className="hg-dm-docker-list"
+              style={{ maxHeight: 280, overflowY: 'auto' }}
+              data-testid="pcbackup-restore-entries"
+            >
+              {browseLoading ? (
+                <div className="hg-modal-info-box">正在加载目录内容…</div>
+              ) : browseEntries.length === 0 ? (
+                <div className="hg-dm-empty-box" data-testid="pcbackup-restore-empty">
+                  当前目录下暂无可浏览的备份文件{includeDeleted ? '' : '（可勾选上方「显示已删除项目」查找已删除文件）'}。
+                </div>
+              ) : (
+                browseEntries.map((entry) => {
+                  const isSelected = selectedFileRelPath === entry.relPath;
+                  return (
+                    <div
+                      key={`${entry.kind}:${entry.relPath}`}
+                      className="hg-route-summary-box"
+                      style={{
+                        padding: '8px 10px',
+                        borderColor: isSelected ? 'var(--accent-primary, #3b82f6)' : undefined,
+                      }}
+                      data-testid={`pcbackup-browse-entry-${entry.name}`}
+                    >
+                      <div
+                        className="hg-route-summary-row"
+                        style={{ flexWrap: 'wrap', gap: 8, alignItems: 'center' }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            minWidth: 0,
+                            flex: '1 1 200px',
+                          }}
+                        >
+                          <HyperGlassIcon
+                            name={entry.kind === 'dir' ? 'folder' : 'plugin-files'}
+                            size={16}
+                          />
+                          {entry.kind === 'dir' ? (
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              style={{ padding: '2px 8px' }}
+                              onClick={() => {
+                                setBrowsePath(entry.relPath);
+                                setSelectedFileRelPath(null);
+                                setVersionsData(null);
+                                void fetchBrowseDirectory(restoreJob.id, entry.relPath, includeDeleted);
+                              }}
+                            >
+                              {entry.name}/
+                            </button>
+                          ) : (
+                            <strong style={{ overflowWrap: 'anywhere' }}>{entry.name}</strong>
+                          )}
+                          {entry.deleted ? (
+                            <span className="hg-dm-status-pill hg-pill-warn">已删除</span>
+                          ) : null}
+                          {entry.kind === 'file' && entry.versionCount > 0 ? (
+                            <span className="hg-dm-status-pill hg-pill-system">
+                              {entry.versionCount} 个历史版本
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="hg-wb-actions" style={{ gap: 6 }}>
+                          {entry.kind === 'file' ? (
+                            <>
+                              <span
+                                className="hg-tabular-nums"
+                                style={{ fontSize: 12, color: 'var(--text-muted)' }}
+                              >
+                                {formatBytesHuman(entry.size)}
+                              </span>
+                              {!entry.deleted ? (
+                                <button
+                                  type="button"
+                                  className="hg-btn hg-btn-sm"
+                                  disabled={restoreBusy}
+                                  onClick={() => void handleDownloadFile(restoreJob.id, entry.relPath, null)}
+                                  data-testid={`pcbackup-download-current-${entry.name}`}
+                                >
+                                  <HyperGlassIcon name="download-install" size={14} />
+                                  <span>下载</span>
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="hg-btn hg-btn-sm hg-btn-primary"
+                                disabled={restoreBusy}
+                                onClick={() => void fetchFileVersions(restoreJob.id, entry.relPath)}
+                                data-testid={`pcbackup-inspect-versions-${entry.name}`}
+                              >
+                                <HyperGlassIcon name="rollback" size={14} />
+                                <span>版本与恢复</span>
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Selected File Version History Inspector */}
+            {selectedFileRelPath ? (
+              <div
+                className="hg-dm-drive-card"
+                style={{ gap: 10 }}
+                data-testid="pcbackup-version-history-panel"
+              >
+                <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <strong>文件版本历史</strong>
+                    <div className="hg-dm-drive-meta" style={{ overflowWrap: 'anywhere' }}>
+                      {selectedFileRelPath}
+                    </div>
+                  </div>
+                </div>
+
+                {versionsLoading ? (
+                  <div className="hg-modal-info-box">正在加载历史版本…</div>
+                ) : versionsData ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {versionsData.current.exists ? (
+                      <div className="hg-route-summary-box" style={{ padding: '8px 10px' }}>
+                        <div className="hg-route-summary-row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span className="hg-dm-status-pill hg-pill-ok">当前最新镜像</span>
+                            <span className="hg-tabular-nums" style={{ fontSize: 12.5 }}>
+                              {formatBytesHuman(versionsData.current.size)} · {formatUnixTime(versionsData.current.mtime)}
+                            </span>
+                          </div>
+                          <div className="hg-wb-actions" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              disabled={restoreBusy}
+                              onClick={() =>
+                                void handleDownloadFile(restoreJob.id, versionsData.relPath, 'current')
+                              }
+                            >
+                              下载
+                            </button>
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              disabled={restoreBusy}
+                              onClick={() => {
+                                setCustomRestoreRequest({
+                                  relPath: versionsData.relPath,
+                                  versionId: 'current',
+                                });
+                                void handleBrowseDirectories();
+                              }}
+                            >
+                              恢复到指定目录…
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="hg-modal-info-box">
+                        该文件当前在备份镜像中已删除，可从下方历史归档版本下载或一键恢复。
+                      </div>
+                    )}
+
+                    {versionsData.versions.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                        暂无已归档的历史版本。开启「按版本数」或「按天数」保留策略后，后续文件修改或删除前会自动归档旧版本。
+                      </div>
+                    ) : (
+                      versionsData.versions.map((ver) => (
+                        <div
+                          key={ver.versionId}
+                          className="hg-route-summary-box"
+                          style={{ padding: '8px 10px' }}
+                          data-testid={`pcbackup-version-row-${ver.versionId}`}
+                        >
+                          <div className="hg-route-summary-row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span className="hg-dm-status-pill hg-pill-system">
+                                第 {ver.generation} 代
+                              </span>
+                              <span className="hg-dm-status-pill hg-pill-neutral">
+                                {formatVersionReason(ver.reason)}
+                              </span>
+                              <span className="hg-tabular-nums" style={{ fontSize: 12.5 }}>
+                                {formatBytesHuman(ver.size)} · {formatUnixTime(ver.archivedAt)}
+                              </span>
+                            </div>
+                            <div className="hg-wb-actions" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                className="hg-btn hg-btn-sm"
+                                disabled={restoreBusy || !ver.available}
+                                onClick={() =>
+                                  void handleDownloadFile(restoreJob.id, versionsData.relPath, ver.versionId)
+                                }
+                                data-testid={`pcbackup-download-version-${ver.versionId}`}
+                              >
+                                下载
+                              </button>
+                              <button
+                                type="button"
+                                className="hg-btn hg-btn-sm hg-btn-primary"
+                                disabled={restoreBusy || !ver.available}
+                                onClick={() =>
+                                  void handleRestoreVersion(
+                                    restoreJob.id,
+                                    versionsData.relPath,
+                                    ver.versionId,
+                                    'original',
+                                  )
+                                }
+                                data-testid={`pcbackup-restore-original-${ver.versionId}`}
+                              >
+                                恢复到原路径
+                              </button>
+                              <button
+                                type="button"
+                                className="hg-btn hg-btn-sm"
+                                disabled={restoreBusy || !ver.available}
+                                onClick={() => {
+                                  setCustomRestoreRequest({
+                                    relPath: versionsData.relPath,
+                                    versionId: ver.versionId,
+                                  });
+                                  void handleBrowseDirectories();
+                                }}
+                                data-testid={`pcbackup-restore-custom-${ver.versionId}`}
+                              >
+                                恢复到指定目录…
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
+      {customRestoreRequest && restoreJob ? (
+        <FolderBrowserModal
+          modalId="pcbackup-restore-target-folder-modal"
+          title="选择恢复目标 NAS 目录"
+          storageLabel="小米 NAS 本地存储池"
+          directories={nasDirectories}
+          initialPath={restoreJob.nasTargetPath}
+          loadingDirectories={loadingDirectories}
+          loadError={dirLoadError}
+          onBrowseDirectory={(dir) => void handleBrowseDirectories(dir)}
+          onCreateSubfolder={handleCreateSubfolder}
+          onCancel={() => setCustomRestoreRequest(null)}
+          onConfirm={(selectedDir) => {
+            const req = customRestoreRequest;
+            setCustomRestoreRequest(null);
+            void handleRestoreVersion(
+              restoreJob.id,
+              req.relPath,
+              req.versionId,
+              'custom',
+              selectedDir,
+            );
+          }}
+        />
+      ) : null}
+
       {folderModalOpen ? (
         <FolderBrowserModal
           modalId="pcbackup-nas-folder-modal"
@@ -1346,6 +2343,8 @@ export const PcBackupWorkbench: React.FC = () => {
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };

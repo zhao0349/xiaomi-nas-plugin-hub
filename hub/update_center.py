@@ -8,7 +8,8 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import log_utils
 from .installer import HubError
@@ -915,6 +916,8 @@ class UpdateCenter:
                 stage = "服务重启中断"
                 detail = "请刷新确认当前插件状态后按需重试。"
                 error = "服务重启导致批量更新中断"
+                action_kind = "hub_open_update_center"
+                action_target = batch_id
             elif failed_count > 0:
                 notif_status = "failed"
                 title = f"批量更新完成（成功 {done_count}，失败 {failed_count}）"
@@ -927,6 +930,8 @@ class UpdateCenter:
                 detail = "；".join(parts)
                 first_err = next((it.get("error") for it in items if it.get("error")), None)
                 error = str(first_err) if first_err else detail
+                action_kind = "hub_open_update_center"
+                action_target = batch_id
             elif b_status == "cancelled":
                 notif_status = "succeeded"
                 title = f"批量更新已取消（成功 {done_count}，已取消 {cancelled_count}）"
