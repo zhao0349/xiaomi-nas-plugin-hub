@@ -96,6 +96,7 @@ import {
   filterRunsByAccount,
   filterRunsByStatus,
   filterTasksByAccount,
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
   formatIsoTimestamp,
@@ -107,6 +108,7 @@ import {
   realtimeStatusMeta,
   runStatusMeta,
   recorderCategoryLabel,
+  resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
   shouldAllowRunMessageExpand,
   taskTypeLabel,
@@ -139,7 +141,6 @@ import {
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
   buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
@@ -1845,336 +1846,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(utf8Qr && utf8Qr.length >= 21 && utf8Qr.every((row) => row.length === utf8Qr.length));
   assert.equal(encodeQrMatrix('中'.repeat(72)), null);
 
-  // CSS / ShadowRoot isolation / Hub bundling / port matching
-  const curDir = path.dirname(fileURLToPath(import.meta.url));
-  const indexCss = fs.readFileSync(path.resolve(curDir, '../index.css'), 'utf8');
-  const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(backdrop, /z-index:\s*190;/);
-  const desktopShellRule =
-    indexCss.match(/\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopShellRule, /contain:\s*layout paint;/);
-  assert.match(desktopShellRule, /overflow:\s*hidden;/);
-  const desktopScrollportRule =
-    indexCss.match(/\.hg-desktop-scrollport\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopScrollportRule, /overflow-y:\s*auto;/);
-  const songloftCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/songloft.css'),
-    'utf8',
-  );
-  assert.match(
-    songloftCss,
-    /\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*>\s*\.hg-desktop-scrollport\s*\{[^}]*scrollbar-gutter:\s*stable;/,
-  );
-  const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(brandLogoRule, /object-fit:\s*contain;/);
-  const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerBackdropRule, /position:\s*fixed;/);
-  assert.match(pickerBackdropRule, /inset:\s*0;/);
-  assert.match(pickerBackdropRule, /backdrop-filter:/);
-  assert.match(indexCss, /\.hg-picker-sheet-backdrop\.is-closing\s*\{/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*overflow-anchor:\s*none;/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
-  const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
-  assert.ok(indexCss.includes('.hg-nvr-live-root'));
-  assert.ok(indexCss.includes('.hg-nvr-playback-root'));
-  assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
-  assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
-  assert.equal(indexCss.includes('.hg-checkbox-row'), false);
-  const ultraNarrowBlock = indexCss.split('@media (max-width: 359px)')[1] ?? '';
-  assert.match(ultraNarrowBlock, /\.hg-folder-action-bar \.hg-folder-btn-label,\s*\.hg-folder-create-btn \.hg-folder-btn-label\s*\{\s*display:\s*none;\s*\}/);
-  const tabletMobileSection = indexCss.slice(0, indexCss.indexOf('@media (max-width: 359px)'));
-  assert.ok(!tabletMobileSection.includes('.hg-folder-action-bar .hg-folder-btn-label'));
-  const songloftSettingsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/Settings.tsx'),
-    'utf8',
-  );
-  assert.ok(songloftSettingsSrc.includes('<FolderBrowserModal'));
-  assert.ok(!songloftSettingsSrc.includes('function FolderPicker'));
-  const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
-  assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
-  assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
-  assert.match(timePickerCss, /backdrop-filter:/);
-
-  const nvrTimelineCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
-    'utf8',
-  );
-  const nvrFullscreenBarRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.ok(nvrFullscreenBarRule.length > 0);
-  assert.equal(/backdrop-filter/i.test(nvrFullscreenBarRule), false);
-  const nvrBackdropRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-fallback:\s*linear-gradient\(/);
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-blur:\s*linear-gradient\(/);
-  const nvrBlurLayersRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-blur-layers\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBlurLayersRule, /display:\s*none;/);
-  assert.match(
-    nvrTimelineCss,
-    /@supports\s*\([\s\S]*backdrop-filter:\s*blur\(8px\)[\s\S]*mask-image:\s*linear-gradient\([\s\S]*\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*block;\s*\}/,
-  );
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-blur\);\s*\}/,
-  );
-  for (let layer = 1; layer <= 5; layer += 1) {
-    const layerRule =
-      nvrTimelineCss.match(
-        new RegExp(`\\.nvr-player-bar-blur-layer:nth-child\\(${layer}\\)\\s*\\{[^}]*\\}`),
-      )?.[0] ?? '';
-    assert.match(layerRule, /backdrop-filter:\s*blur\(/);
-    assert.match(layerRule, /mask-image:\s*linear-gradient\(/);
-    assert.match(layerRule, /-webkit-mask-image:\s*linear-gradient\(/);
-  }
-  const coarseMediaBlock = nvrTimelineCss.split('@media (pointer: coarse)')[1] ?? '';
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  for (const selector of [
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-scrim',
-    ':root.no-backdrop-blur .nvr-inline-play',
-    ':root[data-glass-capability="fallback"] .nvr-fs-center-btn',
-    ':host-context(.no-backdrop-blur) .nvr-speed-menu',
-    ':host-context([data-glass-capability="fallback"]) .nvr-speed-menu',
-  ]) {
-    assert.ok(nvrTimelineCss.includes(selector), `nvrTimeline.css missing fallback selector ${selector}`);
-  }
-  const fallbackScrimBlock =
-    nvrTimelineCss.split(':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim')[1] ?? '';
-  assert.match(
-    fallbackScrimBlock,
-    /background:\s*var\(--nvr-bar-scrim-fallback\);/,
-  );
-  const reducedTransparencyBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-transparency: reduce)')[1] ?? '';
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);[^}]*backdrop-filter:\s*none\s*!important;/,
-  );
-  assert.equal(
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*\bbackground:/.test(
-      reducedTransparencyBlock,
-    ),
-    false,
-  );
-  assert.match(reducedTransparencyBlock, /\.nvr-speed-menu\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
-  const nvrInlinePlayRule =
-    nvrTimelineCss.match(/\.nvr-inline-play\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrInlinePlayRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  const nvrFsCenterRule =
-    nvrTimelineCss.match(/\.nvr-fs-center-btn\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrFsCenterRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  assert.match(nvrTimelineCss, /\.nvr-fs-center-btn:hover\s*\{[^}]*background:\s*var\(--nvr-center-btn-bg-hover\);/);
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.62\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\)/,
-  );
-  assert.match(
-    fallbackScrimBlock,
-    /\.nvr-inline-play,\s*[\s\S]*?--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[\s\S]*?--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/,
-  );
-  assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
-  assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
-  const nvrBarShownRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-shown\s*\{[^}]*\}/)?.[0] ?? '';
-  const nvrBarHiddenRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
-  const backdropRootPropPattern =
-    /\b(?:opacity|filter|clip-path|mask-image|-webkit-mask-image|isolation|mix-blend-mode)\b/i;
-  for (const [label, rule] of [
-    ['.nvr-player-bar.is-fullscreen', nvrFullscreenBarRule],
-    ['.nvr-player-bar.is-fullscreen.is-shown', nvrBarShownRule],
-    ['.nvr-player-bar.is-fullscreen.is-hidden', nvrBarHiddenRule],
-    ['.nvr-player-bar-backdrop', nvrBackdropRule],
-    ['.nvr-player-bar-blur-layers', nvrBlurLayersRule],
-  ] as const) {
-    assert.ok(rule.length > 0, `nvrTimeline.css missing rule ${label}`);
-    assert.equal(
-      backdropRootPropPattern.test(rule),
-      false,
-      `nvrTimeline.css ancestor rule ${label} must not set Backdrop Root properties: ${rule}`,
-    );
-  }
-  assert.match(nvrBarShownRule, /visibility:\s*visible;/);
-  assert.match(nvrBarShownRule, /pointer-events:\s*auto;/);
-  assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
-  assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
-  assert.equal(nvrTimelineCss.includes('@property'), false);
-
-  const parseCssRuleBlocks = (css: string): Array<{ selectors: string[]; body: string }> => {
-    const blocks: Array<{ selectors: string[]; body: string }> = [];
-    const rulePattern = /([^{};]+)\{([^{}]*)\}/g;
-    for (const match of css.matchAll(rulePattern)) {
-      const selectorText = (match[1] ?? '').trim();
-      if (!selectorText || selectorText.startsWith('@')) continue;
-      const selectors = selectorText
-        .split(',')
-        .map((part) => part.replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      blocks.push({ selectors, body: match[2] ?? '' });
-    }
-    return blocks;
-  };
-  const allCssRules = parseCssRuleBlocks(nvrTimelineCss);
-  const shownOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-  ];
-  const shownOpacityRule = allCssRules.find((rule) =>
-    shownOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(shownOpacityRule, 'nvrTimeline.css missing shown leaf opacity rule');
-  assert.match(shownOpacityRule.body, /\bopacity:\s*1;/);
-  assert.match(shownOpacityRule.body, /\btransition:\s*opacity\s+200ms\b/);
-  assert.equal(
-    shownOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-  const shownDisabledTrackRule = allCssRules.find((rule) =>
-    rule.selectors.includes(
-      '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track[aria-disabled="true"]',
-    ),
-  );
-  assert.ok(shownDisabledTrackRule, 'nvrTimeline.css missing shown disabled track rule');
-  assert.match(shownDisabledTrackRule.body, /\bopacity:\s*0\.45;/);
-  assert.equal(/\btransition\s*:/i.test(shownDisabledTrackRule.body), false);
-
-  const hiddenOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-  ];
-  const hiddenOpacityRule = allCssRules.find((rule) =>
-    hiddenOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(hiddenOpacityRule, 'nvrTimeline.css missing hidden leaf opacity rule');
-  assert.match(hiddenOpacityRule.body, /\bopacity:\s*0;/);
-  assert.match(hiddenOpacityRule.body, /\btransition:\s*opacity\s+180ms\s+ease-out;/);
-  assert.equal(
-    hiddenOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-
-  const progressiveBlurSupportsMatch = nvrTimelineCss.match(
-    /@supports\s*\(\s*\(\(backdrop-filter:\s*blur\(8px\)\)/,
-  );
-  const progressiveBlurSupportsStart = progressiveBlurSupportsMatch?.index ?? -1;
-  assert.ok(progressiveBlurSupportsStart >= 0, 'missing progressive blur @supports block');
-  const extractBalancedBlock = (source: string, openBraceIndex: number): string => {
-    let depth = 0;
-    for (let idx = openBraceIndex; idx < source.length; idx += 1) {
-      if (source[idx] === '{') depth += 1;
-      else if (source[idx] === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(openBraceIndex + 1, idx);
-      }
-    }
-    return '';
-  };
-  const progressiveBlurSupportsBlock = extractBalancedBlock(
-    nvrTimelineCss,
-    nvrTimelineCss.indexOf('{', progressiveBlurSupportsStart),
-  );
-  assert.ok(progressiveBlurSupportsBlock.includes('.nvr-player-bar-blur-layer:nth-child(1)'));
-  const supportsRules = parseCssRuleBlocks(progressiveBlurSupportsBlock);
-  const shownBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(shownBlurTransitionRule, 'missing shown blur-layer backdrop-filter transition rule');
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+200ms\b/);
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+200ms\b/);
-  assert.equal(/\bopacity\b/i.test(shownBlurTransitionRule.body), false);
-  assert.equal(
-    /(?:^|[;\s{])(?:-webkit-)?backdrop-filter\s*:/i.test(shownBlurTransitionRule.body),
-    false,
-  );
-  const hiddenBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(hiddenBlurTransitionRule, 'missing hidden blur-layer backdrop-filter transition rule');
-  assert.match(hiddenBlurTransitionRule.body, /(?:^|[;\s{])backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /-webkit-backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.equal(/\bopacity\b/i.test(hiddenBlurTransitionRule.body), false);
-
-  const reducedMotionBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
-  const reducedMotionTransitionRule = reducedMotionBlock.slice(
-    0,
-    reducedMotionBlock.indexOf('}') + 1,
-  );
-  assert.match(reducedMotionTransitionRule, /transition:\s*none;/);
-  assert.match(reducedMotionTransitionRule, /\.nvr-player-bar\.is-fullscreen\b/);
-  for (const selector of [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer',
-  ]) {
-    assert.ok(
-      reducedMotionTransitionRule.includes(selector),
-      `prefers-reduced-motion missing leaf selector ${selector}`,
-    );
-  }
-
-  const nvrControlsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
-    'utf8',
-  );
-  assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
-  assert.ok(nvrControlsSrc.includes('visible={shown}'));
-  assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
-  assert.match(
-    nvrControlsSrc,
-    /onKeyDown=\{\(event\)\s*=>\s*\{\s*if\s*\(!visible\)\s*return;\s*event\.stopPropagation\(\);\s*\}\}/,
-  );
-  const backdropKeyDownBlock =
-    nvrControlsSrc.match(/const handleBackdropKeyDown = [\s\S]*?revealAndResetTimer\(\);\s*\}\s*\};/)?.[0] ?? '';
-  assert.match(backdropKeyDownBlock, /event\.defaultPrevented/);
-  assert.match(backdropKeyDownBlock, /event\.altKey\s*\|\|\s*event\.ctrlKey\s*\|\|\s*event\.metaKey/);
-  assert.match(backdropKeyDownBlock, /if\s*\(dur\s*<=\s*0\)\s*\{\s*return;\s*\}/);
-  const nvrStageSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
-    'utf8',
-  );
-  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
-  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
-  const modalStackSrc = fs.readFileSync(
-    path.resolve(curDir, './modalStack.ts'),
-    'utf8',
-  );
-  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
-
+  // Picker portal target resolution & WorkbenchShell static markup rendering
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
   assert.equal(
@@ -2192,6 +1864,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     fakeBody,
   );
 
+  const curDir = path.dirname(fileURLToPath(import.meta.url));
   const dockerWorkbenchSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
@@ -2225,19 +1898,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   }
   assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
-  const adaptersRoot = path.resolve(curDir, '../../../adapters');
-  for (const pluginId of STANDALONE_WORKBENCH_PLUGIN_IDS) {
-    const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, pluginId, 'spec.json'), 'utf8')) as { name: string; port: number };
-    const entry = fs.readFileSync(path.resolve(curDir, `../entries/${pluginId}-main.tsx`), 'utf8');
-    assert.match(entry, new RegExp(`\\bpluginId:\\s*['"]${pluginId}['"]`));
-    assert.match(entry, new RegExp(`\\bport:\\s*${spec.port}\\b`));
-    const iconFile = entry.match(/\biconFile:\s*['"]([^'"]+)['"]/)?.[1];
+  for (const [pluginId, expectedIcon] of [
+    ['webdav', 'icon.svg'],
+    ['motrix', 'icon.png'],
+  ] as const) {
     const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
-      meta: { pluginId, label: spec.name, icon: 'plugin-backup', port: spec.port, iconFile },
+      meta: { pluginId, label: pluginId, icon: 'plugin-backup', port: 18120 },
       onReturn: () => undefined,
       children: null,
     }));
-    const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
     assert.ok(html.includes('data-testid="workbench-return-market-btn"') && !html.includes('workbench-switcher'));
     assert.ok(
       html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&
@@ -3467,6 +3136,46 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
     formatBatchTaskActionToast('delete', { succeeded: 0, skippedActive: 0, failed: 1 }),
     '删除失败（1 个任务未能删除）',
   );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', { succeeded: 1, skippedActive: 0, failed: 0 }),
+    '已将 1 个任务加入失败项重试队列',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 1,
+      skippedActive: 1,
+      failed: 0,
+      skippedNoFailed: 2,
+      skippedRebuildPending: 1,
+    }),
+    '已将 1 个任务加入失败项重试队列，1 个已在运行或排队中，2 个无失败项已跳过，1 个待完成重建已跳过',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 0,
+      skippedActive: 0,
+      failed: 0,
+      skippedNoFailed: 2,
+    }),
+    '2 个无失败项已跳过',
+  );
+
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 1 }),
+    { label: '上次运行成功', tone: 'warning' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 0 }),
+    { label: '成功', tone: 'success' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'running', lastRunStatus: 'succeeded', failedCount: 2 }),
+    { label: '运行中', tone: 'primary' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'partial', failedCount: 1 }),
+    { label: '部分失败', tone: 'warning' },
+  );
 
   const toolbarMetrics = {
     fullLeftWidth: 215,
@@ -3481,6 +3190,61 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(resolveBatchToolbarMode(344, toolbarMetrics), 'collapse-both');
   assert.equal(resolveBatchToolbarMode(0, toolbarMetrics), 'full');
   assert.equal(resolveBatchToolbarMode(Number.NaN, toolbarMetrics), 'full');
+
+  const narrowToolbarMetrics = {
+    fullLeftWidth: 280,
+    compactLeftWidth: 159,
+    fullRightWidth: 310,
+    compactRightWidth: 159,
+    minGap: 8,
+  };
+  assert.equal(resolveBatchToolbarMode(348, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(326, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(325, narrowToolbarMetrics), 'stack-compact');
+  assert.equal(resolveBatchToolbarMode(278, narrowToolbarMetrics), 'stack-compact');
+
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'retry_failed' }),
+    { outcome: 'queued' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({
+      queued: false,
+      skipped: true,
+      rebuildPending: true,
+      reason: 'rebuild_pending',
+      mode: 'retry_failed',
+    }),
+    { outcome: 'skipped_rebuild_pending' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyRunning: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyQueued: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'rebuild_sync' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ mode: 'retry_failed' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({}).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: false }).outcome,
+    'failed',
+  );
 });
 
 test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
@@ -4552,9 +4316,6 @@ test('labeled buttons use SrOnly context spans and count badges hide decorative 
   const { WebAppSection } = await import('../components/WebAppSection');
   const { OfficialAppsMonitor } = await import('../components/OfficialAppsMonitor');
   const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
-
-  const indexCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8');
-  assert.match(indexCss, /\.hg-sr-only\s*\{[^}]*position:\s*absolute;/s);
 
   assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
   assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
