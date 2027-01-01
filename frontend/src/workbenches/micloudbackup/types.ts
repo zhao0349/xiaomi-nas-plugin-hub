@@ -271,6 +271,14 @@ export function formatTimestamp(ts: number | null | undefined): string {
   }
 }
 
+export function formatIsoTimestamp(ts: number | null | undefined): string | null {
+  if (!ts || !Number.isFinite(ts)) return null;
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const iso = d.toISOString();
+  return /^\d{4,}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(iso) ? iso : null;
+}
+
 export function formatCompactTimestamp(ts: number | null | undefined, nowMs: number = Date.now()): string {
   if (!ts || !Number.isFinite(ts)) return '从未';
   const d = new Date(ts * 1000);
