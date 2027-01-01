@@ -20,6 +20,7 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
+import { validateHttpUrl } from '../utils/formValidators';
 import {
   type AdaptivePickerOption,
   canSaveWebdavTask,
@@ -138,6 +139,7 @@ export const WebdavWorkbench: React.FC = () => {
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [editingConn, setEditingConn] = useState<WebdavConnection | null>(null);
   const [connModalError, setConnModalError] = useState<string | null>(null);
+  const [connUrlInvalid, setConnUrlInvalid] = useState(false);
   const [connNameInput, setConnNameInput] = useState('');
   const [connUrlInput, setConnUrlInput] = useState('');
   const [connUserInput, setConnUserInput] = useState('');
@@ -287,6 +289,7 @@ export const WebdavWorkbench: React.FC = () => {
     setCredential('');
     setEditingConn(null);
     setConnModalError(null);
+    setConnUrlInvalid(false);
     setConnNameInput('');
     setConnUrlInput('');
     setConnUserInput('');
@@ -299,6 +302,7 @@ export const WebdavWorkbench: React.FC = () => {
     setCredential('');
     setEditingConn(conn);
     setConnModalError(null);
+    setConnUrlInvalid(false);
     setConnNameInput(conn.name);
     setConnUrlInput(conn.url);
     setConnUserInput(conn.username);
@@ -313,6 +317,7 @@ export const WebdavWorkbench: React.FC = () => {
     setConnModalOpen(false);
     setEditingConn(null);
     setConnModalError(null);
+    setConnUrlInvalid(false);
   };
 
   const editPasswordPolicy = useMemo(
@@ -440,9 +445,19 @@ export const WebdavWorkbench: React.FC = () => {
     const trimmedUrl = connUrlInput.trim();
     const trimmedUser = connUserInput.trim();
     if (!trimmedName || (dav && !trimmedUrl)) {
+      setConnUrlInvalid(dav && !trimmedUrl);
       setConnModalError(dav ? '请填写远程连接名称与 WebDAV 服务地址' : '请填写远程连接名称');
       return;
     }
+    if (dav) {
+      const urlCheck = validateHttpUrl(trimmedUrl);
+      if (!urlCheck.valid) {
+        setConnUrlInvalid(true);
+        setConnModalError(urlCheck.message);
+        return;
+      }
+    }
+    setConnUrlInvalid(false);
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
       setConnModalError(
@@ -1189,12 +1204,13 @@ export const WebdavWorkbench: React.FC = () => {
                     options={PROVIDER_OPTIONS}
                     value={connProvider}
                     disabled={mutationBusy || !!editingConn}
-                    onChange={(next) => { setConnProvider(next); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); setConnModalError(null); }}
+                    onChange={(next) => { setConnProvider(next); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); setConnModalError(null); setConnUrlInvalid(false); }}
                     testId="webdav-conn-provider-picker"
                   />
                 </div>
                 {connModalError ? (
                   <div
+                    id="webdav-conn-modal-error"
                     className="hg-modal-danger-box"
                     role="alert"
                     data-testid="webdav-conn-modal-error"
@@ -1232,8 +1248,13 @@ export const WebdavWorkbench: React.FC = () => {
                     placeholder={connProvider === 'openlist' ? 'https://openlist.example.com/dav/' : 'https://dav.example.com/webdav'}
                     value={connUrlInput}
                     disabled={mutationBusy}
+                    aria-invalid={connUrlInvalid ? true : undefined}
+                    aria-describedby={connUrlInvalid && connModalError ? 'webdav-conn-modal-error' : undefined}
                     onChange={(e) => {
                       setConnUrlInput(e.target.value);
+                      if (connUrlInvalid) {
+                        setConnUrlInvalid(false);
+                      }
                       if (connModalError) {
                         setConnModalError(null);
                       }
