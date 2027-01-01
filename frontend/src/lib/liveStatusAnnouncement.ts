@@ -56,7 +56,8 @@ export function createStatusAnnouncementController(
 
   let initialized = false;
   let disposed = false;
-  let lastSourceMessage = '';
+  let settledMessage = '';
+  let pendingMessage: string | null = null;
   let lastPublishedMessage = '';
   let debounceTimerId: number | null = null;
   let resetTimerId: number | null = null;
@@ -66,6 +67,7 @@ export function createStatusAnnouncementController(
       timer.clearTimeout(debounceTimerId);
       debounceTimerId = null;
     }
+    pendingMessage = null;
     if (resetTimerId !== null) {
       timer.clearTimeout(resetTimerId);
       resetTimerId = null;
@@ -77,12 +79,14 @@ export function createStatusAnnouncementController(
       return;
     }
     if (!clean) {
+      settledMessage = '';
       if (lastPublishedMessage !== '') {
         lastPublishedMessage = '';
         options.onChange('');
       }
       return;
     }
+    settledMessage = clean;
     if (lastPublishedMessage === clean) {
       if (!force) {
         return;
@@ -113,15 +117,29 @@ export function createStatusAnnouncementController(
 
     if (!initialized && !force) {
       initialized = true;
-      lastSourceMessage = clean;
+      settledMessage = clean;
       return;
     }
     initialized = true;
 
-    if (!force && clean === lastSourceMessage) {
-      return;
+    const hasPendingDebounce = debounceTimerId !== null;
+    if (!force) {
+      if (hasPendingDebounce && pendingMessage === clean) {
+        if (delayMs > 0) {
+          return;
+        }
+        clearPendingTimers();
+        commit(clean, false);
+        return;
+      }
+      if (clean === settledMessage) {
+        if (hasPendingDebounce) {
+          clearPendingTimers();
+        }
+        return;
+      }
     }
-    lastSourceMessage = clean;
+
     clearPendingTimers();
 
     if (!clean) {
@@ -134,8 +152,10 @@ export function createStatusAnnouncementController(
       return;
     }
 
+    pendingMessage = clean;
     debounceTimerId = timer.setTimeout(() => {
       debounceTimerId = null;
+      pendingMessage = null;
       commit(clean, force);
     }, delayMs);
   };
@@ -189,6 +209,9 @@ export function formatMarketLiveStatusMessage(params: MarketLiveStatusParams): s
     }
     if (filteredWebAppCount > 0) {
       return `已找到 ${filteredPluginCount} 款插件和 ${filteredWebAppCount} 个自定义 Web 应用`;
+    }
+    if (webAppsLoading) {
+      return `已找到 ${filteredPluginCount} 款插件，正在读取自定义 Web 应用列表…`;
     }
     if (totalWebAppCount > 0) {
       return `已找到 ${filteredPluginCount} 款插件，暂无匹配的自定义 Web 应用`;

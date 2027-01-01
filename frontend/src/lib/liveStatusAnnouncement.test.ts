@@ -144,6 +144,109 @@ test('createStatusAnnouncementController supports forced re-announcement of iden
   assert.deepEqual(emitted, ['当前显示 4 款插件', '', '当前显示 4 款插件']);
 });
 
+test('createStatusAnnouncementController promotes pending debounced message when switching to 0ms while still deduplicating published text', () => {
+  const timer = createMockTimer();
+  const emitted: string[] = [];
+  const controller = createStatusAnnouncementController({
+    timer: timer.adapter,
+    onChange: (text) => emitted.push(text),
+  });
+
+  // Initial mount baseline remains silent.
+  controller.update('当前显示 12 款插件', { delayMs: 0 });
+  assert.deepEqual(emitted, []);
+
+  // Message enters 300ms debounce queue (pending, not yet published).
+  controller.update('监控运维分类共显示 1 款插件', { delayMs: DEFAULT_STATUS_DEBOUNCE_MS });
+  assert.deepEqual(emitted, []);
+  assert.equal(timer.pending.size, 1);
+  const pendingTimerId = Array.from(timer.pending.keys())[0];
+
+  // Switching the same pending message to 0ms must cancel the old debounce timer and emit immediately.
+  controller.update('监控运维分类共显示 1 款插件', { delayMs: 0 });
+  assert.deepEqual(emitted, ['监控运维分类共显示 1 款插件']);
+  assert.equal(timer.pending.size, 0);
+  assert.ok(timer.clearedIds.includes(pendingTimerId));
+
+  // Subsequent non-forced updates with the already-published message are still deduplicated.
+  controller.update('监控运维分类共显示 1 款插件', { delayMs: 0 });
+  controller.update('监控运维分类共显示 1 款插件', { delayMs: DEFAULT_STATUS_DEBOUNCE_MS });
+  assert.deepEqual(emitted, ['监控运维分类共显示 1 款插件']);
+  assert.equal(timer.pending.size, 0);
+
+  // If a new message is debounced and then reverts to the already-published message, cancel pending timer without re-emitting.
+  controller.update('当前显示 12 款插件', { delayMs: DEFAULT_STATUS_DEBOUNCE_MS });
+  assert.equal(timer.pending.size, 1);
+  controller.update('监控运维分类共显示 1 款插件', { delayMs: 0 });
+  assert.equal(timer.pending.size, 0);
+  assert.deepEqual(emitted, ['监控运维分类共显示 1 款插件']);
+
+  controller.dispose();
+});
+
+test('formatMarketLiveStatusMessage does not claim missing Web Apps while webAppsLoading is true during plugin-matched search', () => {
+  // Plugin matched 1 item, old Web App list has no match yet, and Web Apps are still loading.
+  const loadingMessage = formatMarketLiveStatusMessage({
+    marketVisible: true,
+    loading: false,
+    errorMessage: null,
+    hasActiveSearch: true,
+    filteredPluginCount: 1,
+    filteredWebAppCount: 0,
+    totalWebAppCount: 2,
+    webAppsLoading: true,
+  });
+  assert.equal(loadingMessage, '已找到 1 款插件，正在读取自定义 Web 应用列表…');
+  assert.ok(!loadingMessage.includes('暂无匹配的自定义 Web 应用'));
+
+  // Once Web Apps resolve with a match, final message reflects both sources.
+  const resolvedMessage = formatMarketLiveStatusMessage({
+    marketVisible: true,
+    loading: false,
+    errorMessage: null,
+    hasActiveSearch: true,
+    filteredPluginCount: 1,
+    filteredWebAppCount: 1,
+    totalWebAppCount: 3,
+    webAppsLoading: false,
+  });
+  assert.equal(resolvedMessage, '已找到 1 款插件和 1 个自定义 Web 应用');
+
+  // When Web Apps finish within the 300ms debounce window, only the true final result is announced once.
+  const timer = createMockTimer();
+  const emitted: string[] = [];
+  const controller = createStatusAnnouncementController({
+    timer: timer.adapter,
+    onChange: (text) => emitted.push(text),
+  });
+  controller.update('当前显示 12 款插件', { delayMs: 0 });
+  controller.update(loadingMessage, { delayMs: DEFAULT_STATUS_DEBOUNCE_MS });
+  controller.update(resolvedMessage, { delayMs: DEFAULT_STATUS_DEBOUNCE_MS });
+  assert.deepEqual(emitted, []);
+  assert.equal(timer.pending.size, 1);
+
+  const fired = timer.fireNext();
+  assert.ok(fired);
+  assert.deepEqual(emitted, ['已找到 1 款插件和 1 个自定义 Web 应用']);
+
+  // Only after webAppsLoading is false with still 0 Web App matches do we announce no matching Web Apps.
+  assert.equal(
+    formatMarketLiveStatusMessage({
+      marketVisible: true,
+      loading: false,
+      errorMessage: null,
+      hasActiveSearch: true,
+      filteredPluginCount: 1,
+      filteredWebAppCount: 0,
+      totalWebAppCount: 2,
+      webAppsLoading: false,
+    }),
+    '已找到 1 款插件，暂无匹配的自定义 Web 应用',
+  );
+
+  controller.dispose();
+});
+
 test('formatMarketLiveStatusMessage covers unified search, Web-App-only matches, empty results, and categories', () => {
   // Silent while hidden, loading, or showing an error alert.
   assert.equal(
