@@ -2,6 +2,7 @@
 """Synthetic component keyboard and scroll regression checks for the frontend gate."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,84 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+WAIT_FOR_JS = """window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
+  const deadline = Date.now() + timeoutMs;
+  const evalCond = () => {
+    const r = document.body?.shadowRoot || document;
+    const q = s => r.querySelector(s);
+    return Boolean(predicate(r, q));
+  };
+  try {
+    if (evalCond()) { resolve(true); return; }
+  } catch (err) {
+    reject(err);
+    return;
+  }
+  let done = false;
+  let rafId = 0;
+  let scheduledTimer = 0;
+  let observedShadow = null;
+  const docObserver = new MutationObserver(() => scheduleCheck());
+  const shadowObserver = new MutationObserver(() => scheduleCheck());
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    docObserver.disconnect();
+    shadowObserver.disconnect();
+    document.removeEventListener('focusin', scheduleCheck, true);
+    if (rafId) cancelAnimationFrame(rafId);
+    if (scheduledTimer) clearTimeout(scheduledTimer);
+    clearTimeout(timerId);
+  };
+  const attachShadowObserver = () => {
+    const sr = document.body?.shadowRoot;
+    if (sr && sr !== observedShadow) {
+      shadowObserver.disconnect();
+      observedShadow = sr;
+      shadowObserver.observe(sr, {subtree: true, childList: true, attributes: true, characterData: true});
+    }
+  };
+  const check = () => {
+    if (done) return;
+    attachShadowObserver();
+    try {
+      if (evalCond()) { cleanup(); resolve(true); return; }
+    } catch (err) {
+      cleanup();
+      reject(err);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      cleanup();
+      resolve(false);
+    }
+  };
+  const scheduleCheck = () => {
+    if (done || scheduledTimer) return;
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = 0;
+      check();
+    }, 0);
+  };
+  const rootNode = document.documentElement || document;
+  if (rootNode) {
+    docObserver.observe(rootNode, {subtree: true, childList: true, attributes: true, characterData: true});
+  }
+  attachShadowObserver();
+  document.addEventListener('focusin', scheduleCheck, true);
+  const tick = () => {
+    if (done) return;
+    check();
+    if (!done) rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+  const timerId = setTimeout(() => {
+    if (done) return;
+    check();
+    if (!done) { cleanup(); resolve(false); }
+  }, timeoutMs);
+});"""
 
 FIXTURE = """
 import React, { useState } from 'react';
@@ -45,6 +124,7 @@ import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 import css from './adapters/micloudbackup/ui/styles.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 root.appendChild(document.createElement('style')).textContent = css;
+__WAIT_FOR_JS__
 // Record popup and anchor navigation locally, including clicks inside the ShadowRoot.
 window.authNavigation = [];
 window.open = url => {
@@ -181,25 +261,74 @@ function App() {
   </>;
 }
 createRoot(root.appendChild(document.createElement('main'))).render(<App/>);
-"""
+""".replace('__WAIT_FOR_JS__', WAIT_FOR_JS)
 
 
-def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path, fixture_url: str) -> None:
-    """Exercise production components in a standalone DOM and managed-plugin ShadowRoot."""
-    fixture_dir.mkdir()
-    for filename in ('document.html', 'shadow.html'):
-        (fixture_dir / filename).write_text(
-            '<meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-            '<meta name="plugin-base-path" content=""><link rel="icon" href="data:,">'
-            '<body><script src="fixture.js"></script>', encoding='utf-8')
+def _launch_chromium(chrome_bin: str, profile_root: Path, stack: ExitStack) -> CDPClient:
+    """Launch an isolated headless Chromium instance and return an enabled CDPClient."""
+    ws_url = ''
+    for idx in range(2):
+        prof = profile_root / f'chrome-prof-{idx}'
+        prof.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            [
+                chrome_bin,
+                '--headless=new',
+                '--remote-debugging-port=0',
+                '--remote-allow-origins=*',
+                f'--user-data-dir={prof}',
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--disable-background-networking',
+                '--disable-dev-shm-usage',
+                '--password-store=basic',
+                '--use-mock-keychain',
+                '--disable-sync',
+                '--disable-extensions',
+                '--disable-gpu',
+                '--no-sandbox',
+                '--hide-scrollbars',
+                'about:blank',
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        stack.callback(_terminate_process, proc)
+        port_f, dl, cdp_p = prof / 'DevToolsActivePort', time.time() + 45.0, None
+        while time.time() < dl and proc.poll() is None:
+            if cdp_p is None and port_f.is_file():
+                lines = port_f.read_text(encoding='utf-8').splitlines()
+                cdp_p = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
+            if cdp_p is not None:
+                try:
+                    with _NO_PROXY_OPEN(f'http://127.0.0.1:{cdp_p}/json/list', timeout=2.0) as r:
+                        pts = [
+                            t
+                            for t in json.loads(r.read().decode('utf-8'))
+                            if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')
+                        ]
+                        if pts:
+                            ws_url = str(pts[0]['webSocketDebuggerUrl'])
+                            break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+        if ws_url:
+            break
+        _terminate_process(proc)
+    if not ws_url:
+        raise RuntimeError('Timed out waiting for headless Chromium CDP target')
 
-    with (fixture_dir / 'fixture.js').open('wb') as bundle:
-        subprocess.run(['node', '-e', "require('esbuild').buildSync({stdin:{contents:"
-                        "require('fs').readFileSync(0,'utf8'),loader:'tsx',resolveDir:process.cwd()},"
-                        "bundle:true,loader:{'.css':'text','.svg':'dataurl'},jsx:'automatic',define:"
-                        "{'process.env.NODE_ENV':'\\\"production\\\"'}})"],
-                       cwd=repo_root, input=FIXTURE.encode(), stdout=bundle, check=True)
+    cdp = CDPClient(ws_url)
+    stack.callback(cdp.close)
+    cdp.call('Page.enable')
+    cdp.call('Runtime.enable')
+    cdp.call('DOM.enable')
+    return cdp
 
+
+def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
+    """Run all mobile and desktop interaction checks for a single fixture document."""
     cdp.call('Emulation.setDeviceMetricsOverride', {
         'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True,
     })
@@ -210,13 +339,29 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         return cdp.eval_js(f"(() => {{const r=document.body?.shadowRoot || document;"
                            f"const q=s=>r.querySelector(s);return ({expr});}})()")
 
-    def wait(expr):
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if js(expr):
-                return
-            time.sleep(0.02)
-        raise AssertionError(f'Picker interaction failed: {expr}')
+    def wait(expr, timeout_s=5.0):
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            script = (
+                f"(typeof window.__waitFor === 'function' "
+                f"? window.__waitFor((r, q) => ({expr}), {remaining_ms}) "
+                f": '__not_ready__')"
+            )
+            try:
+                res = cdp.eval_js(script)
+                if res is True:
+                    return
+                if res == '__not_ready__' and time.monotonic() < deadline:
+                    time.sleep(0.015)
+                    continue
+                raise AssertionError(f'Picker interaction failed ({filename}): {expr}')
+            except RuntimeError as exc:
+                msg = str(exc)
+                if ('Execution context was destroyed' in msg or 'Cannot find context' in msg) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    continue
+                raise
 
     def select(selector):
         return f'q({json.dumps(selector)})'
@@ -262,7 +407,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
                 event['text'] = '\r'
             cdp.call('Input.dispatchKeyEvent', event)
 
-    for filename in ('document.html', 'shadow.html'):
+    for _ in (filename,):
         cdp.call('Page.navigate', {'url': f'{fixture_url}/{filename}'})
         trigger = '[data-testid="nvr-mode-demo-trigger"]'
         wait(f'location.pathname.endsWith({json.dumps(filename)}) && !!{select(trigger)} && '
@@ -517,7 +662,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
     cdp.call('Emulation.setDeviceMetricsOverride', {
         'width': 1000, 'height': 840, 'deviceScaleFactor': 1, 'mobile': False,
     })
-    for filename in ('document.html', 'shadow.html'):
+    for _ in (filename,):
         cdp.call('Page.navigate', {'url': f'{fixture_url}/{filename}'})
         wait(f'location.pathname.endsWith({json.dumps(filename)}) && !!q("#long")')
         focus('#long')
@@ -891,10 +1036,13 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         check_focus(report)
         cdp.call('Emulation.setDeviceMetricsOverride', {'width':1000, 'height':840, 'deviceScaleFactor':1, 'mobile':False})
         wait(f'!!q(".mcb-runs-table-view") && r.querySelectorAll({json.dumps(report)}).length === 1')
-        js("window.reportBody=('/demo/仅本地.txt\\n').repeat(20000)")
+        # 140 multibyte UTF-8 lines (~2,068 bytes/line = 289,520 bytes > 256 KiB) keep
+        # full 256 KiB partial-line truncation coverage without a 20,000-line textarea layout stall.
+        js("window.reportBody=('/demo/' + '仅本地目录/'.repeat(128) + '仅本地.txt\\n').repeat(140)")
         js(f'{select(report)}.click()')
         wait(f'{select(area)}?.value.endsWith("\\n") && window.reportBody.startsWith({select(area)}.value) && '
-             f'{select(area)}.value.length < window.reportBody.length && !!q("[role=dialog]")')
+             f'{select(area)}.value.length < window.reportBody.length && '
+             f'new TextEncoder().encode({select(area)}.value).length <= 256 * 1024 && !!q("[role=dialog]")')
         js("Array.from(r.querySelectorAll('button')).find(b=>b.textContent==='复制已显示路径').click()")
         wait(f'window.reportCopied === {select(area)}.value && !!{select(area)}.value.length')
         press('Escape')
@@ -1254,24 +1402,77 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           return sr.height > 10 && sr.top >= tr.bottom - 1 && sr.bottom <= cr.bottom + 1;
         })()""")
         # Verify SkipLink uses a WCAG AA (>=4.5:1) background token in both light and dark themes.
-        wait("""(()=>{
+        wait("!!(r instanceof ShadowRoot ? r.host : document.documentElement) && !!q('.hg-skip-link')")
+        contrast = js("""(()=>{
           const host = r instanceof ShadowRoot ? r.host : document.documentElement;
           const link = q('.hg-skip-link');
-          if(!host||!link)return false;
           const parseRgb = s => (s.match(/\\d+/g)||[]).slice(0,3).map(Number);
           const lum = ([R,G,B]) => [R,G,B].map(v=>{v/=255;return v<=0.03928?v/12.92:((v+0.055)/1.055)**2.4;})
             .reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0);
           const ratio = (a,b) => {const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);};
           const prev = host.getAttribute('data-theme');
-          host.setAttribute('data-theme','light');
-          const csL = getComputedStyle(link);
-          const rL = ratio(parseRgb(csL.color), parseRgb(csL.backgroundColor));
-          host.setAttribute('data-theme','dark');
-          const csD = getComputedStyle(link);
-          const rD = ratio(parseRgb(csD.color), parseRgb(csD.backgroundColor));
-          if(prev===null) host.removeAttribute('data-theme'); else host.setAttribute('data-theme', prev);
-          return rL >= 4.5 && rD >= 4.5;
+          try {
+            host.setAttribute('data-theme','light');
+            const csL = getComputedStyle(link);
+            const light = ratio(parseRgb(csL.color), parseRgb(csL.backgroundColor));
+            host.setAttribute('data-theme','dark');
+            const csD = getComputedStyle(link);
+            const dark = ratio(parseRgb(csD.color), parseRgb(csD.backgroundColor));
+            return {light, dark};
+          } finally {
+            if(prev===null) host.removeAttribute('data-theme'); else host.setAttribute('data-theme', prev);
+          }
         })()""")
+        assert contrast['light'] >= 4.5 and contrast['dark'] >= 4.5, (
+            f'SkipLink contrast below WCAG AA 4.5:1 ({filename}): {contrast!r}'
+        )
+
+
+def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path, fixture_url: str) -> None:
+    """Exercise production components in a standalone DOM and managed-plugin ShadowRoot concurrently."""
+    fixture_dir.mkdir()
+    for filename in ('document.html', 'shadow.html'):
+        (fixture_dir / filename).write_text(
+            '<meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            '<meta name="plugin-base-path" content=""><link rel="icon" href="data:,">'
+            '<body><script src="fixture.js"></script>', encoding='utf-8')
+
+    def _build_fixture() -> None:
+        with (fixture_dir / 'fixture.js').open('wb') as bundle:
+            subprocess.run(['node', '-e', "require('esbuild').buildSync({stdin:{contents:"
+                            "require('fs').readFileSync(0,'utf8'),loader:'tsx',resolveDir:process.cwd()},"
+                            "bundle:true,loader:{'.css':'text','.svg':'dataurl'},jsx:'automatic',define:"
+                            "{'process.env.NODE_ENV':'\\\"production\\\"'}})"],
+                           cwd=repo_root, input=FIXTURE.encode(), stdout=bundle, check=True)
+
+    with ExitStack() as stack:
+        shadow_root = Path(stack.enter_context(
+            tempfile.TemporaryDirectory(prefix='picker-shadow-', ignore_cleanup_errors=True)
+        ))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            build_future = pool.submit(_build_fixture)
+            shadow_cdp = _launch_chromium(find_chromium_binary(), shadow_root, stack)
+            build_future.result()
+
+            doc_future = pool.submit(_run_picker_pass, cdp, 'document.html', fixture_url)
+            shadow_future = pool.submit(_run_picker_pass, shadow_cdp, 'shadow.html', fixture_url)
+
+            failures: list[tuple[str, BaseException]] = []
+            for label, fut in (('document.html', doc_future), ('shadow.html', shadow_future)):
+                try:
+                    fut.result()
+                except BaseException as exc:  # noqa: BLE001 - aggregate all worker failures
+                    failures.append((label, exc))
+
+        if shadow_cdp.console_errors:
+            cdp.console_errors.extend(f'[shadow.html] {err}' for err in shadow_cdp.console_errors)
+        if shadow_cdp.page_errors:
+            cdp.page_errors.extend(f'[shadow.html] {err}' for err in shadow_cdp.page_errors)
+
+        if failures:
+            details = '; '.join(f'{label}: {type(exc).__name__}: {exc}' for label, exc in failures)
+            raise AssertionError(f'Picker interaction checks failed ({details})') from failures[0][1]
+
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')
 
 
@@ -1299,7 +1500,9 @@ def run_standalone(repo_root: Path = REPO_ROOT) -> None:
     """Launch headless Chromium, serve the bundled picker fixture, and run all checks."""
     chrome_bin = find_chromium_binary()
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='picker-interactions-')))
+        root = Path(stack.enter_context(
+            tempfile.TemporaryDirectory(prefix='picker-interactions-', ignore_cleanup_errors=True)
+        ))
         fixtures = root / 'ui-fixtures'
         fixtures.mkdir()
         fixture_srv = ThreadingHTTPServer(
@@ -1313,64 +1516,7 @@ def run_standalone(repo_root: Path = REPO_ROOT) -> None:
         stack.callback(fixture_srv.shutdown)
         fixture_origin = f'http://127.0.0.1:{fixture_srv.server_port}'
 
-        ws_url = ''
-        for idx in range(2):
-            prof = root / f'chrome-prof-{idx}'
-            prof.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.Popen(
-                [
-                    chrome_bin,
-                    '--headless=new',
-                    '--remote-debugging-port=0',
-                    '--remote-allow-origins=*',
-                    f'--user-data-dir={prof}',
-                    '--no-first-run',
-                    '--no-default-browser-check',
-                    '--disable-background-networking',
-                    '--disable-dev-shm-usage',
-                    '--password-store=basic',
-                    '--use-mock-keychain',
-                    '--disable-sync',
-                    '--disable-extensions',
-                    '--disable-gpu',
-                    '--no-sandbox',
-                    '--hide-scrollbars',
-                    'about:blank',
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            stack.callback(_terminate_process, proc)
-            port_f, dl, cdp_p = prof / 'DevToolsActivePort', time.time() + 45.0, None
-            while time.time() < dl and proc.poll() is None:
-                if cdp_p is None and port_f.is_file():
-                    lines = port_f.read_text(encoding='utf-8').splitlines()
-                    cdp_p = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
-                if cdp_p is not None:
-                    try:
-                        with _NO_PROXY_OPEN(f'http://127.0.0.1:{cdp_p}/json/list', timeout=2.0) as r:
-                            pts = [
-                                t
-                                for t in json.loads(r.read().decode('utf-8'))
-                                if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')
-                            ]
-                            if pts:
-                                ws_url = str(pts[0]['webSocketDebuggerUrl'])
-                                break
-                    except Exception:
-                        pass
-                time.sleep(0.05)
-            if ws_url:
-                break
-            _terminate_process(proc)
-        if not ws_url:
-            raise RuntimeError('Timed out waiting for headless Chromium CDP target')
-
-        cdp = CDPClient(ws_url)
-        stack.callback(cdp.close)
-        cdp.call('Page.enable')
-        cdp.call('Runtime.enable')
-        cdp.call('DOM.enable')
+        cdp = _launch_chromium(chrome_bin, root, stack)
         check_picker_interactions(cdp, repo_root, fixtures / 'picker', f'{fixture_origin}/picker')
         if cdp.console_errors or cdp.page_errors:
             raise AssertionError(
