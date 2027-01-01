@@ -9,6 +9,7 @@ import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
   formatClockTime,
+  paginateEnabledNvrGridCameras,
   recordingDayStartMs,
   recordingLocalTimeToIso,
   playbackSecondsToWallTime,
@@ -1605,4 +1606,92 @@ test('NVR live quality persistence and hints handle auto/main/sub, missing sub-s
     qualityPref: 'auto',
   });
   assert.match(mainOnlyAutoHints.qualityHint || '', /未配置子码流.*高清主码流/);
+});
+
+test('paginateEnabledNvrGridCameras slices 4-up pages and clamps after camera disable or removal', () => {
+  const empty = paginateEnabledNvrGridCameras([makeCamera({ id: 'off-1', enabled: false })], 1);
+  assert.deepEqual(empty, {
+    items: [],
+    page: 1,
+    totalPages: 1,
+    totalEnabled: 0,
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  const fourEnabled = [
+    makeCamera({ id: 'cam-1', enabled: true }),
+    makeCamera({ id: 'cam-off', enabled: false }),
+    makeCamera({ id: 'cam-2', enabled: true }),
+    makeCamera({ id: 'cam-3', enabled: true }),
+    makeCamera({ id: 'cam-4', enabled: true }),
+  ];
+  const singlePage = paginateEnabledNvrGridCameras(fourEnabled, 1);
+  assert.deepEqual(
+    singlePage.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3', 'cam-4'],
+  );
+  assert.equal(singlePage.page, 1);
+  assert.equal(singlePage.totalPages, 1);
+  assert.equal(singlePage.totalEnabled, 4);
+  assert.equal(singlePage.startIndex, 1);
+  assert.equal(singlePage.endIndex, 4);
+
+  const sixEnabled = [
+    ...fourEnabled,
+    makeCamera({ id: 'cam-5', enabled: true }),
+    makeCamera({ id: 'cam-6', enabled: true }),
+  ];
+  const page1 = paginateEnabledNvrGridCameras(sixEnabled, 1);
+  assert.deepEqual(
+    page1.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3', 'cam-4'],
+  );
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.totalEnabled, 6);
+  assert.equal(page1.startIndex, 1);
+  assert.equal(page1.endIndex, 4);
+
+  const page2 = paginateEnabledNvrGridCameras(sixEnabled, 2);
+  assert.deepEqual(
+    page2.items.map((c) => c.id),
+    ['cam-5', 'cam-6'],
+  );
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.totalEnabled, 6);
+  assert.equal(page2.startIndex, 5);
+  assert.equal(page2.endIndex, 6);
+
+  // Five enabled cameras: page 2 has a single camera (startIndex === endIndex === 5).
+  const fiveEnabled = sixEnabled.slice(0, -1);
+  const fivePage2 = paginateEnabledNvrGridCameras(fiveEnabled, 2);
+  assert.deepEqual(
+    fivePage2.items.map((c) => c.id),
+    ['cam-5'],
+  );
+  assert.equal(fivePage2.startIndex, 5);
+  assert.equal(fivePage2.endIndex, 5);
+
+  // Disabling or removing cameras while on page 2 clamps back to page 1 with non-empty items.
+  const reduced = sixEnabled.map((cam) =>
+    cam.id === 'cam-4' || cam.id === 'cam-5' || cam.id === 'cam-6' ? { ...cam, enabled: false } : cam,
+  );
+  const clampedAfterDisable = paginateEnabledNvrGridCameras(reduced, 2);
+  assert.deepEqual(
+    clampedAfterDisable.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3'],
+  );
+  assert.equal(clampedAfterDisable.page, 1);
+  assert.equal(clampedAfterDisable.totalPages, 1);
+  assert.equal(clampedAfterDisable.totalEnabled, 3);
+  assert.equal(clampedAfterDisable.startIndex, 1);
+  assert.equal(clampedAfterDisable.endIndex, 3);
+
+  // Invalid / out-of-range page numbers clamp safely.
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, 0).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, -3).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, Number.NaN).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, 99).page, 2);
 });
