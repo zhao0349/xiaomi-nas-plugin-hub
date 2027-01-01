@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import errno
 import hashlib
 import http.client
@@ -1895,6 +1896,1445 @@ class CloudSyncBackendTest(unittest.TestCase):
         finally:
             red_srv.shutdown(); red_srv.server_close()
             sec_srv.shutdown(); sec_srv.server_close()
+
+    def test_existing_task_migration_and_in_place_update_with_checkpoint_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "Photos").mkdir(parents=True)
+            (data_root / "Docs").mkdir(parents=True)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+
+            # Seed legacy state.json without filters, rate limits, or conflictPolicy.
+            legacy_state = {
+                "schemaVersion": 1,
+                "savedAppId": "legacy-app-1",
+                "sessionEpoch": 3,
+                "phase": "connected",
+                "activeAccountId": "acct-mig",
+                "accounts": {
+                    "acct-mig": {
+                        "accountId": "acct-mig",
+                        "accountName": "LegacyUser",
+                        "quotaUsedText": "1 GB",
+                        "quotaTotalText": "10 GB",
+                        "completedPaths": [],
+                        "tasks": [
+                            {
+                                "id": "115sync-task-legacy1",
+                                "accountId": "acct-mig",
+                                "name": "Legacy Photos",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/Photos",
+                                "cloudPath": "/Photos",
+                                "schedule": "6h",
+                                "percent": 42,
+                                "offsetBytes": 8192,
+                                "serverConfirmedCompleted": False,
+                                "status": "paused",
+                                "lastRunText": "已暂停",
+                            }
+                        ],
+                    }
+                },
+            }
+            atomic_write_private_bytes(
+                state_dir / "cloudsync-state.json",
+                (json.dumps(legacy_state) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+
+            gw = StubCloudGateway()
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                "<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>",
+                encoding="utf-8",
+            )
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            srv = CloudSyncHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="cs-proxy-tok",
+            )
+            start_test_server(srv)
+            try:
+                _base, _hdrs, post = _http_client(srv)
+                # 1. Verify legacy migration defaults & preserved direction
+                st = backend.get_status()
+                task = st["tasks"][0]
+                self.assertEqual(task["direction"], "download")
+                self.assertEqual(
+                    task["filters"],
+                    {"excludeGlobs": [], "excludeExtensions": [], "maxFileSizeBytes": 0},
+                )
+                self.assertEqual(task["uploadLimitKbps"], 0)
+                self.assertEqual(task["downloadLimitKbps"], 0)
+                self.assertEqual(task["conflictPolicy"], "conflict_copy")
+
+                # Seed a dummy checkpoint ledger & baseline to test preserve vs reset
+                p_dir = state_dir / "accounts" / backend._account_storage_slug("acct-mig") / "partials"
+                p_dir.mkdir(parents=True, exist_ok=True)
+                ledger_file = p_dir / "115sync-task-legacy1-__transfer_ledger__.upload-session.json"
+                ledger_file.write_text('{"completedFiles":{}}', encoding="utf-8")
+                baseline_file = backend._task_baseline_path("acct-mig", "115sync-task-legacy1")
+                baseline_file.parent.mkdir(parents=True, exist_ok=True)
+                baseline_file.write_text('{"schemaVersion":1,"files":{}}', encoding="utf-8")
+
+                # 2. Validation guards on POST /api/tasks/update
+                code, err = post(
+                    "/api/tasks/update",
+                    {"taskId": "115sync-task-legacy1", "name": "Bad"},
+                )
+                self.assertEqual(code, 400)
+                self.assertEqual(err["errorCode"], "MISSING_EXPECTED_ACCOUNT")
+
+                code, err = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "name": "BadAcct",
+                        "expectedAccountId": "wrong-acct",
+                        "expectedSessionEpoch": 3,
+                    },
+                )
+                self.assertEqual(code, 409)
+                self.assertEqual(err["errorCode"], "ACCOUNT_CHANGED")
+
+                code, err = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "name": "BadEpoch",
+                        "expectedAccountId": "acct-mig",
+                        "expectedSessionEpoch": 99,
+                    },
+                )
+                self.assertEqual(code, 409)
+                self.assertEqual(err["errorCode"], "ACCOUNT_SESSION_CHANGED")
+
+                # 3. Non-structural update preserves checkpoint, percent, ledger & baseline
+                code, resp = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "name": "Legacy Photos Updated",
+                        "schedule": "1h",
+                        "filters": {
+                            "excludeGlobs": ["*.tmp", "@eaDir/**"],
+                            "excludeExtensions": ["log", ".PART"],
+                            "maxFileSizeBytes": 10485760,
+                        },
+                        "uploadLimitKbps": 512,
+                        "downloadLimitKbps": 1024,
+                        "conflictPolicy": "prefer_local",
+                        "expectedAccountId": "acct-mig",
+                        "expectedSessionEpoch": 3,
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(resp["task"]["name"], "Legacy Photos Updated")
+                self.assertEqual(resp["task"]["percent"], 42)
+                self.assertEqual(resp["task"]["filters"]["excludeExtensions"], [".log", ".part"])
+                self.assertEqual(resp["task"]["uploadLimitKbps"], 512)
+                self.assertEqual(resp["task"]["downloadLimitKbps"], 1024)
+                self.assertEqual(resp["task"]["conflictPolicy"], "prefer_local")
+                self.assertTrue(ledger_file.exists())
+                self.assertTrue(baseline_file.exists())
+
+                # 4. Structural update (direction -> bidirectional) resets checkpoints & ledgers
+                code, resp2 = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "direction": "bidirectional",
+                        "expectedAccountId": "acct-mig",
+                        "expectedSessionEpoch": 3,
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(resp2["task"]["direction"], "bidirectional")
+                self.assertEqual(resp2["task"]["percent"], 0)
+                self.assertFalse(ledger_file.exists())
+                self.assertFalse(baseline_file.exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                backend.close()
+
+            # 5. Restart persistence check
+            backend2 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                t2 = backend2.get_status()["tasks"][0]
+                self.assertEqual(t2["name"], "Legacy Photos Updated")
+                self.assertEqual(t2["direction"], "bidirectional")
+                self.assertEqual(t2["uploadLimitKbps"], 512)
+                self.assertEqual(t2["downloadLimitKbps"], 1024)
+                self.assertEqual(t2["conflictPolicy"], "prefer_local")
+                self.assertEqual(t2["filters"]["excludeGlobs"], ["*.tmp", "@eaDir/**"])
+            finally:
+                backend2.close()
+
+    def test_bandwidth_throttling_paces_transfers_without_blocking_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = os.urandom(64 * 1024)  # 64 KiB
+            src = root / "src.bin"
+            src.write_bytes(payload)
+
+            # 1. Upload slice reader pacing at 128 KB/s (~0.5s for 64 KiB)
+            guard_up = TransferIoGuard(upload_limit_kbps=128)
+            reader = cs_mod._BoundedFileSliceReader(src, 0, len(payload), guard=guard_up)
+            t0 = time.monotonic()
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    c = reader.read(32768)
+                    if not c:
+                        break
+                    chunks.append(c)
+            finally:
+                reader.close()
+            elapsed_up = time.monotonic() - t0
+            self.assertEqual(b"".join(chunks), payload)
+            self.assertGreaterEqual(elapsed_up, 0.30)
+
+            # 2. Abort responsiveness during extreme throttle (1 KB/s)
+            live_flag = [True]
+
+            class _AbortableGuard(TransferIoGuard):
+                def is_live(self) -> bool:
+                    return live_flag[0]
+
+            guard_abort = _AbortableGuard(upload_limit_kbps=1)
+            reader2 = cs_mod._BoundedFileSliceReader(src, 0, len(payload), guard=guard_abort)
+
+            def _cancel_soon() -> None:
+                time.sleep(0.08)
+                live_flag[0] = False
+
+            th = threading.Thread(target=_cancel_soon, daemon=True)
+            th.start()
+            t1 = time.monotonic()
+            try:
+                with self.assertRaises(cs_mod._TransferJobAborted):
+                    while reader2.read(16384):
+                        pass
+            finally:
+                reader2.close()
+                th.join(timeout=2.0)
+            self.assertLess(time.monotonic() - t1, 0.6)
+
+            # 3. Download streaming pacing at 128 KB/s
+            class _DlHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _DlHandler)
+            start_test_server(srv)
+            try:
+                dl_url = f"http://127.0.0.1:{srv.server_address[1]}/file.bin"
+                dest_dir = root / "dl_dest"
+                dest_dir.mkdir()
+                dest_file = dest_dir / "file.bin"
+                part_path = root / "dl.part"
+                guard_dl = TransferIoGuard(download_limit_kbps=128)
+                t2 = time.monotonic()
+                dl_res = _stream_download_with_range_and_verify(
+                    dl_url=dl_url,
+                    dl_headers={},
+                    save_root=dest_dir,
+                    rel_posix="file.bin",
+                    dest_file=dest_file,
+                    part_path=part_path,
+                    expected_size=len(payload),
+                    expected_sha1_lower=hashlib.sha1(payload).hexdigest().lower(),
+                    local_start=0,
+                    global_cursor=0,
+                    total_bytes=len(payload),
+                    timeout_sec=5.0,
+                    progress_callback=lambda *_a: True,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                    io_guard=guard_dl,
+                    allowed_origins=frozenset({("http", "127.0.0.1", srv.server_address[1])}),
+                )
+                elapsed_dl = time.monotonic() - t2
+                self.assertIsNone(dl_res)
+                self.assertEqual(dest_file.read_bytes(), payload)
+                self.assertGreaterEqual(elapsed_dl, 0.30)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_filters_history_pagination_and_bidirectional_conflicts_both_providers(self) -> None:
+        """End-to-end test for exclusion filters, transfer history, and bidirectional sync on 115 & Aliyun."""
+        for prov in ("115sync", "aliyundrivesync"):
+            with self.subTest(provider=prov), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                nas_dir = pool_mount / "u10001" / "data" / "SyncDir"
+                nas_dir.mkdir(parents=True)
+
+                # In-memory mock cloud storage supporting both 115 and Aliyun Drive APIs
+                # Maps rel_posix -> {"content": bytes, "mtime": int, "fid": str}
+                cloud_files: dict[str, dict[str, Any]] = {}
+                cloud_lock = threading.Lock()
+                seq = [100]
+                up_pending: dict[str, dict[str, Any]] = {}
+                srv_url = [""]
+
+                def _put_cloud(rel: str, data: bytes, mtime: int, fid: str | None = None) -> str:
+                    with cloud_lock:
+                        if not fid:
+                            seq[0] += 1
+                            fid = f"fid-{seq[0]}"
+                        cloud_files[rel] = {"content": data, "mtime": mtime, "fid": fid}
+                        return fid
+
+                def _cloud_children(prefix: str) -> tuple[list[str], list[tuple[str, dict[str, Any]]]]:
+                    dirs: set[str] = set()
+                    files: list[tuple[str, dict[str, Any]]] = []
+                    with cloud_lock:
+                        for rel, meta in sorted(cloud_files.items()):
+                            if prefix:
+                                if not rel.startswith(prefix + "/"):
+                                    continue
+                                rest = rel[len(prefix) + 1 :]
+                            else:
+                                rest = rel
+                            if "/" in rest:
+                                dirs.add(rest.split("/", 1)[0])
+                            else:
+                                files.append((rest, dict(meta)))
+                    return sorted(dirs), files
+
+                # Folder ID <-> prefix mapping
+                folder_id_to_prefix: dict[str, str] = {"root": "", "0": "", "sync-root": ""}
+                prefix_to_folder_id: dict[str, str] = {"": "sync-root"}
+
+                def _ensure_folder_id(prefix: str) -> str:
+                    if prefix in prefix_to_folder_id:
+                        return prefix_to_folder_id[prefix]
+                    seq[0] += 1
+                    fid = f"fld-{seq[0]}"
+                    prefix_to_folder_id[prefix] = fid
+                    folder_id_to_prefix[fid] = prefix
+                    return fid
+
+                class _DualCloudHandler(BaseHTTPRequestHandler):
+                    def log_message(self, *_a: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        if parsed.path.startswith("/cdn/"):
+                            fid = parsed.path.rsplit("/", 1)[-1]
+                            with cloud_lock:
+                                target = next((m for m in cloud_files.values() if m["fid"] == fid), None)
+                            if not target:
+                                self.send_response(404); self.end_headers(); return
+                            data = target["content"]
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                        if parsed.path == "/open/user/info":
+                            _send_json_resp(self, 200, {"state": True, "data": {"user_id": "u-115", "user_name": "U115"}})
+                            return
+                        if parsed.path == "/open/folder/get_info":
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root", "file_name": "CloudRoot", "file_category": "0"}})
+                            return
+                        if parsed.path == "/open/ufile/files":
+                            cid = (qs.get("cid") or ["sync-root"])[0]
+                            prefix = folder_id_to_prefix.get(cid, "")
+                            dirs, files = _cloud_children(prefix)
+                            rows: list[dict[str, Any]] = []
+                            for d in dirs:
+                                sub_p = f"{prefix}/{d}" if prefix else d
+                                rows.append({"fid": _ensure_folder_id(sub_p), "fn": d, "fc": "0", "fs": 0})
+                            for name, meta in files:
+                                rows.append({
+                                    "fid": meta["fid"],
+                                    "fn": name,
+                                    "fc": "1",
+                                    "fs": len(meta["content"]),
+                                    "sha1": hashlib.sha1(meta["content"]).hexdigest().upper(),
+                                    "pc": f"pc-{meta['fid']}",
+                                    "upt": meta["mtime"],
+                                })
+                            _send_json_resp(self, 200, {"state": True, "count": len(rows), "data": rows})
+                            return
+                        if parsed.path == "/open/upload/get_token":
+                            _send_json_resp(self, 200, {
+                                "state": True,
+                                "data": {
+                                    "endpoint": srv_url[0],
+                                    "AccessKeyId": "ak",
+                                    "AccessKeySecret": "sk",
+                                    "SecurityToken": "st",
+                                },
+                            })
+                            return
+                        _send_json_resp(self, 404, {})
+
+                    def do_PUT(self) -> None:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        data = self.rfile.read(n)
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        if parsed.path.startswith("/bkt/"):
+                            obj_key = urllib.parse.unquote(parsed.path[len("/bkt/") :])
+                            info = up_pending.setdefault(obj_key, {"rel": obj_key, "parts": {}})
+                            if "partNumber" in qs or "uploadId" in qs:
+                                pno = int((qs.get("partNumber") or ["1"])[0])
+                                info.setdefault("parts", {})[pno] = data
+                                self.send_response(200)
+                                self.send_header("ETag", f'"e{pno}"')
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
+                            fid = _put_cloud(info.get("rel", obj_key), data, int(time.time()))
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": fid}})
+                            return
+                        if parsed.path.startswith("/ali-oss/"):
+                            parts = parsed.path.split("/")
+                            uid = parts[2]
+                            pno = int(parts[3])
+                            up_pending.setdefault(uid, {}).setdefault("parts", {})[pno] = data
+                            self.send_response(200)
+                            self.send_header("ETag", f'"p{pno}"')
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        self.send_response(404); self.end_headers()
+
+                    def do_POST(self) -> None:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        raw = self.rfile.read(n)
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        # 115 OSS multipart initiate (?uploads) and complete (?uploadId=)
+                        if parsed.path.startswith("/bkt/"):
+                            obj_key = urllib.parse.unquote(parsed.path[len("/bkt/") :])
+                            if "uploads" in parsed.query and "uploadId" not in qs:
+                                xml_body = f"<InitiateMultipartUploadResult><UploadId>up-{seq[0]}</UploadId></InitiateMultipartUploadResult>".encode("utf-8")
+                                seq[0] += 1
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/xml")
+                                self.send_header("Content-Length", str(len(xml_body)))
+                                self.end_headers()
+                                self.wfile.write(xml_body)
+                                return
+                            info = up_pending.get(obj_key, {})
+                            rel = info.get("rel", obj_key)
+                            parts_map = info.get("parts", {})
+                            blob = b"".join(v for _, v in sorted(parts_map.items()))
+                            fid = _put_cloud(rel, blob, int(time.time()))
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": fid}})
+                            return
+                        # Form-encoded 115 endpoints
+                        if parsed.path.startswith("/open/"):
+                            form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8", errors="replace")).items()}
+                            if parsed.path == "/open/folder/get_info":
+                                _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root", "file_name": "CloudRoot", "file_category": "0"}})
+                                return
+                            if parsed.path == "/open/folder/add":
+                                parent_p = folder_id_to_prefix.get(form.get("pid", "sync-root"), "")
+                                name = form.get("file_name", "")
+                                if form.get("pid") in ("0", "root") and name == "CloudRoot":
+                                    _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root"}})
+                                    return
+                                sub_p = f"{parent_p}/{name}" if parent_p else name
+                                _send_json_resp(self, 200, {"state": True, "data": {"file_id": _ensure_folder_id(sub_p)}})
+                                return
+                            if parsed.path == "/open/ufile/downurl":
+                                pc = form.get("pick_code", "")
+                                fid = pc[3:] if pc.startswith("pc-") else pc
+                                _send_json_resp(self, 200, {"state": True, "data": {fid: {"url": {"url": f"{srv_url[0]}/cdn/{fid}"}}}})
+                                return
+                            if parsed.path == "/open/upload/init":
+                                target = form.get("target", "U_1_sync-root")
+                                cid = target.split("_", 2)[-1]
+                                parent_p = folder_id_to_prefix.get(cid, "")
+                                fname = form.get("file_name", "")
+                                rel = f"{parent_p}/{fname}" if parent_p else fname
+                                obj_key = f"obj-{seq[0]}-{rel}"
+                                seq[0] += 1
+                                up_pending[obj_key] = {"rel": rel, "parts": {}}
+                                _send_json_resp(self, 200, {
+                                    "state": True,
+                                    "data": {
+                                        "status": 1,
+                                        "bucket": "bkt",
+                                        "object": obj_key,
+                                        "callback": {"callback": "cb", "callback_var": "cv"},
+                                    },
+                                })
+                                return
+                            _send_json_resp(self, 404, {})
+                            return
+                        # JSON Aliyun endpoints
+                        body = json.loads(raw.decode("utf-8")) if raw else {}
+                        if parsed.path == "/adrive/v1.0/user/getDriveInfo":
+                            _send_json_resp(self, 200, {"user_id": "u-ali", "nick_name": "UAli", "default_drive_id": "drv-1"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/get_by_path":
+                            _send_json_resp(self, 200, {"file_id": "sync-root", "type": "folder"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/list":
+                            pid = str(body.get("parent_file_id") or "sync-root")
+                            prefix = folder_id_to_prefix.get(pid, "")
+                            dirs, files = _cloud_children(prefix)
+                            items: list[dict[str, Any]] = []
+                            for d in dirs:
+                                sub_p = f"{prefix}/{d}" if prefix else d
+                                items.append({"file_id": _ensure_folder_id(sub_p), "name": d, "type": "folder", "size": 0})
+                            for name, meta in files:
+                                items.append({
+                                    "file_id": meta["fid"],
+                                    "name": name,
+                                    "type": "file",
+                                    "size": len(meta["content"]),
+                                    "content_hash_name": "sha1",
+                                    "content_hash": hashlib.sha1(meta["content"]).hexdigest().upper(),
+                                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta["mtime"])),
+                                })
+                            _send_json_resp(self, 200, {"items": items, "next_marker": ""})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                            fid = str(body.get("file_id") or "")
+                            _send_json_resp(self, 200, {"url": f"{srv_url[0]}/cdn/{fid}"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/create":
+                            parent_id = str(body.get("parent_file_id") or "sync-root")
+                            name = str(body.get("name") or "")
+                            if body.get("type") == "folder" and parent_id == "root" and name == "CloudRoot":
+                                _send_json_resp(self, 200, {"file_id": "sync-root", "type": "folder"})
+                                return
+                            parent_p = folder_id_to_prefix.get(parent_id, "")
+                            rel = f"{parent_p}/{name}" if parent_p else name
+                            if body.get("type") == "folder":
+                                _send_json_resp(self, 200, {"file_id": _ensure_folder_id(rel), "type": "folder"})
+                                return
+                            seq[0] += 1
+                            uid = f"u-{seq[0]}"
+                            fid = f"fid-{seq[0]}"
+                            up_pending[uid] = {"rel": rel, "fid": fid, "parts": {}}
+                            _send_json_resp(self, 200, {
+                                "file_id": fid,
+                                "upload_id": uid,
+                                "rapid_upload": False,
+                                "part_info_list": [
+                                    {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/ali-oss/{uid}/{p['part_number']}"}
+                                    for p in body.get("part_info_list", [])
+                                ],
+                            })
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/complete":
+                            uid = str(body.get("upload_id") or "")
+                            info = up_pending[uid]
+                            blob = b"".join(v for _, v in sorted(info["parts"].items()))
+                            fid = _put_cloud(info["rel"], blob, int(time.time()), fid=info["fid"])
+                            _send_json_resp(self, 200, {"file_id": fid, "name": info["rel"].rsplit("/", 1)[-1]})
+                            return
+                        _send_json_resp(self, 404, {})
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), _DualCloudHandler)
+                srv_url[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+                start_test_server(srv)
+
+                # Seed initial files: local-only, remote-only, shared, plus excluded files on both sides
+                now_ts = int(time.time())
+                (nas_dir / "local_only.txt").write_bytes(b"local-v1")
+                (nas_dir / "shared.txt").write_bytes(b"shared-v1")
+                (nas_dir / "keep_remote.txt").write_bytes(b"keep-v1")
+                (nas_dir / "skip.tmp").write_bytes(b"ignored-ext")
+                (nas_dir / "big.dat").write_bytes(b"X" * 2048)
+                _put_cloud("remote_only.txt", b"remote-v1", now_ts - 60)
+                _put_cloud("shared.txt", b"shared-v1", now_ts - 60)
+                _put_cloud("keep_remote.txt", b"keep-v1", now_ts - 60)
+                _put_cloud("secret.bak", b"ignored-glob", now_ts - 60)
+
+                gw = RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"115sync": srv_url[0], "aliyundrivesync": srv_url[0]},
+                )
+                st_dir = root / f"st-{prov}"
+                backend = CloudSyncBackend(
+                    provider_id=prov,
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=False,
+                )
+                try:
+                    # Bind account directly in state
+                    acct_id = "u-115" if prov == "115sync" else "u-ali"
+                    with backend._lock:
+                        backend._state["savedAppId"] = "app-bidir"
+                        backend._state["phase"] = "connected"
+                        backend._state["activeAccountId"] = acct_id
+                        backend._state.setdefault("accounts", {})[acct_id] = {
+                            "accountId": acct_id,
+                            "accountName": "BidirUser",
+                            "quotaUsedText": "1 GB",
+                            "quotaTotalText": "10 GB",
+                            "completedPaths": [],
+                            "accessToken": "tok-1",
+                            "refreshToken": "ref-1",
+                        }
+                        backend._persist_locked()
+
+                    task = backend.create_task(
+                        name="BidirSync",
+                        direction="bidirectional",
+                        nas_path="/nas/pool0/u10001/data/SyncDir",
+                        cloud_path="/CloudRoot",
+                        schedule="manual",
+                        filters={
+                            "excludeGlobs": ["*.bak"],
+                            "excludeExtensions": [".tmp"],
+                            "maxFileSizeBytes": 1024,
+                        },
+                        conflict_policy="conflict_copy",
+                    )
+
+                    # Round 1: initial bidirectional sync + filter enforcement
+                    backend.mutate_task(task_id=task["id"], action="run_now")
+                    with backend._lock:
+                        seq1 = int(
+                            next(
+                                t
+                                for t in backend._state["accounts"][acct_id]["tasks"]
+                                if t["id"] == task["id"]
+                            )["runSeq"]
+                        )
+                    backend._execute_transfer_job(
+                        worker_epoch=backend.current_epoch(),
+                        account_id=acct_id,
+                        task_id=task["id"],
+                        run_seq=seq1,
+                    )
+                    self.assertEqual(cloud_files["local_only.txt"]["content"], b"local-v1")
+                    self.assertEqual((nas_dir / "remote_only.txt").read_bytes(), b"remote-v1")
+                    # Excluded files were NOT transferred
+                    self.assertNotIn("skip.tmp", cloud_files)
+                    self.assertNotIn("big.dat", cloud_files)
+                    self.assertFalse((nas_dir / "secret.bak").exists())
+
+                    hist1 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
+                    statuses1 = {(e["path"], e["status"]) for e in hist1["entries"]}
+                    self.assertIn(("skip.tmp", "skipped"), statuses1)
+                    self.assertIn(("big.dat", "skipped"), statuses1)
+                    self.assertIn(("secret.bak", "skipped"), statuses1)
+                    self.assertIn(("local_only.txt", "transferred"), statuses1)
+                    self.assertIn(("remote_only.txt", "transferred"), statuses1)
+
+                    # Round 2: delete keep_remote.txt locally (must NOT auto-delete remote),
+                    # and create two-sided conflict on shared.txt (local newer, remote older)
+                    (nas_dir / "keep_remote.txt").unlink()
+                    (nas_dir / "shared.txt").write_bytes(b"shared-LOCAL-newer")
+                    os.utime(nas_dir / "shared.txt", (now_ts + 120, now_ts + 120))
+                    _put_cloud("shared.txt", b"shared-REMOTE-older", now_ts + 30)
+
+                    backend.mutate_task(task_id=task["id"], action="run_now")
+                    with backend._lock:
+                        seq2 = int(
+                            next(
+                                t
+                                for t in backend._state["accounts"][acct_id]["tasks"]
+                                if t["id"] == task["id"]
+                            )["runSeq"]
+                        )
+                    backend._execute_transfer_job(
+                        worker_epoch=backend.current_epoch(),
+                        account_id=acct_id,
+                        task_id=task["id"],
+                        run_seq=seq2,
+                    )
+                    # Deletion was NOT auto-propagated to cloud
+                    self.assertIn("keep_remote.txt", cloud_files)
+                    # Canonical shared.txt has newer local content on both sides
+                    self.assertEqual((nas_dir / "shared.txt").read_bytes(), b"shared-LOCAL-newer")
+                    self.assertEqual(cloud_files["shared.txt"]["content"], b"shared-LOCAL-newer")
+                    # Conflict copy for remote side exists on both NAS and cloud
+                    conflict_locals = list(nas_dir.glob("shared.conflict-*-remote.txt"))
+                    self.assertEqual(len(conflict_locals), 1)
+                    self.assertEqual(conflict_locals[0].read_bytes(), b"shared-REMOTE-older")
+                    self.assertIn(conflict_locals[0].name, cloud_files)
+                    self.assertEqual(cloud_files[conflict_locals[0].name]["content"], b"shared-REMOTE-older")
+
+                    # Conflicted event recorded in history
+                    hist2 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
+                    self.assertTrue(
+                        any(e["path"] == "shared.txt" and e["status"] == "conflicted" for e in hist2["entries"])
+                    )
+
+                    # History rotation cap & pagination
+                    for idx in range(260):
+                        backend._append_task_history(
+                            acct_id,
+                            task["id"],
+                            path=f"batch/file-{idx}.bin",
+                            direction="bidirectional",
+                            status="transferred",
+                            bytes_count=100,
+                            reason="ok " + ("x" * 120),
+                        )
+                    p1 = backend.get_task_history(task_id=task["id"], page=1, page_size=10)
+                    p2 = backend.get_task_history(task_id=task["id"], page=2, page_size=10)
+                    h_path = backend._task_history_path(acct_id, task["id"])
+                    self.assertLessEqual(h_path.stat().st_size, cs_mod.MAX_BACKEND_STATE_JSON_BYTES)
+                    self.assertEqual(len(p1["entries"]), 10)
+                    self.assertEqual(len(p2["entries"]), 10)
+                    self.assertNotEqual(p1["entries"][0]["id"], p2["entries"][0]["id"])
+                    self.assertGreater(p1["total"], 10)
+                    self.assertGreaterEqual(p1["totalPages"], 2)
+                    self.assertTrue(p1["hasMore"])
+
+                    # Delete task cleans up history and baseline files
+                    b_path = backend._task_baseline_path(acct_id, task["id"])
+                    self.assertTrue(h_path.exists())
+                    self.assertTrue(b_path.exists())
+                    backend.mutate_task(task_id=task["id"], action="delete")
+                    self.assertFalse(h_path.exists())
+                    self.assertFalse(b_path.exists())
+                finally:
+                    backend.close()
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_bidirectional_missing_remote_digest_preserves_baseline_and_requires_verification(self) -> None:
+        """Same-size local edit with missing remote SHA-1 must NOT claim completed or overwrite baseline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_dir = root / "nas"
+            nas_dir.mkdir()
+            (nas_dir / "doc.txt").write_bytes(b"EDIT")
+            orig_sha1 = hashlib.sha1(b"ORIG").hexdigest().upper()
+            baseline_store: dict[str, dict[str, Any]] = {
+                "doc.txt": {
+                    "size": 4,
+                    "sha1": orig_sha1,
+                    "localMtimeNs": 1000,
+                    "remoteId": "rem-1",
+                    "remoteUpdatedAt": 1700000000,
+                }
+            }
+            events: list[dict[str, Any]] = []
+            confirmed_calls: list[bool] = []
+            upload_calls = 0
+            download_calls = 0
+
+            class _MemGuard(TransferIoGuard):
+                def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                    return copy.deepcopy(baseline_store)
+
+                def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                    baseline_store.clear()
+                    baseline_store.update(copy.deepcopy(files_map))
+                    return True
+
+                def record_transfer_event(self, **kwargs: Any) -> None:
+                    events.append(dict(kwargs))
+
+            class _NoDigestAdapter:
+                def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                    return (
+                        [{"relPosix": "doc.txt", "size": 4, "sha1": "", "remoteId": "rem-1", "mtimeSec": 1700000000}],
+                        set(),
+                        "root",
+                    )
+
+                def execute_upload(self, **_kw: Any) -> dict[str, Any]:
+                    nonlocal upload_calls
+                    upload_calls += 1
+                    return {"completed": True, "transferredBytes": 4}
+
+                def execute_download(self, **_kw: Any) -> dict[str, Any]:
+                    nonlocal download_calls
+                    download_calls += 1
+                    return {"completed": True, "transferredBytes": 4}
+
+            guard = _MemGuard()
+            adapter = _NoDigestAdapter()
+
+            for _round in range(2):
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: (confirmed_calls.append(conf) or True),
+                    io_guard=guard,
+                )
+                self.assertFalse(res.get("completed"))
+                self.assertTrue(res.get("verificationRequired"))
+                self.assertEqual(res.get("unverifiedPaths"), ["doc.txt"])
+                self.assertEqual(res.get("transferredBytes"), 0)
+                self.assertEqual(upload_calls, 0)
+                self.assertEqual(download_calls, 0)
+                self.assertEqual(baseline_store["doc.txt"]["sha1"], orig_sha1)
+            self.assertFalse(any(confirmed_calls))
+            self.assertTrue(any(e["path"] == "doc.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_bidirectional_upload_only_updates_baseline_when_canonical_remote_confirmed(self) -> None:
+        """Bidirectional upload must preserve baseline if remote returns a duplicate copy instead of replacing canonical path."""
+        orig_bytes = b"OLD-V1"
+        new_bytes = b"NEW-V2-EDITED"
+        orig_sha1 = hashlib.sha1(orig_bytes).hexdigest().upper()
+        new_sha1 = hashlib.sha1(new_bytes).hexdigest().upper()
+
+        for scenario in ("duplicate_same_name", "duplicate_renamed", "canonical_replaced"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas_dir = root / "nas"
+                nas_dir.mkdir()
+                (nas_dir / "doc.txt").write_bytes(new_bytes)
+                baseline_store: dict[str, dict[str, Any]] = {
+                    "doc.txt": {
+                        "size": len(orig_bytes),
+                        "sha1": orig_sha1,
+                        "localMtimeNs": 1000,
+                        "remoteId": "rem-orig",
+                        "remoteUpdatedAt": 1700000000,
+                    }
+                }
+                uploaded = [False]
+                events: list[dict[str, Any]] = []
+
+                class _MemGuard(TransferIoGuard):
+                    def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                        return copy.deepcopy(baseline_store)
+
+                    def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                        baseline_store.clear()
+                        baseline_store.update(copy.deepcopy(files_map))
+                        return True
+
+                    def record_transfer_event(self, **kwargs: Any) -> None:
+                        events.append(dict(kwargs))
+
+                class _SyntheticAdapter:
+                    def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                        if not uploaded[0]:
+                            return (
+                                [{"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000}],
+                                set(),
+                                "root",
+                            )
+                        if scenario == "duplicate_same_name":
+                            return (
+                                [
+                                    {"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000},
+                                    {"relPosix": "doc.txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-copy", "mtimeSec": 1700000100},
+                                ],
+                                set(),
+                                "root",
+                            )
+                        if scenario == "duplicate_renamed":
+                            return (
+                                [
+                                    {"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000},
+                                    {"relPosix": "doc (1).txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-copy", "mtimeSec": 1700000100},
+                                ],
+                                set(),
+                                "root",
+                            )
+                        return (
+                            [{"relPosix": "doc.txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-new", "mtimeSec": 1700000100}],
+                            set(),
+                            "root",
+                        )
+
+                    def execute_upload(self, **_kw: Any) -> dict[str, Any]:
+                        uploaded[0] = True
+                        return {"completed": True, "transferredBytes": len(new_bytes)}
+
+                    def execute_download(self, **_kw: Any) -> dict[str, Any]:
+                        return {"completed": True, "transferredBytes": 0}
+
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=_SyntheticAdapter(),  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=_MemGuard(),
+                )
+                if scenario == "canonical_replaced":
+                    self.assertTrue(res.get("completed"))
+                    self.assertFalse(res.get("verificationRequired"))
+                    self.assertEqual(baseline_store["doc.txt"]["sha1"], new_sha1)
+                    self.assertEqual(baseline_store["doc.txt"]["remoteId"], "rem-new")
+                else:
+                    self.assertFalse(res.get("completed"))
+                    self.assertTrue(res.get("verificationRequired"))
+                    self.assertEqual(res.get("unverifiedPaths"), ["doc.txt"])
+                    self.assertEqual(baseline_store["doc.txt"]["sha1"], orig_sha1)
+                    self.assertTrue(any(e["path"] == "doc.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_bidirectional_size_filtered_files_not_overwritten_in_either_direction(self) -> None:
+        """Bidirectional sync must never treat a size-filtered file on either side as absent or overwrite it."""
+        local_big = b"LOCAL-24-BYTES-CONTENT!!"  # 24 B (> 10 B limit)
+        remote_small = b"SMALL"  # 5 B (<= 10 B limit)
+        local_small = b"TINY!"  # 5 B (<= 10 B limit)
+        remote_big = b"REMOTE-24-BYTES-CONTENT!"  # 24 B (> 10 B limit)
+        self.assertEqual(len(local_big), 24)
+        self.assertEqual(len(remote_small), 5)
+        self.assertEqual(len(local_small), 5)
+        self.assertEqual(len(remote_big), 24)
+
+        orig_report_base = {
+            "size": 6,
+            "sha1": hashlib.sha1(b"BASE-1").hexdigest().upper(),
+            "localMtimeNs": 1000,
+            "remoteId": "rem-report-base",
+            "remoteUpdatedAt": 1700000000,
+        }
+        orig_remote_big_base = {
+            "size": 6,
+            "sha1": hashlib.sha1(b"BASE-2").hexdigest().upper(),
+            "localMtimeNs": 1000,
+            "remoteId": "rem-big-base",
+            "remoteUpdatedAt": 1700000000,
+        }
+
+        for provider_id in ("115sync", "aliyundrivesync"):
+            with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas_dir = root / "nas"
+                nas_dir.mkdir()
+                (nas_dir / "report.txt").write_bytes(local_big)
+                (nas_dir / "remote_big.txt").write_bytes(local_small)
+                (nas_dir / "new_local_big.txt").write_bytes(local_big)
+
+                baseline_store: dict[str, dict[str, Any]] = {
+                    "report.txt": dict(orig_report_base),
+                    "remote_big.txt": dict(orig_remote_big_base),
+                }
+                events: list[dict[str, Any]] = []
+                upload_calls: list[set[str] | None] = []
+                download_calls: list[set[str] | None] = []
+
+                class _FilteredMemGuard(TransferIoGuard):
+                    def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                        return copy.deepcopy(baseline_store)
+
+                    def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                        baseline_store.clear()
+                        baseline_store.update(copy.deepcopy(files_map))
+                        return True
+
+                    def record_transfer_event(self, **kwargs: Any) -> None:
+                        events.append(dict(kwargs))
+
+                if provider_id == "115sync":
+                    adapter: Any = cs_mod.Open115TransferAdapter(
+                        api_base="http://127.0.0.1:1",
+                        timeout_sec=1.0,
+                        part_bytes=1024,
+                        map_http_error=lambda *a, **kw: cs_mod.CloudProviderError("network_error", "offline"),
+                    )
+                    adapter._resolve_folder_cid = lambda access_token, cloud_path, ensure_create=False: "cid-root"
+                    adapter._list_children = lambda access_token, cid: [
+                        {
+                            "fn": "report.txt",
+                            "fc": "1",
+                            "fid": "fid-report",
+                            "pc": "pc-report",
+                            "fs": len(remote_small),
+                            "sha1": hashlib.sha1(remote_small).hexdigest(),
+                            "te": 1700000100,
+                        },
+                        {
+                            "fn": "remote_big.txt",
+                            "fc": "1",
+                            "fid": "fid-remote-big",
+                            "pc": "pc-remote-big",
+                            "fs": len(remote_big),
+                            "sha1": hashlib.sha1(remote_big).hexdigest(),
+                            "te": 1700000100,
+                        },
+                        {
+                            "fn": "new_local_big.txt",
+                            "fc": "1",
+                            "fid": "fid-new-big",
+                            "pc": "pc-new-big",
+                            "fs": len(remote_small),
+                            "sha1": hashlib.sha1(remote_small).hexdigest(),
+                            "te": 1700000100,
+                        },
+                    ]
+                else:
+                    adapter = cs_mod.AliyunDriveOpenTransferAdapter(
+                        api_base="http://127.0.0.1:1",
+                        timeout_sec=1.0,
+                        part_bytes=1024,
+                        map_http_error=lambda *a, **kw: cs_mod.CloudProviderError("network_error", "offline"),
+                    )
+                    adapter.get_default_drive_id = lambda access_token: "drv-1"
+                    adapter._resolve_folder_id = lambda access_token, drive_id, cloud_path, ensure_create=False: "fld-root"
+                    adapter._post_alipan = lambda path, access_token, payload, required_keys=(): {
+                        "items": [
+                            {
+                                "name": "report.txt",
+                                "type": "file",
+                                "file_id": "ali-report",
+                                "size": len(remote_small),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_small).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {
+                                "name": "remote_big.txt",
+                                "type": "file",
+                                "file_id": "ali-remote-big",
+                                "size": len(remote_big),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_big).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {
+                                "name": "new_local_big.txt",
+                                "type": "file",
+                                "file_id": "ali-new-big",
+                                "size": len(remote_small),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_small).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                        ],
+                        "next_marker": "",
+                    }
+
+                def _fail_upload(**kw: Any) -> dict[str, Any]:
+                    upload_calls.append(kw.get("only_rel_paths"))
+                    raise AssertionError(f"Unexpected upload for filtered paths: {kw.get('only_rel_paths')}")
+
+                def _fail_download(**kw: Any) -> dict[str, Any]:
+                    download_calls.append(kw.get("only_rel_paths"))
+                    raise AssertionError(f"Unexpected download for filtered paths: {kw.get('only_rel_paths')}")
+
+                adapter.execute_upload = _fail_upload
+                adapter.execute_download = _fail_download
+
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=_FilteredMemGuard(
+                        filters={
+                            "excludeGlobs": [],
+                            "excludeExtensions": [],
+                            "maxFileSizeBytes": 10,
+                        }
+                    ),
+                )
+
+                self.assertTrue(res.get("completed"))
+                self.assertEqual(res.get("transferredBytes"), 0)
+                self.assertEqual(upload_calls, [])
+                self.assertEqual(download_calls, [])
+                # Original local files and directory contents must be completely untouched (no overwrite, no conflict copy)
+                self.assertEqual((nas_dir / "report.txt").read_bytes(), local_big)
+                self.assertEqual((nas_dir / "remote_big.txt").read_bytes(), local_small)
+                self.assertEqual((nas_dir / "new_local_big.txt").read_bytes(), local_big)
+                self.assertEqual(
+                    sorted(p.name for p in nas_dir.iterdir()),
+                    ["new_local_big.txt", "remote_big.txt", "report.txt"],
+                )
+                # Prior baselines preserved verbatim; unfiltered-prior-absent path stays absent from baseline
+                self.assertEqual(baseline_store, {
+                    "report.txt": orig_report_base,
+                    "remote_big.txt": orig_remote_big_base,
+                })
+                skipped_paths = {e["path"] for e in events if e["status"] == "skipped"}
+                self.assertEqual(skipped_paths, {"report.txt", "remote_big.txt", "new_local_big.txt"})
+
+    def test_bidirectional_one_sided_deletions_preserve_asymmetry_across_consecutive_rounds(self) -> None:
+        """One-sided deletions must keep the surviving side, never auto-restore the deleted side across consecutive rounds (even after surviving-side edits), drop baseline when both sides are gone, and resume 3-way sync/conflict logic upon active user restore."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_dir = root / "nas"
+            nas_dir.mkdir()
+            now_ts = 1775990000
+
+            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote")
+            (nas_dir / "remote_del.txt").write_bytes(b"keep-on-local")
+            (nas_dir / "local_del_conflict.txt").write_bytes(b"conflict-v1")
+            (nas_dir / "both_del.txt").write_bytes(b"remove-both-v1")
+            (nas_dir / "both_edit.txt").write_bytes(b"shared-v1")
+            for name in ("local_del.txt", "remote_del.txt", "local_del_conflict.txt", "both_del.txt", "both_edit.txt"):
+                os.utime(nas_dir / name, (now_ts, now_ts))
+
+            remote_files: dict[str, dict[str, Any]] = {}
+            baseline_store: dict[str, dict[str, Any]] = {}
+            events: list[dict[str, Any]] = []
+            upload_calls: list[set[str]] = []
+            download_calls: list[set[str]] = []
+
+            def _put_remote(rel: str, content: bytes, mtime_sec: int) -> None:
+                remote_files[rel] = {
+                    "relPosix": rel,
+                    "content": content,
+                    "size": len(content),
+                    "sha1": hashlib.sha1(content).hexdigest().upper(),
+                    "remoteId": f"rem-{rel}",
+                    "mtimeSec": mtime_sec,
+                }
+
+            class _MemGuard(TransferIoGuard):
+                def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                    return copy.deepcopy(baseline_store)
+
+                def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                    baseline_store.clear()
+                    baseline_store.update(copy.deepcopy(files_map))
+                    return True
+
+                def record_transfer_event(self, **kwargs: Any) -> None:
+                    events.append(dict(kwargs))
+
+            class _SyntheticBidirAdapter:
+                def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                    entries = [
+                        {
+                            "relPosix": rel,
+                            "size": item["size"],
+                            "sha1": item["sha1"],
+                            "remoteId": item["remoteId"],
+                            "mtimeSec": item["mtimeSec"],
+                        }
+                        for rel, item in sorted(remote_files.items())
+                    ]
+                    return (entries, set(), "root")
+
+                def execute_upload(self, **kw: Any) -> dict[str, Any]:
+                    rels = set(kw.get("only_rel_paths") or set())
+                    upload_calls.append(rels)
+                    total = 0
+                    for rel in sorted(rels):
+                        data = (nas_dir / rel).read_bytes()
+                        _put_remote(rel, data, now_ts + 200)
+                        total += len(data)
+                    return {"completed": True, "transferredBytes": total}
+
+                def execute_download(self, **kw: Any) -> dict[str, Any]:
+                    rels = set(kw.get("only_rel_paths") or set())
+                    overrides = dict(kw.get("dest_rel_overrides") or {})
+                    download_calls.append(rels)
+                    total = 0
+                    for rel in sorted(rels):
+                        item = remote_files[rel]
+                        dest_rel = overrides.get(rel, rel)
+                        dest_path = nas_dir / dest_rel
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        dest_path.write_bytes(item["content"])
+                        total += len(item["content"])
+                    return {"completed": True, "transferredBytes": total}
+
+            guard = _MemGuard(conflict_policy="conflict_copy", wall_clock=lambda: float(now_ts + 300))
+            adapter = _SyntheticBidirAdapter()
+
+            def _run_round() -> dict[str, Any]:
+                upload_calls.clear()
+                download_calls.clear()
+                return cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=guard,
+                )
+
+            # Round 1: initial sync establishes shared baseline for all five files
+            res1 = _run_round()
+            self.assertTrue(res1.get("completed"))
+            expected_all = {"local_del.txt", "remote_del.txt", "local_del_conflict.txt", "both_del.txt", "both_edit.txt"}
+            self.assertEqual(set(remote_files.keys()), expected_all)
+            self.assertEqual(set(baseline_store.keys()), expected_all)
+            orig_local_del_base = copy.deepcopy(baseline_store["local_del.txt"])
+            orig_remote_del_base = copy.deepcopy(baseline_store["remote_del.txt"])
+            orig_local_del_conflict_base = copy.deepcopy(baseline_store["local_del_conflict.txt"])
+
+            # Perform one-sided deletions on opposite sides
+            (nas_dir / "local_del.txt").unlink()
+            (nas_dir / "local_del_conflict.txt").unlink()
+            del remote_files["remote_del.txt"]
+            del remote_files["both_del.txt"]
+
+            # Round 2 & Round 3: consecutive normal syncs must preserve asymmetry on both sides
+            for round_idx in (2, 3):
+                with self.subTest(round=round_idx):
+                    res = _run_round()
+                    self.assertTrue(res.get("completed"))
+                    self.assertEqual(res.get("transferredBytes"), 0)
+                    self.assertEqual(upload_calls, [])
+                    self.assertEqual(download_calls, [])
+                    # Local deletion: remote kept, local NOT auto-restored
+                    self.assertFalse((nas_dir / "local_del.txt").exists())
+                    self.assertIn("local_del.txt", remote_files)
+                    self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote")
+                    self.assertFalse((nas_dir / "local_del_conflict.txt").exists())
+                    self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-v1")
+                    # Remote deletion: local kept, remote NOT auto-restored
+                    self.assertTrue((nas_dir / "remote_del.txt").exists())
+                    self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local")
+                    self.assertNotIn("remote_del.txt", remote_files)
+                    self.assertTrue((nas_dir / "both_del.txt").exists())
+                    self.assertNotIn("both_del.txt", remote_files)
+                    # Original baseline entries retained across consecutive rounds
+                    self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                    self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                    self.assertEqual(baseline_store["local_del_conflict.txt"], orig_local_del_conflict_base)
+                    self.assertIn("both_del.txt", baseline_store)
+
+            # Edit surviving sides on BOTH directions after deletion; also delete remaining local copy of both_del.txt
+            _put_remote("local_del.txt", b"keep-on-remote-edited-v2", now_ts + 100)
+            _put_remote("local_del_conflict.txt", b"conflict-remote-edited-v2", now_ts + 100)
+            (nas_dir / "remote_del.txt").write_bytes(b"keep-on-local-edited-v2")
+            os.utime(nas_dir / "remote_del.txt", (now_ts + 100, now_ts + 100))
+            (nas_dir / "both_del.txt").unlink()
+
+            # Round 4 & Round 5: surviving-side edits must NOT recreate deleted sides in either direction
+            for round_idx in (4, 5):
+                with self.subTest(round=round_idx):
+                    res = _run_round()
+                    self.assertTrue(res.get("completed"))
+                    self.assertEqual(res.get("transferredBytes"), 0)
+                    self.assertEqual(upload_calls, [])
+                    self.assertEqual(download_calls, [])
+                    # Local-deleted paths stay absent locally; surviving remote edits & original baselines kept
+                    self.assertFalse((nas_dir / "local_del.txt").exists())
+                    self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote-edited-v2")
+                    self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                    self.assertFalse((nas_dir / "local_del_conflict.txt").exists())
+                    self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-remote-edited-v2")
+                    self.assertEqual(baseline_store["local_del_conflict.txt"], orig_local_del_conflict_base)
+                    # Remote-deleted path stays absent remotely; surviving local edit & original baseline kept
+                    self.assertTrue((nas_dir / "remote_del.txt").exists())
+                    self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local-edited-v2")
+                    self.assertNotIn("remote_del.txt", remote_files)
+                    self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                    # Both-sides-absent path is naturally removed from baseline
+                    self.assertNotIn("both_del.txt", baseline_store)
+
+            # Round 6: active user restore/recreation resumes 3-way comparison & conflict logic
+            # 1) User copies surviving remote edit back to local -> converges cleanly without transfer
+            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote-edited-v2")
+            # 2) User restores original baseline content on remote while local has surviving edit -> 3-way uploads local edit
+            _put_remote("remote_del.txt", b"keep-on-local", now_ts + 50)
+            # 3) User recreates local with different new content while remote also edited -> 3-way conflict copy
+            (nas_dir / "local_del_conflict.txt").write_bytes(b"conflict-local-recreated-v2")
+            os.utime(nas_dir / "local_del_conflict.txt", (now_ts + 150, now_ts + 150))
+            # 4) User creates a brand-new file at previously both-deleted path -> treated as new addition and uploaded
+            (nas_dir / "both_del.txt").write_bytes(b"brand-new-after-both-deleted")
+            os.utime(nas_dir / "both_del.txt", (now_ts + 150, now_ts + 150))
+            # 5) Normal two-sided concurrent edit on both_edit.txt -> conflict copy preserved
+            (nas_dir / "both_edit.txt").write_bytes(b"both-local-v2")
+            os.utime(nas_dir / "both_edit.txt", (now_ts + 120, now_ts + 120))
+            _put_remote("both_edit.txt", b"both-remote-v2", now_ts + 30)
+
+            res6 = _run_round()
+            self.assertTrue(res6.get("completed"))
+            # 1) Identical active restore converges cleanly with no transfer and updated baseline
+            self.assertEqual((nas_dir / "local_del.txt").read_bytes(), b"keep-on-remote-edited-v2")
+            self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote-edited-v2")
+            self.assertEqual(
+                baseline_store["local_del.txt"]["sha1"],
+                hashlib.sha1(b"keep-on-remote-edited-v2").hexdigest().upper(),
+            )
+            for rel_set in upload_calls + download_calls:
+                self.assertNotIn("local_del.txt", rel_set)
+            # 2) Restoring original baseline on remote resumes 3-way diff -> local surviving edit propagates to remote
+            self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local-edited-v2")
+            self.assertEqual(remote_files["remote_del.txt"]["content"], b"keep-on-local-edited-v2")
+            self.assertEqual(
+                baseline_store["remote_del.txt"]["sha1"],
+                hashlib.sha1(b"keep-on-local-edited-v2").hexdigest().upper(),
+            )
+            # 3) Recreating local with divergent content triggers 3-way conflict copy preservation
+            self.assertEqual((nas_dir / "local_del_conflict.txt").read_bytes(), b"conflict-local-recreated-v2")
+            self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-local-recreated-v2")
+            restored_conflicts = list(nas_dir.glob("local_del_conflict.conflict-*-remote.txt"))
+            self.assertEqual(len(restored_conflicts), 1)
+            self.assertEqual(restored_conflicts[0].read_bytes(), b"conflict-remote-edited-v2")
+            self.assertIn(restored_conflicts[0].name, remote_files)
+            self.assertTrue(any(e["path"] == "local_del_conflict.txt" and e["status"] == "conflicted" for e in events))
+            # 4) Brand-new file after both-sides deletion syncs cleanly as new addition
+            self.assertEqual(remote_files["both_del.txt"]["content"], b"brand-new-after-both-deleted")
+            self.assertEqual(
+                baseline_store["both_del.txt"]["sha1"],
+                hashlib.sha1(b"brand-new-after-both-deleted").hexdigest().upper(),
+            )
+            # 5) Two-sided concurrent edit still preserves both versions via conflict copy
+            self.assertEqual((nas_dir / "both_edit.txt").read_bytes(), b"both-local-v2")
+            self.assertEqual(remote_files["both_edit.txt"]["content"], b"both-local-v2")
+            conflict_copies = list(nas_dir.glob("both_edit.conflict-*-remote.txt"))
+            self.assertEqual(len(conflict_copies), 1)
+            self.assertEqual(conflict_copies[0].read_bytes(), b"both-remote-v2")
+            self.assertIn(conflict_copies[0].name, remote_files)
+            self.assertEqual(remote_files[conflict_copies[0].name]["content"], b"both-remote-v2")
+            self.assertTrue(any(e["path"] == "both_edit.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_batched_history_writes_avoid_per_file_full_rewrite(self) -> None:
+        """Appending 2000 excluded file history events must batch disk writes instead of rewriting JSON 2000 times."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            src_dir = pool_mount / "u10001" / "data" / "ManyExcluded"
+            src_dir.mkdir(parents=True)
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+                require_pool_ready=False,
+                require_pool_mount=False,
+            )
+            try:
+                _connect_stub(backend, gw, account_id="acct-batch", account_name="BatchUser", access_token="tok-b")
+                task = backend.create_task(
+                    name="BatchHistory",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/ManyExcluded",
+                    cloud_path="/ManyExcluded",
+                    schedule="manual",
+                )
+                acct_id = "acct-batch"
+                h_path = backend._task_history_path(acct_id, task["id"])
+
+                orig_write = cs_mod._write_bounded_private_json
+                write_calls = [0]
+                written_bytes = [0]
+
+                def _counting_write(path: Path, data: Any, *, max_bytes: int) -> None:
+                    if path == h_path:
+                        write_calls[0] += 1
+                        written_bytes[0] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    orig_write(path, data, max_bytes=max_bytes)
+
+                with mock.patch.object(cs_mod, "_write_bounded_private_json", side_effect=_counting_write):
+                    for idx in range(2000):
+                        backend._append_task_history(
+                            acct_id,
+                            task["id"],
+                            path=f"skip/excluded-{idx:04d}.tmp",
+                            direction="upload",
+                            status="skipped",
+                            bytes_count=64,
+                            reason="命中排除扩展名 (.tmp)",
+                        )
+                    hist = backend.get_task_history(task_id=task["id"], page=1, page_size=20)
+
+                self.assertLessEqual(write_calls[0], 5, f"expected batched writes <= 5, got {write_calls[0]}")
+                self.assertLess(written_bytes[0], 2 * 1024 * 1024)
+                self.assertEqual(hist["total"], cs_mod.MAX_TRANSFER_HISTORY_ENTRIES)
+                self.assertEqual(hist["totalPages"], cs_mod.MAX_TRANSFER_HISTORY_ENTRIES // 20)
+                self.assertTrue(hist["hasMore"])
+                self.assertEqual(hist["entries"][0]["path"], "skip/excluded-1999.tmp")
+            finally:
+                backend.close()
+
+    def test_update_task_nas_root_change_cleans_old_managed_partials_only(self) -> None:
+        """Changing NAS root in update_task must clean managed partial artifacts in old dir without touching user files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            old_dir = pool_mount / "u10001" / "data" / "OldRoot"
+            new_dir = pool_mount / "u10001" / "data" / "NewRoot"
+            old_dir.mkdir(parents=True)
+            new_dir.mkdir(parents=True)
+            user_file = old_dir / "ordinary-user-photo.jpg"
+            user_file.write_bytes(b"KEEP-USER-DATA")
+
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+                require_pool_ready=False,
+                require_pool_mount=False,
+            )
+            try:
+                _connect_stub(backend, gw, account_id="acct-root", account_name="RootUser", access_token="tok-r")
+                task = backend.create_task(
+                    name="DownloadRoot",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/OldRoot",
+                    cloud_path="/Movies",
+                    schedule="manual",
+                )
+                managed_partial = backend.create_tracked_partial_artifact(
+                    task_id=task["id"],
+                    filename="movie.mkv.part",
+                    content=b"PARTIAL-CHUNK-DATA",
+                    in_nas_dir=True,
+                )
+                self.assertTrue(managed_partial.is_file())
+                self.assertEqual(managed_partial.parent, old_dir)
+
+                updated = backend.update_task(
+                    task_id=task["id"],
+                    nas_path="/nas/pool0/u10001/data/NewRoot",
+                    expected_account_id="acct-root",
+                    expected_session_epoch=backend.current_epoch(),
+                    require_expected_identity=True,
+                )["task"]
+                self.assertEqual(updated["nasPath"], "/nas/pool0/u10001/data/NewRoot")
+                self.assertFalse(managed_partial.exists(), "managed partial in old NAS dir should be cleaned up")
+                self.assertTrue(user_file.is_file(), "ordinary user file in old NAS dir must remain intact")
+                self.assertEqual(user_file.read_bytes(), b"KEEP-USER-DATA")
+            finally:
+                backend.close()
+
 
     def test_save_upload_state_single_pass_json_and_no_per_file_shard_rewrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

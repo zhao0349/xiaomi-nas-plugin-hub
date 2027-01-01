@@ -7,14 +7,15 @@
 - **基本标识**：插件键 `devicemanager`、数值 ID `11001`、健康探活回环端口 `127.0.0.1:18080`（版本号以 `spec.json` 为准）。
 - **目录分离**：
   - **程序目录**：`/data/plugin/xiaomi-device-manager/releases/` 与 `current` 软链（随升级替换或卸载清除）。
-  - **持久状态目录**：`/data/plugin/xiaomi-device-manager/state/`（位于版本目录与 `RuntimeDirectory` 外，升级、重装、重启及默认卸载均保留），存放 24 小时历史趋势（`history.json`）、策略配置（`config.json`）、断电计时状态（`ups-timer.json`）及会话密钥（`session.key`，权限 `0600`）。
+  - **持久状态目录**：`/data/plugin/xiaomi-device-manager/state/`（位于版本目录与 `RuntimeDirectory` 外，升级、重装、重启及默认卸载均保留），存放 24 小时历史趋势（`history.json`）、策略配置（`config.json`）、断电计时状态（`ups-timer.json`）、SMART 自检计划与历史（`smart-schedule.json`、`smart-history.json`）、硬件告警规则与冷却状态（`alert-rules.json`、`alert-state.json`）及会话密钥（`session.key`，权限 `0600`）。
 
 ## 2. 采样规则与硬件保护
 
 - **不伪造假数据**：CPU、内存、磁盘/网络速率、传感器、硬盘 SMART 或 Docker 状态任一项获取失败或不适用时，返回明确的不可用标记或 `null`，**严禁伪装为 `0%` 或编造平稳曲线**。
 - **快慢分层采样**：
   - **实时指标**：后台采样器按周期更新 CPU、内存、存储空间、物理网卡/整盘单调差分吞吐、温度/风扇及 UPS 状态，避免前端请求直接阻塞系统命令；最高温须附带实际传感器来源标识，不能把系统/硬盘传感器统标成 CPU 温度。
-  - **硬盘健康（SMART）休眠保护**：采用 5 分钟缓存且只读查询，**严禁主动唤醒处于休眠态（`standby`）的机械硬盘**；插件不提供磁盘自检、唤醒或修复操作。
+  - **硬盘健康（SMART）休眠保护与自检边界**：日常状态探测采用 5 分钟缓存且只读查询（`smartctl -n standby,0`），**绝不在后台采样中主动唤醒处于休眠态（`standby`）的机械硬盘**。仅在机主显式发起快速/扩展 SMART 自检或配置定时自检计划时执行 `smartctl -t short` / `smartctl -t long` / `smartctl -X`：对休眠盘发起手动自检前必须经机主二次确认唤醒（`confirmWake: true`）；定时自检默认开启「跳过休眠硬盘（`skipStandby`）」保护，休眠盘保持不唤醒；同一物理盘禁止并发启动自检，且不提供破坏性磁盘修复操作。
+  - **后台硬件告警评估**：独立诊断工作线程按规则评估盘体温度、系统温度传感器、坏道扇区计数、SMART 整体健康及 `/nas/pool0` 存储占用，结合迟滞回差与冷却窗口去重，通过 Hub 通知中心与可选的非阻塞 HTTP/HTTPS Webhook 主动告警。
   - **Docker 容器观测**：采用 10 秒短缓存（异常结果不缓存），已停止容器资源统计固定返回空值而不填 `0%`；`miot_central` 固定标识为系统核心容器；本插件只做观测，容器操作交由 `dockerctl`。
   - **24 小时历史趋势**：后台每分钟记录 1 个点并滚动保留最多 `1440` 点，服务重启可接续读取。
 
