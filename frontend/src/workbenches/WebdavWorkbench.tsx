@@ -7,6 +7,7 @@ import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActio
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { WorkbenchListState } from '../components/WorkbenchListState';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
@@ -120,7 +121,9 @@ export const WebdavWorkbench: React.FC = () => {
   const mountedRef = useRef(true);
   const statusControllerRef = useRef<AbortController | null>(null);
   const tasksControllerRef = useRef<AbortController | null>(null);
-  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext('webdav') !== null,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -814,16 +817,20 @@ export const WebdavWorkbench: React.FC = () => {
         </div>
 
         <div className="hg-dm-docker-list" data-testid="webdav-saved-tasks">
-          {savedTasks.length === 0 ? (
-            <div className="hg-modal-info-box" data-testid="webdav-live-empty-state">
-              {settingsLoaded
-                ? poolReady
-                  ? '添加网盘或 WebDAV 连接后，可新建任务下载文件或复制目录。'
-                  : '已连接 WebDAV 服务端 · 数据存储池暂未就绪（/nas/pool0）。'
-                : '未读取 · 待连接。请刷新以读取传输任务。'}
-            </div>
-          ) : null}
-          {savedTasks.map((task) => (
+          <WorkbenchListState
+            isLoading={loadingStatus}
+            isLoaded={settingsLoaded}
+            isEmpty={savedTasks.length === 0}
+            loadingText="正在读取 WebDAV 传输任务…"
+            errorText="未读取 · 待连接。请刷新以读取传输任务。"
+            emptyText={
+              poolReady
+                ? '添加网盘或 WebDAV 连接后，可新建任务下载文件或复制目录。'
+                : '已连接 WebDAV 服务端 · 数据存储池暂未就绪（/nas/pool0）。'
+            }
+            testId="webdav-live-empty-state"
+          >
+            {savedTasks.map((task) => (
             <div
               key={task.id}
               className="hg-dm-docker-row"
@@ -883,6 +890,7 @@ export const WebdavWorkbench: React.FC = () => {
               </div>
             </div>
           ))}
+          </WorkbenchListState>
         </div>
       </section>
           </>
@@ -989,16 +997,15 @@ export const WebdavWorkbench: React.FC = () => {
                 </div>
 
                 {/* Category III AdaptivePicker: Remote Connection (Name + Full URL) */}
-                {availableConnections.length === 0 ? (
-                  <div
-                    className="hg-modal-info-box"
-                    data-testid="webdav-live-no-connections-notice"
-                  >
-                    {settingsLoaded
-                      ? '当前暂无已配置的远程 WebDAV 连接节点，请先在主页面添加远程连接。'
-                      : '尚未获取到已配置的远程 WebDAV 连接节点，请刷新重试。'}
-                  </div>
-                ) : null}
+                <WorkbenchListState
+                  isLoading={loadingStatus}
+                  isLoaded={settingsLoaded}
+                  isEmpty={availableConnections.length === 0}
+                  loadingText="正在读取远程 WebDAV 连接节点…"
+                  errorText="尚未获取到已配置的远程 WebDAV 连接节点，请刷新重试。"
+                  emptyText="当前暂无已配置的远程 WebDAV 连接节点，请先在主页面添加远程连接。"
+                  testId="webdav-live-no-connections-notice"
+                />
                 <AdaptivePicker
                   label="远程连接"
                   sheetTitle="选择远程 WebDAV 连接"

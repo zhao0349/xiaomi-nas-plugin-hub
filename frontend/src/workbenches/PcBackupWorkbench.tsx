@@ -10,6 +10,7 @@ import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { ProgressBar } from '../components/ProgressBar';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
+import { WorkbenchListState } from '../components/WorkbenchListState';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
@@ -214,7 +215,9 @@ export const PcBackupWorkbench: React.FC = () => {
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
-  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext('pcbackup') !== null,
+  );
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
@@ -1404,17 +1407,20 @@ export const PcBackupWorkbench: React.FC = () => {
         </div>
 
         <div className="hg-dm-docker-list" data-testid="pcbackup-jobs-list">
-          {jobs.length === 0 ? (
-            <div className="hg-modal-info-box" data-testid="pcbackup-live-empty-state">
-              {liveLoaded
-                ? poolReady
-                  ? '已连接 PC 备份服务端 · 当前暂无备份任务，请先配对电脑并授权本机目录后在上方创建。'
-                  : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
-                : '尚未获取到 PC 增量备份任务列表，请刷新重试。'}
-            </div>
-          ) : null}
-
-          {jobs.map((job) => {
+          <WorkbenchListState
+            isLoading={loadingStatus}
+            isLoaded={liveLoaded}
+            isEmpty={jobs.length === 0}
+            loadingText="正在读取 PC 增量备份任务列表…"
+            errorText="尚未获取到 PC 增量备份任务列表，请刷新重试。"
+            emptyText={
+              poolReady
+                ? '已连接 PC 备份服务端 · 当前暂无备份任务，请先配对电脑并授权本机目录后在上方创建。'
+                : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
+            }
+            testId="pcbackup-live-empty-state"
+          >
+            {jobs.map((job) => {
             const presentation = resolvePcBackupJobPresentation(job);
             const { progress } = presentation;
             const summary = job.reportSummary;
@@ -1633,6 +1639,7 @@ export const PcBackupWorkbench: React.FC = () => {
               </div>
             );
           })}
+          </WorkbenchListState>
         </div>
       </section>
 

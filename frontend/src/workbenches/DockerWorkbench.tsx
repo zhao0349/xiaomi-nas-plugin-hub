@@ -35,6 +35,10 @@ import {
   type SegmentedOption,
 } from '../components/SegmentedControl';
 import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
+import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
   findConflictingOperation,
@@ -738,6 +742,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
     () => initialLiveSnapshot !== null,
   );
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>(() =>
+    initialLiveSnapshot !== null ? 'ready' : 'loading',
+  );
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [pullInput, setPullInput] = useState('');
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
@@ -948,6 +956,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
+    setLoadStatus(initialLiveSnapshot !== null ? 'ready' : 'loading');
+    setOverviewError(null);
     setSelectedIds([]);
     setPullInput('');
     composeLoadSeqRef.current += 1;
@@ -1066,18 +1076,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return false;
         }
         if (!res.ok || !res.data || res.data.ok !== true) {
-          setStatusNotice(
-            res.timedOut
-              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
-              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
-          );
+          const errMsg = res.timedOut
+            ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+            : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`;
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
         const normalized = normalizeDockerOverviewPayload(res.data);
         if (!normalized) {
-          setStatusNotice('读取 Docker 实时状态返回格式异常');
+          const errMsg = '读取 Docker 实时状态返回格式异常';
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
+        setOverviewError(null);
+        setLoadStatus('ready');
         setLiveSnapshotLoaded(true);
         if (containersRev === containersRevisionRef.current) {
           containersRevisionRef.current += 1;
@@ -4172,7 +4188,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="docker-workbench">
+    <div
+      className="hg-workbench-stack"
+      data-testid="docker-workbench"
+      data-load-status={loadStatus}
+    >
+      {overviewError ? (
+        <WorkbenchErrorState
+          variant="inline"
+          message={overviewError}
+          onRetry={() => void fetchLiveOverview()}
+          retrying={refreshingOverview}
+          testId="docker-overview-error-banner"
+          retryTestId="docker-overview-error-retry-btn"
+        />
+      ) : null}
+
       {/* Top Summary Bento */}
       <section className="hg-dm-bento-grid" data-testid="docker-bento-summary">
         <article className="hg-dm-metric-card">
