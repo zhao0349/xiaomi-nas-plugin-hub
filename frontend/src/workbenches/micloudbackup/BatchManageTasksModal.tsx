@@ -261,11 +261,7 @@ export function BatchManageTasksModal({
         : [];
     const handleMqChange = () => measureAndApply();
     for (const mq of mediaQueries) {
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', handleMqChange);
-      } else if (typeof mq.addListener === 'function') {
-        mq.addListener(handleMqChange);
-      }
+      mq.addEventListener('change', handleMqChange);
     }
 
     if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -283,11 +279,7 @@ export function BatchManageTasksModal({
         window.removeEventListener('resize', applyFromCache);
       }
       for (const mq of mediaQueries) {
-        if (typeof mq.removeEventListener === 'function') {
-          mq.removeEventListener('change', handleMqChange);
-        } else if (typeof mq.removeListener === 'function') {
-          mq.removeListener(handleMqChange);
-        }
+        mq.removeEventListener('change', handleMqChange);
       }
     };
   }, [isOpen, toolbarEl]);
