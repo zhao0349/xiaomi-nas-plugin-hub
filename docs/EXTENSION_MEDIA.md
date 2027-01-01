@@ -6,6 +6,8 @@
 
 请使用包含 `media` 模板的 SDK `1.6.5` 及配套的 Hub `1.6.2`。在开发目录中执行以下命令初始化示例项目、生成签名密钥并打包；如果已经有长期签名密钥，跳过 `keygen` 并在 `pack` 时沿用同一把私钥即可。请把示例仓库地址、数字 ID 和端口替换成自己的值。
 
+在对应 SDK 和 Hub 版本正式发布前，请使用包含本功能的源码提交，按[获取 SDK 中的源码构建方式](EXTENSION_DEVELOPMENT.md#获取-sdk)生成测试用 SDK，并搭配包含本功能的 Hub 构建版本进行离线联调。
+
 ```sh
 python ./xmhub-plugin.pyz init ./sample-player --template media --id sample-player --plugin-id 59016 --port 19886 --author Developer --source https://github.com/example/sample-player
 python ./xmhub-plugin.pyz keygen --private ./author.pem --public ./author.pub
