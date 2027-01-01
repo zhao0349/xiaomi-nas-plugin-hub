@@ -16,6 +16,24 @@ let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
 let lastRecoveredFocusTarget: HTMLElement | null = null;
+const popoverDismissEvents = new WeakSet<Event>();
+
+/**
+ * Marks a capture-phase native pointerdown event that dismissed a topmost
+ * transient popover so an underlying ModalStackHost backdrop skips onPopTop()
+ * for the same nativeEvent without blocking clicks on normal controls.
+ */
+export function markEventAsPopoverDismiss(event: Event): void {
+  popoverDismissEvents.add(event);
+}
+
+/**
+ * Returns true if the given native event was already used to dismiss a topmost
+ * transient popover during capture phase.
+ */
+export function isEventPopoverDismiss(event: Event | null | undefined): boolean {
+  return Boolean(event && popoverDismissEvents.has(event));
+}
 
 export function registerTransientModalLayer(layerId: string): () => void {
   const gen = ++nextTransientLayerGen;
@@ -48,11 +66,29 @@ export function hasOpenTransientModalLayer(): boolean {
   return activeTransientModalStack.length > 0;
 }
 
+export function resolveUsableFocusTarget(
+  ...candidates: Array<HTMLElement | null | undefined>
+): HTMLElement | null {
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      candidate.isConnected &&
+      typeof candidate.focus === 'function' &&
+      !isElementDisabledOrHidden(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere,
 // or if focus is only held by shared modal fallback recovery.
 export function focusIfLost(target: HTMLElement | null) {
-  if (!target?.isConnected || typeof target.focus !== 'function') return;
+  if (!target?.isConnected || typeof target.focus !== 'function' || isElementDisabledOrHidden(target)) {
+    return;
+  }
   const root = target.getRootNode() as Document | ShadowRoot;
   const doc = target.ownerDocument;
   const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
@@ -113,6 +149,7 @@ export interface UseModalKeyboardFocusOptions {
   dialogRef: React.RefObject<HTMLElement | null>;
   triggerElementId?: string;
   triggerRef?: React.RefObject<HTMLElement | null>;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
   disabled?: boolean;
   layerKind?: ModalKeyboardLayerKind;
   initialFocus?: 'auto' | 'first' | 'container';
@@ -128,6 +165,7 @@ export function useModalKeyboardFocus({
   dialogRef,
   triggerElementId,
   triggerRef,
+  fallbackFocusRef,
   disabled = false,
   layerKind = 'modal',
   initialFocus = 'auto',
@@ -171,8 +209,13 @@ export function useModalKeyboardFocus({
     const targetById = triggerElementId
       ? (rootNode?.getElementById?.(triggerElementId) ?? document.getElementById(triggerElementId))
       : null;
-    const targetEl = targetById ?? triggerRef?.current ?? previousActiveElementRef.current;
-    if (!targetEl || !targetEl.isConnected || typeof targetEl.focus !== 'function') {
+    const targetEl = resolveUsableFocusTarget(
+      targetById,
+      triggerRef?.current,
+      previousActiveElementRef.current,
+      fallbackFocusRef?.current,
+    );
+    if (!targetEl) {
       return;
     }
     const restoreGen = layerGenRef.current;
@@ -185,9 +228,9 @@ export function useModalKeyboardFocus({
       if (restoreGen > 0 && currentTopGen >= restoreGen) {
         return;
       }
-      focusIfLost(targetEl);
+      focusIfLost(resolveUsableFocusTarget(targetEl, fallbackFocusRef?.current));
     });
-  }, [dialogRef, triggerElementId, triggerRef]);
+  }, [dialogRef, fallbackFocusRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined' || typeof document === 'undefined') {
@@ -429,14 +472,30 @@ export function useModalKeyboardFocus({
             ? (capturedRoot?.getElementById?.(triggerElementId) ??
               document.getElementById(triggerElementId))
             : null;
-          // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live logical trigger button at restore time so desktop/mobile remounts (e.g. TimePicker) restore focus to the newly mounted connected node instead of a detached DOM snapshot.
-          const currentTrigger = triggerRef?.current ?? null;
-          const liveTrigger = currentTrigger?.isConnected ? currentTrigger : null;
-          focusIfLost(targetById ?? liveTrigger ?? capturedPrevActive);
+          focusIfLost(
+            resolveUsableFocusTarget(
+              targetById,
+              // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live trigger/fallback refs at restore time so desktop/mobile remounts (e.g. TimePicker) restore focus to the newly mounted connected node instead of a detached DOM snapshot.
+              triggerRef?.current,
+              capturedPrevActive,
+              // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live fallback ref at restore time alongside triggerRef so remounted fallback nodes remain usable.
+              fallbackFocusRef?.current,
+            ),
+          );
         });
       }
     };
-  }, [dialogRef, initialFocus, isOpen, layerId, layerKind, restoreTriggerFocus, triggerElementId, triggerRef]);
+  }, [
+    dialogRef,
+    fallbackFocusRef,
+    initialFocus,
+    isOpen,
+    layerId,
+    layerKind,
+    restoreTriggerFocus,
+    triggerElementId,
+    triggerRef,
+  ]);
 
   return { restoreTriggerFocus };
 }

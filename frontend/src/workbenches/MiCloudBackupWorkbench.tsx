@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SrOnly } from '../components/SrOnly';
 import {
   SegmentedControl,
@@ -1796,7 +1797,9 @@ export function MiCloudBackupWorkbench() {
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-delete-account-error"
               >
-                <p className="mcb-footer-alert-text">{modalError}</p>
+                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                  {modalError}
+                </ScrollableRegion>
               </div>
             ) : null}
             <div className="mcb-modal-footer-actions">
@@ -1865,7 +1868,9 @@ export function MiCloudBackupWorkbench() {
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-delete-task-error"
               >
-                <p className="mcb-footer-alert-text">{modalError}</p>
+                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                  {modalError}
+                </ScrollableRegion>
               </div>
             ) : null}
             <div className="mcb-modal-footer-actions">
