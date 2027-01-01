@@ -48,9 +48,13 @@ jobs:
           if [[ -z "$base" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
             git show --check --format= "$head"
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "base=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          # For a PR, compare the checked-out merge result against the current target.
+          # Another PR may have used the same SDK version since our merge base.
+          echo "base=${PR_BASE:-$base}" >> "$GITHUB_OUTPUT"
           git diff --check "$base" "$head"
           git diff --name-only --no-renames -z "$base" "$head" -- . \
             ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
@@ -212,6 +216,19 @@ jobs:
       - name: Check documentation hygiene
         run: python3 scripts/check_docs_hygiene.py
 
+      - name: Check plugin_sdk/VERSION bump when packaged SDK files change
+        if: steps.scope.outputs.base != ''
+        env:
+          DIFF_BASE: ${{ steps.scope.outputs.base }}
+        run: |
+          python3 -X utf8 - <<'PY'
+          import os
+          from scripts.build_plugin_sdk import check_version_bump
+
+          changed = check_version_bump(os.environ["DIFF_BASE"], "HEAD")
+          print("SDK version check passed.", *changed)
+          PY
+
       - name: Scan documentation changes with the release privacy rules
         if: steps.scope.outputs.docs_only == 'true'
         run: python3 scripts/verify_release.py --scan-source-only
@@ -329,6 +346,28 @@ jobs:
           sudo "$(which python3)" -X utf8 -m unittest -v \
             tests.test_hub_server.HubServerTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access \
             tests.test_devicemanager_backend.DeviceManagerBackendTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access
+
+      - name: Build and verify Plugin SDK archive (CI ephemeral test key)
+        if: ${{ success() && !cancelled() }}
+        run: |
+          python3 -X utf8 - <<'PY'
+          import os
+          import tempfile
+          from pathlib import Path
+
+          from hub.signing import ensure_signing_key
+          from scripts import build_plugin_sdk as sdk
+
+          version = (sdk.ROOT / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+          minimum = (sdk.ROOT / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
+              work = Path(temp)
+              key, pub = work / "sdk-ci.pem", work / "sdk-ci.pub"
+              ensure_signing_key(key, pub, create=True)
+              sdk.build_release(work, sdk.ROOT, version, "HEAD", key)
+              sdk.verify_release(work, version, minimum, pub)
+          print(f"Verified plugin-sdk {version} with ephemeral CI key.")
+          PY
 
       - name: Offline Catalog Build & E2E Install/Restore/Uninstall
         if: ${{ success() && !cancelled() }}
@@ -496,6 +535,10 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
+
+      - name: Check SDK OpenSSL fallback paths on Windows
+        if: ${{ success() && !cancelled() }}
+        run: python -X utf8 -m unittest -v tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader
 
       - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
         if: ${{ success() && !cancelled() }}

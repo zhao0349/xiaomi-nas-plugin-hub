@@ -15,7 +15,8 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 DEFAULT_NOTIFICATION_SOCKET = "/run/xiaomi-plugin-hub/notifications.sock"
 ACTIVE_STATUSES = frozenset({"queued", "running"})
