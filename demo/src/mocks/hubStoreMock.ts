@@ -771,7 +771,7 @@ export class HubStoreMock implements DemoEndpointHandler {
 
   private pruneExpiredNotifications(nowMs = Date.now()): void {
     for (const [id, rec] of this.notifications.entries()) {
-      if (isNotificationActive(rec) || rec.status === 'interrupted') {
+      if (isNotificationActive(rec) || rec.status === 'interrupted' || rec.status === 'notice') {
         continue;
       }
       if (rec.finishedAtMs !== null && nowMs - rec.finishedAtMs > NOTIF_TERMINAL_RETENTION_MS) {
@@ -819,12 +819,14 @@ export class HubStoreMock implements DemoEndpointHandler {
     }
     const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
     const isActive = rawStatus === 'queued' || rawStatus === 'running';
+    const isNotice = rawStatus === 'notice';
     const createdAtMs = existing?.createdAtMs ?? nowMs;
-    const finishedAtMs = isActive
-      ? null
-      : existing && existing.finishedAtMs !== null && existing.status === rawStatus
-        ? existing.finishedAtMs
-        : nowMs;
+    const finishedAtMs =
+      isActive || isNotice
+        ? null
+        : existing && existing.finishedAtMs !== null && existing.status === rawStatus
+          ? existing.finishedAtMs
+          : nowMs;
     const normalized = normalizeNotificationItem({
       ...raw,
       id,
