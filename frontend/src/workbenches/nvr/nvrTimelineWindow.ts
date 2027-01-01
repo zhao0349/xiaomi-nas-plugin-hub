@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { formatClockTime } from '../../lib/nvrState';
 
+export interface CoverageRange {
+  startTime: string;
+  endTime: string;
+}
+
+export type CoverageLoaderResult =
+  | CoverageRange[]
+  | { coverage: CoverageRange[]; motionEvents?: CoverageRange[] };
+
 export type CoverageLoader = (
   fromMs: number, toMs: number, signal: AbortSignal,
-) => Promise<Array<{ startTime: string; endTime: string }>>;
+) => Promise<CoverageLoaderResult>;
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -61,8 +70,41 @@ interface Bucket {
   from: number;
   to: number;
   ranges: Array<[number, number]>;
+  motionRanges: Array<[number, number]>;
   request?: AbortController;
   error?: boolean;
+}
+
+function mergeIntervals(raw: Array<[number, number]>): Array<[number, number]> {
+  if (!raw.length) return [];
+  raw.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev[1] >= start) prev[1] = Math.max(prev[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+export function findAdjacentMotionEvent(
+  events: ReadonlyArray<[number, number]>,
+  currentMs: number,
+  direction: 'prev' | 'next',
+): number | null {
+  if (!events.length || !Number.isFinite(currentMs)) return null;
+  const thresholdMs = 1500;
+  if (direction === 'next') {
+    for (const [start] of events) {
+      if (start > currentMs + thresholdMs) return start;
+    }
+    return null;
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const [start] = events[i];
+    if (start < currentMs - thresholdMs) return start;
+  }
+  return null;
 }
 
 export function useCoverageWindow(
@@ -105,12 +147,17 @@ export function useCoverageWindow(
           continue;
         }
         const request = new AbortController();
-        const entry: Bucket = { from: start, to: end, ranges: [], request };
+        const entry: Bucket = { from: start, to: end, ranges: [], motionRanges: [], request };
         cache.set(key, entry);
-        void loader.current(start, end, request.signal).then((rows) => {
+        void loader.current(start, end, request.signal).then((result) => {
           if (request.signal.aborted) return;
+          const rows = Array.isArray(result) ? result : result.coverage;
+          const motionRows = Array.isArray(result) ? [] : (result.motionEvents ?? []);
           entry.ranges = rows.map((row): [number, number] => [Date.parse(row.startTime), Date.parse(row.endTime)])
-            .filter(([startMs, endMs]) => startMs < endMs);
+            .filter(([startMs, endMs]) => Number.isFinite(startMs) && Number.isFinite(endMs) && startMs < endMs);
+          entry.motionRanges = motionRows
+            .map((row): [number, number] => [Date.parse(row.startTime), Date.parse(row.endTime)])
+            .filter(([startMs, endMs]) => Number.isFinite(startMs) && Number.isFinite(endMs) && startMs < endMs);
         }).catch(() => { if (!request.signal.aborted) entry.error = true; }).finally(() => {
           if (!request.signal.aborted) { entry.request = undefined; redraw(); }
         });
@@ -128,6 +175,8 @@ export function useCoverageWindow(
 
   const data = useMemo(() => {
     const ranges: Array<[number, number]> = [];
+    const motionRanges: Array<[number, number]> = [];
+    const allMotion: Array<[number, number]> = [];
     let error = false;
     let loading = false;
     for (let index = left; valid && index <= right; index++) {
@@ -139,19 +188,22 @@ export function useCoverageWindow(
       loading ||= !entry || Boolean(entry.request);
     }
     for (const entry of entries.current.values()) {
+      for (const [start, end] of entry.motionRanges) {
+        allMotion.push([start, end]);
+        if (start < to && end > from) motionRanges.push([Math.max(from, start), Math.min(to, end)]);
+      }
       if (entry.to <= from || entry.from >= to) continue;
       for (const [start, end] of entry.ranges) {
         if (start < to && end > from) ranges.push([Math.max(from, start), Math.min(to, end)]);
       }
     }
-    ranges.sort((a, b) => a[0] - b[0]);
-    const merged: Array<[number, number]> = [];
-    for (const [start, end] of ranges) {
-      const prev = merged[merged.length - 1];
-      if (prev && prev[1] >= start) prev[1] = Math.max(prev[1], end);
-      else merged.push([start, end]);
-    }
-    return { ranges: merged, error, loading };
+    return {
+      ranges: mergeIntervals(ranges),
+      motionRanges: mergeIntervals(motionRanges),
+      allMotionEvents: mergeIntervals(allMotion),
+      error,
+      loading,
+    };
   }, [from, to, revision, first, last, valid, left, right, bucketMs]);
 
   const retry = () => {
