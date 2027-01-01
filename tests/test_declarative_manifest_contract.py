@@ -41,7 +41,12 @@ from hub.market_sources import MarketSources, OFFICIAL
 from hub.mirror_transport import GITHUB_RAW_CATALOG, GITHUB_RAW_CATALOG_V2
 from hub.signing import SignatureError, sign_detached
 from scripts import actions_release, build_catalog, prepare_catalog_branch, verify_release
-from tests._helpers import REPO_ROOT, build_sample_catalog
+from tests._helpers import (
+    REPO_ROOT,
+    build_sample_catalog,
+    full_catalog_fixture,
+    full_declarative_catalog_fixture,
+)
 
 FIRST_PARTY_IDS = tuple(LEGACY_V16_MANIFEST_FALLBACKS.keys())
 
@@ -488,31 +493,11 @@ class DeclarativeManifestContractTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            key = root / "signing.pem"
-            compat_dir = root / "catalog-compat"
-            decl_dir = root / "catalog-declarative"
-
-            compat_info = build_catalog.build_catalog(
-                compat_dir,
-                key,
-                create_key=True,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_COMPAT,
-            )
-            decl_info = build_catalog.build_catalog(
-                decl_dir,
-                key,
-                create_key=False,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
-            )
+            compat_dir, pub_key, key = full_catalog_fixture()
+            decl_dir, _, _ = full_declarative_catalog_fixture()
 
             # 1. Compat catalog stays v1.6.1-compatible at catalog & bundle levels (11/11 pass).
-            compat_catalog = compat_info["catalog"]
+            compat_catalog = json.loads((compat_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertNotIn("manifestFormat", compat_catalog)
             self.assertEqual(len(compat_catalog["packages"]), 11)
             verify_release.verify_release_catalog(
@@ -521,7 +506,6 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 allow_missing_mibee_nvr=True,
                 allow_missing_songloft=True,
             )
-            pub_key = compat_dir / "repository-public.pem"
             for pkg in compat_catalog["packages"]:
                 pid = pkg["id"]
                 self.assertNotIn("manifestFormat", pkg)
@@ -550,7 +534,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 self.assertNotIn("manifestFormat", entry)
 
             # 2. Declarative catalog is explicitly distinguishable before download/install (11/11 pass on new Hub).
-            decl_catalog = decl_info["catalog"]
+            decl_catalog = json.loads((decl_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(decl_catalog.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
             self.assertEqual(len(decl_catalog["packages"]), 11)
             verify_release.verify_release_catalog(
@@ -631,21 +615,9 @@ class DeclarativeManifestContractTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            key = root / "signing.pem"
-            compat_dir = root / "catalog-compat"
-            decl_dir = root / "catalog-declarative"
-
-            compat_info = build_catalog.build_catalog(
-                compat_dir,
-                key,
-                create_key=True,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_COMPAT,
-            )
-            pub_key = compat_dir / "repository-public.pem"
-            self.assertEqual(len(compat_info["catalog"]["packages"]), 11)
+            compat_dir, pub_key, key = full_catalog_fixture()
+            compat_catalog = json.loads((compat_dir / "catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(compat_catalog["packages"]), 11)
 
             # 1. Before catalog-v2 exists (current_catalog=None), single-plugin declarative release is blocked.
             with self.assertRaisesRegex(ValueError, r"catalog-v2.*plugins-changed"):
@@ -678,17 +650,10 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 actions_release.assemble(ns, "a" * 40, root / "assemble-work")
 
             # 2. Defense in depth: _publish_plugins() rejects a manually staged single-plugin initial catalog-v2.
-            decl_info = build_catalog.build_catalog(
-                decl_dir,
-                key,
-                create_key=False,
-                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            decl_dir, _, _ = full_declarative_catalog_fixture(
+                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG
             )
-            decl_catalog = decl_info["catalog"]
+            decl_catalog = json.loads((decl_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(len(decl_catalog["packages"]), 11)
             webdav_pkg = next(p for p in decl_catalog["packages"] if p["id"] == "webdav")
             webdav_asset = decl_dir / "bundles" / webdav_pkg["assetName"]
@@ -828,20 +793,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            key = root / "signing.pem"
-            compat_dir = root / "catalog-compat"
-            decl_dir = root / "catalog-declarative"
-
-            build_catalog.build_catalog(
-                compat_dir,
-                key,
-                create_key=True,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_COMPAT,
-            )
-            pub_key = compat_dir / "repository-public.pem"
+            compat_dir, pub_key, key = full_catalog_fixture()
 
             # Prepare clean compat index directory and explicitly clear its githubMirrors to [].
             compat_branch_base = root / "compat-branch-base"
@@ -862,18 +814,11 @@ class DeclarativeManifestContractTest(unittest.TestCase):
             )
             self.assertEqual(load_verified_catalog(compat_cleared, pub_key)["githubMirrors"], [])
 
-            # Build all 11 declarative plugin assets.
-            decl_info = build_catalog.build_catalog(
-                decl_dir,
-                key,
-                create_key=False,
-                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG,
-                allow_missing_rclone=True,
-                allow_missing_mibee_nvr=True,
-                allow_missing_songloft=True,
-                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            # Reuse all 11 cached declarative plugin assets.
+            decl_dir, _, _ = full_declarative_catalog_fixture(
+                release_tag=build_catalog.DECLARATIVE_PLUGINS_RELEASE_TAG
             )
-            decl_catalog = decl_info["catalog"]
+            decl_catalog = json.loads((decl_dir / "catalog.json").read_text(encoding="utf-8"))
             all_items = []
             for pkg in decl_catalog["packages"]:
                 asset = decl_dir / "bundles" / pkg["assetName"]
