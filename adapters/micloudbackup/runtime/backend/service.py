@@ -3231,6 +3231,7 @@ class MiCloudBackupService:
         mode: str = "sync",
         trigger_type: str = "manual",
         extra: dict[str, Any] | None = None,
+        retry_failed_only: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             task = self._tasks.get(task_id)
@@ -3248,6 +3249,15 @@ class MiCloudBackupService:
                     404,
                 )
             if task.get("rebuildPending"):
+                if mode == "retry_failed" and retry_failed_only:
+                    return {
+                        "queued": False,
+                        "skipped": True,
+                        "rebuildPending": True,
+                        "reason": "rebuild_pending",
+                        "taskId": task_id,
+                        "mode": "retry_failed",
+                    }
                 if task.get("lastRunStatus") == "cancelled" and trigger_type in ("schedule", "realtime"):
                     return {"queued": False, "taskId": task_id, "mode": "rebuild_sync", "paused": True}
                 if mode in ("sync", "retry_failed"):
