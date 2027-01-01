@@ -1,0 +1,108 @@
+name: Publish Extension
+
+on:
+  workflow_call:
+    inputs:
+      sdk_version:
+        description: Released SDK version to download and verify (for example, 1.6.2)
+        required: true
+        type: string
+    secrets:
+      PLUGIN_SOURCE_SIGNING_KEY:
+        description: Long-term ECDSA P-256 private signing key for the plugin source
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-extension-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build, sign and publish extension
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout plugin repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Download and verify the released SDK
+        shell: bash
+        env:
+          SDK_VERSION: ${{ inputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ ! "$SDK_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::sdk_version must be a stable X.Y.Z release version (for example, 1.6.2)."
+            exit 1
+          fi
+
+          work=$(mktemp -d "$RUNNER_TEMP/xmhub-publish.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+
+          releases="https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download"
+          expected_pub_sha="b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/v1.1.0/repository-public.pem" -o "$work/repository-public.pem"
+          actual_pub_sha=$(openssl pkey -pubin -in "$work/repository-public.pem" -outform DER | sha256sum | awk '{print $1}')
+          if [[ "$actual_pub_sha" != "$expected_pub_sha" ]]; then
+            echo "::error::Downloaded repository public key fingerprint mismatch."
+            exit 1
+          fi
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/sdk-v$SDK_VERSION/xmhub-plugin-$SDK_VERSION.pyz" -o "$work/xmhub-plugin.pyz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/sdk-v$SDK_VERSION/xmhub-plugin-$SDK_VERSION.pyz.sig" -o "$work/xmhub-plugin.pyz.sig"
+
+          openssl dgst -sha256 -verify "$work/repository-public.pem" \
+            -signature "$work/xmhub-plugin.pyz.sig" "$work/xmhub-plugin.pyz" >/dev/null
+
+          python3 -I - "$work/xmhub-plugin.pyz" "$SDK_VERSION" <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          archive, expected = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive, "r") as zf:
+              version = zf.read("plugin_sdk/VERSION").decode("ascii").strip()
+              min_hub = zf.read("plugin_sdk/MIN_HUB_VERSION").decode("ascii").strip()
+          if version != expected:
+              raise SystemExit(f"Embedded SDK version ({version}) does not match requested ({expected}).")
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", min_hub):
+              raise SystemExit("Invalid embedded plugin_sdk/MIN_HUB_VERSION.")
+          PY
+          mv "$work/xmhub-plugin.pyz" "$RUNNER_TEMP/xmhub-plugin.pyz"
+
+      - name: Sign and publish the plugin and its catalog
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::PLUGIN_SOURCE_SIGNING_KEY secret is empty."
+            exit 1
+          fi
+          key=$(mktemp "$RUNNER_TEMP/extension.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          gh auth setup-git
+          python3 -I "$RUNNER_TEMP/xmhub-plugin.pyz" publish . --key "$key"
