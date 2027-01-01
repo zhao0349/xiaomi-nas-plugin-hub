@@ -5360,12 +5360,38 @@ test('download refresh returning only historical same-URL task does not clear un
       existingTaskIds: ['old-1'],
     },
   ];
-  const afterOneNewMatch = reconcileUnconfirmedDownloadItemsAfterRefresh(twoPendingSameUrl, true, [
+  const singleNewTaskSnapshot = [
     { id: 'old-1', sourceUri: sameUrl, savePath: oldArchiveDir },
     { id: 'new-1', sourceUri: sameUrl, savePath: `${newDownloadsDir}/` },
-  ]);
-  assert.equal(afterOneNewMatch.length, 1);
-  assert.equal(afterOneNewMatch[0].label, sameUrl);
+  ];
+  const afterFirstRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    twoPendingSameUrl,
+    true,
+    singleNewTaskSnapshot,
+  );
+  assert.equal(afterFirstRefresh.length, 1);
+  assert.equal(afterFirstRefresh[0].label, sameUrl);
+  assert.ok(afterFirstRefresh[0].existingTaskIds.includes('new-1'));
+
+  // Repeating refresh with the exact same snapshot must not reuse 'new-1' (2 -> 1 -> 1)
+  const afterSecondSameRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    afterFirstRefresh,
+    true,
+    singleNewTaskSnapshot,
+  );
+  assert.equal(afterSecondSameRefresh.length, 1);
+  assert.equal(afterSecondSameRefresh[0].label, sameUrl);
+
+  // Only when a genuinely distinct second task ID appears does the remaining item clear to 0
+  const afterSecondDistinctTaskRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(
+    afterSecondSameRefresh,
+    true,
+    [
+      ...singleNewTaskSnapshot,
+      { id: 'new-2', sourceUri: sameUrl, savePath: newDownloadsDir },
+    ],
+  );
+  assert.equal(afterSecondDistinctTaskRefresh.length, 0);
 });
 
 test('download delayed 2-URI submission removes only submitted snapshot items and preserves a newly typed 3rd draft URI', async () => {

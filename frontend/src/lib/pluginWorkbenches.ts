@@ -2791,7 +2791,7 @@ export function reconcileUnconfirmedDownloadItemsAfterRefresh(
       remaining.push(item);
     }
   }
-  return remaining;
+  return recordConfirmedTaskIdsOnUnconfirmedItems(remaining, [...consumedTaskIds]);
 }
 
 export function computeSettledDownloadUris(
