@@ -9,13 +9,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import __version__
 from .autostart import get_autostart_status, set_autostart as apply_autostart
 from .cache_db import CacheDB
 from .config import (
-    AuthorizedSource,
     CompanionConfigStore,
     parse_pairing_bundle,
 )
@@ -807,7 +807,12 @@ class CompanionController:
                     run_id=run_id,
                 )
                 plan = self._call_with_retry(
-                    lambda me=manifest_entries: client.plan_batch(job_id=job_id, files=me, run_id=run_id),
+                    lambda me=manifest_entries: client.plan_batch(
+                        job_id=job_id,
+                        files=me,
+                        run_id=run_id,
+                        full_verify=full_verify,
+                    ),
                     job_id=job_id,
                 )
                 unchanged_total += len(plan.get("unchangedPaths") or [])

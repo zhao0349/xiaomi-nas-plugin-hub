@@ -32,7 +32,7 @@ from hub import deploy as deploy_mod
 from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import MANAGED_APP_BRIDGES, hub_log_settings_path, page_request
+from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -132,7 +132,6 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
     cmd = shlex.split(re.search(r"^ExecStart=(.+)$", unit, re.M)[1])  # type: ignore[index]
     cmd = [arg.replace(manifest["paths"]["releaseRoot"], str(release)) for arg in cmd]
     sock = str(work / pid / "http.sock")
-    ui, _, session_header, cookie = MANAGED_APP_BRIDGES[pid]
     cmd[cmd.index("--unix-socket") + 1] = sock
     cmd[cmd.index("--socket-group") + 1] = str(os.getgid())
     with socket.socket() as reservation:
@@ -159,7 +158,13 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
                         break
                 except OSError:
                     time.sleep(0.05)
-            with patch.dict(MANAGED_APP_BRIDGES, {pid: (ui, sock, session_header, cookie)}):
+            orig_sock_path = plugin_socket_path
+            def _patched_sock_path(app_id: str, app_manifest=None) -> str:
+                return sock if app_id == pid else orig_sock_path(app_id, app_manifest)
+            with (
+                patch("hub.native_entry.plugin_socket_path", side_effect=_patched_sock_path),
+                patch("hub.server.plugin_socket_path", side_effect=_patched_sock_path),
+            ):
                 yield
         finally:
             child.terminate()
@@ -1460,6 +1465,105 @@ class HubServerTest(unittest.TestCase):
             relay_nvr_media(fake_handler, conn, bad_target, {})
             self.assertEqual(len(conn.requests), before_count)
         self.assertEqual(errors_sent, [400, 400, 400, 400])
+
+    def test_pcbackup_lan_plan_upstream_timeout_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cert, key = work / "lan.pem", work / "lan.key"
+            ensure_lan_tls_certificate(cert, key, extra_sans=["IP:127.0.0.1"])
+            inst = HubInstaller(
+                self._full_catalog_dir,
+                self._full_pub_key,
+                "u10001",
+                root=work / "nas",
+                execute_system=False,
+            )
+            inst.install("pcbackup")
+
+            seen_calls: list[tuple[str, str, float]] = []
+
+            class _SlowBudgetUnixConnection:
+                def __init__(self, host: str, timeout: float = 60, socket_path: str = "") -> None:
+                    self.host = host
+                    self.timeout = float(timeout)
+                    self.socket_path = socket_path
+
+                def request(
+                    self,
+                    method: str,
+                    uri: str,
+                    body: Any = None,
+                    headers: dict[str, str] | None = None,
+                ) -> None:
+                    seen_calls.append((method, uri, self.timeout))
+
+                def getresponse(self) -> Any:
+                    if self.timeout < 90.0:
+                        raise TimeoutError(f"simulated 90s upstream exceeded timeout={self.timeout}")
+                    resp = Mock()
+                    resp.status = 200
+                    resp.getheaders.return_value = [("Content-Type", "application/json")]
+                    resp.read.return_value = json.dumps(
+                        {"ok": True, "sessionId": "s-lan-budget", "uploadPaths": [], "unchangedPaths": []}
+                    ).encode("utf-8")
+                    return resp
+
+                def close(self) -> None:
+                    pass
+
+            with patch("hub.native_entry.UnixConnection", _SlowBudgetUnixConnection), HubWebServer(
+                ("127.0.0.1", 0),
+                inst,
+                trusted_proxy=False,
+                ssl_context=create_lan_ssl_context(cert, key),
+                cgi_proxy_token="lan-pcbackup-proxy-token-0123456789",
+            ) as lan_srv:
+                start_test_server(lan_srv)
+                try:
+                    origin = f"https://127.0.0.1:{lan_srv.server_port}"
+                    opener = urllib.request.build_opener(
+                        urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(cert)))
+                    ).open
+                    bearer = {"Authorization": "Bearer test-companion-device-token"}
+
+                    st_plan, plan_doc, _ = json_request(
+                        opener,
+                        f"{origin}/apps/pcbackup/api/jobs/plan",
+                        {"jobId": "job-1", "files": [], "mode": "batch", "runId": "r-1", "fullVerify": True},
+                        headers=bearer,
+                    )
+                    self.assertEqual(st_plan, 200)
+                    self.assertTrue(plan_doc.get("ok"))
+                    self.assertEqual(plan_doc.get("sessionId"), "s-lan-budget")
+
+                    st_jobs, jobs_doc, _ = json_request(
+                        opener,
+                        f"{origin}/apps/pcbackup/api/companion/jobs",
+                        headers=bearer,
+                    )
+                    self.assertEqual(st_jobs, 503)
+                    self.assertEqual(jobs_doc.get("errorCode"), "PLUGIN_UNAVAILABLE")
+
+                    st_commit, commit_doc, _ = json_request(
+                        opener,
+                        f"{origin}/apps/pcbackup/api/jobs/commit",
+                        {"jobId": "job-1", "sessionId": "s-lan-budget"},
+                        headers=bearer,
+                    )
+                    self.assertEqual(st_commit, 503)
+                    self.assertEqual(commit_doc.get("errorCode"), "PLUGIN_UNAVAILABLE")
+                finally:
+                    lan_srv.shutdown()
+                    lan_srv.server_close()
+
+            self.assertEqual(
+                [(m, u.split("/")[-1], t) for m, u, t in seen_calls],
+                [
+                    ("POST", "plan", 300.0),
+                    ("GET", "jobs", 60.0),
+                    ("POST", "commit", 60.0),
+                ],
+            )
 
 
 class HubServerLoggingTest(unittest.TestCase):

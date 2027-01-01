@@ -63,7 +63,11 @@ import {
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
-import type { WebAppCardItem } from './lib/webApps';
+import {
+  filterWebAppCards,
+  resolveMarketEmptyDisplayState,
+  type WebAppCardItem,
+} from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -380,7 +384,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
         if (mode !== 'background') setErrorMessage(msg);
-        if (mode !== 'load') showToast(msg);
+        if (mode !== 'load') showToast(msg, { tone: 'error' });
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -525,7 +529,16 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         const nowActive = isBatchActive(snap.batch);
         prevBatchStatusRef.current = nextStatus;
         if (wasActive && !nowActive && snap.batch) {
-          showToast(formatBatchTerminalToast(snap.batch));
+          const hasBatchFailure = snap.batch.items.some(
+            (it) => it.status === 'failed' || it.status === 'interrupted',
+          );
+          const hasBatchSkipped = snap.batch.items.some((it) => it.status === 'skipped');
+          const batchTone = hasBatchFailure
+            ? 'error'
+            : snap.batch.status === 'cancelled' || hasBatchSkipped
+              ? 'warn'
+              : 'success';
+          showToast(formatBatchTerminalToast(snap.batch), { tone: batchTone });
           void refreshNotifications();
           void fetchCatalog('refresh');
         }
@@ -596,7 +609,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               errBody && typeof errBody.error === 'string' && errBody.error.trim()
                 ? errBody.error.trim()
                 : '';
-            showToast(serverErr || `密码状态检测失败 (${resp.status})`);
+            showToast(serverErr || `密码状态检测失败 (${resp.status})`, { tone: 'error' });
           }
           return;
         }
@@ -628,17 +641,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               normalized.corrupted
                 ? normalized.error || '管理密码记录仍处于异常状态'
                 : '局域网管理密码配置已恢复正常',
+              { tone: normalized.corrupted ? 'error' : 'success' },
             );
           }
         } else if (manual) {
-          showToast('密码状态检测返回异常，请稍后重试');
+          showToast('密码状态检测返回异常，请稍后重试', { tone: 'error' });
         }
       } catch {
         if (controller?.signal.aborted || reqSeq !== authSecuritySeqRef.current) {
           return;
         }
         if (manual) {
-          showToast('密码状态检测失败，请检查网络连接后重试');
+          showToast('密码状态检测失败，请检查网络连接后重试', { tone: 'error' });
         }
       } finally {
         if (authSecurityAbortRef.current === controller) {
@@ -743,7 +757,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         throw new Error(body?.error || '重置密码失败');
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
+      showToast('新密码已保存', { tone: 'success' });
       void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
@@ -797,7 +811,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
 
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('已通过局域网管理认证');
+      showToast('已通过局域网管理认证', { tone: 'success' });
       await fetchCatalog('load', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '认证请求失败');
@@ -1981,6 +1995,20 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [catalog.packages, activeCategory, searchQuery],
   );
 
+  const filteredWebApps = useMemo(
+    () => filterWebAppCards(webApps, searchQuery),
+    [webApps, searchQuery],
+  );
+
+  const hasActiveSearch = searchQuery.trim().length > 0;
+  const marketEmptyDisplayState = resolveMarketEmptyDisplayState({
+    catalogLoading: loading,
+    webAppsLoading,
+    filteredPluginCount: filteredPackages.length,
+    filteredWebAppCount: filteredWebApps.length,
+    hasActiveSearch,
+  });
+
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
     [catalog.packages],
@@ -2258,9 +2286,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 已安装 {installedCount} / {catalog.packages.length} 款插件
               </span>
               <span className="hg-status-chip">当前通道：{formatHostChannelLabel(hostChannel)}</span>
-              {capabilities.entryMode === 'lan-direct' ? (
-                <span className="hg-status-chip">已通过管理员会话认证</span>
-              ) : null}
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
@@ -2348,8 +2373,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <input
                     type="search"
                     className="hg-search-input"
-                    aria-label="搜索插件名称、ID、功能或端口"
-                    placeholder="搜索插件名称、ID、功能或端口…"
+                    aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
+                    placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
@@ -2388,22 +2413,29 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 </button>
               </section>
             ) : filteredPackages.length === 0 ? (
-              <section className="hg-state-panel" aria-live="polite">
-                <p>没有找到匹配的插件条目。</p>
-                {(activeCategory !== 'all' || searchQuery) && (
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-glass"
-                    style={{ marginTop: 12 }}
-                    onClick={() => {
-                      setActiveCategory('all');
-                      setSearchQuery('');
-                    }}
-                  >
-                    显示全部插件
-                  </button>
-                )}
-              </section>
+              marketEmptyDisplayState === 'none' ? null : marketEmptyDisplayState === 'loading' ? (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-search-loading">
+                  <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
+                  <p style={{ marginTop: 10 }}>正在读取自定义 Web 应用列表并匹配搜索结果…</p>
+                </section>
+              ) : (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
+                  <p>{hasActiveSearch ? '没有找到匹配的插件或自定义 Web 应用。' : '没有找到匹配的插件条目。'}</p>
+                  {(activeCategory !== 'all' || hasActiveSearch) && (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-glass"
+                      style={{ marginTop: 12 }}
+                      onClick={() => {
+                        setActiveCategory('all');
+                        setSearchQuery('');
+                      }}
+                    >
+                      {hasActiveSearch ? '清除搜索并显示全部' : '显示全部插件'}
+                    </button>
+                  )}
+                </section>
+              )
             ) : (
               <section aria-label="插件列表">
                 <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
@@ -2449,7 +2481,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             )}
             {marketVisible && !loading && (
               <WebAppSection
-                apps={webApps}
+                apps={filteredWebApps}
+                totalCount={webApps.length}
+                searchQuery={searchQuery}
                 loading={webAppsLoading}
                 busyKey={busyWebAppKey}
                 hostChannel={hostChannel}
