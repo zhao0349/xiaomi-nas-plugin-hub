@@ -793,16 +793,24 @@ export class NotificationSyncController {
   }
 }
 
-export interface GlobalToastHost {
-  __hgShowToast?: (message: string) => void;
+export type ToastTone = 'info' | 'success' | 'warn' | 'error';
+
+export interface ToastOptions {
+  tone?: ToastTone;
 }
 
-const globalToastStacks = new WeakMap<GlobalToastHost, Array<(message: string) => void>>();
+export type ToastHandler = (message: string, options?: ToastOptions) => void;
+
+export interface GlobalToastHost {
+  __hgShowToast?: ToastHandler;
+}
+
+const globalToastStacks = new WeakMap<GlobalToastHost, Array<ToastHandler>>();
 
 /** Bind a global Toast callback onto `target`, restoring the previous live callback on unbind. */
 export function bindGlobalToastHandler(
   target: GlobalToastHost | null | undefined,
-  handler: (message: string) => void,
+  handler: ToastHandler,
 ): () => void {
   if (!target) {
     return () => {};
