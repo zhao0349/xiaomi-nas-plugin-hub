@@ -3043,6 +3043,10 @@ class PcBackupBackend:
                         stale_sid, nas_target_path=str(stale.get("nasTargetPath") or norm_nas_target)
                     )
                     stale_cleanup_targets.append((stale_sid, resolved_tp))
+                if cleaned_run_id:
+                    overlay = self._live_job_overlay.get(job_id)
+                    if isinstance(overlay, dict):
+                        overlay["runId"] = cleaned_run_id
                 job_view = self._public_job_view(job)
 
             for stale_sid, resolved_tp in stale_cleanup_targets:
@@ -4580,7 +4584,10 @@ class PcBackupBackend:
                 job["activeSessionId"] = None
                 job["lastCommittedSessionId"] = session_id
                 job["lastCommittedGeneration"] = new_generation
-                job["lastCommittedRunId"] = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
+                effective_run_id = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
+                job["lastCommittedRunId"] = effective_run_id
+                if effective_run_id:
+                    job["runId"] = effective_run_id
 
                 total = (
                     sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
@@ -4602,6 +4609,7 @@ class PcBackupBackend:
                     job.clear()
                     job.update(prev_job)
                     raise
+                self._live_job_overlay.pop(job_id, None)
                 resolved_tp = self._detach_session_mem_locked(session_id)
                 job_view = self._public_job_view(job)
 
@@ -4768,16 +4776,19 @@ class PcBackupBackend:
                     elif eff_phase == "completed" and skipped > 0:
                         eff_phase = "completed_with_warnings"
 
-                incoming_run_id = str(run_id).strip() if isinstance(run_id, str) else ""
+                incoming_run = str(run_id).strip() if isinstance(run_id, str) else ""
                 if not nas_paused and eff_phase == "failed":
-                    active_sid = str(job.get("activeSessionId") or "")
-                    active_sess = self._sessions.get(active_sid) if active_sid else None
-                    active_sess_run_id = (
-                        str(active_sess.get("runId") or "").strip()
-                        if isinstance(active_sess, dict) and active_sess.get("jobId") == job_id
+                    overlay = self._live_job_overlay.get(job_id)
+                    current_run = (
+                        str(overlay.get("runId") or "").strip()
+                        if isinstance(overlay, dict) and overlay.get("runId")
                         else ""
                     )
-                    if active_sess_run_id and incoming_run_id != active_sess_run_id:
+                    if not current_run:
+                        current_run = str(job.get("runId") or "").strip()
+                    if not current_run:
+                        current_run = str(job.get("lastCommittedRunId") or "").strip()
+                    if current_run and incoming_run and incoming_run != current_run:
                         return {"ok": True, "job": self._public_job_view(job), "ignored": True}
 
                 updates: dict[str, Any] = {"phase": eff_phase}
@@ -4885,12 +4896,10 @@ class PcBackupBackend:
                     active_sid = str(job.get("activeSessionId") or "")
                     if active_sid:
                         sess = self._sessions.get(active_sid)
-                        sess_run_id = str(sess.get("runId") or "").strip() if isinstance(sess, dict) else ""
                         if (
                             isinstance(sess, dict)
                             and sess.get("jobId") == job_id
                             and not sess.get("commitStarted")
-                            and (not sess_run_id or incoming_run_id == sess_run_id)
                         ):
                             updates["activeSessionId"] = None
                             detach_sid = active_sid

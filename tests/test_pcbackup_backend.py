@@ -3568,6 +3568,309 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(hb["jobs"][0]["status"], "failed")
             self.assertEqual(lock_held_before_job_lock, [False])
 
+    def _start_paired_http_server(
+        self,
+        root: Path,
+        *,
+        target_name: str,
+    ) -> tuple[PcBackupHTTPServer, PcBackupBackend, str, dict[str, str], dict[str, str], str, Path]:
+        pool = root / "pool0"
+        (pool / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+        ui_dir = root / "ui"
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        (ui_dir / "index.html").write_text(
+            '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+            encoding="utf-8",
+        )
+        backend = PcBackupBackend(
+            state_dir=root / "state",
+            pool_mount=pool,
+            owner_id="u10001",
+            require_pool_ready=True,
+            require_pool_mount=False,
+        )
+        srv = PcBackupHTTPServer(
+            ("127.0.0.1", 0),
+            backend=backend,
+            ui_dir=ui_dir,
+            user_id="u10001",
+            trusted_proxy=True,
+            lan_tls_cert_sha256=hashlib.sha256(b"test-run-attr-cert").hexdigest(),
+            lan_tls_port=18443,
+        )
+        start_test_server(srv)
+        base, get_headers, post_headers = _bootstrap_http_tokens(srv.server_address[1])
+        st_pair, pair_doc = _http_post_json(
+            f"{base}/api/companion/pairings",
+            {"nasUrl": "https://127.0.0.1:18443", "label": "RunAttr-PC"},
+            post_headers,
+        )
+        self.assertEqual((st_pair, pair_doc["ok"]), (200, True))
+        b64_part = pair_doc["pairingBundle"].split(":", 1)[1]
+        b64_part += "=" * (-len(b64_part) % 4)
+        bundle_json = json.loads(base64.urlsafe_b64decode(b64_part).decode("utf-8"))
+        st_ex, ex_doc = _http_post_json(
+            f"{base}/api/companion/exchange",
+            {
+                "pairCode": bundle_json["pairCode"],
+                "deviceName": "RunAttr-PC",
+                "clientVersion": "0.1.0",
+                "protocolVersion": 1,
+                "authorizedSources": [
+                    {
+                        "sourceId": "src-ra-01",
+                        "displayName": "Docs",
+                        "displayPath": r"C:\Docs",
+                        "available": True,
+                    }
+                ],
+            },
+            {},
+        )
+        self.assertEqual((st_ex, ex_doc["ok"]), (200, True))
+        comp_hdrs = {"Authorization": f"Bearer {ex_doc['deviceToken']}"}
+        st_job, job_doc = _http_post_json(
+            f"{base}/api/jobs",
+            {
+                "deviceId": ex_doc["deviceId"],
+                "sourceId": "src-ra-01",
+                "nasTargetPath": f"/nas/pool0/u10001/data/{target_name}",
+                "schedule": "manual",
+            },
+            post_headers,
+        )
+        self.assertEqual((st_job, job_doc["ok"]), (200, True))
+        host_target = pool / "u10001" / "data" / target_name
+        return srv, backend, base, get_headers, comp_hdrs, job_doc["job"]["id"], host_target
+
+    def test_endpoint_resume_handoff_failed_report_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, _b, base, _get_h, comp_hdrs, jid, _target = self._start_paired_http_server(
+                Path(tmp), target_name="ResumeHandoffAttr"
+            )
+            try:
+                payload = b"ABCD"
+                sha = hashlib.sha256(payload).hexdigest()
+                # run-A creates the session and uploads byte 0 (1 byte).
+                st_p, plan_a = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {
+                        "jobId": jid,
+                        "files": [{"relPath": "resume.bin", "size": len(payload), "sha256": sha}],
+                        "mode": "full",
+                        "runId": "run-A",
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual((st_p, plan_a["ok"]), (200, True))
+                sid_a = plan_a["sessionId"]
+                st_c, _ = _http_post_json(
+                    f"{base}/api/jobs/chunk",
+                    {
+                        "jobId": jid,
+                        "sessionId": sid_a,
+                        "relPath": "resume.bin",
+                        "offset": 0,
+                        "dataBase64": base64.b64encode(payload[:1]).decode("ascii"),
+                        "chunkSha256": hashlib.sha256(payload[:1]).hexdigest(),
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual(st_c, 200)
+
+                # run-B takes over the same session in companion's real sequence: scanning -> resuming.
+                st_s, _ = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "scanning", "runId": "run-B"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_s, 200)
+                st_r, _ = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "resuming", "runId": "run-B"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_r, 200)
+
+                # Late failed report from run-A must be ignored; session remains resumable at offset 1.
+                st_fa, doc_fa = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "failed", "runId": "run-A", "lastSyncAt": "A 迟到失败"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_fa, 200)
+                self.assertTrue(doc_fa.get("ignored"))
+                self.assertEqual(doc_fa["job"]["phase"], "resuming")
+                self.assertEqual(doc_fa["job"]["runId"], "run-B")
+                with _NO_PROXY_OPEN(
+                    urllib.request.Request(f"{base}/api/jobs/session?jobId={jid}", headers=comp_hdrs),
+                    timeout=5,
+                ) as r_sess:
+                    sess_doc = json.loads(r_sess.read().decode("utf-8"))
+                self.assertIsNotNone(sess_doc["session"])
+                self.assertEqual(sess_doc["session"]["sessionId"], sid_a)
+                self.assertEqual(sess_doc["session"]["uploadedOffsets"].get("resume.bin"), 1)
+
+                # Failed report from current runner run-B must be accepted and clear uncommitted session.
+                st_fb, doc_fb = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "failed", "runId": "run-B", "lastSyncAt": "B 续传失败"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_fb, 200)
+                self.assertFalse(doc_fb.get("ignored", False))
+                self.assertEqual(doc_fb["job"]["status"], "failed")
+                self.assertEqual(doc_fb["job"]["phase"], "failed")
+                self.assertEqual(doc_fb["job"]["runId"], "run-B")
+                self.assertFalse(doc_fb["job"]["serverConfirmedCompleted"])
+                with _NO_PROXY_OPEN(
+                    urllib.request.Request(f"{base}/api/jobs/session?jobId={jid}", headers=comp_hdrs),
+                    timeout=5,
+                ) as r_sess2:
+                    sess_doc2 = json.loads(r_sess2.read().decode("utf-8"))
+                self.assertIsNone(sess_doc2["session"])
+
+                # Legacy compatibility: failed report without runId is still accepted and cleans uncommitted session.
+                st_pc, plan_c = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {
+                        "jobId": jid,
+                        "files": [{"relPath": "resume.bin", "size": len(payload), "sha256": sha}],
+                        "mode": "full",
+                        "runId": "run-C",
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual((st_pc, plan_c["ok"]), (200, True))
+                st_fn, doc_fn = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "failed", "lastSyncAt": "无 runId 兼容失败"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_fn, 200)
+                self.assertFalse(doc_fn.get("ignored", False))
+                self.assertEqual(doc_fn["job"]["status"], "failed")
+                with _NO_PROXY_OPEN(
+                    urllib.request.Request(f"{base}/api/jobs/session?jobId={jid}", headers=comp_hdrs),
+                    timeout=5,
+                ) as r_sess3:
+                    sess_doc3 = json.loads(r_sess3.read().decode("utf-8"))
+                self.assertIsNone(sess_doc3["session"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_endpoint_late_failed_report_after_resumed_commit_preserves_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, _b, base, _get_h, comp_hdrs, jid, host_target = self._start_paired_http_server(
+                Path(tmp), target_name="PostCommitLateFail"
+            )
+            try:
+                payload = b"ABCD"
+                sha = hashlib.sha256(payload).hexdigest()
+                # run-A creates session and uploads byte 0.
+                st_p, plan_a = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {
+                        "jobId": jid,
+                        "files": [{"relPath": "resume.bin", "size": len(payload), "sha256": sha}],
+                        "mode": "full",
+                        "runId": "run-A",
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual((st_p, plan_a["ok"]), (200, True))
+                sid = plan_a["sessionId"]
+                st_c1, _ = _http_post_json(
+                    f"{base}/api/jobs/chunk",
+                    {
+                        "jobId": jid,
+                        "sessionId": sid,
+                        "relPath": "resume.bin",
+                        "offset": 0,
+                        "dataBase64": base64.b64encode(payload[:1]).decode("ascii"),
+                        "chunkSha256": hashlib.sha256(payload[:1]).hexdigest(),
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual(st_c1, 200)
+
+                # run-B resumes, uploads remaining 3 bytes, commits, and reports completed.
+                self.assertEqual(
+                    _http_post_json(
+                        f"{base}/api/companion/job-state",
+                        {"jobId": jid, "phase": "scanning", "runId": "run-B"},
+                        comp_hdrs,
+                    )[0],
+                    200,
+                )
+                self.assertEqual(
+                    _http_post_json(
+                        f"{base}/api/companion/job-state",
+                        {"jobId": jid, "phase": "resuming", "runId": "run-B"},
+                        comp_hdrs,
+                    )[0],
+                    200,
+                )
+                st_c2, _ = _http_post_json(
+                    f"{base}/api/jobs/chunk",
+                    {
+                        "jobId": jid,
+                        "sessionId": sid,
+                        "relPath": "resume.bin",
+                        "offset": 1,
+                        "dataBase64": base64.b64encode(payload[1:]).decode("ascii"),
+                        "chunkSha256": hashlib.sha256(payload[1:]).hexdigest(),
+                        "fileSha256": sha,
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual(st_c2, 200)
+                st_cm, cm_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": sid},
+                    comp_hdrs,
+                )
+                self.assertEqual((st_cm, cm_doc["ok"]), (200, True))
+                self.assertEqual(cm_doc["job"]["status"], "completed")
+                self.assertTrue(cm_doc["job"]["serverConfirmedCompleted"])
+
+                st_done, done_doc = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "completed", "runId": "run-B"},
+                    comp_hdrs,
+                )
+                self.assertEqual((st_done, done_doc["job"]["status"]), (200, "completed"))
+                self.assertTrue(done_doc["job"]["serverConfirmedCompleted"])
+                self.assertEqual((host_target / "resume.bin").read_bytes(), payload)
+
+                # Late failed report from run-A must be ignored and must not alter confirmed completed state.
+                st_late, late_doc = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {"jobId": jid, "phase": "failed", "runId": "run-A", "lastSyncAt": "A 提交后迟到失败"},
+                    comp_hdrs,
+                )
+                self.assertEqual(st_late, 200)
+                self.assertTrue(late_doc.get("ignored"))
+                self.assertEqual(late_doc["job"]["status"], "completed")
+                self.assertEqual(late_doc["job"]["phase"], "completed")
+                self.assertTrue(late_doc["job"]["serverConfirmedCompleted"])
+                self.assertEqual(late_doc["job"]["runId"], "run-B")
+
+                with _NO_PROXY_OPEN(
+                    urllib.request.Request(f"{base}/api/companion/jobs", headers=comp_hdrs),
+                    timeout=5,
+                ) as r_jobs:
+                    jobs_doc = json.loads(r_jobs.read().decode("utf-8"))
+                self.assertEqual(len(jobs_doc["jobs"]), 1)
+                self.assertEqual(jobs_doc["jobs"][0]["status"], "completed")
+                self.assertTrue(jobs_doc["jobs"][0]["serverConfirmedCompleted"])
+                self.assertEqual(jobs_doc["jobs"][0]["runId"], "run-B")
+                self.assertEqual((host_target / "resume.bin").read_bytes(), payload)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
