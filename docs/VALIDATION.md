@@ -22,7 +22,7 @@
 
 Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
 
-- `verify-python`：按固定 4 分片矩阵并行运行 `tests/test_*.py`（不含前端构建门禁）并在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`。
+- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`。
 - `verify-frontend`：独立安装前端依赖并运行 `tests/test_frontend_build_gate.py`，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
 - `verify-ui-smoke`：仅在变更命中 UI 巡检范围或强制全量运行时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
 - `verify-e2e`：以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
