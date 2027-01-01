@@ -100,6 +100,18 @@ def _fast_sqlite_ledgers():
         yield
 
 
+def _setup_fast_sqlite_ledgers(
+    test_case: unittest.TestCase,
+    *,
+    real_durability_tests: frozenset[str] = frozenset(),
+) -> None:
+    """Enable _fast_sqlite_ledgers() for test_case unless the current test requires real durability."""
+    if test_case._testMethodName not in real_durability_tests:
+        ctx = _fast_sqlite_ledgers()
+        ctx.__enter__()
+        test_case.addCleanup(ctx.__exit__, None, None, None)
+
+
 @contextlib.contextmanager
 def _isolated_micloud_fixture(
     client_factory, *, aid="fixture", user_id="100", fast_sqlite: bool = True, **service_options
@@ -911,15 +923,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
     _REAL_DURABILITY_TESTS = frozenset({
         "test_restart_reconciles_only_stale_running_history_after_process_exit",
         "test_cloud_probe_round_robin_survives_ledger_reopen",
-        "test_run_history_limit_validation_pruning_and_persistence",
     })
 
     def setUp(self) -> None:
         super().setUp()
-        if self._testMethodName not in self._REAL_DURABILITY_TESTS:
-            ctx = _fast_sqlite_ledgers()
-            ctx.__enter__()
-            self.addCleanup(ctx.__exit__, None, None, None)
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
 
     def test_pending_rebuild_primary_does_not_update_its_existing_companion(self):
         for kind, side_name, option in (
@@ -1942,6 +1950,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             )
             try:
                 book = resumed._get_ledger(aid)
+                self.assertEqual(int(book._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 runs = book.list_runs(task_id="fixture-task")
                 self.assertEqual([r["runId"] for r in runs], ["unfinished", "completed"])
                 self.assertEqual(runs[0]["status"], "interrupted")
@@ -2632,6 +2641,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             task = {"id": "synthetic", "targetDir": "/nas/pool0/u10001/data/Mi"}
             acc = ledger.AccountLedger(db)
             try:
+                self.assertEqual(int(acc._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 for i in range(51):
                     iid = f"item{i:03d}"
                     acc.record_synced_item(task_id="synthetic", item_id=iid, album_id="1", is_shared=False,
@@ -4642,11 +4652,13 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
 
 
 class MiCloudBackupRecorderTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_run_history_limit_validation_pruning_and_persistence",
+    })
+
     def setUp(self) -> None:
         super().setUp()
-        ctx = _fast_sqlite_ledgers()
-        ctx.__enter__()
-        self.addCleanup(ctx.__exit__, None, None, None)
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
 
     def test_recorder_parser_paths_sidecar_whitelist_and_id3_guard(self) -> None:
         # 1. Official right-to-left parsing, xx@ stripping, contact/phone extraction, extraInfo whitelist
@@ -10231,6 +10243,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._save_config_locked()
                 l1 = svc._get_ledger("acct_a1")
                 l2 = svc._get_ledger("acct_a2")
+                self.assertEqual(int(l1._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+                self.assertEqual(int(l2._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 base_ts = 1700000000
                 for idx in range(60):
                     aid = "acct_a1" if idx % 2 == 0 else "acct_a2"
@@ -10290,6 +10304,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             # Persistence across service reload
             svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
+                self.assertEqual(int(svc2._get_ledger("acct_a1")._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(svc2.get_state()["runHistoryLimit"], 30)
                 self.assertEqual(len(svc2.get_state()["recentRuns"]), 30)
 
