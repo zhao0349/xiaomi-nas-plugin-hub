@@ -1435,7 +1435,7 @@ class PcBackupBackendTest(unittest.TestCase):
             pool_mount.mkdir(parents=True)
             state_dir = root / "state"
             b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
-            j = b1.create_job(pc_name="Legacy", source_path=r"D:\Legacy", nas_target_path="/nas/pool0/u10001/data/Legacy")
+            b1.create_job(pc_name="Legacy", source_path=r"D:\Legacy", nas_target_path="/nas/pool0/u10001/data/Legacy")
             # Simulate pre-upgrade persisted pcbackup-jobs.json without retentionPolicy field
             jobs_file = state_dir / "pcbackup-jobs.json"
             raw_jobs = json.loads(jobs_file.read_text(encoding="utf-8"))
