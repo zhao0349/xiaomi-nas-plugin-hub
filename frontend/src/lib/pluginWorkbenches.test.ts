@@ -119,7 +119,6 @@ import {
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
@@ -1539,10 +1538,12 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     fakeBody,
   );
 
-  for (const pluginId of STANDALONE_WORKBENCH_PLUGIN_IDS) {
-    const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
+  for (const [pluginId, expectedIcon] of [
+    ['webdav', 'icon.svg'],
+    ['motrix', 'icon.png'],
+  ] as const) {
     const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
-      meta: { pluginId, label: pluginId, icon: 'plugin-backup', port: 18000, iconFile: expectedIcon },
+      meta: { pluginId, label: pluginId, icon: 'plugin-backup', port: 18120 },
       onReturn: () => undefined,
       children: null,
     }));
