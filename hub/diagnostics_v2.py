@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -334,6 +335,9 @@ def _record(source: str, timestamp: str, priority: str, raw: Any, overflow: bool
             "level": PRIORITY.get(priority, "unknown"), "message": message, "truncated": clipped}
 
 
+_RUN_HEADER = struct.Struct("!IIQI")
+
+
 class SortedRuns:
     """External merge of small sorted runs; no whole-window Python list."""
     def __init__(self, path: Path):
@@ -363,8 +367,15 @@ class SortedRuns:
         self.buffer.sort()
         out = tempfile.TemporaryFile("w+b", dir=self.path)
         self.runs.append(out)
-        for _, _, seq, line in self.buffer:
-            out.write(str(seq).encode("ascii") + b"\t" + line + b"\n")
+        pack = _RUN_HEADER.pack
+        write = out.write
+        for sort_ts, source, seq, line in self.buffer:
+            ts_b = sort_ts.encode("utf-8")
+            src_b = source.encode("utf-8")
+            write(pack(len(ts_b), len(src_b), seq, len(line)))
+            write(ts_b)
+            write(src_b)
+            write(line)
         out.flush()
         self.buffer.clear()
         self.buffer_bytes = 0
@@ -372,10 +383,19 @@ class SortedRuns:
     @staticmethod
     def _run(reader: BinaryIO) -> Iterator[tuple[str, str, int, bytes]]:
         reader.seek(0)
-        for line in reader:
-            seq, encoded = line.split(b"\t", 1)
-            data = json.loads(encoded)
-            yield _sort_timestamp(data["timestamp"]), data["source"], int(seq), encoded.rstrip(b"\n")
+        unpack = _RUN_HEADER.unpack
+        header_size = _RUN_HEADER.size
+        read = reader.read
+        while header := read(header_size):
+            ts_len, src_len, seq, line_len = unpack(header)
+            payload = read(ts_len + src_len + line_len)
+            src_end = ts_len + src_len
+            yield (
+                payload[:ts_len].decode("utf-8"),
+                payload[ts_len:src_end].decode("utf-8"),
+                seq,
+                payload[src_end:],
+            )
 
     def close(self) -> None:
         for run in self.runs:
@@ -834,7 +854,7 @@ def page_diagnostics(report: dict, spool: PreviewRows, filters: dict) -> dict:
 def build_zip(report: dict, spool: SortedRuns, work: Path) -> BinaryIO:
     archive = tempfile.TemporaryFile("w+b", dir=work)
     try:
-        _write_zip(archive, report, spool)
+        _write_zip(archive, report, spool, work)
         # JSON and TXT have both been generated from the same snapshot.
         # Drop the sorting runs before transferring or staging the ZIP.
         spool.close()
@@ -845,22 +865,28 @@ def build_zip(report: dict, spool: SortedRuns, work: Path) -> BinaryIO:
         raise
 
 
-def _write_zip(archive: BinaryIO, report: dict, spool: SortedRuns) -> None:
+def _write_zip(archive: BinaryIO, report: dict, spool: SortedRuns, work: Path | None = None) -> None:
+    txt_dir = work if work is not None else spool.path
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
         metadata = {key: value for key, value in report.items() if key != "logs"}
         logs = {key: value for key, value in report["logs"].items() if key != "entries"}
-        with zf.open("diagnostics.json", "w") as f:
-            f.write(_json_bytes(metadata)[:-1] + b',"logs":' + _json_bytes(logs)[:-1] + b',"entries":[')
-            first = True
-            for line in spool.entries():
-                if not first:
-                    f.write(b",\n")
-                first = False
-                f.write(line)
-            f.write(b"]}}\n")
-        with zf.open("diagnostics.txt", "w") as f:
-            f.write((json.dumps(report, ensure_ascii=False, indent=2) + "\n\n日志记录（按时间、来源）\n").encode("utf-8"))
-            for line in spool.entries():
-                row = json.loads(line)
-                clipped = " [单条已截断]" if row["truncated"] else ""
-                f.write(f"{row['timestamp'] or '时间未知'} [{row['level']}] [{row['source']}/{row['origin']}] {row['message']}{clipped}\n".encode("utf-8"))
+        with tempfile.TemporaryFile("w+b", dir=txt_dir) as txt_tmp:
+            txt_tmp.write((json.dumps(report, ensure_ascii=False, indent=2) + "\n\n日志记录（按时间、来源）\n").encode("utf-8"))
+            with zf.open("diagnostics.json", "w") as f:
+                f.write(_json_bytes(metadata)[:-1] + b',"logs":' + _json_bytes(logs)[:-1] + b',"entries":[')
+                first = True
+                for line in spool.entries():
+                    if not first:
+                        f.write(b",\n")
+                    first = False
+                    f.write(line)
+                    row = json.loads(line)
+                    clipped = " [单条已截断]" if row["truncated"] else ""
+                    txt_tmp.write(
+                        f"{row['timestamp'] or '时间未知'} [{row['level']}] [{row['source']}/{row['origin']}] {row['message']}{clipped}\n".encode("utf-8")
+                    )
+                f.write(b"]}}\n")
+            txt_tmp.seek(0)
+            with zf.open("diagnostics.txt", "w") as f:
+                while chunk := txt_tmp.read(CHUNK_BYTES):
+                    f.write(chunk)
