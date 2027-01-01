@@ -900,6 +900,7 @@ STRICT_FLAG_KEYS: tuple[str, ...] = (
     "dockerVolumesNetworksVerified",
     "webdavEditConnVerified",
     "webdavAutoCompletionVerified",
+    "webdavConfirmDeleteVerified",
     "downloadErrorStateVerified",
     "nvrWorkbenchVerified",
     "pluginBrandIconsVerified",
@@ -909,6 +910,7 @@ STRICT_FLAG_KEYS: tuple[str, ...] = (
     "pinnedIndicatorAndToastVerified",
     "mobileDockerImagesWrapVerified",
     "mobileDownloadWrapVerified",
+    "mobileModalToastAvoidanceVerified",
     "mobilePickerFullscreenVerified",
     "lazyDelayedEscCancelVerified",
     "lazy404MarketUsableVerified",
@@ -1789,6 +1791,26 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             })()""", 10.0)
             webdav_auto_completion_ok = bool(wd_running and wd_finished)
 
+            # Pure Mock UI flow regression: referenced connection -> 409 kept in modal -> cancel (0 changes);
+            # delete task & connection -> row removed & keyboard focus stays in list area.
+            wd_conn_del_btn_id = cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.id || ''")
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            wd_conn_copy_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="confirm-action-dialog"]');const txt=dlg?.textContent||'';return txt.includes('若仍有传输任务引用此连接，须先清理关联任务后才能删除') && !txt.includes('依赖该连接的传输任务将无法继续同步');})()"""))
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_conn_in_use_ok = wait_u("""(()=>{const dlg=document.querySelector('[data-testid="confirm-action-dialog"]');const err=dlg?.querySelector('[data-testid="confirm-action-error"]');return Boolean(dlg && err?.getAttribute('role')==='alert' && (err.textContent||'').includes('先删除关联任务'));})()""", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-cancel-btn\"]')?.click()")
+            wd_conn_cancel_ok = wait_u(f"Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && document.getElementById({json.dumps(wd_conn_del_btn_id)}) && document.activeElement?.id === {json.dumps(wd_conn_del_btn_id)})", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-task-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_task_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && !document.querySelector('[data-testid^=\"webdav-task-row-\"]') && document.activeElement?.id === 'webdav-open-task-modal-btn')", 6.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-delete-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"confirm-action-dialog\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"confirm-action-confirm-btn\"]')?.click()")
+            wd_conn_del_focus_ok = wait_u("Boolean(!document.querySelector('[data-testid=\"confirm-action-dialog\"]') && !document.querySelector('[data-testid^=\"webdav-delete-conn-\"]') && document.activeElement?.id === 'webdav-open-conn-modal-btn')", 6.0)
+            webdav_confirm_delete_ok = bool(wd_conn_copy_ok and wd_conn_in_use_ok and wd_conn_cancel_ok and wd_task_del_focus_ok and wd_conn_del_focus_ok)
+
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
             wait_for_brand_logo()
@@ -1968,6 +1990,23 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             wait_u("document.querySelectorAll('[data-testid=\"download-managed-engine-panel\"] .hg-wb-actions button').length >= 2", 5.0)
             snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)
             mobile_download_wrap_ok = bool(cdp.eval_js("""(()=>{const panel=document.querySelector('[data-testid="download-managed-engine-panel"]');if(!panel)return false;const pr=panel.getBoundingClientRect();const btns=[...panel.querySelectorAll('.hg-wb-actions button')];const ov=Math.max(0, document.documentElement.scrollWidth - window.innerWidth);return btns.length>=2 && ov===0 && btns.every(b=>{const r=b.getBoundingClientRect();return r.right<=pr.right+1 && r.left>=pr.left-1;});})()"""))
+            cdp.eval_js("window.__hgShowToast?.('操作已完成，测试底部通知避让确认按钮')")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-toast-banner\"]:not([hidden])'))", 5.0)
+            cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
+            mobile_modal_toast_avoidance_ok = bool(cdp.eval_js("""(() => {
+              const toast = document.querySelector('[data-testid="hg-toast-banner"]:not([hidden])');
+              const btn = document.querySelector('[data-testid="download-submit-task-btn"]');
+              if (!toast || !btn) return false;
+              const tr = toast.getBoundingClientRect();
+              const br = btn.getBoundingClientRect();
+              if (tr.height <= 0 || br.height <= 0) return false;
+              const noOverlap = tr.bottom <= br.top - 1 || tr.top >= br.bottom + 1;
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return Boolean(noOverlap && hit && (hit === btn || btn.contains(hit)));
+            })()"""))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
 
             inner_failures = validate_expected_inner_checks(captures)
             for extra_err in (mx_logo_err, ali_logo_err):
@@ -2010,6 +2049,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
                 "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
                 "webdavEditConnVerified": webdav_edit_conn_ok,
                 "webdavAutoCompletionVerified": webdav_auto_completion_ok,
+                "webdavConfirmDeleteVerified": webdav_confirm_delete_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
                 "nvrWorkbenchVerified": nvr_workbench_ok,
                 "pluginBrandIconsVerified": plugin_brand_icons_ok,
@@ -2019,6 +2059,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
                 "pinnedIndicatorAndToastVerified": pinned_indicator_toast_ok,
                 "mobileDockerImagesWrapVerified": mobile_docker_images_wrap_ok,
                 "mobileDownloadWrapVerified": mobile_download_wrap_ok,
+                "mobileModalToastAvoidanceVerified": mobile_modal_toast_avoidance_ok,
                 "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
                 "lazyDelayedEscCancelVerified": lazy_delayed_cancel_ok,
                 "lazy404MarketUsableVerified": lazy_404_market_ok,
@@ -2085,6 +2126,7 @@ def main() -> int:
         "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
         "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
+        "webdavConfirmDeleteVerified": summary["webdavConfirmDeleteVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "nvrWorkbenchVerified": summary["nvrWorkbenchVerified"],
         "pluginBrandIconsVerified": summary["pluginBrandIconsVerified"],
@@ -2094,6 +2136,7 @@ def main() -> int:
         "pinnedIndicatorAndToastVerified": summary["pinnedIndicatorAndToastVerified"],
         "mobileDockerImagesWrapVerified": summary["mobileDockerImagesWrapVerified"],
         "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
+        "mobileModalToastAvoidanceVerified": summary["mobileModalToastAvoidanceVerified"],
         "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
         "lazyDelayedEscCancelVerified": summary["lazyDelayedEscCancelVerified"],
         "lazy404MarketUsableVerified": summary["lazy404MarketUsableVerified"],
