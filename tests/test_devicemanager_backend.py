@@ -932,6 +932,42 @@ class DeviceManagerBackendTest(unittest.TestCase):
         finally:
             handler.wfile.close()
 
+    def test_vendors_hub_security_and_preserves_oserror_file_boundaries(self) -> None:
+        spec_path = REPO_ROOT / "adapters" / "devicemanager" / "spec.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertIn("hub/security.py", spec.get("vendorModules", []))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            symlink_dir = root / "symlink_dir"
+            symlink_dir.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaises(OSError):
+                dm._ensure_private_dir(symlink_dir)
+
+            blocking_file = root / "not_a_dir"
+            blocking_file.write_text("x", encoding="utf-8")
+            with self.assertRaises(OSError):
+                dm._ensure_private_dir(blocking_file)
+
+            regular = root / "state.json"
+            regular.write_bytes(b"0123456789")
+            self.assertEqual(dm._read_regular_file_bytes(regular, max_bytes=16), b"0123456789")
+            with self.assertRaises(OSError):
+                dm._read_regular_file_bytes(regular, max_bytes=4)
+
+            symlink_file = root / "state_link.json"
+            symlink_file.symlink_to(regular)
+            with self.assertRaises(OSError):
+                dm._read_regular_file_bytes(symlink_file, max_bytes=16)
+
+            if os.name != "nt":
+                hardlink_file = root / "state_hardlink.json"
+                os.link(regular, hardlink_file)
+                with self.assertRaises(OSError):
+                    dm._read_regular_file_bytes(hardlink_file, max_bytes=16)
+
     def test_details_incremental_history_cursor_validation_and_cache_hits(self) -> None:
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
         mono = [1000.0]
