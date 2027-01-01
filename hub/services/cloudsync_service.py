@@ -552,6 +552,14 @@ def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
         raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试")
 
 
+def _require_same_file_path(file_path: Path, expected: os.stat_result) -> None:
+    try:
+        current_st = os.lstat(file_path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试") from exc
+    _require_same_file(current_st, expected)
+
+
 def _verify_part(
     part: BinaryIO, expected_size: int, expected_sha1_lower: str, is_live: Callable[[], bool]
 ) -> os.stat_result | None:
@@ -2987,6 +2995,7 @@ class Open115TransferAdapter:
                         remote_dir_cache[target_cid], done_rec, leaf_name, file_size, done_sha1
                     )
                 if remote_confirmed:
+                    _require_same_file_path(file_path, file_identity)
                     global_cursor += file_size
                     pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                     if pct_done != last_skip_pct:
@@ -3987,6 +3996,7 @@ class AliyunDriveOpenTransferAdapter:
                         remote_dir_cache[parent_folder_id], done_rec, rel_obj.name, file_size, done_sha1
                     )
                 if remote_confirmed:
+                    _require_same_file_path(file_path, file_identity)
                     global_cursor += file_size
                     pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                     if pct_done != last_skip_pct:

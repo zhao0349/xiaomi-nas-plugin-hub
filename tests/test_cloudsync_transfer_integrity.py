@@ -908,3 +908,185 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 self.assertTrue(run_upload()["completed"])
                 self.assertEqual(hash_spy.call_count, 1)
                 self.assertEqual(create_calls, ["normal.bin"])
+
+    def test_fast_skip_rechecks_local_file_identity_on_mid_run_edit_and_delete(self):
+        for provider in ("115", "aliyundrive"):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "source"
+                source.mkdir()
+                first_file = source / "01_first.bin"
+                second_file = source / "02_second.bin"
+                first_file.write_bytes(b"1111")
+                second_file.write_bytes(b"AAAA")
+                # Ensure an in-place same-size overwrite deterministically changes mtime_ns.
+                st_second = os.lstat(second_file)
+                os.utime(second_file, ns=(st_second.st_atime_ns, st_second.st_mtime_ns - 2_000_000_000))
+
+                state = root / "state"
+                state.mkdir()
+                factory = lambda key: state / f"{key}.json"
+                guard = cloud.TransferIoGuard()
+                remote_files: dict[str, dict[str, object]] = {}
+                next_fid = 1
+                real_hash = cloud._compute_file_sha1_and_pre128k_upper
+
+                if provider == "115":
+                    adapter = cloud.Open115TransferAdapter(
+                        api_base="https://example.invalid",
+                        timeout_sec=2,
+                        part_bytes=65536,
+                        map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+                    )
+                    target_root_id = "115:cid-root"
+
+                    def request_115(_method, _path, _token, *, form=None, **_kw):
+                        nonlocal next_fid
+                        assert isinstance(form, dict)
+                        fid = f"fid-115-{next_fid}"
+                        next_fid += 1
+                        remote_files[fid] = {
+                            "fn": form["file_name"],
+                            "fc": "1",
+                            "fid": fid,
+                            "fs": int(form["file_size"]),
+                            "sha1": form["fileid"].upper(),
+                        }
+                        return {}, {"status": 2, "file_id": fid}
+
+                    patches = [
+                        patch.object(adapter, "_resolve_folder_cid", return_value="cid-root"),
+                        patch.object(adapter, "_list_children", side_effect=lambda _t, _c: list(remote_files.values())),
+                        patch.object(adapter, "_request_115", side_effect=request_115),
+                        patch.object(cloud, "_compute_file_sha1_and_pre128k_upper", wraps=real_hash),
+                    ]
+                else:
+                    adapter = cloud.AliyunDriveOpenTransferAdapter(
+                        api_base="https://example.invalid",
+                        timeout_sec=2,
+                        part_bytes=65536,
+                        map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+                    )
+                    target_root_id = "alipan:drv-1:fld-root"
+
+                    def post_alipan(route, _token, body, **_kw):
+                        nonlocal next_fid
+                        if route == "/adrive/v1.0/openFile/list":
+                            return {"items": list(remote_files.values()), "next_marker": ""}
+                        if route == "/adrive/v1.0/openFile/create":
+                            fid = f"ali-fid-{next_fid}"
+                            next_fid += 1
+                            fsha1 = str(body["content_hash"]).upper()
+                            remote_files[fid] = {
+                                "file_id": fid,
+                                "name": str(body["name"]),
+                                "type": "file",
+                                "size": int(body["size"]),
+                                "content_hash_name": "sha1",
+                                "content_hash": fsha1,
+                            }
+                            return {
+                                "file_id": fid,
+                                "rapid_upload": True,
+                                "content_hash_name": "sha1",
+                                "content_hash": fsha1,
+                            }
+                        raise AssertionError(f"unexpected route: {route}")
+
+                    patches = [
+                        patch.object(adapter, "get_default_drive_id", return_value="drv-1"),
+                        patch.object(adapter, "_resolve_folder_id", return_value="fld-root"),
+                        patch.object(adapter, "_post_alipan", side_effect=post_alipan),
+                        patch.object(cloud, "_compute_file_sha1_and_pre128k_upper", wraps=real_hash),
+                    ]
+
+                with contextlib.ExitStack() as stack:
+                    entered = [stack.enter_context(p) for p in patches]
+                    hash_spy = entered[-1]
+
+                    def run_upload(on_progress=None):
+                        def cb(pct, offset, done):
+                            if on_progress is not None:
+                                on_progress(pct, offset, done)
+                            return True
+
+                        return adapter.execute_upload(
+                            access_token="tok",
+                            host_nas_dir=source,
+                            cloud_path="/Backup",
+                            resume_offset_bytes=0,
+                            progress_callback=cb,
+                            upload_state_factory=factory,
+                            io_guard=guard,
+                        )
+
+                    # Seed committed manifest & in-memory remote index.
+                    res_init = run_upload()
+                    self.assertEqual(res_init, {"completed": True, "transferredBytes": 8})
+                    self.assertEqual(hash_spy.call_count, 2)
+
+                    sha1_first = hashlib.sha1(b"1111").hexdigest().upper()
+                    sha1_aaaa = hashlib.sha1(b"AAAA").hexdigest().upper()
+                    sha1_bbbb = hashlib.sha1(b"BBBB").hexdigest().upper()
+
+                    # Control group: unchanged files fast-skip with 0 hashes and manifest matches disk.
+                    hash_spy.reset_mock()
+                    res_unchanged = run_upload()
+                    self.assertEqual(res_unchanged, {"completed": True, "transferredBytes": 8})
+                    self.assertEqual(hash_spy.call_count, 0)
+                    manifest_unchanged = guard.read_committed_upload_manifest(
+                        cloud_path="/Backup", target_root_id=target_root_id, upload_state_factory=factory
+                    )
+                    self.assertEqual(manifest_unchanged["01_first.bin"]["sha1"], sha1_first)
+                    self.assertEqual(manifest_unchanged["02_second.bin"]["sha1"], sha1_aaaa)
+
+                    # Mutate second file after first item's progress callback: must fail and not commit manifest.
+                    hash_spy.reset_mock()
+                    mutated = False
+
+                    def mutate_second(_pct, offset, done):
+                        nonlocal mutated
+                        if not done and offset == 4 and not mutated:
+                            mutated = True
+                            second_file.write_bytes(b"BBBB")
+
+                    with patch.object(
+                        guard, "save_committed_upload_manifest", wraps=guard.save_committed_upload_manifest
+                    ) as save_manifest_spy:
+                        with self.assertRaises(cloud.CloudProviderError) as ctx_edit:
+                            run_upload(on_progress=mutate_second)
+                        self.assertEqual(ctx_edit.exception.reason, "local_file_changed")
+                        self.assertEqual(save_manifest_spy.call_count, 0)
+                    self.assertTrue(mutated)
+                    self.assertEqual(hash_spy.call_count, 0)
+
+                    # Retry without further edits detects updated second file, hashes it once, and updates manifest.
+                    hash_spy.reset_mock()
+                    res_retry = run_upload()
+                    self.assertEqual(res_retry, {"completed": True, "transferredBytes": 8})
+                    self.assertEqual(hash_spy.call_count, 1)
+                    manifest_after_retry = guard.read_committed_upload_manifest(
+                        cloud_path="/Backup", target_root_id=target_root_id, upload_state_factory=factory
+                    )
+                    self.assertEqual(manifest_after_retry["01_first.bin"]["sha1"], sha1_first)
+                    self.assertEqual(manifest_after_retry["02_second.bin"]["sha1"], sha1_bbbb)
+
+                    # Delete second file after first item's progress callback: must also raise local_file_changed.
+                    hash_spy.reset_mock()
+                    deleted = False
+
+                    def delete_second(_pct, offset, done):
+                        nonlocal deleted
+                        if not done and offset == 4 and not deleted:
+                            deleted = True
+                            second_file.unlink()
+
+                    with patch.object(
+                        guard, "save_committed_upload_manifest", wraps=guard.save_committed_upload_manifest
+                    ) as save_manifest_spy:
+                        with self.assertRaises(cloud.CloudProviderError) as ctx_del:
+                            run_upload(on_progress=delete_second)
+                        self.assertEqual(ctx_del.exception.reason, "local_file_changed")
+                        self.assertEqual(save_manifest_spy.call_count, 0)
+                    self.assertTrue(deleted)
+                    self.assertEqual(hash_spy.call_count, 0)
