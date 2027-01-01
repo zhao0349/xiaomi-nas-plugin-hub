@@ -120,7 +120,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
     validation.setFieldErrors({}, null, false);
     if (!editingCamera && !draft.mainUrl.trim()) {
       const msg = '请先填写主码流 RTSP 地址后再探测';
-      validation.setFieldErrors({ mainUrl: msg }, msg, true);
+      validation.setFieldErrors({ mainUrl: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
@@ -151,25 +151,25 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
     validation.setFieldErrors({}, null, false);
     if (!draft.name.trim()) {
       const msg = '请输入摄像机名称';
-      validation.setFieldErrors({ name: msg }, msg, true);
+      validation.setFieldErrors({ name: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!editingCamera && !draft.mainUrl.trim()) {
       const msg = '请输入主码流 RTSP 地址';
-      validation.setFieldErrors({ mainUrl: msg }, msg, true);
+      validation.setFieldErrors({ mainUrl: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (mainPolicy.requiresPasswordReentry && !draft.mainPassword) {
       const msg = '已更改主码流地址，请重新输入主码流 RTSP 密码';
-      validation.setFieldErrors({ mainPassword: msg }, msg, true);
+      validation.setFieldErrors({ mainPassword: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!draft.subCleared && subPolicy.requiresPasswordReentry && !draft.subPassword) {
       const msg = '已更改子码流地址，请重新输入子码流 RTSP 密码';
-      validation.setFieldErrors({ subPassword: msg }, msg, true);
+      validation.setFieldErrors({ subPassword: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
@@ -210,7 +210,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       closeDisabled={probing || saving}
       dialogTestId="nvr-camera-modal"
       onClose={onClose}
-      footerError={validation.formError}
+      footerError={validation.activeError}
       footerErrorId={errorId}
       footerErrorTestId="nvr-camera-modal-error"
       footer={({ onRequestClose }) => (

@@ -105,6 +105,17 @@ export function setValidationErrorsState<TField extends string>(
   };
 }
 
+export function resolveActiveFormError<TField extends string>(
+  state: FormValidationState<TField>,
+): string | null {
+  for (const message of Object.values(state.fieldErrors)) {
+    if (typeof message === 'string' && message.trim()) {
+      return message;
+    }
+  }
+  return state.formError;
+}
+
 export function resolveVisibleFieldError<TField extends string>(
   state: FormValidationState<TField>,
   field: TField,
@@ -281,6 +292,7 @@ export function useFormValidation<TField extends string = string>() {
     submitted: state.submitted,
     fieldErrors: state.fieldErrors,
     formError: state.formError,
+    activeError: resolveActiveFormError(state),
     markTouched,
     markSubmitted,
     clearFieldError,

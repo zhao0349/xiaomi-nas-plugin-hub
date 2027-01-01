@@ -135,13 +135,11 @@ export const WebdavWorkbench: React.FC = () => {
   }, []);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
-  const [taskModalError, setTaskModalError] = useState<string | null>(null);
   const taskFormRef = useRef<HTMLDivElement | null>(null);
   const taskErrorId = useId();
   const taskValidation = useFormValidation<'name' | 'connection' | 'nasPath' | 'remotePath'>();
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [editingConn, setEditingConn] = useState<WebdavConnection | null>(null);
-  const [connModalError, setConnModalError] = useState<string | null>(null);
   const connFormRef = useRef<HTMLDivElement | null>(null);
   const connErrorId = useId();
   const connValidation = useFormValidation<'name' | 'url' | 'user' | 'pass' | 'credential'>();
@@ -293,7 +291,7 @@ export const WebdavWorkbench: React.FC = () => {
     setConnProvider('webdav');
     setCredential('');
     setEditingConn(null);
-    setConnModalError(null);
+    connValidation.reset();
     setConnNameInput('');
     setConnUrlInput('');
     setConnUserInput('');
@@ -305,7 +303,7 @@ export const WebdavWorkbench: React.FC = () => {
     setConnProvider(conn.provider ?? 'webdav');
     setCredential('');
     setEditingConn(conn);
-    setConnModalError(null);
+    connValidation.reset();
     setConnNameInput(conn.name);
     setConnUrlInput(conn.url);
     setConnUserInput(conn.username);
@@ -319,7 +317,7 @@ export const WebdavWorkbench: React.FC = () => {
     }
     setConnModalOpen(false);
     setEditingConn(null);
-    setConnModalError(null);
+    connValidation.reset();
   };
 
   const editPasswordPolicy = useMemo(
@@ -389,7 +387,7 @@ export const WebdavWorkbench: React.FC = () => {
       // Child modal or save request is active; do not close parent
       return;
     }
-    setTaskModalError(null);
+    taskValidation.reset();
     setTaskModalOpen(false);
   };
 
@@ -397,39 +395,36 @@ export const WebdavWorkbench: React.FC = () => {
     if (mutationBusy) {
       return;
     }
-    setTaskModalError(null);
     taskValidation.setFieldErrors({}, null, false);
     if (!formState.name.trim()) {
       const msg = '请填写传输任务名称。';
-      setTaskModalError(msg);
-      taskValidation.setFieldErrors({ name: msg }, msg, true);
+      taskValidation.setFieldErrors({ name: msg }, null, true);
       scheduleFocusFirstInvalidField(() => taskFormRef.current);
       return;
     }
     if (!formState.connectionId) {
       const msg = '请先选择远程连接节点。';
-      setTaskModalError(msg);
-      taskValidation.setFieldErrors({ connection: msg }, msg, true);
+      taskValidation.setFieldErrors({ connection: msg }, null, true);
       scheduleFocusFirstInvalidField(() => taskFormRef.current);
       return;
     }
     if (!formState.nasPath.trim()) {
       const msg = '请先选择 NAS 目录。';
-      setTaskModalError(msg);
-      taskValidation.setFieldErrors({ nasPath: msg }, msg, true);
+      taskValidation.setFieldErrors({ nasPath: msg }, null, true);
       scheduleFocusFirstInvalidField(() => taskFormRef.current);
       return;
     }
     if (!formState.remotePath.trim() || !canSave) {
       const msg = '请先填写或选择远程路径。';
-      setTaskModalError(msg);
-      taskValidation.setFieldErrors({ remotePath: msg }, msg, true);
+      taskValidation.setFieldErrors({ remotePath: msg }, null, true);
       scheduleFocusFirstInvalidField(() => taskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      setTaskModalError(formatBackendUnavailableMessage(`保存 WebDAV 同步任务「${formState.name.trim()}」`));
+      taskValidation.setFormError(
+        formatBackendUnavailableMessage(`保存 WebDAV 同步任务「${formState.name.trim()}」`),
+      );
       return;
     }
     setMutationBusy(true);
@@ -449,10 +444,10 @@ export const WebdavWorkbench: React.FC = () => {
         },
       );
       if (!res.ok || !res.data?.task) {
-        setTaskModalError(res.error || '保存 WebDAV 同步任务失败');
+        taskValidation.setFormError(res.error || '保存 WebDAV 同步任务失败');
         return;
       }
-      setTaskModalError(null);
+      taskValidation.reset();
       setTaskModalOpen(false);
       if (runNow) {
         const run = await workbenchApiPost(ctx, '/api/tasks/action', { taskId: res.data.task.id, action: 'run_now' });
@@ -478,48 +473,43 @@ export const WebdavWorkbench: React.FC = () => {
     connValidation.setFieldErrors({}, null, false);
     if (!trimmedName) {
       const msg = '请填写远程连接名称。';
-      setConnModalError(msg);
-      connValidation.setFieldErrors({ name: msg }, msg, true);
+      connValidation.setFieldErrors({ name: msg }, null, true);
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
     if (dav && !trimmedUrl) {
       const msg = '请填写 WebDAV 服务地址。';
-      setConnModalError(msg);
-      connValidation.setFieldErrors({ url: msg }, msg, true);
+      connValidation.setFieldErrors({ url: msg }, null, true);
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
     if (!editingConn && oauth && !credential.trim()) {
       const msg = '请粘贴 rclone 授权配置。';
-      setConnModalError(msg);
-      connValidation.setFieldErrors({ credential: msg }, msg, true);
+      connValidation.setFieldErrors({ credential: msg }, null, true);
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
     if (connProvider === 'pikpak' && !trimmedUser) {
       const msg = '请填写 PikPak 账号。';
-      setConnModalError(msg);
-      connValidation.setFieldErrors({ user: msg }, msg, true);
+      connValidation.setFieldErrors({ user: msg }, null, true);
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
     if (connProvider === 'pikpak' && !editingConn && !connPassInput) {
       const msg = '请填写 PikPak 登录密码。';
-      setConnModalError(msg);
-      connValidation.setFieldErrors({ pass: msg }, msg, true);
+      connValidation.setFieldErrors({ pass: msg }, null, true);
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      setConnModalError(
+      connValidation.setFormError(
         formatBackendUnavailableMessage(editingConn ? '编辑远程 WebDAV 连接' : '添加远程 WebDAV 连接'),
       );
       return;
     }
     setMutationBusy(true);
-    setConnModalError(null);
+    connValidation.setFormError(null);
     setActionError(null);
     try {
       const payload = {
@@ -536,7 +526,7 @@ export const WebdavWorkbench: React.FC = () => {
         payload,
       );
       if (!res.ok || !res.data?.connection) {
-        setConnModalError(res.error || '保存远程 WebDAV 连接失败');
+        connValidation.setFormError(res.error || '保存远程 WebDAV 连接失败');
         if (res.errorCode === 'CONNECTION_NOT_FOUND') {
           await fetchLiveStatus();
         }
@@ -557,7 +547,7 @@ export const WebdavWorkbench: React.FC = () => {
       setConnPassInput('');
       setCredential('');
       setEditingConn(null);
-      setConnModalError(null);
+      connValidation.reset();
       setConnModalOpen(false);
       const refreshed = await fetchLiveStatus();
       toast(savedNotice);
@@ -781,7 +771,7 @@ export const WebdavWorkbench: React.FC = () => {
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => {
-                setTaskModalError(null);
+                taskValidation.reset();
                 setTaskModalOpen(true);
               }}
               data-testid="webdav-open-task-modal-btn"
@@ -936,11 +926,8 @@ export const WebdavWorkbench: React.FC = () => {
         dialogTestId="webdav-task-modal"
         closeAriaLabel="关闭新建任务弹窗"
         closeTestId="webdav-task-modal-close"
-        onClose={() => {
-          taskValidation.reset();
-          handleCloseParentTaskModal();
-        }}
-        footerError={taskModalError}
+        onClose={handleCloseParentTaskModal}
+        footerError={taskValidation.activeError}
         footerErrorId={taskErrorId}
         footerErrorTestId="webdav-task-modal-error"
         footer={({ onRequestClose }) => (
@@ -979,7 +966,6 @@ export const WebdavWorkbench: React.FC = () => {
                     value={formState.name}
                     {...taskValidation.getFieldAriaProps('name', { errorId: taskErrorId })}
                     onChange={(e) => {
-                      setTaskModalError(null);
                       taskValidation.clearFieldError('name');
                       setFormState((prev) => ({ ...prev, name: e.target.value }));
                     }}
@@ -996,7 +982,7 @@ export const WebdavWorkbench: React.FC = () => {
                     dataTestId="webdav-direction-segmented"
                     value={formState.direction}
                     onChange={(nextId) => {
-                      setTaskModalError(null);
+                      taskValidation.setFormError(null);
                       if (nextId === 'upload' && remoteKind === 'file') {
                         setRemoteKind('directory');
                         setFormState((prev) => ({ ...prev, direction: 'upload', remotePath: '' }));
@@ -1038,7 +1024,6 @@ export const WebdavWorkbench: React.FC = () => {
                   value={formState.connectionId}
                   {...taskValidation.getFieldAriaProps('connection', { errorId: taskErrorId })}
                   onChange={(nextConnId) => {
-                    setTaskModalError(null);
                     taskValidation.clearFieldError('connection');
                     setFormState((prev) =>
                       setWebdavConnection(prev, nextConnId, availableConnections),
@@ -1092,7 +1077,6 @@ export const WebdavWorkbench: React.FC = () => {
                       {...taskValidation.getFieldAriaProps('remotePath', { errorId: taskErrorId })}
                       onChange={(e) => {
                         setRemoteKind('directory');
-                        setTaskModalError(null);
                         taskValidation.clearFieldError('remotePath');
                         setFormState((prev) => ({ ...prev, remotePath: e.target.value }));
                       }}
@@ -1157,7 +1141,10 @@ export const WebdavWorkbench: React.FC = () => {
       {downloadPickerOpen && activeConnection && <WebdavDownloadPicker connection={activeConnection}
         onClose={() => setDownloadPickerOpen(false)}
         onChoose={(path, kind) => {
-          setTaskModalError(null);
+          taskValidation.clearFieldError('remotePath');
+          if (kind === 'file' && !formState.name.trim()) {
+            taskValidation.clearFieldError('name');
+          }
           setFormState((prev) => ({
             ...prev,
             remotePath: path,
@@ -1181,11 +1168,8 @@ export const WebdavWorkbench: React.FC = () => {
         backdropTestId="webdav-conn-modal-overlay"
         dialogTestId="webdav-conn-modal"
         closeAriaLabel={editingConn ? '关闭编辑连接弹窗' : '关闭添加连接弹窗'}
-        onClose={() => {
-          connValidation.reset();
-          handleCloseConnModal();
-        }}
-        footerError={connModalError}
+        onClose={handleCloseConnModal}
+        footerError={connValidation.activeError}
         footerErrorId={connErrorId}
         footerErrorTestId="webdav-conn-modal-error"
         footer={({ onRequestClose }) => (
@@ -1215,7 +1199,7 @@ export const WebdavWorkbench: React.FC = () => {
                     options={PROVIDER_OPTIONS}
                     value={connProvider}
                     disabled={mutationBusy || !!editingConn}
-                    onChange={(next) => { setConnProvider(next); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); setConnModalError(null); connValidation.reset(); }}
+                    onChange={(next) => { setConnProvider(next); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); connValidation.reset(); }}
                     testId="webdav-conn-provider-picker"
                   />
                 </div>
@@ -1234,9 +1218,6 @@ export const WebdavWorkbench: React.FC = () => {
                     onChange={(e) => {
                       setConnNameInput(e.target.value);
                       connValidation.clearFieldError('name');
-                      if (connModalError) {
-                        setConnModalError(null);
-                      }
                     }}
                   />
                 </div>
@@ -1255,9 +1236,6 @@ export const WebdavWorkbench: React.FC = () => {
                     onChange={(e) => {
                       setConnUrlInput(e.target.value);
                       connValidation.clearFieldError('url');
-                      if (connModalError) {
-                        setConnModalError(null);
-                      }
                     }}
                   />
                 </div>}
@@ -1275,9 +1253,6 @@ export const WebdavWorkbench: React.FC = () => {
                     onChange={(e) => {
                       setConnUserInput(e.target.value);
                       connValidation.clearFieldError('user');
-                      if (connModalError) {
-                        setConnModalError(null);
-                      }
                     }}
                   />
                 </div>
@@ -1307,9 +1282,6 @@ export const WebdavWorkbench: React.FC = () => {
                     onChange={(e) => {
                       setConnPassInput(e.target.value);
                       connValidation.clearFieldError('pass');
-                      if (connModalError) {
-                        setConnModalError(null);
-                      }
                     }}
                   />
                   <div
@@ -1337,9 +1309,6 @@ export const WebdavWorkbench: React.FC = () => {
                     onChange={(e) => {
                       setCredential(e.target.value);
                       connValidation.clearFieldError('credential');
-                      if (connModalError) {
-                        setConnModalError(null);
-                      }
                     }}
                   />
                   <div className="hg-field-hint">在电脑运行 rclone config，新建 {PROVIDERS[connProvider]} 连接并按提示授权。运行 rclone config show 连接名称，将该连接的配置粘贴到这里。</div>
@@ -1389,7 +1358,6 @@ export const WebdavWorkbench: React.FC = () => {
           onConfirm={(selectedPath) => {
             const target = folderPickerTarget;
             setFolderPickerTarget(null);
-            setTaskModalError(null);
             taskValidation.clearFieldError(target === 'nas' ? 'nasPath' : 'remotePath');
             if (target === 'remote') {
               setRemoteKind('directory');

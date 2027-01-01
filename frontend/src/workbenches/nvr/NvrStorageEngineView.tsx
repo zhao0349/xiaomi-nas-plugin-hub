@@ -85,6 +85,17 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const thresholdError = '磁盘清理阈值需为 50 至 99 之间的整数';
   const segmentError = '原片目标时长须为 30 到 600 之间的整数秒';
   const formErrorId = React.useId();
+  const activeBannerError =
+    validation.activeError ??
+    (validation.submitted
+      ? retentionInvalid
+        ? retentionError
+        : thresholdInvalid
+          ? thresholdError
+          : segmentInvalid
+            ? segmentError
+            : null
+      : null);
 
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,22 +106,22 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     const seconds = Number(segmentSeconds);
     if (!dir.trim()) {
       const msg = '请先选择专用录像目录';
-      validation.setFieldErrors({ recordingDir: msg }, msg, true);
+      validation.setFieldErrors({ recordingDir: msg }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (retentionInvalid) {
-      validation.setFieldErrors({ retentionDays: retentionError }, retentionError, true);
+      validation.setFieldErrors({ retentionDays: retentionError }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (thresholdInvalid) {
-      validation.setFieldErrors({ diskThreshold: thresholdError }, thresholdError, true);
+      validation.setFieldErrors({ diskThreshold: thresholdError }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (segmentInvalid) {
-      validation.setFieldErrors({ segmentSeconds: segmentError }, segmentError, true);
+      validation.setFieldErrors({ segmentSeconds: segmentError }, null, true);
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
@@ -182,9 +193,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   return (
     <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
-      {validation.formError ? (
+      {activeBannerError ? (
         <div id={formErrorId} className="hg-nvr-banner is-error" role="alert">
-          {validation.formError}
+          {activeBannerError}
         </div>
       ) : null}
       <div className="hg-wb-grid-2">

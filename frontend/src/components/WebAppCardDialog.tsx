@@ -307,14 +307,14 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
 
   const activeFooterError =
     step === 'configure'
-      ? submitError || validation.formError || visibleTouchedIssue?.message || null
+      ? submitError || validation.activeError || visibleTouchedIssue?.message || null
       : null;
 
   const handleSave = async () => {
     const issue = validateWebAppDraftDetails(draft, reservedPorts);
     if (issue) {
       setSubmitError(null);
-      validation.setFieldErrors({ [issue.field]: issue.message }, issue.message, true);
+      validation.setFieldErrors({ [issue.field]: issue.message }, null, true);
       scheduleFocusFirstInvalidField(() => formBodyRef.current);
       return;
     }

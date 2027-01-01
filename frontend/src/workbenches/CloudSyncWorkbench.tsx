@@ -141,10 +141,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
-  const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const newTaskFormRef = useRef<HTMLDivElement | null>(null);
   const newTaskErrorId = useId();
   const newTaskValidation = useFormValidation<'name' | 'nasPath' | 'cloudPath'>();
+  const { reset: resetNewTaskValidation } = newTaskValidation;
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -417,7 +417,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath('');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
-    setNewTaskError(null);
+    resetNewTaskValidation();
     setLogoutActionError(null);
     setNewTaskModalOpen(false);
     setFolderPickerOpen(false);
@@ -442,6 +442,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     invalidatePendingStatus,
     invalidatePendingQrPoll,
     invalidatePendingDirBrowse,
+    resetNewTaskValidation,
   ]);
 
   const activeTasks = getActiveAccountTasks(state);
@@ -774,7 +775,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (mutationBusy || folderPickerOpen) {
       return;
     }
-    setNewTaskError(null);
     newTaskValidation.reset();
     setNewTaskModalOpen(false);
   };
@@ -783,28 +783,25 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (mutationBusy) {
       return;
     }
-    setNewTaskError(null);
     newTaskValidation.setFieldErrors({}, null, false);
     if (!state.activeAccount) {
-      setNewTaskError('请先连接云盘账号后再创建同步任务。');
+      newTaskValidation.setFormError('请先连接云盘账号后再创建同步任务。');
       return;
     }
     if (!newTaskName.trim()) {
       const msg = '请填写同步任务名称。';
-      setNewTaskError(msg);
-      newTaskValidation.setFieldErrors({ name: msg }, msg, true);
+      newTaskValidation.setFieldErrors({ name: msg }, null, true);
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     if (!newTaskNasPath.trim() || !newTaskCloudPath.trim()) {
       const msg = '请完整填写 NAS 目录与网盘远端目录。';
-      setNewTaskError(msg);
       newTaskValidation.setFieldErrors(
         {
           ...(!newTaskNasPath.trim() ? { nasPath: msg } : {}),
           ...(!newTaskCloudPath.trim() ? { cloudPath: msg } : {}),
         },
-        msg,
+        null,
         true,
       );
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
@@ -812,7 +809,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNewTaskError(formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`));
+      newTaskValidation.setFormError(
+        formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`),
+      );
       return;
     }
     setMutationBusy(true);
@@ -828,10 +827,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       });
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(res.error ?? `创建${providerMeta.providerName}同步任务失败。`);
+        newTaskValidation.setFormError(
+          res.error ?? `创建${providerMeta.providerName}同步任务失败。`,
+        );
         return;
       }
-      setNewTaskError(null);
+      newTaskValidation.reset();
       setNewTaskModalOpen(false);
       await fetchLiveTasks({ advanceStatusSeq: true });
       toast(`已创建同步任务「${newTaskName.trim()}」`);
@@ -1346,7 +1347,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 type="button"
                 className="hg-btn hg-btn-primary hg-btn-sm"
                 onClick={() => {
-                  setNewTaskError(null);
+                  newTaskValidation.reset();
                   setNewTaskModalOpen(true);
                 }}
                 data-testid="cloudsync-open-new-task-btn"
@@ -1678,7 +1679,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         closeAriaLabel="关闭新建同步任务弹窗"
         closeButtonAutoFocus
         onClose={handleCloseNewTaskModal}
-        footerError={newTaskError}
+        footerError={newTaskValidation.activeError}
         footerErrorId={newTaskErrorId}
         footerErrorTestId="cloudsync-new-task-error"
         footer={({ onRequestClose }) => (
@@ -1712,7 +1713,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   {...newTaskValidation.getFieldAriaProps('name', { errorId: newTaskErrorId })}
                   onChange={(e) => {
                     setNewTaskName(e.target.value);
-                    setNewTaskError(null);
                     newTaskValidation.clearFieldError('name');
                   }}
                   data-testid="cloudsync-new-task-name-input"
@@ -1727,7 +1727,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   value={newTaskDirection}
                   onChange={(nextId) => {
                     setNewTaskDirection(nextId as WebdavDirection);
-                    setNewTaskError(null);
+                    newTaskValidation.setFormError(null);
                   }}
                   options={[
                     {
@@ -1783,7 +1783,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     {...newTaskValidation.getFieldAriaProps('cloudPath', { errorId: newTaskErrorId })}
                     onChange={(e) => {
                       setNewTaskCloudPath(e.target.value);
-                      setNewTaskError(null);
                       newTaskValidation.clearFieldError('cloudPath');
                     }}
                   />
@@ -1799,7 +1798,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 disabled={mutationBusy}
                 onChange={(nextSchedule) => {
                   setNewTaskSchedule(nextSchedule);
-                  setNewTaskError(null);
+                  newTaskValidation.setFormError(null);
                 }}
                 testId="cloudsync-schedule-picker"
               />
@@ -1825,7 +1824,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           onConfirm={(selected) => {
             invalidatePendingDirBrowse();
             setNewTaskNasPath(selected);
-            setNewTaskError(null);
             newTaskValidation.clearFieldError('nasPath');
             setFolderPickerOpen(false);
           }}

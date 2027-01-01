@@ -257,12 +257,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [newNetworkSubnet, setNewNetworkSubnet] = useState('');
   const [newNetworkGateway, setNewNetworkGateway] = useState('');
   const [newNetworkInternal, setNewNetworkInternal] = useState(false);
-  const [networkModalError, setNetworkModalError] = useState<string | null>(null);
   const networkFormRef = useRef<HTMLDivElement | null>(null);
   const networkErrorId = useId();
   const networkNameHintId = useId();
   const networkGatewayHintId = useId();
   const networkValidation = useFormValidation<'name' | 'subnet' | 'gateway'>();
+  const { reset: resetNetworkValidation } = networkValidation;
   const [removeTopologyTarget, setRemoveTopologyTarget] = useState<
     | { kind: 'volume'; volume: DockerVolumeItem }
     | { kind: 'network'; network: DockerNetworkItem }
@@ -491,7 +491,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNewNetworkSubnet('');
     setNewNetworkGateway('');
     setNewNetworkInternal(false);
-    setNetworkModalError(null);
+    resetNetworkValidation();
     setRemoveTopologyTarget(null);
     setRemoveTopologyError(null);
     setRemoveContainerTarget(null);
@@ -2867,7 +2867,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNewNetworkSubnet('');
     setNewNetworkGateway('');
     setNewNetworkInternal(false);
-    setNetworkModalError(null);
+    networkValidation.reset();
     setCreateNetworkModalOpen(true);
   };
 
@@ -2876,7 +2876,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     setCreateNetworkModalOpen(false);
-    setNetworkModalError(null);
     networkValidation.reset();
   };
 
@@ -2888,14 +2887,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       gateway: newNetworkGateway,
     });
     if (validationError) {
-      setNetworkModalError(validationError);
       const invalidField: 'name' | 'subnet' | 'gateway' =
         validationError.includes('网关')
           ? 'gateway'
           : validationError.includes('子网') || validationError.includes('CIDR')
             ? 'subnet'
             : 'name';
-      networkValidation.setFieldErrors({ [invalidField]: validationError }, validationError, true);
+      networkValidation.setFieldErrors({ [invalidField]: validationError }, null, true);
       scheduleFocusFirstInvalidField(() => networkFormRef.current);
       return;
     }
@@ -2904,11 +2902,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const trimmedGateway = newNetworkGateway.trim();
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setNetworkModalError(formatBackendUnavailableMessage(`新建 Docker 网络 ${trimmedName}`));
+      networkValidation.setFormError(
+        formatBackendUnavailableMessage(`新建 Docker 网络 ${trimmedName}`),
+      );
       return;
     }
     setMutationBusy(true);
-    setNetworkModalError(null);
+    networkValidation.setFormError(null);
     try {
       const res = await workbenchApiPost<{
         ok?: boolean;
@@ -2922,7 +2922,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         internal: newNetworkInternal,
       });
       if (!res.ok || !res.data) {
-        setNetworkModalError(res.error || '新建网络失败');
+        networkValidation.setFormError(res.error || '新建网络失败');
         if (res.errorCode === 'NETWORK_ALREADY_EXISTS') {
           await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'networks' });
         }
@@ -2939,7 +2939,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setNewNetworkSubnet('');
       setNewNetworkGateway('');
       setNewNetworkInternal(false);
-      setNetworkModalError(null);
+      networkValidation.reset();
       setStatusNotice(`已新建 Docker bridge 网络：${trimmedName}`);
     } finally {
       setMutationBusy(false);
@@ -4689,7 +4689,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         dialogTestId="docker-create-network-dialog"
         closeAriaLabel="关闭新建网络弹窗"
         onClose={handleCloseCreateNetworkModal}
-        footerError={networkModalError}
+        footerError={networkValidation.activeError}
         footerErrorId={networkErrorId}
         footerErrorTestId="docker-create-network-error"
         footer={({ onRequestClose }) => (
@@ -4733,9 +4733,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               onChange={(e) => {
                 setNewNetworkName(e.target.value);
                 networkValidation.clearFieldError('name');
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
               }}
               data-testid="docker-create-network-name-input"
             />
@@ -4771,9 +4768,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               onChange={(e) => {
                 setNewNetworkSubnet(e.target.value);
                 networkValidation.clearFieldError('subnet');
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
               }}
               data-testid="docker-create-network-subnet-input"
             />
@@ -4796,9 +4790,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               onChange={(e) => {
                 setNewNetworkGateway(e.target.value);
                 networkValidation.clearFieldError('gateway');
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
               }}
               data-testid="docker-create-network-gateway-input"
             />

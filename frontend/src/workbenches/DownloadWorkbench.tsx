@@ -111,10 +111,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
-  const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const newTaskFormRef = useRef<HTMLDivElement | null>(null);
   const newTaskErrorId = useId();
   const newTaskValidation = useFormValidation<'url' | 'savePath'>();
+  const { reset: resetNewTaskValidation } = newTaskValidation;
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [savePath, setSavePath] = useState<string>('');
@@ -289,7 +289,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setDownloadLimitMib(isQb ? 80 : 120);
     setUploadLimitMib(isQb ? 20 : 30);
     setNewTaskModalOpen(false);
-    setNewTaskError(null);
+    resetNewTaskValidation();
     setFolderModalOpen(false);
     setMagnetOrUrl('');
     setSavePath('');
@@ -321,7 +321,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       dirBrowseSeqRef.current += 1;
       dirBrowseControllerRef.current?.abort();
     };
-  }, [fetchLiveStatus, isQb]);
+  }, [fetchLiveStatus, isQb, resetNewTaskValidation]);
 
   const invalidateDirBrowse = () => {
     dirBrowseSeqRef.current += 1;
@@ -336,7 +336,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (folderModalOpen || mutationBusy) {
       return;
     }
-    setNewTaskError(null);
+    newTaskValidation.reset();
     setNewTaskModalOpen(false);
   };
 
@@ -919,27 +919,24 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (mutationBusy) {
       return;
     }
-    setNewTaskError(null);
     newTaskValidation.setFieldErrors({}, null, false);
     const trimmed = magnetOrUrl.trim();
     if (!trimmed) {
       const msg = '请先输入下载链接。';
-      setNewTaskError(msg);
-      newTaskValidation.setFieldErrors({ url: msg }, msg, true);
+      newTaskValidation.setFieldErrors({ url: msg }, null, true);
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
     if (!savePath.trim()) {
       const msg = '请先选择 NAS 落盘保存目录。';
-      setNewTaskError(msg);
-      newTaskValidation.setFieldErrors({ savePath: msg }, msg, true);
+      newTaskValidation.setFieldErrors({ savePath: msg }, null, true);
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNewTaskError('缺少下载后端会话上下文，无法创建下载任务。');
+      newTaskValidation.setFormError('缺少下载后端会话上下文，无法创建下载任务。');
       return;
     }
     beginMutation();
@@ -950,10 +947,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       });
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(res.error ?? '添加下载任务失败。');
+        newTaskValidation.setFormError(res.error ?? '添加下载任务失败。');
         return;
       }
-      setNewTaskError(null);
+      newTaskValidation.reset();
       setNewTaskModalOpen(false);
       setMagnetOrUrl('');
       const created = res.data.task;
@@ -999,7 +996,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => {
-                setNewTaskError(null);
+                newTaskValidation.reset();
                 setNewTaskModalOpen(true);
               }}
               data-testid="download-open-new-task-btn"
@@ -1477,11 +1474,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         backdropTestId="download-new-task-modal"
         closeAriaLabel="关闭新建下载弹窗"
         closeTestId="download-new-task-close-btn"
-        onClose={() => {
-          newTaskValidation.reset();
-          handleCloseNewTaskModal();
-        }}
-        footerError={newTaskError}
+        onClose={handleCloseNewTaskModal}
+        footerError={newTaskValidation.activeError}
         footerErrorId={newTaskErrorId}
         footerErrorTestId="download-new-task-error"
         footer={({ onRequestClose }) => (
@@ -1521,7 +1515,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               {...newTaskValidation.getFieldAriaProps('url', { errorId: newTaskErrorId })}
               onChange={(e) => {
                 setMagnetOrUrl(e.target.value);
-                setNewTaskError(null);
                 newTaskValidation.clearFieldError('url');
               }}
               data-testid="download-url-input"
@@ -1576,7 +1569,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           onConfirm={(selected) => {
             invalidateDirBrowse();
             setSavePath(selected);
-            setNewTaskError(null);
             newTaskValidation.clearFieldError('savePath');
             setFolderModalOpen(false);
           }}

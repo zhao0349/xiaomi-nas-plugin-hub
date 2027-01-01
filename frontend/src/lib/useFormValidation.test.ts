@@ -5,6 +5,7 @@ import {
   clearFieldErrorState,
   createFormValidationState,
   focusFirstInvalidField,
+  resolveActiveFormError,
   resolveVisibleFieldError,
   setFieldErrorState,
   setValidationErrorsState,
@@ -49,6 +50,30 @@ test('editing a field clears its stale fieldError and formError immediately', ()
   state = clearFieldErrorState(state, 'name', false);
   assert.equal(state.fieldErrors.name, undefined);
   assert.equal(state.formError, '名称重复');
+});
+
+test('resolveActiveFormError preserves unresolved field errors across unrelated edits and clears when fixed', () => {
+  type Field = 'name' | 'cloudPath';
+  let state = createFormValidationState<Field>();
+
+  state = setValidationErrorsState(state, { name: '请填写同步任务名称。' }, null, true);
+  assert.equal(resolveActiveFormError(state), '请填写同步任务名称。');
+
+  // Editing an unrelated field must not clear the unresolved name error.
+  state = clearFieldErrorState(state, 'cloudPath');
+  assert.equal(resolveVisibleFieldError(state, 'name'), '请填写同步任务名称。');
+  assert.equal(resolveActiveFormError(state), '请填写同步任务名称。');
+
+  // Fixing the invalid field clears both its field error and the derived active error.
+  state = clearFieldErrorState(state, 'name');
+  assert.equal(resolveVisibleFieldError(state, 'name'), null);
+  assert.equal(resolveActiveFormError(state), null);
+
+  // Form-level backend errors are derived when no field error exists and clear on edit.
+  state = setValidationErrorsState(state, {}, '服务端保存失败', true);
+  assert.equal(resolveActiveFormError(state), '服务端保存失败');
+  state = clearFieldErrorState(state, 'cloudPath');
+  assert.equal(resolveActiveFormError(state), null);
 });
 
 test('buildFieldAriaProps binds aria-invalid and aria-describedby only when invalid', () => {

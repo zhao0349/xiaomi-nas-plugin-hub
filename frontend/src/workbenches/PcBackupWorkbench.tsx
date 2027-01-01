@@ -544,19 +544,19 @@ export const PcBackupWorkbench: React.FC = () => {
     const src = selectableSources.find((s) => s.sourceId === selectedSourceId);
     if (!dev) {
       const msg = '请先选择已配对的 Windows 电脑（若暂无设备请先完成配对）。';
-      createJobValidation.setFieldErrors({ device: msg }, msg, true);
+      createJobValidation.setFieldErrors({ device: msg }, null, true);
       scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
       return;
     }
     if (!src) {
       const msg = '请先选择该电脑在本机已授权的目录。';
-      createJobValidation.setFieldErrors({ source: msg }, msg, true);
+      createJobValidation.setFieldErrors({ source: msg }, null, true);
       scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
       return;
     }
     if (!nasTargetPath.trim()) {
       const msg = '请先选择小米 NAS 目标备份目录。';
-      createJobValidation.setFieldErrors({ nasTarget: msg }, msg, true);
+      createJobValidation.setFieldErrors({ nasTarget: msg }, null, true);
       scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
       return;
     }
@@ -975,14 +975,14 @@ export const PcBackupWorkbench: React.FC = () => {
             <span>创建增量备份任务</span>
           </button>
         </div>
-        {createJobValidation.formError ? (
+        {createJobValidation.activeError ? (
           <p
             id={createJobErrorId}
             role="alert"
             className="hg-field-hint is-error"
             data-testid="pcbackup-create-job-error"
           >
-            {createJobValidation.formError}
+            {createJobValidation.activeError}
           </p>
         ) : null}
       </section>
