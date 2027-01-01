@@ -13,6 +13,7 @@ import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
+import { validateHttpsUrl } from '../utils/formValidators';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -206,6 +207,7 @@ export const PcBackupWorkbench: React.FC = () => {
   } | null>(null);
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
   const [pairingModalError, setPairingModalError] = useState<string | null>(null);
+  const [pairingUrlInvalid, setPairingUrlInvalid] = useState<boolean>(false);
   const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [nowSec, setNowSec] = useState<number>(() => performance.now() / 1000);
 
@@ -513,6 +515,7 @@ export const PcBackupWorkbench: React.FC = () => {
       return;
     }
     setPairingModalError(null);
+    setPairingUrlInvalid(false);
     setPairingModalOpen(false);
   };
 
@@ -520,6 +523,13 @@ export const PcBackupWorkbench: React.FC = () => {
     if (pairingBusy) {
       return;
     }
+    const urlCheck = validateHttpsUrl(pairingNasUrl);
+    if (!urlCheck.valid) {
+      setPairingUrlInvalid(true);
+      setPairingModalError(urlCheck.message);
+      return;
+    }
+    setPairingUrlInvalid(false);
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       setPairingModalError('当前未连接到 PC 备份服务端接口');
@@ -1689,8 +1699,11 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               value={pairingNasUrl}
               disabled={pairingBusy}
+              aria-invalid={pairingUrlInvalid ? true : undefined}
+              aria-describedby={pairingUrlInvalid && pairingModalError ? 'pcbackup-pairing-error' : undefined}
               onChange={(e) => {
                 setPairingNasUrl(e.target.value);
+                setPairingUrlInvalid(false);
                 setPairingModalError(null);
               }}
               placeholder={`例如 https://192.168.31.10:${lanTlsPort}`}
@@ -1719,6 +1732,7 @@ export const PcBackupWorkbench: React.FC = () => {
 
           {pairingModalError ? (
             <div
+              id="pcbackup-pairing-error"
               className="hg-modal-danger-box"
               role="alert"
               data-testid="pcbackup-pairing-error"
