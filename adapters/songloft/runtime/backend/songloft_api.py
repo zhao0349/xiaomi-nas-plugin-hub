@@ -126,6 +126,26 @@ def qr_image(value):
     return value if len(image) <= 256 * 1024 and image.startswith(signatures[prefix]) else ""
 
 
+def qr_status(result):
+    # Never forward upstream descriptions, URLs or exceptions to the workbench.
+    state = result.get("state")
+    reason = result.get("message")
+    account_id = result.get("account_id")
+    if state == "success" and isinstance(account_id, str) and re.fullmatch(r"[0-9]+", account_id):
+        return {"state": state, "message": "小米账号已绑定。"}
+    if state in ("waiting", "scanned"):
+        message = "等待授权中…"
+        if reason == "QR_RETRY":
+            message = "小米扫码服务暂时不可用，正在重试…"
+        if reason == "QR_CONFIRMING":
+            message = "已确认，正在获取音箱服务授权…"
+        return {"state": state, "message": message}
+    if state == "expired":
+        return {"state": state, "message": QR_MESSAGES["QR_TIMEOUT" if reason == "QR_TIMEOUT" else "QR_EXPIRED"]}
+    code = reason if isinstance(reason, str) and reason in QR_MESSAGES else "QR_INVALID"
+    return {"state": "error", "message": QR_MESSAGES[code], "errorCode": code}
+
+
 class Songloft:
     def __init__(self, engine, sandbox, *, logger=None, auth_http_fn=None):
         from local_music import LocalMusic

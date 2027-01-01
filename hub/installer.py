@@ -2076,6 +2076,12 @@ class HubInstaller:
         }
         return previous_state, compat
 
+    def check_install_identity(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
+        previous_state, compat = self.evaluate_install_compatibility(manifest, fingerprint, channel="manual")
+        if compat["status"].startswith("incompatible_"):
+            raise HubError(compat["message"], code="PLUGIN_DATA_INCOMPATIBLE", status_code=409)
+        return previous_state
+
     def install_artifact(
         self,
         bundle_path: Path,

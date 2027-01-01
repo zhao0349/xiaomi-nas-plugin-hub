@@ -1586,6 +1586,19 @@ class LoginRateLimiter:
             self._evict_buckets_locked(key, now)
             return True, 0, res_id, ""
 
+    def try_acquire(
+        self,
+        bucket_key: str,
+        *,
+        source_fingerprint: str | None = None,
+    ) -> tuple[bool, int, int]:
+        """Atomically reserve an attempt slot before slow password hashing (prevents parallel bypass)."""
+        allowed, retry_after, res_id, _scope = self.try_acquire_scoped(
+            bucket_key,
+            source_fingerprint=source_fingerprint,
+        )
+        return allowed, retry_after, res_id
+
     def commit_failure(self, bucket_key: str, reservation_id: int | None = None) -> int:
         now = self.clock()
         key = (bucket_key or "default")[:128]
