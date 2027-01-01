@@ -3769,6 +3769,61 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
 
+test('CloudSync demo supports in-place task update, filters, throttling, bidirectional direction, and paginated history', async () => {
+  const router = new DemoBackendRouter();
+  for (const pluginId of ['115sync', 'aliyundrivesync'] as const) {
+    const base = `/demo/${pluginId}/api/`;
+    const status = await (await router.handleFetch(base + 'status')).json();
+    assert.equal(status.ok, true);
+    assert.ok(status.tasks.length >= 2);
+    const target = status.tasks[0];
+
+    // Paginated history
+    const histRes = await router.handleFetch(`${base}tasks/history?taskId=${encodeURIComponent(target.id)}&page=1&pageSize=2`);
+    assert.equal(histRes.status, 200);
+    const hist = await histRes.json();
+    assert.equal(hist.ok, true);
+    assert.equal(hist.entries.length, 2);
+    assert.ok(hist.total >= 3);
+    assert.ok(hist.totalPages >= 2);
+    assert.equal(hist.hasMore, true);
+    assert.equal(typeof hist.entries[0].timestamp, 'number');
+    assert.ok(hist.entries[0].timestamp > 1_700_000_000);
+
+    // Non-structural update preserves completion state
+    const upd1 = await (
+      await router.handleFetch(base + 'tasks/update', {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          taskId: target.id,
+          name: `${target.name}（已编辑）`,
+          uploadLimitKbps: 512,
+          downloadLimitKbps: 1024,
+          filters: { excludeGlobs: ['*.tmp'], excludeExtensions: ['.log'], maxFileSizeBytes: 1048576 },
+        }),
+      })
+    ).json();
+    assert.equal(upd1.ok, true);
+    assert.equal(upd1.task.percent, target.percent);
+    assert.equal(upd1.task.uploadLimitKbps, 512);
+    assert.equal(upd1.task.downloadLimitKbps, 1024);
+
+    // Structural update (changing direction) resets progress
+    const upd2 = await (
+      await router.handleFetch(base + 'tasks/update', {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          taskId: target.id,
+          direction: 'upload',
+        }),
+      })
+    ).json();
+    assert.equal(upd2.ok, true);
+    assert.equal(upd2.task.direction, 'upload');
+    assert.equal(upd2.task.percent, 0);
+  }
+});
+
 test('NVR demo mock supports ONVIF LAN discovery, bounded RFC1918 range validation, and Profile S resolution', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/nvr/api/cameras/';
