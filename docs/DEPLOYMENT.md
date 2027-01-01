@@ -45,7 +45,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 早期联合 Release 及历史单插件 Release 中的签名附件仍可从对应标签获取；精简发版流程后，市场会统一根据在线签名清单中各插件记录的标签按需拉取安装。
 
-当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.6.1.md`、`sdk-v1.6.0.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
+当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 [`v1.6.1.md`](releases/v1.6.1.md)、[`sdk-v1.6.1.md`](releases/sdk-v1.6.1.md) 或 [`plugin-nvr-v0.1.2.md`](releases/plugin-nvr-v0.1.2.md)），发行流程会自动将其附入对应 Release 的版本说明中。
 
 所有正式发行均通过 GitHub 的 **Actions → Release → Run workflow**（选择 `main`）统一完成。默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；勾选 `publish` 后才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。[Actions 发版工作流](../.github/workflows/release.yml)
 
@@ -235,6 +235,8 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
 | `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。**需要在重装后继续使用原录像库和时间轴，请选择默认卸载**；清除配置后将删除索引和已登记录像库记录（重装无法直接复用非空旧目录），已有原片仍可通过文件管理器或 SMB 读取。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |
+| `micloudbackup` | 账号凭据、E2EE 密钥、任务配置与 SQLite 同步账本位于 `/data/backup/plugins/micloudbackup/state/`（权限 `0700`），默认卸载保留；`--clean-config` 清除该状态目录，不删除 `/nas/pool0` 中已备份的云端数据。 |
+| `songloft` | 曲库索引、歌单、小米账号授权与配置位于 `/data/backup/plugins/songloft/state/`，默认卸载保留；`--clean-config` 清除配置、账号绑定与曲库索引，数据池中的音乐原文件始终保留。 |
 | 独立外部扩展插件 | 配置与状态位于 `/data/backup/plugins/<id>/state/`（`XMHUB_STATE_DIR`），持久化数据位于 `/data/backup/plugins/<id>/data/`（`XMHUB_DATA_DIR`），默认卸载均保留。`--clean-config` 仅清 `state/`；`--clean-all` 连同清除 `data/`。当 `data/` 非空时，须清理至 `--clean-all` 才会重置该插件的 `storedDataVersion` 水位。 |
 
 ### 两档受控清理契约（`hub/installer.py` / CLI / Web 弹窗）
