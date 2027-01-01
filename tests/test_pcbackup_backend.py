@@ -3844,7 +3844,26 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertTrue(done_doc["job"]["serverConfirmedCompleted"])
                 self.assertEqual((host_target / "resume.bin").read_bytes(), payload)
 
-                # Late failed report from run-A must be ignored and must not alter confirmed completed state.
+                # Late completed_with_warnings report from run-A must be ignored and must not flip runId or confirmed state.
+                st_warn, warn_doc = _http_post_json(
+                    f"{base}/api/companion/job-state",
+                    {
+                        "jobId": jid,
+                        "phase": "completed_with_warnings",
+                        "runId": "run-A",
+                        "lastSyncAt": "A 提交后迟到部分完成",
+                        "reportSummary": {"backedUp": 1, "failed": 1},
+                    },
+                    comp_hdrs,
+                )
+                self.assertEqual(st_warn, 200)
+                self.assertTrue(warn_doc.get("ignored"))
+                self.assertEqual(warn_doc["job"]["status"], "completed")
+                self.assertEqual(warn_doc["job"]["phase"], "completed")
+                self.assertTrue(warn_doc["job"]["serverConfirmedCompleted"])
+                self.assertEqual(warn_doc["job"]["runId"], "run-B")
+
+                # Subsequent late failed report from run-A must still be ignored and must not alter confirmed completed state.
                 st_late, late_doc = _http_post_json(
                     f"{base}/api/companion/job-state",
                     {"jobId": jid, "phase": "failed", "runId": "run-A", "lastSyncAt": "A 提交后迟到失败"},

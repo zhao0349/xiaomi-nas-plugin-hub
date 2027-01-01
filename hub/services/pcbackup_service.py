@@ -4777,7 +4777,7 @@ class PcBackupBackend:
                         eff_phase = "completed_with_warnings"
 
                 incoming_run = str(run_id).strip() if isinstance(run_id, str) else ""
-                if not nas_paused and eff_phase == "failed":
+                if not nas_paused and eff_phase in ("failed", "completed_with_warnings"):
                     overlay = self._live_job_overlay.get(job_id)
                     current_run = (
                         str(overlay.get("runId") or "").strip()
