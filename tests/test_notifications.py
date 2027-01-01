@@ -348,6 +348,103 @@ class NotificationCenterTests(unittest.TestCase):
             self.assertNotIn("nvr:done-err", after_25h_ids)
             self.assertIn("hub:op:interrupted-1", after_25h_ids)
 
+    def test_stateless_plain_text_notice_retention_and_dismissal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "notifications-state.json"
+            clock = FakeClock(walltime=1_700_000_000.0)
+            owner_states: dict[str, tuple[bool, bool | None]] = {
+                "dockerctl": (True, True),
+            }
+
+            def probe(plugin_id: str, check_service: bool) -> tuple[bool, bool | None]:
+                installed, running = owner_states.get(plugin_id, (False, None))
+                return installed, (running if check_service else None)
+
+            center = NotificationCenter(
+                state_file=state_file,
+                owner_liveness_probe=probe,
+                wall_clock=clock.wall,
+            )
+
+            notice = center.upsert(
+                {
+                    "id": "hub:notice:storage-low",
+                    "ownerPluginId": "hub",
+                    "title": "存储空间提醒",
+                    "status": "notice",
+                    "detail": "数据池剩余空间不足 10%",
+                    "percent": 50,
+                    "progressMode": "determinate",
+                    "leaseMs": 30_000,
+                }
+            )
+            self.assertEqual(notice["status"], "notice")
+            self.assertIsNone(notice["percent"])
+            self.assertEqual(notice["progressMode"], "indeterminate")
+            self.assertIsNone(notice["leaseMs"])
+            self.assertIsNone(notice["finishedAtMs"])
+            self.assertFalse(center.heartbeat("hub:notice:storage-low", owner_plugin_id="hub"))
+
+            # Plugin-owned notice survives service stop, unlike active task
+            center.upsert(
+                {
+                    "id": "dockerctl:notice:compose",
+                    "ownerPluginId": "dockerctl",
+                    "title": "配置提醒",
+                    "status": "notice",
+                    "detail": "端口 8080 已被占用",
+                }
+            )
+            center.upsert(
+                {
+                    "id": "dockerctl:op:pull",
+                    "ownerPluginId": "dockerctl",
+                    "title": "拉取镜像",
+                    "status": "running",
+                }
+            )
+            center.upsert(
+                {
+                    "id": "dockerctl:op:done",
+                    "ownerPluginId": "dockerctl",
+                    "title": "镜像拉取完成",
+                    "status": "succeeded",
+                }
+            )
+            owner_states["dockerctl"] = (True, False)
+            center.run_gc(check_services=True)
+            visible_after_stop = {item["id"] for item in center.list_visible()}
+            self.assertNotIn("dockerctl:op:pull", visible_after_stop)
+            self.assertIn("dockerctl:op:done", visible_after_stop)
+            self.assertIn("dockerctl:notice:compose", visible_after_stop)
+            self.assertIn("hub:notice:storage-low", visible_after_stop)
+
+            # Survives Hub restart AND > 24h while succeeded task expires
+            clock.advance(25 * 3600)
+            reloaded = NotificationCenter(state_file=state_file, wall_clock=clock.wall)
+            visible_after_restart = {item["id"] for item in reloaded.list_visible()}
+            self.assertNotIn("dockerctl:op:done", visible_after_restart)
+            self.assertIn("hub:notice:storage-low", visible_after_restart)
+            self.assertIn("dockerctl:notice:compose", visible_after_restart)
+
+            # Individual dismissal persists and resists stale re-upsert
+            self.assertEqual(reloaded.dismiss(notification_id="hub:notice:storage-low"), 1)
+            self.assertNotIn("hub:notice:storage-low", {i["id"] for i in reloaded.list_visible()})
+            reloaded.upsert(
+                {
+                    "id": "hub:notice:storage-low",
+                    "ownerPluginId": "hub",
+                    "title": "存储空间提醒",
+                    "status": "notice",
+                    "detail": "数据池剩余空间不足 10%",
+                }
+            )
+            self.assertNotIn("hub:notice:storage-low", {i["id"] for i in reloaded.list_visible()})
+
+            # Bulk clearFinished also clears remaining clearable notice
+            self.assertEqual(reloaded.dismiss(clear_finished=True), 1)
+            self.assertEqual(reloaded.list_visible(), [])
+
     def test_gc_owner_eviction_stopped_service_and_lease_expiration(self) -> None:
         clock = FakeClock(walltime=1_700_000_000.0)
         owner_states: dict[str, tuple[bool, bool | None]] = {
