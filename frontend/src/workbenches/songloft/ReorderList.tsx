@@ -37,6 +37,7 @@ interface Props<T extends { id: number; title: string }> {
   items: T[];
   editing: boolean;
   disabled: boolean;
+  isActive?: (item: T) => boolean;
   render: (item: T, index: number) => ReactNode;
   onMove: (move: Move) => void;
 }
@@ -51,7 +52,7 @@ function scrollParent(node: HTMLElement): HTMLElement {
   return document.scrollingElement as HTMLElement;
 }
 
-export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, render, onMove }: Props<T>) {
+export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, isActive, render, onMove }: Props<T>) {
   const list = useRef<HTMLUListElement>(null);
   const drag = useRef<{ pointer: number; move: (y: number) => void; finish: (save: boolean) => void } | null>(null);
   const pendingFocus = useRef<{ songId: number; control: ReorderControl } | null>(null);
@@ -181,37 +182,40 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
   }
 
   return <>
-    <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => <li key={item.id}>
-      {render(item, index)}
-      {editing && <div className="sl-reorder-controls">
-        <button type="button" className="sl-move-btn" data-reorder-control="up"
-          disabled={disabled || index === 0}
-          aria-label={`上移《${item.title}》`} title="上移一位"
-          onClick={() => move(index, index - 1, 'up')}>
-          <HyperGlassIcon name="chevron-up" size={16} />
-        </button>
-        <button type="button" className="sl-move-btn" data-reorder-control="down"
-          disabled={disabled || index === items.length - 1}
-          aria-label={`下移《${item.title}》`} title="下移一位"
-          onClick={() => move(index, index + 1, 'down')}>
-          <HyperGlassIcon name="chevron-down" size={16} />
-        </button>
-        <button type="button" className="sl-grip" data-reorder-control="grip" disabled={disabled || items.length < 2}
-          aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
-          onPointerDown={event => start(event, index)}
-          onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
-          onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
-          onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-          onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-          onKeyDown={event => {
-            if (event.key === 'Escape') drag.current?.finish(false);
-            if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-            event.preventDefault();
-            const to = index + (event.key === 'ArrowUp' ? -1 : 1);
-            if (items[to]) move(index, to, 'grip');
-          }}><HyperGlassIcon name="menu-lines" size={19} /></button>
-      </div>}
-    </li>)}</ul>
+    <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => {
+      const active = isActive?.(item) ?? false;
+      return <li key={item.id} className={active ? 'sl-track-active' : undefined} aria-current={active ? 'true' : undefined}>
+        {render(item, index)}
+        {editing && <div className="sl-reorder-controls">
+          <button type="button" className="sl-move-btn" data-reorder-control="up"
+            disabled={disabled || index === 0}
+            aria-label={`上移《${item.title}》`} title="上移一位"
+            onClick={() => move(index, index - 1, 'up')}>
+            <HyperGlassIcon name="chevron-up" size={16} />
+          </button>
+          <button type="button" className="sl-move-btn" data-reorder-control="down"
+            disabled={disabled || index === items.length - 1}
+            aria-label={`下移《${item.title}》`} title="下移一位"
+            onClick={() => move(index, index + 1, 'down')}>
+            <HyperGlassIcon name="chevron-down" size={16} />
+          </button>
+          <button type="button" className="sl-grip" data-reorder-control="grip" disabled={disabled || items.length < 2}
+            aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
+            onPointerDown={event => start(event, index)}
+            onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
+            onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
+            onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+            onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+            onKeyDown={event => {
+              if (event.key === 'Escape') drag.current?.finish(false);
+              if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+              event.preventDefault();
+              const to = index + (event.key === 'ArrowUp' ? -1 : 1);
+              if (items[to]) move(index, to, 'grip');
+            }}><HyperGlassIcon name="menu-lines" size={19} /></button>
+        </div>}
+      </li>;
+    })}</ul>
     <p className="hg-sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
   </>;
 }
