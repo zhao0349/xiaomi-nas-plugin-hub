@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Playback } from './TransportControls';
 import {
+  resolveLibraryViewState,
+  resolveSelectedPlaylist,
+  type Playlist,
+  type Playlists,
+} from './libraryState';
+import {
   isTrackRowActive,
   resolveTrackRowState,
   resolveTransportPrimaryState,
@@ -206,4 +212,88 @@ test('resolves pending play and pending toggle states cleanly', () => {
   });
   assert.equal(pendingPlay.pendingPlay, true);
   assert.equal(pendingPlay.pendingText, '正在点播…');
+});
+
+test('coexists with empty, loading, and error library states without enabling invalid start', () => {
+  const canStartFrom = (list: Playlist | undefined) => Boolean(list?.count);
+  const emptyData: Playlists = { libraryId: null, playlists: [] };
+  const emptySelected = resolveSelectedPlaylist(emptyData, null);
+  assert.equal(emptySelected, undefined);
+  assert.equal(resolveLibraryViewState(emptyData, emptySelected, ''), 'empty');
+
+  const stoppedInEmpty = resolveTransportPrimaryState({
+    playback: makePlayback({ state: 'stopped' }),
+    pending: null,
+    canStart: canStartFrom(emptySelected),
+  });
+  assert.equal(stoppedInEmpty.action, 'start');
+  assert.equal(stoppedInEmpty.disabled, true);
+
+  const playingInEmpty = resolveTransportPrimaryState({
+    playback: makePlayback({ state: 'playing' }),
+    pending: null,
+    canStart: canStartFrom(emptySelected),
+  });
+  assert.equal(playingInEmpty.action, 'toggle');
+  assert.equal(playingInEmpty.disabled, false);
+  assert.equal(playingInEmpty.icon, 'pause');
+
+  const bufferingInEmpty = resolveTransportPrimaryState({
+    playback: makePlayback({ state: 'buffering' }),
+    pending: null,
+    canStart: canStartFrom(emptySelected),
+  });
+  assert.equal(bufferingInEmpty.action, 'wait');
+  assert.equal(bufferingInEmpty.disabled, true);
+  assert.equal(bufferingInEmpty.ariaBusy, true);
+
+  const loadingSelected = resolveSelectedPlaylist(null, null);
+  assert.equal(resolveLibraryViewState(null, loadingSelected, ''), 'loading');
+  assert.equal(resolveLibraryViewState(null, loadingSelected, '读取曲库失败'), 'error');
+
+  const stoppedOnError = resolveTransportPrimaryState({
+    playback: null,
+    pending: null,
+    canStart: canStartFrom(loadingSelected),
+  });
+  assert.equal(stoppedOnError.action, 'start');
+  assert.equal(stoppedOnError.disabled, true);
+});
+
+test('coexists with unselected custom-only playlists when libraryId is null', () => {
+  const customA: Playlist = { id: 2, name: '客厅晚安歌单', count: 3, isLibrary: false };
+  const customB: Playlist = { id: 3, name: '清晨通勤', count: 2, isLibrary: false };
+  const customOnlyData: Playlists = { libraryId: null, playlists: [customA, customB] };
+
+  const selected = resolveSelectedPlaylist(customOnlyData, null);
+  assert.equal(selected?.id, customA.id);
+  assert.equal(resolveLibraryViewState(customOnlyData, selected, ''), 'populated');
+
+  const matchingRow = resolveTrackRowState({
+    playback: makePlayback({ state: 'playing', playlistId: customA.id }),
+    list: selected!,
+    track,
+  });
+  assert.equal(matchingRow.active, true);
+  assert.equal(matchingRow.action, 'toggle');
+  assert.equal(matchingRow.actionIcon, 'pause');
+
+  const otherPlaylistPlaybackRow = resolveTrackRowState({
+    playback: makePlayback({ state: 'playing', playlistId: customB.id }),
+    list: selected!,
+    track,
+  });
+  assert.equal(otherPlaylistPlaybackRow.active, false);
+  assert.equal(otherPlaylistPlaybackRow.action, 'play');
+  assert.equal(otherPlaylistPlaybackRow.actionIcon, 'play');
+
+  const bufferingRow = resolveTrackRowState({
+    playback: makePlayback({ state: 'buffering', playlistId: customA.id }),
+    list: selected!,
+    track,
+  });
+  assert.equal(bufferingRow.active, true);
+  assert.equal(bufferingRow.buffering, true);
+  assert.equal(bufferingRow.action, 'wait');
+  assert.equal(bufferingRow.disabled, true);
 });
