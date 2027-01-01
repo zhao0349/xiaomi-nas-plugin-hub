@@ -21,6 +21,9 @@ import {
   computeLocateTaskFilterUpdates,
   hasUnmatchedRunTaskIds,
   resolveRunRowActionState,
+  resolveVerifyModalTriggerElementId,
+  shouldMarkVerifySessionSubmitted,
+  type VerifyModalSessionIdentity,
 } from './micloudbackup/runRecovery';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -118,6 +121,10 @@ export function MiCloudBackupWorkbench() {
   const [runStatusFilter, setRunStatusFilter] = useState<MiCloudRunStatusFilter>('all');
   const [runLimitSaving, setRunLimitSaving] = useState(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, 'run' | 'stop'>>({});
+  const [busyAccountIds, setBusyAccountIds] = useState<Record<string, boolean>>({});
+  const busyTaskIdsRef = useRef<Set<string>>(new Set());
+  const busyAccountIdsRef = useRef<Set<string>>(new Set());
 
   const { renderRebuildReport, reportModal } = useRebuildReport(tab === 'runs');
   const [compactRuns, setCompactRuns] = useState(() =>
@@ -128,19 +135,8 @@ export function MiCloudBackupWorkbench() {
     const mq = window.matchMedia('(max-width: 768px)');
     const update = () => setCompactRuns(mq.matches);
     update();
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', update);
-      return () => {
-        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', update);
-      };
-    }
-    if (typeof mq.addListener === 'function') {
-      mq.addListener(update);
-      return () => {
-        if (typeof mq.removeListener === 'function') mq.removeListener(update);
-      };
-    }
-    return undefined;
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
   }, []);
 
   const toggleRunExpanded = useCallback((runId: string) => {
@@ -165,6 +161,13 @@ export function MiCloudBackupWorkbench() {
   const [failedModalRunId, setFailedModalRunId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [verifySourceRunId, setVerifySourceRunId] = useState<string | null>(null);
+  const [verifySessionId, setVerifySessionId] = useState(0);
+  const verifySessionRef = useRef<VerifyModalSessionIdentity>({
+    sessionId: 0,
+    sourceRunId: null,
+  });
+  const [verifyActionSubmitted, setVerifyActionSubmitted] = useState(false);
+  const verifyActionSubmittedRef = useRef(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [locateSeq, setLocateSeq] = useState(0);
   const [tasksSnapshotStale, setTasksSnapshotStale] = useState(false);
@@ -485,6 +488,9 @@ export function MiCloudBackupWorkbench() {
     ) : null;
 
   const handleRefreshAccount = async (acct: MiCloudAccountSummary) => {
+    if (busyAccountIdsRef.current.has(acct.accountId)) return;
+    busyAccountIdsRef.current.add(acct.accountId);
+    setBusyAccountIds((prev) => ({ ...prev, [acct.accountId]: true }));
     try {
       await mcbPost('accounts/refresh', { accountId: acct.accountId });
       toast(`已刷新账号「${acct.nickname}」状态`);
@@ -492,6 +498,13 @@ export function MiCloudBackupWorkbench() {
     } catch (e) {
       toast(e instanceof Error ? e.message : '刷新账号失败');
       await refreshState(true);
+    } finally {
+      busyAccountIdsRef.current.delete(acct.accountId);
+      setBusyAccountIds((prev) => {
+        const next = { ...prev };
+        delete next[acct.accountId];
+        return next;
+      });
     }
   };
 
@@ -601,7 +614,12 @@ export function MiCloudBackupWorkbench() {
             className="hg-btn hg-btn-sm hg-btn-primary"
             disabled={verifyDisabled}
             onClick={() => {
+              const nextSessionId = verifySessionRef.current.sessionId + 1;
+              verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: run.runId };
+              setVerifySessionId(nextSessionId);
               setVerifySourceRunId(run.runId);
+              verifyActionSubmittedRef.current = false;
+              setVerifyActionSubmitted(false);
               setVerifyTaskId(run.taskId);
             }}
             data-testid={verifyBtnId}
@@ -653,13 +671,24 @@ export function MiCloudBackupWorkbench() {
     );
   };
 
-  const handleTaskAction = async (path: string, task: MiCloudTaskSummary, successMsg: string) => {
+  const handleTaskAction = async (path: 'tasks/run' | 'tasks/stop', task: MiCloudTaskSummary, successMsg: string) => {
+    if (busyTaskIdsRef.current.has(task.id)) return;
+    const action: 'run' | 'stop' = path === 'tasks/stop' ? 'stop' : 'run';
+    busyTaskIdsRef.current.add(task.id);
+    setBusyTaskIds((prev) => ({ ...prev, [task.id]: action }));
     try {
       await mcbPost(path, { taskId: task.id });
       toast(successMsg);
       await refreshState(true);
     } catch (e) {
       toast(e instanceof Error ? e.message : '任务操作失败');
+    } finally {
+      busyTaskIdsRef.current.delete(task.id);
+      setBusyTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
     }
   };
 
@@ -906,6 +935,9 @@ export function MiCloudBackupWorkbench() {
                           : isCalllog
                             ? 'mcb-badge-calllog'
                             : 'mcb-badge-primary';
+                const busyAction = busyTaskIds[task.id];
+                const isTaskBusy = Boolean(busyAction);
+                const busyLabel = busyAction === 'stop' ? '停止中…' : '提交中…';
                 return (
                   <article
                     key={task.id}
@@ -994,21 +1026,24 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-primary"
-                            disabled={legacyRebuild}
+                            disabled={legacyRebuild || isTaskBusy}
+                            aria-busy={isTaskBusy || undefined}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
                             id={`mcb-run-task-${task.id}`}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
-                            {task.rebuildPending ? '继续重建' : '立即备份'}
+                            {isTaskBusy ? busyLabel : task.rebuildPending ? '继续重建' : '立即备份'}
                           </button>
                         ) : (
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
+                            disabled={isTaskBusy}
+                            aria-busy={isTaskBusy || undefined}
                             id={`mcb-run-task-${task.id}`}
                             onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
                           >
-                            停止
+                            {isTaskBusy ? busyLabel : '停止'}
                           </button>
                         )}
                         <button
@@ -1016,7 +1051,12 @@ export function MiCloudBackupWorkbench() {
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => {
+                            const nextSessionId = verifySessionRef.current.sessionId + 1;
+                            verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+                            setVerifySessionId(nextSessionId);
                             setVerifySourceRunId(null);
+                            verifyActionSubmittedRef.current = false;
+                            setVerifyActionSubmitted(false);
                             setVerifyTaskId(task.id);
                           }}
                           id={`mcb-verify-btn-${task.id}`}
@@ -1229,6 +1269,7 @@ export function MiCloudBackupWorkbench() {
                 const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
                 const needUnlock = acct.e2eeStatus === 'open' && !acct.e2eeUnlocked;
                 const rtMeta = realtimeStatusMeta(acct.realtimeStatus);
+                const isAccountBusy = Boolean(busyAccountIds[acct.accountId]);
                 return (
                   <article key={acct.accountId} className="mcb-card" data-testid={`mcb-account-card-${acct.accountId}`}>
                     <div className="mcb-card-header">
@@ -1281,9 +1322,12 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
+                          disabled={isAccountBusy}
+                          aria-busy={isAccountBusy || undefined}
+                          data-testid={`mcb-refresh-account-${acct.accountId}`}
                           onClick={() => void handleRefreshAccount(acct)}
                         >
-                          刷新状态
+                          {isAccountBusy ? '刷新中…' : '刷新状态'}
                         </button>
                         <button
                           type="button"
@@ -1617,27 +1661,74 @@ export function MiCloudBackupWorkbench() {
       <VerifyModal
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
-        triggerElementId={verifySourceRunId ? `mcb-run-verify-btn-${verifySourceRunId}` : undefined}
-        onClose={() => {
+        triggerElementId={resolveVerifyModalTriggerElementId(verifySourceRunId, verifyActionSubmitted)}
+        onLocateTask={verifyTask && verifySourceRunId ? () => {
+          const targetId = verifyTask.id;
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          locateTask(targetId);
+        } : undefined}
+        onClose={() => {
+          const closedTaskId = verifyTask?.id ?? verifyTaskId ?? '';
+          const closedRunId = verifySourceRunId;
+          const closedTriggerId = resolveVerifyModalTriggerElementId(
+            closedRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
+          setVerifyTaskId(null);
+          setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
+          if (closedRunId && typeof window !== 'undefined' && typeof document !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, closedTaskId, {
+                runId: closedRunId,
+                triggerElementId: closedTriggerId,
+              });
+            });
+          }
         }}
         onOpenFailedItems={(targetTask) => {
           const sourceRunId = tab === 'runs' ? verifySourceRunId : null;
+          const handoffTriggerId = resolveVerifyModalTriggerElementId(
+            sourceRunId,
+            verifyActionSubmittedRef.current,
+          );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          verifyActionSubmittedRef.current = false;
+          setVerifyActionSubmitted(false);
           openFailedModal(
             targetTask.id,
             tab === 'runs' ? 'runs' : 'tasks',
-            sourceRunId
-              ? `mcb-run-verify-btn-${sourceRunId}`
-              : tab === 'runs'
+            handoffTriggerId
+              ?? (tab === 'runs'
                 ? undefined
-                : `mcb-failed-btn-${targetTask.id}`,
+                : `mcb-failed-btn-${targetTask.id}`),
             sourceRunId,
           );
         }}
         onActionSubmitted={(msg) => {
+          if (
+            shouldMarkVerifySessionSubmitted(verifySessionRef.current, {
+              sessionId: verifySessionId,
+              sourceRunId: verifySourceRunId,
+            })
+          ) {
+            verifyActionSubmittedRef.current = true;
+            setVerifyActionSubmitted(true);
+          }
           toast(msg);
           void refreshState(true);
         }}

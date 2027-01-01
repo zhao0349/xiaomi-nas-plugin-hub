@@ -754,13 +754,79 @@ def _open_regular_file_rb(file_path: Path) -> BinaryIO:
         raise
 
 
+_SHA1_HEX_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+
+
 def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_identity_fields(st: os.stat_result) -> dict[str, int]:
+    st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns = _file_identity(st)
+    return {
+        "st_dev": int(st_dev),
+        "st_ino": int(st_ino),
+        "st_size": int(st_size),
+        "st_mtime_ns": int(st_mtime_ns),
+        "st_ctime_ns": int(st_ctime_ns),
+    }
+
+
+def _record_matches_file_identity(record: dict[str, Any], st: os.stat_result) -> bool:
+    st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns = _file_identity(st)
+    for key, want in (
+        ("st_dev", int(st_dev)),
+        ("st_ino", int(st_ino)),
+        ("st_size", int(st_size)),
+        ("st_mtime_ns", int(st_mtime_ns)),
+        ("st_ctime_ns", int(st_ctime_ns)),
+    ):
+        val = record.get(key)
+        if not isinstance(val, int) or isinstance(val, bool) or val != want:
+            return False
+    return True
+
+
+def _valid_sha1_upper(raw: Any) -> str:
+    text = str(raw or "").strip()
+    return text.upper() if _SHA1_HEX_RE.fullmatch(text) else ""
+
+
+def _confirm_remote_upload_entry(
+    dir_idx: dict[str, Any],
+    done_rec: dict[str, Any],
+    leaf_name: str,
+    file_size: int,
+    expected_sha1: str,
+) -> bool:
+    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+    if saved_fid:
+        matched_by_id = dir_idx["by_fid"].get(saved_fid)
+        return (
+            isinstance(matched_by_id, dict)
+            and matched_by_id["size"] == file_size
+            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == expected_sha1)
+        )
+    for r_item in dir_idx["by_name"].get(leaf_name, ()):
+        if (
+            r_item["size"] == file_size
+            and (not r_item["sha1"] or r_item["sha1"] == expected_sha1)
+        ):
+            return True
+    return False
 
 
 def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
     if not stat.S_ISREG(st.st_mode) or _file_identity(st) != _file_identity(expected):
         raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试")
+
+
+def _require_same_file_path(file_path: Path, expected: os.stat_result) -> None:
+    try:
+        current_st = os.lstat(file_path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试") from exc
+    _require_same_file(current_st, expected)
 
 
 def _verify_part(
@@ -1816,8 +1882,15 @@ class CloudProviderGateway(Protocol):
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
-        """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
+        """Execute a real resumable upload or download batch with 64 KiB streaming buffers.
+
+        Regular incremental uploads (verify_content=False) may fast-skip re-reading unchanged local
+        files when persisted stat identity and live remote confirmation match. Callers requesting
+        explicit full content verification (verify_content=True) bypass the stat cache and always
+        read local file bytes.
+        """
 
 
 INTERNAL_STAGING_DIR_NAMES = frozenset(
@@ -3200,6 +3273,7 @@ class Open115TransferAdapter:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
         only_rel_paths: set[str] | None = None,
         finalize_progress: bool = True,
         skip_exclusion_record: bool = False,
@@ -3277,7 +3351,6 @@ class Open115TransferAdapter:
             for rel_posix, file_path, file_size, file_identity in local_entries:
                 if not guard.is_live():
                     return {"aborted": True, "offsetBytes": global_cursor}
-                file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
                 sess_key = f"115-up-{rel_posix}"
                 saved_sess = (
                     guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
@@ -3295,39 +3368,35 @@ class Open115TransferAdapter:
                 target_cid = folder_cache[parent_rel]
                 leaf_name = rel_obj.name
 
-                # Skip ONLY files whose `(rel_posix, size, sha1, parentDirId)` AND live remote file entry match
+                # Fast-skip unchanged files in regular incremental runs using stored stat identity
+                # + live remote confirmation without reading local bytes; explicit full content
+                # verification (verify_content=True) always reads file bytes instead of trusting cache.
                 done_rec = completed_files.get(rel_posix)
-                remote_confirmed = False
-                if (
+                done_sha1 = _valid_sha1_upper(done_rec.get("sha1")) if isinstance(done_rec, dict) else ""
+                done_candidate = (
                     isinstance(done_rec, dict)
-                    and int(done_rec.get("size", -1)) == file_size
-                    and str(done_rec.get("sha1") or "").upper() == file_sha1
-                    and str(done_rec.get("parentDirId") or "") == target_cid
                     and not isinstance(saved_sess, dict)
-                ):
+                    and _safe_int(done_rec.get("size"), -1) == file_size
+                    and bool(done_sha1)
+                    and str(done_rec.get("parentDirId") or "") == target_cid
+                )
+                stat_matched = (
+                    not verify_content
+                    and done_candidate
+                    and _record_matches_file_identity(done_rec, file_identity)
+                )
+                remote_confirmed = False
+                if stat_matched:
+                    assert isinstance(done_rec, dict)
                     if target_cid not in remote_dir_cache:
                         remote_dir_cache[target_cid] = self._list_remote_file_index(access_token, target_cid)
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
-                    dir_idx = remote_dir_cache[target_cid]
-                    if saved_fid:
-                        matched_by_id = dir_idx["by_fid"].get(saved_fid)
-                        if (
-                            isinstance(matched_by_id, dict)
-                            and matched_by_id["size"] == file_size
-                            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
-                        ):
-                            remote_confirmed = True
-                    else:
-                        for r_item in dir_idx["by_name"].get(leaf_name, ()):
-                            if (
-                                r_item["size"] == file_size
-                                and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
-                            ):
-                                remote_confirmed = True
-                                break
+                    remote_confirmed = _confirm_remote_upload_entry(
+                        remote_dir_cache[target_cid], done_rec, leaf_name, file_size, done_sha1
+                    )
                 if remote_confirmed:
+                    _require_same_file_path(file_path, file_identity)
                     global_cursor += file_size
                     pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                     if pct_done != last_skip_pct:
@@ -3335,6 +3404,31 @@ class Open115TransferAdapter:
                         if not progress_callback(pct_done, global_cursor, False):
                             return {"aborted": True, "offsetBytes": global_cursor}
                     continue
+
+                file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
+                if done_candidate and not stat_matched and done_sha1 == file_sha1:
+                    assert isinstance(done_rec, dict)
+                    if target_cid not in remote_dir_cache:
+                        remote_dir_cache[target_cid] = self._list_remote_file_index(access_token, target_cid)
+                        if not guard.is_live():
+                            return {"aborted": True, "offsetBytes": global_cursor}
+                    if _confirm_remote_upload_entry(
+                        remote_dir_cache[target_cid], done_rec, leaf_name, file_size, file_sha1
+                    ):
+                        refreshed_rec = {
+                            **done_rec,
+                            "sha1": file_sha1,
+                            **_file_identity_fields(file_identity),
+                        }
+                        if not ledger_state.record_completed(rel_posix, refreshed_rec):
+                            return {"aborted": True, "offsetBytes": global_cursor}
+                        global_cursor += file_size
+                        pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                        if pct_done != last_skip_pct:
+                            last_skip_pct = pct_done
+                            if not progress_callback(pct_done, global_cursor, False):
+                                return {"aborted": True, "offsetBytes": global_cursor}
+                        continue
                 if rel_posix in completed_files:
                     if not ledger_state.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
@@ -3445,6 +3539,7 @@ class Open115TransferAdapter:
                             "size": file_size,
                             "sha1": file_sha1,
                             "parentDirId": target_cid,
+                            **_file_identity_fields(file_identity),
                         }
                         if rapid_fid:
                             rec_115["remoteFileId"] = rapid_fid
@@ -3513,6 +3608,7 @@ class Open115TransferAdapter:
                         "size": 0,
                         "sha1": file_sha1,
                         "parentDirId": target_cid,
+                        **_file_identity_fields(file_identity),
                     }
                     zero_fid = str(cb_data.get("file_id") or cb_data.get("fid") or "").strip()
                     if zero_fid:
@@ -3700,6 +3796,7 @@ class Open115TransferAdapter:
                     "size": file_size,
                     "sha1": file_sha1,
                     "parentDirId": target_cid,
+                    **_file_identity_fields(file_identity),
                 }
                 if cb_fid:
                     done_meta_115["remoteFileId"] = cb_fid
@@ -4275,6 +4372,7 @@ class AliyunDriveOpenTransferAdapter:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
         only_rel_paths: set[str] | None = None,
         finalize_progress: bool = True,
         skip_exclusion_record: bool = False,
@@ -4353,7 +4451,6 @@ class AliyunDriveOpenTransferAdapter:
             for rel_posix, file_path, file_size, file_identity in local_entries:
                 if not guard.is_live():
                     return {"aborted": True, "offsetBytes": global_cursor}
-                file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
 
                 sess_key = f"ali-up-{rel_posix}"
                 saved_sess = (
@@ -4373,41 +4470,38 @@ class AliyunDriveOpenTransferAdapter:
                         return {"aborted": True, "offsetBytes": global_cursor}
                 parent_folder_id = folder_cache[parent_rel]
 
+                # Fast-skip unchanged files in regular incremental runs using stored stat identity
+                # + live remote confirmation without reading local bytes; explicit full content
+                # verification (verify_content=True) always reads file bytes instead of trusting cache.
                 done_rec = completed_files.get(rel_posix)
-                remote_confirmed = False
-                if (
+                done_sha1 = _valid_sha1_upper(done_rec.get("sha1")) if isinstance(done_rec, dict) else ""
+                done_candidate = (
                     isinstance(done_rec, dict)
-                    and int(done_rec.get("size", -1)) == file_size
-                    and str(done_rec.get("sha1") or "").upper() == file_sha1
+                    and not isinstance(saved_sess, dict)
+                    and _safe_int(done_rec.get("size"), -1) == file_size
+                    and bool(done_sha1)
                     and str(done_rec.get("driveId") or "") == drive_id
                     and str(done_rec.get("parentDirId") or "") == parent_folder_id
-                    and not isinstance(saved_sess, dict)
-                ):
+                )
+                stat_matched = (
+                    not verify_content
+                    and done_candidate
+                    and _record_matches_file_identity(done_rec, file_identity)
+                )
+                remote_confirmed = False
+                if stat_matched:
+                    assert isinstance(done_rec, dict)
                     if parent_folder_id not in remote_dir_cache:
                         remote_dir_cache[parent_folder_id] = self._list_remote_file_index(
                             access_token, drive_id, parent_folder_id
                         )
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
-                    dir_idx = remote_dir_cache[parent_folder_id]
-                    if saved_fid:
-                        matched_by_id = dir_idx["by_fid"].get(saved_fid)
-                        if (
-                            isinstance(matched_by_id, dict)
-                            and matched_by_id["size"] == file_size
-                            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
-                        ):
-                            remote_confirmed = True
-                    else:
-                        for r_item in dir_idx["by_name"].get(rel_obj.name, ()):
-                            if (
-                                r_item["size"] == file_size
-                                and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
-                            ):
-                                remote_confirmed = True
-                                break
+                    remote_confirmed = _confirm_remote_upload_entry(
+                        remote_dir_cache[parent_folder_id], done_rec, rel_obj.name, file_size, done_sha1
+                    )
                 if remote_confirmed:
+                    _require_same_file_path(file_path, file_identity)
                     global_cursor += file_size
                     pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                     if pct_done != last_skip_pct:
@@ -4415,6 +4509,33 @@ class AliyunDriveOpenTransferAdapter:
                         if not progress_callback(pct_done, global_cursor, False):
                             return {"aborted": True, "offsetBytes": global_cursor}
                     continue
+
+                file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
+                if done_candidate and not stat_matched and done_sha1 == file_sha1:
+                    assert isinstance(done_rec, dict)
+                    if parent_folder_id not in remote_dir_cache:
+                        remote_dir_cache[parent_folder_id] = self._list_remote_file_index(
+                            access_token, drive_id, parent_folder_id
+                        )
+                        if not guard.is_live():
+                            return {"aborted": True, "offsetBytes": global_cursor}
+                    if _confirm_remote_upload_entry(
+                        remote_dir_cache[parent_folder_id], done_rec, rel_obj.name, file_size, file_sha1
+                    ):
+                        refreshed_rec = {
+                            **done_rec,
+                            "sha1": file_sha1,
+                            **_file_identity_fields(file_identity),
+                        }
+                        if not ali_up_ledger.record_completed(rel_posix, refreshed_rec):
+                            return {"aborted": True, "offsetBytes": global_cursor}
+                        global_cursor += file_size
+                        pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                        if pct_done != last_skip_pct:
+                            last_skip_pct = pct_done
+                            if not progress_callback(pct_done, global_cursor, False):
+                                return {"aborted": True, "offsetBytes": global_cursor}
+                        continue
                 if rel_posix in completed_files:
                     if not ali_up_ledger.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
@@ -4532,6 +4653,7 @@ class AliyunDriveOpenTransferAdapter:
                                 "driveId": drive_id,
                                 "parentDirId": parent_folder_id,
                                 "remoteFileId": file_id,
+                                **_file_identity_fields(file_identity),
                             },
                         ):
                             return {"aborted": True, "offsetBytes": global_cursor}
@@ -4681,6 +4803,7 @@ class AliyunDriveOpenTransferAdapter:
                         "driveId": drive_id,
                         "parentDirId": parent_folder_id,
                         "remoteFileId": comp_fid,
+                        **_file_identity_fields(file_identity),
                     },
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
@@ -5704,6 +5827,7 @@ class RealHttpCloudProviderGateway:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
         if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已失效，无法执行同步任务")
@@ -5739,6 +5863,7 @@ class RealHttpCloudProviderGateway:
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
                     io_guard=io_guard,
+                    verify_content=verify_content,
                 )
             return adapter_115.execute_download(
                 access_token=access_token,
@@ -5780,6 +5905,7 @@ class RealHttpCloudProviderGateway:
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
                     io_guard=io_guard,
+                    verify_content=verify_content,
                 )
             return adapter_ali.execute_download(
                 access_token=access_token,
