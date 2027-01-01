@@ -588,7 +588,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                             _send_json_resp(self, 200, {"file_id": "fld-race-up", "type": "folder"})
                         else:
                             parts = [{"part_number": p["part_number"], "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}"} for p in body.get("part_info_list") or []]
-                            _send_json_resp(self, 200, {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts})
+                            _send_json_resp(self, 200, {"drive_id": "drv-race", "parent_file_id": "fld-race-up",
+                                "file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts})
                     else:
                         _send_json_resp(self, 404, {"code": "NotFound"})
 
@@ -847,11 +848,18 @@ class CloudSyncBackendTest(unittest.TestCase):
                                 act_n = f"{stem} ({n}){dot}{ext}"; n += 1
                         fid = f"fid-{len(st['remote_files']) + len(st['pending_up']) + 1}"
                         uid = f"up-{fid}"
-                        st["pending_up"][uid] = {"file_id": fid, "name": act_n, "size": int(body.get("size") or 0), "sha1": str(body.get("content_hash") or "").upper(), "buf": bytearray()}
-                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "file_name": act_n, "rapid_upload": False, "part_info_list": [{"part_number": 1, "upload_url": f"{st['url']}/upload/{uid}"}]})
+                        st["pending_up"][uid] = {"file_id": fid, "name": act_n, "buf": bytearray()}
+                        _send_json_resp(self, 200, {"drive_id": "drv-1", "parent_file_id": "dir-sync", "status": None,
+                            "file_id": fid, "upload_id": uid, "file_name": act_n, "rapid_upload": False,
+                            "part_info_list": [{"part_number": 1, "upload_url": f"{st['url']}/upload/{uid}"}]})
                     elif self.path == "/adrive/v1.0/openFile/complete":
-                        meta = st["pending_up"].pop(str(body.get("upload_id") or ""))
-                        entry = {"file_id": meta["file_id"], "name": meta["name"], "type": "file", "size": meta["size"], "content_hash_name": "sha1", "content_hash": meta["sha1"]}
+                        meta = st["pending_up"].pop(str(body.get("upload_id") or ""), None)
+                        if meta is None:
+                            _send_json_resp(self, 404, {"code": "UploadIdNotExist"}); return
+                        data = bytes(meta["buf"])
+                        entry = {"drive_id": "drv-1", "parent_file_id": "dir-sync", "file_id": meta["file_id"],
+                                 "name": meta["name"], "type": "file", "size": len(data),
+                                 "content_hash_name": "sha1", "content_hash": hashlib.sha1(data).hexdigest()}
                         st["remote_files"].append(entry)
                         _send_json_resp(self, 200, entry)
                     else:
@@ -1067,6 +1075,10 @@ class CloudSyncBackendTest(unittest.TestCase):
                                 _send_json_resp(self, 200, {"file_id": "fld-r", "type": "folder"})
                             else:
                                 _send_json_resp(self, 200, {"file_id": "fid-r", "rapid_upload": True})
+                        elif self.path == "/adrive/v1.0/openFile/get" and body["file_id"] == "fid-r":
+                            _send_json_resp(self, 200, {"file_id": "fid-r", "type": "file", "name": "doc.txt",
+                                "drive_id": "drv-r", "parent_file_id": "fld-r",
+                                "size": len(b"refresh-payload"), "content_hash": hashlib.sha1(b"refresh-payload").hexdigest()})
                         else:
                             _send_json_resp(self, 404, {})
 
@@ -1394,7 +1406,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 fn = f"Pano_{idx:05d}_{'M' * 40}.ARW"
                 (album / fn).write_bytes(pay)
                 pre_map[f"{sub1}/{sub2}/{fn}"] = {"size": len(pay), "sha1": pay_sha1, "driveId": long_drv, "parentDirId": long_fld}
-                remote_items.append({"file_id": f"pf-{idx}", "parent_file_id": long_fld, "name": fn, "type": "file", "size": len(pay), "content_hash_name": "sha1", "content_hash": pay_sha1.lower()})
+                remote_items.append({"drive_id": long_drv, "file_id": f"pf-{idx}", "parent_file_id": long_fld, "name": fn, "type": "file", "size": len(pay), "content_hash_name": "sha1", "content_hash": pay_sha1.lower()})
             tail_pay, head_pay = b"TAIL-IMG", b"HEAD-IMG"
             (album / "zzz-tail.arw").write_bytes(tail_pay)
 
@@ -1460,13 +1472,17 @@ class CloudSyncBackendTest(unittest.TestCase):
                             block_tail[0] = False; tail_ent.set(); tail_rel.wait(timeout=5.0)
                         seq[0] += 1; fid, uid = f"f-{seq[0]}", f"u-{seq[0]}"
                         up_n[uid], up_p[uid] = fn, str(body.get("parent_file_id") or "")
-                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": [{"part_number": p["part_number"], "upload_url": f"{srv_u[0]}/oss-lg/up/{uid}/{p['part_number']}"} for p in body.get("part_info_list", [])]})
+                        _send_json_resp(self, 200, {"drive_id": long_drv, "parent_file_id": up_p[uid],
+                            "file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": [{"part_number": p["part_number"], "upload_url": f"{srv_u[0]}/oss-lg/up/{uid}/{p['part_number']}"} for p in body.get("part_info_list", [])]})
                     elif self.path == "/adrive/v1.0/openFile/complete":
                         uid = str(body.get("upload_id") or ""); fn = up_n[uid]
                         blob = b"".join(v for _, v in sorted(up_bufs[uid].items()))
                         up_names.append(fn); up_blobs[fn] = blob
-                        lg_by_p.setdefault(up_p[uid], []).append({"file_id": str(body["file_id"]), "parent_file_id": up_p[uid], "name": fn, "type": "file", "size": len(blob), "content_hash_name": "sha1", "content_hash": hashlib.sha1(blob).hexdigest()})
+                        lg_by_p.setdefault(up_p[uid], []).append({"drive_id": long_drv, "file_id": str(body["file_id"]), "parent_file_id": up_p[uid], "name": fn, "type": "file", "size": len(blob), "content_hash_name": "sha1", "content_hash": hashlib.sha1(blob).hexdigest()})
                         _send_json_resp(self, 200, {"file_id": body["file_id"], "name": fn})
+                    elif self.path == "/adrive/v1.0/openFile/get":
+                        entry = next(f for files in lg_by_p.values() for f in files if f["file_id"] == body["file_id"])
+                        _send_json_resp(self, 200, entry)
                     else:
                         _send_json_resp(self, 404, {})
 
@@ -2360,6 +2376,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                                 items.append({"file_id": _ensure_folder_id(sub_p), "name": d, "type": "folder", "size": 0})
                             for name, meta in files:
                                 items.append({
+                                    "drive_id": "drv-1",
+                                    "parent_file_id": pid,
                                     "file_id": meta["fid"],
                                     "name": name,
                                     "type": "file",
@@ -2388,8 +2406,10 @@ class CloudSyncBackendTest(unittest.TestCase):
                             seq[0] += 1
                             uid = f"u-{seq[0]}"
                             fid = f"fid-{seq[0]}"
-                            up_pending[uid] = {"rel": rel, "fid": fid, "parts": {}}
+                            up_pending[uid] = {"rel": rel, "fid": fid, "parent_id": parent_id, "parts": {}}
                             _send_json_resp(self, 200, {
+                                "drive_id": "drv-1",
+                                "parent_file_id": parent_id,
                                 "file_id": fid,
                                 "upload_id": uid,
                                 "rapid_upload": False,
@@ -2404,7 +2424,16 @@ class CloudSyncBackendTest(unittest.TestCase):
                             info = up_pending[uid]
                             blob = b"".join(v for _, v in sorted(info["parts"].items()))
                             fid = _put_cloud(info["rel"], blob, int(time.time()), fid=info["fid"])
-                            _send_json_resp(self, 200, {"file_id": fid, "name": info["rel"].rsplit("/", 1)[-1]})
+                            _send_json_resp(self, 200, {
+                                "drive_id": "drv-1",
+                                "parent_file_id": info["parent_id"],
+                                "file_id": fid,
+                                "name": info["rel"].rsplit("/", 1)[-1],
+                                "type": "file",
+                                "size": len(blob),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(blob).hexdigest(),
+                            })
                             return
                         _send_json_resp(self, 404, {})
 

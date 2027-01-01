@@ -792,30 +792,6 @@ def _valid_sha1_upper(raw: Any) -> str:
     return text.upper() if _SHA1_HEX_RE.fullmatch(text) else ""
 
 
-def _confirm_remote_upload_entry(
-    dir_idx: dict[str, Any],
-    done_rec: dict[str, Any],
-    leaf_name: str,
-    file_size: int,
-    expected_sha1: str,
-) -> bool:
-    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
-    if saved_fid:
-        matched_by_id = dir_idx["by_fid"].get(saved_fid)
-        return (
-            isinstance(matched_by_id, dict)
-            and matched_by_id["size"] == file_size
-            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == expected_sha1)
-        )
-    for r_item in dir_idx["by_name"].get(leaf_name, ()):
-        if (
-            r_item["size"] == file_size
-            and (not r_item["sha1"] or r_item["sha1"] == expected_sha1)
-        ):
-            return True
-    return False
-
-
 def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
     if not stat.S_ISREG(st.st_mode) or _file_identity(st) != _file_identity(expected):
         raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试")
@@ -3028,6 +3004,25 @@ def _parse_oss_initiate_upload_id(xml_bytes: bytes) -> str:
     raise CloudProviderError("provider_error", "OSS 分片初始化响应缺少 UploadId")
 
 
+def _upload_size(value: Any) -> int:
+    # Do not coerce booleans or fractional sizes to a matching byte count.
+    return _safe_int(value) if isinstance(value, (str, int)) else -1
+
+
+def _remote_upload_matches(
+    index: dict[str, Any], file_id: str, name: str, size: int, sha1: str
+) -> bool:
+    # A stale ID must not be rescued by an unrelated same-name file.
+    candidates = (index["by_fid"].get(file_id),) if file_id else index["by_name"].get(name, ())
+    return any(
+        entry is not None
+        and entry["name"] == name
+        and entry["size"] == size
+        and (entry["sha1"] == sha1 or (size == 0 and not entry["sha1"]))
+        for entry in candidates
+    )
+
+
 class Open115TransferAdapter:
     """Authentic 115 Open API (`proapi.115.com` + Aliyun OSS callback) transfer implementation."""
 
@@ -3149,10 +3144,7 @@ class Open115TransferAdapter:
             if not fname:
                 continue
             raw_size = item.get("fs") if item.get("fs") is not None else item.get("file_size")
-            try:
-                fsize = int(raw_size) if raw_size is not None else -1
-            except (TypeError, ValueError):
-                fsize = -1
+            fsize = _upload_size(raw_size)
             fid = str(item.get("fid") or item.get("file_id") or "").strip()
             entry = {
                 "fid": fid,
@@ -3376,7 +3368,7 @@ class Open115TransferAdapter:
                 done_candidate = (
                     isinstance(done_rec, dict)
                     and not isinstance(saved_sess, dict)
-                    and _safe_int(done_rec.get("size"), -1) == file_size
+                    and _upload_size(done_rec.get("size")) == file_size
                     and bool(done_sha1)
                     and str(done_rec.get("parentDirId") or "") == target_cid
                 )
@@ -3392,8 +3384,9 @@ class Open115TransferAdapter:
                         remote_dir_cache[target_cid] = self._list_remote_file_index(access_token, target_cid)
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    remote_confirmed = _confirm_remote_upload_entry(
-                        remote_dir_cache[target_cid], done_rec, leaf_name, file_size, done_sha1
+                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                    remote_confirmed = _remote_upload_matches(
+                        remote_dir_cache[target_cid], saved_fid, leaf_name, file_size, done_sha1
                     )
                 if remote_confirmed:
                     _require_same_file_path(file_path, file_identity)
@@ -3412,8 +3405,9 @@ class Open115TransferAdapter:
                         remote_dir_cache[target_cid] = self._list_remote_file_index(access_token, target_cid)
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    if _confirm_remote_upload_entry(
-                        remote_dir_cache[target_cid], done_rec, leaf_name, file_size, file_sha1
+                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                    if _remote_upload_matches(
+                        remote_dir_cache[target_cid], saved_fid, leaf_name, file_size, file_sha1
                     ):
                         refreshed_rec = {
                             **done_rec,
@@ -3436,7 +3430,7 @@ class Open115TransferAdapter:
                 resuming_multipart = (
                     isinstance(saved_sess, dict)
                     and saved_sess.get("sha1") == file_sha1
-                    and _safe_int(saved_sess.get("fileSize"), -1) == file_size
+                    and _upload_size(saved_sess.get("fileSize")) == file_size
                     and saved_sess.get("targetCid") == target_cid
                     and bool(saved_sess.get("uploadId"))
                 )
@@ -4307,6 +4301,72 @@ class AliyunDriveOpenTransferAdapter:
         )
         return upload_url
 
+    @staticmethod
+    def _upload_name(receipt: dict[str, Any], known_name: str = "") -> str:
+        # auto_rename may assign the name at create or only report it at completion.
+        for field in ("file_name", "name"):
+            name = receipt.get(field)
+            if name is None:
+                continue
+            if not isinstance(name, str) or not name.strip() or (known_name and name != known_name):
+                raise CloudProviderError("provider_error", "阿里云盘上传回执文件名不一致")
+            known_name = name
+        return known_name
+
+    def _confirmed_upload_record(
+        self, access_token: str, receipt: dict[str, Any], *,
+        drive_id: str, parent_id: str, file_id: str, local_name: str,
+        size: int, sha1: str, remote_name: str = "", from_create: bool = False,
+    ) -> dict[str, Any]:
+        """Never replace an existing object. Only fill missing evidence with a read by ID."""
+        existing = from_create and receipt.get("exist") is True
+        for queried in (False, True):
+            if (
+                receipt.get("file_id") != file_id
+                or receipt.get("type", "file") != "file"
+                or ("drive_id" in receipt and receipt["drive_id"] != drive_id)
+                or ("parent_file_id" in receipt and receipt["parent_file_id"] != parent_id)
+            ):
+                raise CloudProviderError("provider_error", "阿里云盘上传回执文件或目录不一致")
+            if "status" in receipt and receipt["status"] != "available":
+                raise CloudProviderError("provider_error", "阿里云盘文件尚未确认可用")
+            remote_name = self._upload_name(receipt, remote_name)
+            if existing and remote_name and remote_name != local_name:
+                raise CloudProviderError("provider_error", "阿里云盘已存在的文件名不一致")
+            remote_size = receipt.get("size")
+            if remote_size is not None and _upload_size(remote_size) != size:
+                raise CloudProviderError("provider_error", "阿里云盘上传回执大小不一致")
+            algorithm = str(receipt.get("content_hash_name") or "sha1").strip().lower()
+            digest = str(receipt.get("content_hash") or "").strip().upper()
+            if algorithm != "sha1" or (digest and digest != sha1):
+                raise CloudProviderError("provider_error", "阿里云盘上传回执 SHA-1 不一致")
+            content_ok = bool(digest) or (size == 0 and remote_size is not None)
+            identified = bool(remote_name) and receipt.get("type") == "file" and remote_size is not None
+            # complete does not promise parent_file_id or status. get returns both
+            # location IDs, but like complete it need not include status.
+            if queried:
+                evidence = "drive_id" in receipt and "parent_file_id" in receipt and identified
+            elif from_create:
+                evidence = all(k in receipt for k in ("drive_id", "parent_file_id", "status"))
+            else:
+                evidence = "drive_id" in receipt
+            if content_ok and evidence and (not existing or identified):
+                break
+            if queried:
+                raise CloudProviderError("provider_error", "阿里云盘上传回执缺少文件校验信息")
+            receipt = self._post_alipan(
+                "/adrive/v1.0/openFile/get", access_token,
+                {"drive_id": drive_id, "file_id": file_id},
+                required_keys=("drive_id", "file_id", "parent_file_id", "type", "size"),
+            )
+        record = {
+            "size": size, "sha1": sha1, "driveId": drive_id,
+            "parentDirId": parent_id, "remoteFileId": file_id,
+        }
+        if remote_name and remote_name != local_name:
+            record["remoteName"] = remote_name
+        return record
+
     def _list_remote_file_index(
         self, access_token: str, drive_id: str, folder_id: str
     ) -> dict[str, Any]:
@@ -4334,15 +4394,19 @@ class AliyunDriveOpenTransferAdapter:
             for item in items:
                 if not isinstance(item, dict) or str(item.get("type") or "").strip() != "file":
                     continue
+                if (
+                    ("status" in item and item["status"] != "available")
+                    or item.get("drive_id") != drive_id
+                    or item.get("parent_file_id") != folder_id
+                ):
+                    continue
                 fname = str(item.get("name") or "")
                 if not fname:
                     continue
-                try:
-                    fsize = int(item["size"]) if item.get("size") is not None else -1
-                except (TypeError, ValueError):
-                    fsize = -1
-                hash_name = str(item.get("content_hash_name") or "sha1").lower()
-                c_hash = str(item.get("content_hash") or "").strip().upper() if hash_name == "sha1" else ""
+                fsize = _upload_size(item.get("size"))
+                if str(item.get("content_hash_name") or "sha1").strip().lower() != "sha1":
+                    continue
+                c_hash = str(item.get("content_hash") or "").strip().upper()
                 fid = str(item.get("file_id") or "").strip()
                 entry = {
                     "fid": fid,
@@ -4478,7 +4542,7 @@ class AliyunDriveOpenTransferAdapter:
                 done_candidate = (
                     isinstance(done_rec, dict)
                     and not isinstance(saved_sess, dict)
-                    and _safe_int(done_rec.get("size"), -1) == file_size
+                    and _upload_size(done_rec.get("size")) == file_size
                     and bool(done_sha1)
                     and str(done_rec.get("driveId") or "") == drive_id
                     and str(done_rec.get("parentDirId") or "") == parent_folder_id
@@ -4497,8 +4561,12 @@ class AliyunDriveOpenTransferAdapter:
                         )
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    remote_confirmed = _confirm_remote_upload_entry(
-                        remote_dir_cache[parent_folder_id], done_rec, rel_obj.name, file_size, done_sha1
+                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                    expected_remote_name = done_rec.get("remoteName")
+                    if not isinstance(expected_remote_name, str) or not expected_remote_name:
+                        expected_remote_name = rel_obj.name
+                    remote_confirmed = _remote_upload_matches(
+                        remote_dir_cache[parent_folder_id], saved_fid, expected_remote_name, file_size, done_sha1
                     )
                 if remote_confirmed:
                     _require_same_file_path(file_path, file_identity)
@@ -4519,8 +4587,12 @@ class AliyunDriveOpenTransferAdapter:
                         )
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
-                    if _confirm_remote_upload_entry(
-                        remote_dir_cache[parent_folder_id], done_rec, rel_obj.name, file_size, file_sha1
+                    saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                    expected_remote_name = done_rec.get("remoteName")
+                    if not isinstance(expected_remote_name, str) or not expected_remote_name:
+                        expected_remote_name = rel_obj.name
+                    if _remote_upload_matches(
+                        remote_dir_cache[parent_folder_id], saved_fid, expected_remote_name, file_size, file_sha1
                     ):
                         refreshed_rec = {
                             **done_rec,
@@ -4537,6 +4609,10 @@ class AliyunDriveOpenTransferAdapter:
                                 return {"aborted": True, "offsetBytes": global_cursor}
                         continue
                 if rel_posix in completed_files:
+                    # A crash after saving a new session can leave only the older
+                    # committed manifest and no partialFiles entry for this path.
+                    if rel_posix not in active_partials:
+                        saved_sess = guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     if not ali_up_ledger.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
 
@@ -4545,7 +4621,7 @@ class AliyunDriveOpenTransferAdapter:
                     and saved_sess.get("driveId") == drive_id
                     and saved_sess.get("parentFolderId") == parent_folder_id
                     and saved_sess.get("sha1") == file_sha1
-                    and _safe_int(saved_sess.get("fileSize"), -1) == file_size
+                    and _upload_size(saved_sess.get("fileSize")) == file_size
                     and bool(saved_sess.get("fileId"))
                     and bool(saved_sess.get("uploadId"))
                 )
@@ -4589,6 +4665,8 @@ class AliyunDriveOpenTransferAdapter:
                     assert isinstance(saved_sess, dict)
                     file_id = str(saved_sess["fileId"])
                     upload_id = str(saved_sess["uploadId"])
+                    saved_name = saved_sess.get("remoteName")
+                    remote_name = saved_name if isinstance(saved_name, str) else ""
                 else:
                     create_res = self._post_alipan(
                         "/adrive/v1.0/openFile/create",
@@ -4609,54 +4687,18 @@ class AliyunDriveOpenTransferAdapter:
                     file_id = str(create_res.get("file_id") or "").strip()
                     if not file_id:
                         raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
-                    is_rapid = create_res.get("rapid_upload") is True
-                    is_exist = create_res.get("exist") is True
-                    if is_rapid or is_exist:
-                        if is_rapid:
-                            rapid_hash_name = str(create_res.get("content_hash_name") or "sha1").strip().lower()
-                            rapid_hash = str(create_res.get("content_hash") or "").strip().upper()
-                            if rapid_hash and (rapid_hash_name != "sha1" or rapid_hash != file_sha1):
-                                raise CloudProviderError(
-                                    "provider_error",
-                                    f"阿里云盘秒传校验哈希不一致: {rel_obj.name}",
-                                )
-                        else:
-                            meta_doc = create_res
-                            if "content_hash" not in meta_doc or "size" not in meta_doc:
-                                meta_doc = self._post_alipan(
-                                    "/adrive/v1.0/openFile/get",
-                                    access_token,
-                                    {"drive_id": drive_id, "file_id": file_id},
-                                    required_keys=("file_id",),
-                                )
-                            meta_type = str(meta_doc.get("type") or "file").strip()
-                            meta_size = _safe_int(meta_doc.get("size"), -1)
-                            meta_hash_name = str(meta_doc.get("content_hash_name") or "sha1").strip().lower()
-                            meta_hash = str(meta_doc.get("content_hash") or "").strip().upper()
-                            if (
-                                meta_type != "file"
-                                or meta_size != file_size
-                                or meta_hash_name != "sha1"
-                                or meta_hash != file_sha1
-                            ):
-                                raise CloudProviderError(
-                                    "provider_error",
-                                    f"阿里云盘远端已存在同名条目且内容校验不一致: {rel_obj.name}",
-                                )
+                    if create_res.get("exist") is True or create_res.get("rapid_upload") is True:
+                        record = {
+                            **self._confirmed_upload_record(
+                                access_token, create_res, drive_id=drive_id, parent_id=parent_folder_id,
+                                file_id=file_id, local_name=rel_obj.name, size=file_size, sha1=file_sha1, from_create=True,
+                            ),
+                            **_file_identity_fields(file_identity),
+                        }
+                        if not ali_up_ledger.record_completed(rel_posix, record):
+                            return {"aborted": True, "offsetBytes": global_cursor}
                         guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                         active_partials.discard(rel_posix)
-                        if not ali_up_ledger.record_completed(
-                            rel_posix,
-                            {
-                                "size": file_size,
-                                "sha1": file_sha1,
-                                "driveId": drive_id,
-                                "parentDirId": parent_folder_id,
-                                "remoteFileId": file_id,
-                                **_file_identity_fields(file_identity),
-                            },
-                        ):
-                            return {"aborted": True, "offsetBytes": global_cursor}
                         guard.record_transfer_event(
                             path=rel_posix,
                             direction="upload",
@@ -4669,6 +4711,12 @@ class AliyunDriveOpenTransferAdapter:
                             return {"aborted": True, "offsetBytes": global_cursor}
                         continue
 
+                    if create_res.get("type", "file") != "file":
+                        raise CloudProviderError("provider_error", "阿里云盘创建的条目不是文件")
+                    # A new multipart session can have status: null before the first PUT.
+                    if create_res.get("drive_id") != drive_id or create_res.get("parent_file_id") != parent_folder_id:
+                        raise CloudProviderError("provider_error", "阿里云盘创建上传会话的云盘或目录不一致")
+                    remote_name = self._upload_name(create_res)
                     upload_id = str(create_res.get("upload_id") or "").strip()
                     if not upload_id:
                         raise CloudProviderError("provider_error", "阿里云盘创建分片上传未返回 upload_id")
@@ -4681,26 +4729,26 @@ class AliyunDriveOpenTransferAdapter:
                                     allowed_origins=self._allowed_test_origins,
                                 )
                             )
-                    completed_parts = set()
-                    if not guard.save_upload_state(
-                        sess_key,
-                        {
-                            "driveId": drive_id,
-                            "parentFolderId": parent_folder_id,
-                            "fileId": file_id,
-                            "uploadId": upload_id,
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "partBytes": part_bytes,
-                            "completedParts": [],
-                        },
-                        upload_state_factory=upload_state_factory,
-                    ):
+
+                session: dict[str, Any] = {
+                    "driveId": drive_id,
+                    "parentFolderId": parent_folder_id,
+                    "fileId": file_id,
+                    "uploadId": upload_id,
+                    "sha1": file_sha1,
+                    "fileSize": file_size,
+                    "partBytes": part_bytes,
+                    "completedParts": sorted(completed_parts),
+                }
+                if remote_name:
+                    session["remoteName"] = remote_name
+                if not resuming_file:
+                    if not guard.save_upload_state(sess_key, session, upload_state_factory=upload_state_factory):
                         return {"aborted": True, "offsetBytes": global_cursor}
-                    if rel_posix not in active_partials:
-                        active_partials.add(rel_posix)
-                        if not ali_up_ledger.flush_header_if_changed():
-                            return {"aborted": True, "offsetBytes": global_cursor}
+                if rel_posix not in active_partials:
+                    active_partials.add(rel_posix)
+                    if not ali_up_ledger.flush_header_if_changed():
+                        return {"aborted": True, "offsetBytes": global_cursor}
 
                 try:
                     for part_num in range(1, num_parts + 1):
@@ -4750,20 +4798,8 @@ class AliyunDriveOpenTransferAdapter:
                             ) from exc
 
                         completed_parts.add(part_num)
-                        if not guard.save_upload_state(
-                            sess_key,
-                            {
-                                "driveId": drive_id,
-                                "parentFolderId": parent_folder_id,
-                                "fileId": file_id,
-                                "uploadId": upload_id,
-                                "sha1": file_sha1,
-                                "fileSize": file_size,
-                                "partBytes": part_bytes,
-                                "completedParts": sorted(completed_parts),
-                            },
-                            upload_state_factory=upload_state_factory,
-                        ):
+                        session["completedParts"] = sorted(completed_parts)
+                        if not guard.save_upload_state(sess_key, session, upload_state_factory=upload_state_factory):
                             return {"aborted": True, "offsetBytes": global_cursor + part_offset}
                         done_in_file = part_offset + part_len
                         pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
@@ -4782,31 +4818,19 @@ class AliyunDriveOpenTransferAdapter:
                         active_partials.discard(rel_posix)
                         ali_up_ledger.flush_header_if_changed()
                     raise
-                comp_fid = str(comp_res.get("file_id") or "").strip()
-                if comp_fid != file_id:
-                    raise CloudProviderError("provider_error", "阿里云盘合并完成回执 file_id 不一致")
-                if comp_res.get("size") is not None and _parse_provider_int(
-                    comp_res["size"], field_name="size"
-                ) != file_size:
-                    raise CloudProviderError("provider_error", "阿里云盘合并完成回执大小不一致")
-                comp_hash = str(comp_res.get("content_hash") or "").strip().upper()
-                if comp_hash and (str(comp_res.get("content_hash_name") or "sha1").strip().lower() != "sha1"
-                                  or comp_hash != file_sha1):
-                    raise CloudProviderError("provider_error", "阿里云盘合并完成回执 SHA-1 不一致")
+                record = {
+                    **self._confirmed_upload_record(
+                        access_token, comp_res, drive_id=drive_id, parent_id=parent_folder_id,
+                        file_id=file_id, local_name=rel_obj.name, size=file_size, sha1=file_sha1,
+                        remote_name=remote_name,
+                    ),
+                    **_file_identity_fields(file_identity),
+                }
+                # Keep the resumable ID until the verified receipt is durable.
+                if not ali_up_ledger.record_completed(rel_posix, record) or not ali_up_ledger.flush():
+                    return {"aborted": True, "offsetBytes": global_cursor}
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
-                if not ali_up_ledger.record_completed(
-                    rel_posix,
-                    {
-                        "size": file_size,
-                        "sha1": file_sha1,
-                        "driveId": drive_id,
-                        "parentDirId": parent_folder_id,
-                        "remoteFileId": comp_fid,
-                        **_file_identity_fields(file_identity),
-                    },
-                ):
-                    return {"aborted": True, "offsetBytes": global_cursor}
                 guard.record_transfer_event(
                     path=rel_posix,
                     direction="upload",
