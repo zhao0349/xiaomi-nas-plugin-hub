@@ -215,6 +215,7 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
                 peer_stage_alive_during_work = stage.is_dir()
 
             with (
+                patch("scripts.verify_release.os.cpu_count", return_value=2),
                 patch("scripts.verify_release.verify_catalog_integrity", return_value=metadata),
                 patch("scripts.verify_release._smoke_verify_vendored_runtime", side_effect=fake_smoke),
             ):
