@@ -1640,7 +1640,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             cdp.call("Input.insertText", {"text": "家庭备份盘-已编辑"})
             snap("10a_desktop_chromium_webdav_edit_conn_light", "desktop_chromium")
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-conn-save-btn\"]')?.click()")
-            wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]'))""", 6.0)
+            wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]') && document.querySelector('[data-testid^="webdav-run-task-"]:not(:disabled)'))""", 6.0)
             webdav_edit_conn_ok = bool(wd_edit_modal_ok and wd_edit_saved_ok)
             cdp.eval_js("""document.querySelector('[data-testid^="webdav-run-task-"]').click()""")
             wd_running = wait_u("""document.querySelector('[data-testid^="webdav-run-task-"]')?.textContent.includes('同步中')""", 6.0)
