@@ -96,6 +96,7 @@ import {
   realtimeStatusMeta,
   runStatusMeta,
   recorderCategoryLabel,
+  resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
   shouldAllowRunMessageExpand,
   taskTypeLabel,
@@ -3066,6 +3067,46 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(
     formatBatchTaskActionToast('delete', { succeeded: 0, skippedActive: 0, failed: 1 }),
     '删除失败（1 个任务未能删除）',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', { succeeded: 1, skippedActive: 0, failed: 0 }),
+    '已将 1 个任务加入失败项重试队列',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 1,
+      skippedActive: 1,
+      failed: 0,
+      skippedNoFailed: 2,
+      skippedRebuildPending: 1,
+    }),
+    '已将 1 个任务加入失败项重试队列，1 个已在运行或排队中，2 个无失败项已跳过，1 个待完成重建已跳过',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 0,
+      skippedActive: 0,
+      failed: 0,
+      skippedNoFailed: 2,
+    }),
+    '2 个无失败项已跳过',
+  );
+
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 1 }),
+    { label: '上次运行成功', tone: 'warning' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 0 }),
+    { label: '成功', tone: 'success' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'running', lastRunStatus: 'succeeded', failedCount: 2 }),
+    { label: '运行中', tone: 'primary' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'partial', failedCount: 1 }),
+    { label: '部分失败', tone: 'warning' },
   );
 
   const toolbarMetrics = {

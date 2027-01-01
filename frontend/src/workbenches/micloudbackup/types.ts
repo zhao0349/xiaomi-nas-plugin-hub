@@ -722,7 +722,17 @@ export function shouldAllowRunMessageExpand(message: string | null | undefined):
   return trimmed.length > 0 && (trimmed.includes('\n') || trimmed.length > 36);
 }
 
-export type MiCloudBatchTaskAction = 'run' | 'verify_quick' | 'verify_deep' | 'delete';
+export type MiCloudBatchTaskAction = 'run' | 'retry_failed' | 'verify_quick' | 'verify_deep' | 'delete';
+
+export function resolveBatchTaskStatusMeta(
+  task: Pick<MiCloudTaskSummary, 'runtimeState' | 'lastRunStatus' | 'failedCount'>,
+): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } {
+  const idle = task.runtimeState === 'idle';
+  if (idle && task.lastRunStatus === 'succeeded' && task.failedCount > 0) {
+    return { label: '上次运行成功', tone: 'warning' };
+  }
+  return runStatusMeta(idle ? task.lastRunStatus : task.runtimeState);
+}
 
 export function toggleTaskSelection(selectedIds: readonly string[], taskId: string): string[] {
   if (selectedIds.includes(taskId)) {
@@ -749,9 +759,21 @@ export function pruneTaskSelection(
 
 export function formatBatchTaskActionToast(
   action: MiCloudBatchTaskAction,
-  summary: { succeeded: number; skippedActive: number; failed: number },
+  summary: {
+    succeeded: number;
+    skippedActive: number;
+    failed: number;
+    skippedNoFailed?: number;
+    skippedRebuildPending?: number;
+  },
 ): string {
-  const { succeeded, skippedActive, failed } = summary;
+  const {
+    succeeded,
+    skippedActive,
+    failed,
+    skippedNoFailed = 0,
+    skippedRebuildPending = 0,
+  } = summary;
   if (action === 'delete') {
     if (succeeded > 0 && failed === 0) {
       return `已删除 ${succeeded} 个备份任务（NAS 已备份文件保持不变）`;
@@ -762,17 +784,25 @@ export function formatBatchTaskActionToast(
     return `删除失败（${failed} 个任务未能删除）`;
   }
   const label =
-    action === 'verify_deep'
-      ? '深度校验队列'
-      : action === 'verify_quick'
-        ? '快速校验队列'
-        : '备份队列';
+    action === 'retry_failed'
+      ? '失败项重试队列'
+      : action === 'verify_deep'
+        ? '深度校验队列'
+        : action === 'verify_quick'
+          ? '快速校验队列'
+          : '备份队列';
   const parts: string[] = [];
   if (succeeded > 0) {
     parts.push(`已将 ${succeeded} 个任务加入${label}`);
   }
   if (skippedActive > 0) {
     parts.push(`${skippedActive} 个已在运行或排队中`);
+  }
+  if (skippedNoFailed > 0) {
+    parts.push(`${skippedNoFailed} 个无失败项已跳过`);
+  }
+  if (skippedRebuildPending > 0) {
+    parts.push(`${skippedRebuildPending} 个待完成重建已跳过`);
   }
   if (failed > 0) {
     parts.push(`${failed} 个失败`);
