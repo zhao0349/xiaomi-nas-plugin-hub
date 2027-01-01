@@ -125,32 +125,43 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
     onAllSettled,
   } = handlers;
 
+  const isStale = () =>
+    request.signal.aborted || !isMounted() || !isCurrentRequest();
+
   try {
     const statusPromise = fetchStatus(request.signal);
     const enginePromise = fetchEngine(request.signal);
 
-    try {
-      const statusRes = await statusPromise;
-      if (request.signal.aborted || !isMounted()) {
-        request.abort();
-        return false;
+    const handleStatus = async (): Promise<boolean> => {
+      try {
+        const statusRes = await statusPromise;
+        if (isStale()) {
+          return false;
+        }
+        return onStatusResolved(statusRes);
+      } finally {
+        if (!isStale()) {
+          onTaskListSettled();
+        }
       }
-      if (!onStatusResolved(statusRes)) {
-        request.abort();
-        return false;
-      }
-    } finally {
-      if (isCurrentRequest() && isMounted()) {
-        onTaskListSettled();
-      }
-    }
+    };
 
-    const engineRes = await enginePromise;
-    if (request.signal.aborted || !isMounted()) {
+    const handleEngine = async (): Promise<void> => {
+      const engineRes = await enginePromise;
+      if (isStale()) {
+        return;
+      }
+      onEngineResolved(engineRes);
+    };
+
+    const [statusSettled] = await Promise.allSettled([
+      handleStatus(),
+      handleEngine(),
+    ]);
+    if (isStale()) {
       return false;
     }
-    onEngineResolved(engineRes);
-    return true;
+    return statusSettled.status === 'fulfilled' && statusSettled.value;
   } finally {
     if (isCurrentRequest()) {
       onAllSettled();
