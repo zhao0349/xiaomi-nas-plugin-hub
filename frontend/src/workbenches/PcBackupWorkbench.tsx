@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -108,6 +109,7 @@ function OpenCompanionLink() {
 }
 
 export const PcBackupWorkbench: React.FC = () => {
+  const confirmAction = useConfirmAction();
   const [devices, setDevices] = useState<PcBackupDeviceItem[]>([]);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>([]);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
@@ -581,10 +583,10 @@ export const PcBackupWorkbench: React.FC = () => {
   const handleJobAction = async (
     jobId: string,
     action: 'trigger' | 'full_verify' | 'pause' | 'resume' | 'delete',
-  ) => {
+  ): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      return;
+      return '缺少 PC 备份后端会话上下文，无法执行任务操作。';
     }
     setMutationBusy(true);
     setActionError(null);
@@ -594,8 +596,9 @@ export const PcBackupWorkbench: React.FC = () => {
         action,
       });
       if (!res.ok) {
-        setActionError(res.error || '操作 PC 备份任务失败');
-        return;
+        const errMsg = res.error || '操作 PC 备份任务失败';
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveJobsLight({ advanceSeq: true });
       const msgMap: Record<typeof action, string> = {
@@ -606,6 +609,7 @@ export const PcBackupWorkbench: React.FC = () => {
         delete: '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）',
       };
       toast(msgMap[action]);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -1120,10 +1124,23 @@ export const PcBackupWorkbench: React.FC = () => {
                       {job.status === 'paused' ? '继续' : '暂停'}
                     </button>
                     <button
+                      id={`pcbackup-delete-${job.id}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
-                      onClick={() => void handleJobAction(job.id, 'delete')}
+                      onClick={() => {
+                        confirmAction.requestConfirm({
+                          modalId: 'pcbackup-confirm-delete-job-modal',
+                          title: '删除 PC 备份任务',
+                          subtitle: `${job.pcName} · ${job.sourceName || job.sourcePath}`,
+                          warning:
+                            '删除后将移除该 PC 增量备份任务配置并停止后续自动同步；已经写入小米 NAS 存储池的历史备份文件会完整保留，不会被删除。',
+                          confirmLabel: '确认删除任务',
+                          busyLabel: '正在删除任务…',
+                          triggerElementId: `pcbackup-delete-${job.id}`,
+                          onConfirm: () => handleJobAction(job.id, 'delete'),
+                        });
+                      }}
                       data-testid={`pcbackup-delete-${job.id}`}
                     >
                       删除
@@ -1441,6 +1458,8 @@ export const PcBackupWorkbench: React.FC = () => {
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };
