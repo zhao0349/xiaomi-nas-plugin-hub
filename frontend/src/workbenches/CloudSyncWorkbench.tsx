@@ -1993,6 +1993,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 <SegmentedControl
                   role="radiogroup"
                   ariaLabel="云盘同步方向"
+                  layout="equal"
+                  wrapOnCompact
                   value={newTaskDirection}
                   onChange={(nextId) => {
                     const nextDir = nextId as CloudSyncDirection;

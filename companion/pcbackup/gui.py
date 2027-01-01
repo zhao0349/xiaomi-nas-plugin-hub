@@ -511,9 +511,12 @@ class CompanionAppWindow:
 
         filters = self._card(self.tab_settings, 12)
         filters.pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(filters, text="文件过滤", style="Section.TLabel").pack(anchor="w")
-        self._wrapped(filters, text="用逗号分隔要跳过的文件模式。普通隐藏文件默认备份，.del 文件始终跳过。",
-                      style="Muted.TLabel").pack(fill=tk.X, pady=(1, 5))
+        ttk.Label(filters, text="过滤规则", style="Section.TLabel").pack(anchor="w")
+        self._wrapped(
+            filters,
+            text="用逗号分隔规则：无尾斜杠仅匹配文件（如 *.tmp、logs/*.log），以 / 结尾（如 cache/、logs/cache/）排除目录及其子树。普通隐藏文件默认备份，.del 文件始终跳过。",
+            style="Muted.TLabel",
+        ).pack(fill=tk.X, pady=(1, 5))
         row = ttk.Frame(filters)
         row.pack(fill=tk.X)
         self.filter_patterns_var = tk.StringVar()
