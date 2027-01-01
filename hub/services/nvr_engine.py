@@ -1048,6 +1048,29 @@ class ManagedNvrEngine:
         streams = self._inputs(payload, previous, probe=True)
         return {"probed": _probe_pair(streams)}
 
+    def saved_camera_hosts(self) -> dict[str, dict[str, str]]:
+        hosts: dict[str, dict[str, str]] = {}
+        with self.lock:
+            for row in self.config["cameras"].values():
+                streams = self._streams(row)
+                main_url = (streams.get("main") or {}).get("url", "")
+                if not main_url:
+                    continue
+                host = (urlsplit(main_url).hostname or "").strip().lower()
+                if host and host not in hosts:
+                    hosts[host] = {"id": row["id"], "name": row["name"]}
+        return hosts
+
+    def discover_cameras(self, payload):
+        from .nvr_onvif import discover_cameras as _discover_onvif_cameras
+
+        return _discover_onvif_cameras(payload, existing_hosts=self.saved_camera_hosts())
+
+    def resolve_onvif_camera(self, payload):
+        from .nvr_onvif import resolve_onvif_camera as _resolve_onvif_camera
+
+        return _resolve_onvif_camera(payload)
+
     def _write_streams(self, streams):
         atomic_write_private_json(self.secrets_file, dict(self.secrets, streams=streams))
         self.secrets["streams"] = streams
