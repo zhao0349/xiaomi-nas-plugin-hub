@@ -5408,6 +5408,294 @@ test('FailedItemsModal renders h3 section headings and links per-item conflict e
   assert.doesNotMatch(resolvedHtml, /此项不支持当前批量选择，请指定单项处理方式。/);
 });
 
+test('VerifyModal renders 返回原任务 footer button before 关闭 only when onLocateTask is provided', async () => {
+  const { VerifyModal } = await import('../workbenches/micloudbackup/VerifyModal');
+  const sampleTask = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 1,
+    lastRunAt: 0,
+    lastRunStatus: 'partial' as const,
+    lastRunMessage: '校验完成（存在异常）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+
+  const withLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      onClose: () => {},
+      onLocateTask: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.match(
+    withLocateHtml,
+    /<button type="button" class="hg-btn" data-testid="mcb-verify-locate-task-btn">返回原任务<\/button>/,
+  );
+  const locateIdx = withLocateHtml.indexOf('data-testid="mcb-verify-locate-task-btn"');
+  const closeIdx = withLocateHtml.indexOf('>关闭</button>');
+  const submitIdx = withLocateHtml.indexOf('data-testid="mcb-repair-submit-btn"');
+  assert.ok(locateIdx > -1 && closeIdx > locateIdx && submitIdx > closeIdx);
+
+  const withoutLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      onClose: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.doesNotMatch(withoutLocateHtml, /mcb-verify-locate-task-btn/);
+  assert.doesNotMatch(withoutLocateHtml, /返回原任务/);
+});
+
+test('restoreFailedModalFallbackFocus falls back to same-row locate button when VerifyModal trigger unmounts after full repair', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let locateFocused = 0;
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        locateFocused += 1;
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      }),
+      true,
+    );
+    assert.equal(locateFocused, 1);
+    assert.equal(fakeDoc.activeElement, locateBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('resolveVerifyModalTriggerElementId prefers stable locate button after runs-sourced submit so delayed refresh unmount keeps focus off BODY', async () => {
+  const { resolveVerifyModalTriggerElementId } = await import('../workbenches/micloudbackup/runRecovery');
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  assert.equal(resolveVerifyModalTriggerElementId(null, false), undefined);
+  assert.equal(resolveVerifyModalTriggerElementId(null, true), undefined);
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', false),
+    'mcb-run-verify-btn-run_demo_4',
+  );
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', true),
+    'mcb-run-locate-btn-run_demo_4',
+  );
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let verifyMounted = true;
+    const verifyBtn = {
+      id: 'mcb-run-verify-btn-run_demo_4',
+      get isConnected() {
+        return verifyMounted;
+      },
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = verifyBtn;
+      },
+    };
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const otherBtn = {
+      id: 'mcb-refresh-btn',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = otherBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '#mcb-run-verify-btn-run_demo_4:not(:disabled)') {
+          return verifyMounted ? verifyBtn : null;
+        }
+        if (
+          selector === '#mcb-run-locate-btn-run_demo_4:not(:disabled)' ||
+          selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)'
+        ) {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // Closing without submitting restores to the original verify button while it is still mounted.
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', false),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, verifyBtn);
+
+    // Closing after submitting repair while refreshState(true) is still in-flight (verifyBtn still mounted)
+    // lands directly on the stable locate button, so delayed refresh unmounting verifyBtn never drops focus to BODY.
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // Simulate delayed refreshState(true) completing and unmounting verifyBtn.
+    verifyMounted = false;
+    if (fakeDoc.activeElement === verifyBtn) {
+      fakeDoc.activeElement = body;
+    }
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // If the user actively moved focus elsewhere, fallback recovery does not steal focus.
+    fakeDoc.activeElement = otherBtn;
+    restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+      runId: 'run_demo_4',
+      triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+    });
+    assert.equal(fakeDoc.activeElement, otherBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('shouldMarkVerifySessionSubmitted isolates late submit callback from a closed modal session', async () => {
+  const {
+    resolveVerifyModalTriggerElementId,
+    shouldMarkVerifySessionSubmitted,
+  } = await import('../workbenches/micloudbackup/runRecovery');
+
+  let activeSession: { sessionId: number; sourceRunId: string | null } = {
+    sessionId: 0,
+    sourceRunId: null,
+  };
+  let actionSubmitted = false;
+
+  const openRunModal = (runId: string) => {
+    const nextSessionId = activeSession.sessionId + 1;
+    activeSession = { sessionId: nextSessionId, sourceRunId: runId };
+    actionSubmitted = false;
+    const capturedSession = { ...activeSession };
+    return {
+      onActionSubmitted: () => {
+        if (shouldMarkVerifySessionSubmitted(activeSession, capturedSession)) {
+          actionSubmitted = true;
+        }
+      },
+      onClose: () => {
+        const triggerId = resolveVerifyModalTriggerElementId(
+          activeSession.sourceRunId,
+          actionSubmitted,
+        );
+        activeSession = { sessionId: activeSession.sessionId + 1, sourceRunId: null };
+        actionSubmitted = false;
+        return triggerId;
+      },
+    };
+  };
+
+  // Open r3, start a request (capturing r3 callback), close r3, and open r4.
+  const r3Modal = openRunModal('run_demo_3');
+  assert.equal(r3Modal.onClose(), 'mcb-run-verify-btn-run_demo_3');
+
+  const r4Modal = openRunModal('run_demo_4');
+  // Late r3 callback arrives while r4 is open; must NOT mark r4 as submitted.
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  assert.equal(r4Modal.onClose(), 'mcb-run-verify-btn-run_demo_4');
+
+  // Reopening the same run (r3) gets a new sessionId; the stale first r3 callback still cannot mutate it.
+  const r3Reopened = openRunModal('run_demo_3');
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  // Submitting within the active r3 session DOES mark it submitted and targets the locate button.
+  r3Reopened.onActionSubmitted();
+  assert.equal(actionSubmitted, true);
+  assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
+});
+
 test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
   assert.deepEqual(
     parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),
