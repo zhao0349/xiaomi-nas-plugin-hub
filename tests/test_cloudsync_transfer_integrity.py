@@ -945,6 +945,36 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
             self.assertEqual(part_fail.read_bytes(), payload_v2)
             self.assertFalse((root / "notes.conflict-2.txt").exists())
 
+            # 5. All-digit 8-hex fallback suffixes (e.g. -12345678) are reused just like -a2345678 / -01234567
+            for hex_suffix in ("a2345678", "01234567", "12345678"):
+                case_dir = root / f"hex-{hex_suffix}"
+                case_dir.mkdir()
+                case_dest = case_dir / "notes.txt"
+                case_dest.write_bytes(b"local-original")
+                existing_hex_copy = case_dir / f"notes.conflict-{hex_suffix}.txt"
+                existing_hex_copy.write_bytes(payload)
+                part_hex = case_dir / ".hex.part"
+                part_hex.write_bytes(payload)
+                with part_hex.open("rb") as part_fp:
+                    verified = cloud._verify_part(part_fp, len(payload), digest, lambda: True)
+                    self.assertIsNotNone(verified)
+                    result = cloud._publish_download(
+                        part_fp,
+                        part_hex,
+                        case_dest,
+                        verified,
+                        None,
+                        conflict_policy="keep_both",
+                        verified_sha1_lower=digest,
+                    )
+                self.assertEqual(result, ("unchanged", existing_hex_copy))
+                self.assertFalse((case_dir / "notes.conflict.txt").exists())
+                self.assertFalse(part_hex.exists())
+                self.assertEqual(case_dest.read_bytes(), b"local-original")
+            self.assertIsNone(
+                cloud._conflict_candidate_sort_key("notes.conflict-1000.txt", stem="notes", suffix=".txt")
+            )
+
     def test_backend_job_orphan_partial_unrecords_partial_artifacts_and_reports_conflict_count(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

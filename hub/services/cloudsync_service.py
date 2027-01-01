@@ -673,7 +673,7 @@ def _conflict_candidate_sort_key(
     if end <= len(prefix):
         return None
     token = name[len(prefix):end]
-    if token.isascii() and token.isdigit() and not token.startswith("0"):
+    if 1 <= len(token) <= 3 and token.isascii() and token.isdigit() and not token.startswith("0"):
         num = int(token)
         if 2 <= num <= 999:
             return (0, num, name)
