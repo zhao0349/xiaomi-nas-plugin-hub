@@ -15,7 +15,8 @@ import uuid
 from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterator
 
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_regular_file_bytes
 
