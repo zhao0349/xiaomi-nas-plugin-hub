@@ -63,6 +63,8 @@ export interface NotificationSummary {
   hasError: boolean;
   badgeTone: 'danger' | 'primary';
   hasClearable: boolean;
+  clearableNoticeCount: number;
+  clearableTerminalCount: number;
 }
 
 export interface NotificationBroadcastEvent {
@@ -85,7 +87,9 @@ export const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
 export const NOTIFICATION_ACTIVE_POLL_MS = 1200;
 export const NOTIFICATION_IDLE_POLL_MS = 15000;
 export const NOTIFICATION_HEARTBEAT_INTERVAL_MS = 20000;
+export const MAX_RETAINED_NOTIFICATIONS = 64;
 export const TOAST_AUTO_DISMISS_MS = 5000;
+export const NOTIFICATION_RETENTION_HINT = `普通通知无时间期限，长期保留直至手动清除；通知中心最多保留 ${MAX_RETAINED_NOTIFICATIONS} 条，达到容量上限时可能清除最旧记录（批量清空会保留进行中任务）。`;
 
 export function isNotificationActive(
   item: Pick<NotificationItem, 'status'> | null | undefined,
@@ -368,7 +372,7 @@ export function mergeNotificationItem(
 ): NotificationItem[] {
   const next = existing.filter((item) => item.id !== incoming.id);
   next.unshift(incoming);
-  return sortNotifications(next).slice(0, 64);
+  return sortNotifications(next).slice(0, MAX_RETAINED_NOTIFICATIONS);
 }
 
 export function summarizeNotifications(items: readonly NotificationItem[]): NotificationSummary {
@@ -376,11 +380,18 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
   let activeCount = 0;
   let hasError = false;
   let hasClearable = false;
+  let clearableNoticeCount = 0;
+  let clearableTerminalCount = 0;
   for (const item of items) {
     if (isNotificationActive(item)) {
       activeCount += 1;
     } else {
       hasClearable = true;
+      if (isPlainTextNotification(item)) {
+        clearableNoticeCount += 1;
+      } else {
+        clearableTerminalCount += 1;
+      }
     }
     if (item.status === 'failed' || item.status === 'interrupted') {
       hasError = true;
@@ -393,7 +404,34 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
     hasError,
     badgeTone: hasError ? 'danger' : 'primary',
     hasClearable,
+    clearableNoticeCount,
+    clearableTerminalCount,
   };
+}
+
+export interface NotificationClearActionCopy {
+  label: string;
+  title: string;
+  ariaLabel: string;
+}
+
+export function getNotificationClearActionCopy(
+  summary: Pick<
+    NotificationSummary,
+    'activeCount' | 'clearableNoticeCount' | 'clearableTerminalCount'
+  >,
+): NotificationClearActionCopy {
+  const keepActiveSuffix = summary.activeCount > 0 ? '（进行中任务保留）' : '';
+  if (summary.clearableNoticeCount > 0 && summary.clearableTerminalCount > 0) {
+    const desc = `清空已结束任务和普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  if (summary.clearableNoticeCount > 0) {
+    const desc = `清空所有普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  const desc = `清空所有已结束任务通知${keepActiveSuffix}`;
+  return { label: '清空已结束', title: desc, ariaLabel: desc };
 }
 
 function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
@@ -838,7 +876,7 @@ export class NotificationSyncController {
         }
       }
       this.commitNotifications(restored, 'rollback');
-      this.opts.onToast?.(res.error || '清空已结束通知失败，请稍后重试');
+      this.opts.onToast?.(res.error || '清空通知失败，请稍后重试');
       await this.refresh();
       return 0;
     }

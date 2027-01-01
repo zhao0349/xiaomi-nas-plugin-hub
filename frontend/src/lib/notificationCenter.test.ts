@@ -6,12 +6,15 @@ import { NotificationBell } from '../components/NotificationBell.tsx';
 import { NotificationCenterProvider } from '../components/NotificationCenterProvider.tsx';
 import { ToastBanner } from '../components/ToastBanner.tsx';
 import {
+  MAX_RETAINED_NOTIFICATIONS,
+  NOTIFICATION_RETENTION_HINT,
   NotificationSyncController,
   TOAST_AUTO_DISMISS_MS,
   ToastAutoDismissController,
   bindGlobalToastHandler,
   formatNotificationRelativeTime,
   formatNotificationTransitionAnnouncement,
+  getNotificationClearActionCopy,
   getToastAnnouncementPoliteness,
   isNotificationActive,
   isPlainTextNotification,
@@ -789,6 +792,53 @@ test('stateless plain-text notice notifications retain independently without fab
   assert.equal(summary.hasError, false);
   assert.equal(summary.badgeTone, 'primary');
   assert.equal(summary.hasClearable, true);
+  assert.equal(summary.clearableNoticeCount, 1);
+  assert.equal(summary.clearableTerminalCount, 0);
+
+  // Dynamic clear action copy avoids misleading "清空已结束" when plain-text notices exist
+  const noticeOnlyCopy = getNotificationClearActionCopy(summary);
+  assert.equal(noticeOnlyCopy.label, '清空通知');
+  assert.equal(noticeOnlyCopy.title, '清空所有普通通知');
+  assert.equal(noticeOnlyCopy.ariaLabel, '清空所有普通通知');
+
+  const noticeWithActiveCopy = getNotificationClearActionCopy(
+    summarizeNotifications([makeItem({ id: 'run-1', status: 'running' }), notice]),
+  );
+  assert.equal(noticeWithActiveCopy.label, '清空通知');
+  assert.ok(noticeWithActiveCopy.title.includes('进行中任务保留'));
+
+  const mixedWithActiveCopy = getNotificationClearActionCopy(
+    summarizeNotifications([
+      makeItem({ id: 'run-1', status: 'running' }),
+      makeItem({ id: 'done-1', status: 'succeeded' }),
+      notice,
+    ]),
+  );
+  assert.equal(mixedWithActiveCopy.label, '清空通知');
+  assert.ok(mixedWithActiveCopy.title.includes('已结束任务和普通通知'));
+  assert.ok(mixedWithActiveCopy.title.includes('进行中任务保留'));
+
+  const terminalOnlyCopy = getNotificationClearActionCopy(
+    summarizeNotifications([makeItem({ id: 'done-1', status: 'succeeded' })]),
+  );
+  assert.equal(terminalOnlyCopy.label, '清空已结束');
+  assert.equal(terminalOnlyCopy.title, '清空所有已结束任务通知');
+
+  const terminalWithActiveCopy = getNotificationClearActionCopy(
+    summarizeNotifications([
+      makeItem({ id: 'run-1', status: 'running' }),
+      makeItem({ id: 'done-1', status: 'succeeded' }),
+    ]),
+  );
+  assert.equal(terminalWithActiveCopy.label, '清空已结束');
+  assert.ok(terminalWithActiveCopy.title.includes('进行中任务保留'));
+
+  // Retention hint honestly explains no time limit, bounded 64-item cap, and active preservation
+  assert.equal(MAX_RETAINED_NOTIFICATIONS, 64);
+  assert.ok(NOTIFICATION_RETENTION_HINT.includes('无时间期限'));
+  assert.ok(NOTIFICATION_RETENTION_HINT.includes('64'));
+  assert.ok(NOTIFICATION_RETENTION_HINT.includes('最旧记录'));
+  assert.ok(NOTIFICATION_RETENTION_HINT.includes('进行中任务'));
 
   // Transition announcement announces new notice once without fake task status label
   assert.equal(

@@ -63,6 +63,8 @@ const NOOP_SUMMARY: NotificationSummary = {
   hasError: false,
   badgeTone: 'primary',
   hasClearable: false,
+  clearableNoticeCount: 0,
+  clearableTerminalCount: 0,
 };
 
 const NotificationCenterContext = createContext<NotificationCenterContextValue | null>(null);

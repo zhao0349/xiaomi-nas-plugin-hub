@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  NOTIFICATION_RETENTION_HINT,
   formatNotificationRelativeTime,
+  getNotificationClearActionCopy,
   isNotificationActive,
   isPlainTextNotification,
   type NotificationItem,
@@ -105,6 +107,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
       return next;
     });
   };
+  const clearAction = getNotificationClearActionCopy(summary);
 
   return (
     <div
@@ -169,6 +172,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                 type="button"
                 className="hg-btn hg-btn-glass hg-btn-sm"
                 disabled={clearingAll}
+                title={clearAction.title}
+                aria-label={clearAction.ariaLabel}
                 data-testid="hg-notification-clear-all-btn"
                 onClick={async () => {
                   setClearingAll(true);
@@ -179,7 +184,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                   }
                 }}
               >
-                清空已结束
+                {clearAction.label}
               </button>
             ) : null}
           </div>
@@ -400,6 +405,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                 );
               })
             )}
+          </div>
+
+          <div className="hg-notif-popover-foot" data-testid="hg-notification-retention-note">
+            {NOTIFICATION_RETENTION_HINT}
           </div>
         </div>
       ) : null}
