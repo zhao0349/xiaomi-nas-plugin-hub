@@ -600,6 +600,8 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         # native date/time segments rather than jumping immediately to the next input.
         js("q('#open-diag').click()")
         check_focus('.hg-modal-close-btn')
+        js("q('[data-testid=\"hg-diag-filters-disclosure\"] > summary')?.click()")
+        wait("Boolean(q('[data-testid=\"hg-diag-filters-disclosure\"]')?.open)")
         dt_from = '.hg-modal-dialog input[type="datetime-local"]'
         wait(f'r.querySelectorAll({json.dumps(dt_from)}).length === 2')
         js(f'r.querySelectorAll({json.dumps(dt_from)})[0].focus()')
