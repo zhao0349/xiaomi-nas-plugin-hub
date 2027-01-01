@@ -96,3 +96,29 @@ export function computeLocateTaskFilterUpdates(
     (task.taskType || 'gallery') !== ctx.taskTypeFilter;
   return { clearAccountFilter, clearTaskTypeFilter };
 }
+
+export function resolveVerifyModalTriggerElementId(
+  sourceRunId: string | null | undefined,
+  actionSubmitted: boolean,
+): string | undefined {
+  if (!sourceRunId) return undefined;
+  return actionSubmitted
+    ? `mcb-run-locate-btn-${sourceRunId}`
+    : `mcb-run-verify-btn-${sourceRunId}`;
+}
+
+export interface VerifyModalSessionIdentity {
+  sessionId: number;
+  sourceRunId: string | null;
+}
+
+export function shouldMarkVerifySessionSubmitted(
+  activeSession: VerifyModalSessionIdentity,
+  callbackSession: VerifyModalSessionIdentity,
+): boolean {
+  return (
+    Boolean(callbackSession.sourceRunId) &&
+    activeSession.sessionId === callbackSession.sessionId &&
+    activeSession.sourceRunId === callbackSession.sourceRunId
+  );
+}
