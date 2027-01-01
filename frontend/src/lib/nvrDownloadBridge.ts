@@ -1,15 +1,11 @@
 import {
-  detectNasDownloadPlatform,
   dispatchNasDownload,
   extractWebdavAliasRoot,
   joinAliasRootAndFileServicePath,
   triggerBrowserStreamingDownload,
-  type NasAppCallbackDispatcher,
-  type NasAndroidWebViewLike,
   type NasDownloadDispatchResult,
   type NasDownloadPlatform,
   type NasFlutterInAppWebViewLike,
-  type NasMicroAppBridgeLike,
   type NasWindowBridgeEnv,
 } from './nasDownload';
 import { resolveNvrMediaUrl, type NvrCapabilities, type NvrDownloadBridgeCapabilities, type NvrPrepareDownloadResponse } from './nvrState';
@@ -17,10 +13,7 @@ import { workbenchApiPostBinary, type WorkbenchRuntimeContext } from './workbenc
 import type { NasPreparedNativeFile } from './nasDownload';
 
 export type NvrClientPlatform = NasDownloadPlatform;
-export type NvrMicroAppBridgeLike = NasMicroAppBridgeLike;
 export type NvrFlutterInAppWebViewLike = NasFlutterInAppWebViewLike;
-export type NvrAndroidWebViewLike = NasAndroidWebViewLike;
-export type NvrAppCallbackDispatcher = NasAppCallbackDispatcher;
 export type NvrWindowBridgeEnv = NasWindowBridgeEnv;
 
 export interface NvrDownloadDispatchResult {
@@ -38,13 +31,6 @@ export {
   joinAliasRootAndFileServicePath,
   triggerBrowserStreamingDownload,
 };
-
-export function detectNvrClientPlatform(
-  win?: NvrWindowBridgeEnv | null,
-  ctxBasePath?: string,
-): NvrClientPlatform {
-  return detectNasDownloadPlatform(win, ctxBasePath);
-}
 
 function normalizeNvrVia(
   via: NasDownloadDispatchResult['dispatchedVia'],
