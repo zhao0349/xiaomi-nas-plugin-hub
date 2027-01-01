@@ -405,9 +405,15 @@ class TaskRebuildProvider:
             last_flush = time.monotonic()
 
         def fetch(entry):
-            return source.fetch(entry, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+            meta = snap.item_metadata[entry.item_id]
+            stage_fn = getattr(source, "stage_download", None)
+            if callable(stage_fn):
+                staged = stage_fn(entry, metadata=meta, cancel=cancel)
+                if staged is not None:
+                    return staged
+            return source.fetch(entry, metadata=meta, cancel=cancel)
         def prepare(entry, path):
-            source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+            return source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
         def can_copy(entry, path):
             logical = plan.key(root.logical_root, path)
             if retained_owners is not None:

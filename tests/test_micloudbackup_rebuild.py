@@ -739,6 +739,111 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
+    def test_direct_stage_source_verifies_size_sha1_skips_stream_and_cleans_on_error(self) -> None:
+        payload = b"direct-staged-payload" * 64
+        entry = self.cloud("item1", "sub/direct.bin", payload)
+        plan = self.plan([entry])
+        seen_paths: list[Path] = []
+
+        def direct_fetch(_entry):
+            def _download(staged: Path):
+                seen_paths.append(staged)
+                self.assertEqual(staged.parent.name, rebuild.TEMP_STAGING_DIR_NAME)
+                self.assertEqual(staged.parent.parent, self.backup / "sub")
+                staged.write_bytes(payload)
+                return len(payload), sha1(payload)
+            return rebuild.DirectStageSource(_download)
+
+        with mock.patch.object(rebuild, "_stream_to_staging", wraps=rebuild._stream_to_staging) as stream_mock, \
+             mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            result = rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=direct_fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+            )
+        self.assertEqual(stream_mock.call_count, 0)
+        self.assertEqual(inspect_mock.call_count, 0)
+        self.assertEqual(len(seen_paths), 1)
+        self.assertFalse(seen_paths[0].exists())
+        self.assertFalse(seen_paths[0].parent.exists())
+        self.assertEqual((self.backup / "sub/direct.bin").read_bytes(), payload)
+        self.assertEqual(result.verified[0].disk_sha1, sha1(payload))
+
+        # Mismatched digest or size from DirectStageSource must fail and clean up staging artifacts.
+        bad_entry = self.cloud("bad1", "sub/bad.bin", payload)
+        bad_plan = self.plan([bad_entry])
+        for bad_result in ((len(payload), sha1(b"wrong")), (len(payload) + 1, sha1(payload))):
+            staged_holder: list[Path] = []
+            def bad_fetch(_entry, res=bad_result, holder=staged_holder):
+                def _download(staged: Path):
+                    holder.append(staged)
+                    staged.write_bytes(payload)
+                    return res
+                return rebuild.DirectStageSource(_download)
+            with self.subTest(bad_result=bad_result), self.assertRaises(rebuild.RebuildError):
+                rebuild.apply_validated_root(
+                    self.sandbox, bad_plan, decisions={}, fetch=bad_fetch,
+                    check_ownership=self.check_owner, record_verified=self.remember,
+                )
+            self.assertEqual(len(staged_holder), 1)
+            self.assertFalse(staged_holder[0].exists())
+            self.assertFalse(staged_holder[0].parent.exists())
+            self.assertFalse((self.backup / "sub/bad.bin").exists())
+
+    def test_prepare_download_false_skips_inspect_and_verifies_inode_and_size(self) -> None:
+        payload = b"unchanged-content" * 32
+        entry = self.cloud("p1", "doc.bin", payload)
+        plan = self.plan([entry])
+
+        def touch_only(_cloud, staged: Path) -> bool:
+            os.utime(staged, (1700000000, 1700000000))
+            return False
+
+        with mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            result = rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+                prepare_download=touch_only,
+            )
+        self.assertEqual(inspect_mock.call_count, 0)
+        self.assertEqual(result.verified[0].disk_sha1, sha1(payload))
+        self.assertEqual(int((self.backup / "doc.bin").stat().st_mtime), 1700000000)
+
+        # Returning False after changing size or replacing inode must be rejected.
+        for label, mutator in (
+            ("size_changed", lambda p: p.write_bytes(payload + b"!")),
+            ("inode_replaced", lambda p: (p.with_name(p.name + ".swap").write_bytes(payload),
+                                          os.replace(p.with_name(p.name + ".swap"), p))),
+        ):
+            e2 = self.cloud(f"p_{label}", f"{label}.bin", payload)
+            p2 = self.plan([e2])
+            def bad_prepare(_cloud, staged: Path, fn=mutator) -> bool:
+                fn(staged)
+                return False
+            with self.subTest(label=label), self.assertRaises(rebuild.RebuildError):
+                rebuild.apply_validated_root(
+                    self.sandbox, p2, decisions={}, fetch=self.fetch,
+                    check_ownership=self.check_owner, record_verified=self.remember,
+                    prepare_download=bad_prepare,
+                )
+            self.assertFalse((self.backup / f"{label}.bin").exists())
+
+        # Returning True must still invoke _inspect and record updated disk_sha1 and size.
+        e3 = self.cloud("p_true", "modified.bin", payload)
+        p3 = self.plan([e3])
+        def modify_true(_cloud, staged: Path) -> bool:
+            with staged.open("ab") as fp:
+                fp.write(b"-tail")
+            return True
+        with mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            res3 = rebuild.apply_validated_root(
+                self.sandbox, p3, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+                prepare_download=modify_true,
+            )
+        self.assertEqual(inspect_mock.call_count, 1)
+        self.assertEqual(res3.verified[0].disk_sha1, sha1(payload + b"-tail"))
+        self.assertEqual(res3.verified[0].size, len(payload + b"-tail"))
+
     def test_flat_album_rebuild_bounds_directory_scans_and_name_normalization(self) -> None:
         count = 50
         for mode in ("identical", "cloud_only"):
