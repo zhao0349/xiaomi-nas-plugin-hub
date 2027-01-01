@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import type { PlayerCommand } from './usePlayback';
 import { secondsAt, type PlaybackClock } from './playbackClock';
+import { resolveTransportPrimaryState } from './trackRowState';
 
 export type PlayMode = 'order' | 'random' | 'single' | 'loop';
 type SymbolName = PlayMode | 'previous' | 'play' | 'pause' | 'next';
@@ -158,8 +159,8 @@ export function TransportControls({ playback, mode, pending, clock, readFailed, 
   playback: Playback | null; mode: PlayMode; pending: PlayerCommand | null; clock: PlaybackClock | null; readFailed: boolean; canStart: boolean; start: () => void;
   control: (command: string, data?: Record<string, unknown>) => Promise<boolean>;
 }) {
-  const active = playback?.state === 'paused' || playback?.state === 'playing';
-  const playing = playback?.state === 'playing';
+  const primary = resolveTransportPrimaryState({ playback, pending, canStart });
+  const active = primary.active;
   const busy = Boolean(pending);
   const visibleMode = pending?.name === 'mode' ? pending.body.mode as PlayMode : mode;
   return <div className="sl-transport">
@@ -168,9 +169,12 @@ export function TransportControls({ playback, mode, pending, clock, readFailed, 
     <div className="sl-buttons">
       <div className="sl-transport-group">
         <button className="sl-icon-button" type="button" title="上一首" aria-label="上一首" aria-busy={pending?.name === 'previous'} disabled={busy || !active} onClick={() => void control('previous')}><TransportIcon name="previous" /></button>
-        <button className="sl-icon-button sl-main-play" type="button" title={playing ? '暂停' : '播放'} aria-label={playing ? '暂停' : active ? '继续播放' : '播放'}
-          aria-busy={pending?.name === 'toggle' || pending?.name === 'play'} disabled={busy || (!active && !canStart)}
-          onClick={() => active ? void control('toggle') : start()}><TransportIcon name={playing ? 'pause' : 'play'} /></button>
+        <button className="sl-icon-button sl-main-play" type="button" title={primary.label} aria-label={primary.label}
+          aria-busy={primary.ariaBusy} disabled={primary.disabled}
+          onClick={() => {
+            if (primary.action === 'toggle') void control('toggle');
+            else if (primary.action === 'start') start();
+          }}><TransportIcon name={primary.icon} /></button>
         <button className="sl-icon-button" type="button" title="下一首" aria-label="下一首" aria-busy={pending?.name === 'next'} disabled={busy || !active} onClick={() => void control('next')}><TransportIcon name="next" /></button>
       </div>
       <AdaptivePicker<PlayMode> className="sl-mode-picker" sheetTitle="播放模式" variant="dual-line" ariaLabel={`播放模式：${modes[visibleMode]}`}

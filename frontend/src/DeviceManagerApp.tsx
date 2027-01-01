@@ -49,6 +49,10 @@ import {
 import { ProgressBar } from './components/ProgressBar';
 import { SkipLink } from './components/SkipLink';
 import { UpsMonitorConnection } from './components/UpsMonitorConnection';
+import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from './components/WorkbenchErrorState';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
 import { detectFrontendHostChannel } from './lib/navigation';
@@ -970,6 +974,26 @@ export function createDeviceManagerRuntimeController(
   };
 }
 
+export function resolveDeviceManagerSummaryValue(
+  live: Pick<LiveSnapshotPayload, 'uptimeSec'> | null,
+  liveError: string | null,
+  loadStatus: WorkbenchLoadStatus,
+): string {
+  if (liveError && !live) {
+    return '遥测暂不可用';
+  }
+  if (live?.uptimeSec !== undefined && live?.uptimeSec !== null) {
+    return `运行 ${formatUptimeZh(live.uptimeSec)}`;
+  }
+  if (liveError || loadStatus === 'error') {
+    return '遥测暂不可用';
+  }
+  if (!live) {
+    return '未获取';
+  }
+  return '运行状态正常';
+}
+
 export const DeviceManagerWorkbench: React.FC<{
   context?: DeviceManagerMountContext;
 }> = ({ context }) => {
@@ -1017,6 +1041,9 @@ export const DeviceManagerWorkbench: React.FC<{
   );
   const [liveError, setLiveError] = useState<string | null>(null);
   const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>(() =>
+    context?.initialLive ? 'ready' : 'loading',
+  );
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -1076,14 +1103,26 @@ export const DeviceManagerWorkbench: React.FC<{
       sessionToken,
       csrfToken,
       assetBase: context?.assetBase,
-      onLiveUpdate: setLive,
+      onLiveUpdate: (nextLive) => {
+        setLive(nextLive);
+        setLoadStatus('ready');
+      },
       onUpsObservation: onWatch,
       onDetailsUpdate: (nextDetails) => setDetails(nextDetails),
       onToast: showToast,
       onPageHiddenChange: setPageHidden,
       onMutatingChange: setUpsMutating,
       onPolicySyncStateChange: setUpsPolicySyncState,
-      onChannelError: (message, channel) => (channel === 'live' ? setLiveError : setDetailsError)(message),
+      onChannelError: (message, channel) => {
+        if (channel === 'live') {
+          setLiveError(message);
+        } else {
+          setDetailsError(message);
+        }
+        if (message) {
+          setLoadStatus('error');
+        }
+      },
     });
     controllerRef.current = ctrl;
     ctrl.start();
@@ -1573,9 +1612,16 @@ export const DeviceManagerWorkbench: React.FC<{
 
       <main id="main-content" tabIndex={-1} className="hg-main hg-dm-main">
         {(liveError || detailsError) && (
-          <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
-            <span>{liveError || detailsError}{liveError && upsSample?.available && !upsStale ? ' · UPS 仍在更新' : ''}</span>
-          </div>
+          <WorkbenchErrorState
+            id="channelErrorBanner"
+            variant="inline"
+            message={`${liveError || detailsError}${liveError && upsSample?.available && !upsStale ? ' · UPS 仍在更新' : ''}`}
+            onRetry={() => void handleManualRefresh()}
+            retrying={refreshing}
+            retryLabel="重试刷新"
+            retryingLabel="正在刷新…"
+            retryTestId="dm-channel-error-retry-btn"
+          />
         )}
         <section
           id="hostMeta"
@@ -1702,9 +1748,7 @@ export const DeviceManagerWorkbench: React.FC<{
               </span>
             </div>
             <div id="sysSummaryValue" className="hg-dm-card-value hg-dm-card-value-sm tabular-nums">
-              {live?.uptimeSec !== undefined && live?.uptimeSec !== null
-                ? `运行 ${formatUptimeZh(live.uptimeSec)}`
-                : '运行状态正常'}
+              {resolveDeviceManagerSummaryValue(live, liveError, loadStatus)}
             </div>
             <div id="sysSummarySub" className="hg-dm-card-sub tabular-nums">
               最高温度 {maxTempText} · 平均 {avgTempText} · 风扇转速{' '}
