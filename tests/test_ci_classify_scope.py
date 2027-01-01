@@ -163,15 +163,20 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
-    def test_windows_classifier_unchanged(self) -> None:
+    def test_windows_classifier_preserves_406_scope_reductions(self) -> None:
         self.assertTrue(needs_windows("companion/pcbackup/app.py"))
+        self.assertTrue(needs_windows("companion/pcbackup/requirements-build.txt"))
         self.assertTrue(needs_windows("adapters/pcbackup/spec.json"))
-        self.assertTrue(needs_windows("adapters/pcbackup/ui/index.html"))
+        self.assertFalse(needs_windows("adapters/pcbackup/ui/index.html"))
         self.assertFalse(needs_windows("adapters/pcbackup/ui/styles.css"))
         self.assertTrue(needs_windows("hub/diagnostics_v2.py"))
         self.assertFalse(needs_windows("hub/web/index.html"))
         self.assertFalse(needs_windows("hub/services/xiaomi_crypto.py"))
+        self.assertFalse(needs_windows("hub/services/cloudsync_service.py"))
         self.assertTrue(needs_windows("hub/services/pcbackup_service.py"))
+        self.assertFalse(needs_windows("tests/test_pcbackup_backend.py"))
+        self.assertTrue(needs_windows("tests/test_pcbackup_companion.py"))
+        self.assertTrue(needs_windows("tests/_pcbackup_tls.py"))
         self.assertTrue(needs_windows(".github/workflows/ci.yml"))
         self.assertTrue(needs_windows("scripts/ci_classify_scope.py"))
 
@@ -304,6 +309,14 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("needs.changes.outputs.frontend_needed == 'false'", ci_text)
         self.assertIn("needs.changes.outputs.frontend_needed != 'false'", ci_text)
         self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", ci_text)
+        # Preserve #406 Windows companion-only unit test scope.
+        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", ci_text)
+        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", ci_text)
+        # Preserve #407 treeless checkout, shard-1 Ruff install/cache, and Noto CJK font cache fallback.
+        self.assertIn("filter: blob:none", ci_text)
+        self.assertIn(".github/requirements-lint.txt", ci_text)
+        self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
+        self.assertIn("fc-cache -f", ci_text)
 
 
 if __name__ == "__main__":

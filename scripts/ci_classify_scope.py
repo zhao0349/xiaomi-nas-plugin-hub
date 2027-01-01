@@ -19,14 +19,12 @@ WINDOWS_FILES = frozenset(
         "adapters/devicemanager/assets/devicemanager.png",
         "hub/services/__init__.py",
         "hub/services/pcbackup_service.py",
-        "hub/services/cloudsync_service.py",
         "scripts/build_pcbackup_companion.py",
         "scripts/ci_classify_scope.py",
         "scripts/e2e_pcbackup_windows_exe.py",
         "scripts/verify_pcbackup_companion.py",
         "tests/_helpers.py",
         "tests/_pcbackup_tls.py",
-        "tests/test_pcbackup_backend.py",
         "tests/test_pcbackup_companion.py",
     }
 )
@@ -110,12 +108,7 @@ def needs_windows(path: str) -> bool:
     if path in WINDOWS_FILES or path.startswith("companion/"):
         return True
     if path.startswith("adapters/pcbackup/"):
-        # tests/_pcbackup_tls.py reads adapters/pcbackup/ui/index.html
-        # (for the CSRF meta tag) and does not load styles.css or JS bundles.
-        return (
-            not path.startswith("adapters/pcbackup/ui/")
-            or path == "adapters/pcbackup/ui/index.html"
-        )
+        return not path.startswith("adapters/pcbackup/ui/")
     # Shared Hub core modules & metadata under hub/ (excluding hub/web/
     # and unrelated plugin services under hub/services/).
     if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
