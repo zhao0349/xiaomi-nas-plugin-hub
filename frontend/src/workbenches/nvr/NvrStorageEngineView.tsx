@@ -316,7 +316,10 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   className="hg-text-input hg-tabular-nums"
                   placeholder="尚未选择（须使用专用空目录或已有 NVR 库）"
                   value={selectedRecordingDir}
-                  {...validation.getFieldAriaProps('recordingDir', { errorId: formErrorId })}
+                  {...validation.getFieldAriaProps('recordingDir', {
+                    errorId: formErrorId,
+                    displayedError: activeBannerError,
+                  })}
                   data-testid="nvr-storage-dir-input"
                 />
                 <button
@@ -344,6 +347,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   {...validation.getFieldAriaProps('retentionDays', {
                     errorId: formErrorId,
                     externalError: retentionInvalid ? retentionError : null,
+                    displayedError: activeBannerError,
                   })}
                   required
                   stepperLabel="保留天数"
@@ -366,6 +370,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   {...validation.getFieldAriaProps('diskThreshold', {
                     errorId: formErrorId,
                     externalError: thresholdInvalid ? thresholdError : null,
+                    displayedError: activeBannerError,
                   })}
                   required
                   stepperLabel="容量上限"
@@ -391,6 +396,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   {...validation.getFieldAriaProps('maxArchiveGb', {
                     errorId: formErrorId,
                     externalError: maxGbInvalid ? maxGbError : null,
+                    displayedError: activeBannerError,
                   })}
                   stepperLabel="录像库上限"
                   min={0}
@@ -410,6 +416,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   {...validation.getFieldAriaProps('segmentSeconds', {
                     errorId: formErrorId,
                     externalError: segmentInvalid ? segmentError : null,
+                    displayedError: activeBannerError,
                   })}
                   required value={segmentSeconds} onChange={(nextVal) => {
                     setSegmentSeconds(nextVal);

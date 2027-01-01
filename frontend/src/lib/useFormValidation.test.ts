@@ -6,6 +6,7 @@ import {
   createFormValidationState,
   focusFirstInvalidField,
   resolveActiveFormError,
+  resolveFieldAriaProps,
   resolveVisibleFieldError,
   setFieldErrorState,
   setValidationErrorsState,
@@ -99,6 +100,73 @@ test('buildFieldAriaProps binds aria-invalid and aria-describedby only when inva
   });
   assert.equal(invalidProps['aria-invalid'], true);
   assert.equal(invalidProps['aria-describedby'], 'hint-id err-id');
+});
+
+test('resolveFieldAriaProps keeps aria-invalid on all invalid fields but only links errorId when error matches visible banner', () => {
+  type Field = 'retentionDays' | 'maxArchiveGb';
+  const retentionErr = '保留天数需为 1 至 3650 之间的整数';
+  const maxGbErr = '录像库空间上限需为 0 至 100000 之间的整数 GiB（0 表示不限制）';
+
+  let state = createFormValidationState<Field>();
+  state = setValidationErrorsState(state, { retentionDays: retentionErr }, null, true);
+
+  // Both retentionDays=0 and maxArchiveGb=100001 are invalid, while banner shows retentionErr.
+  const retentionAria = resolveFieldAriaProps(state, 'retentionDays', {
+    errorId: 'nvr-storage-err',
+    externalError: retentionErr,
+    displayedError: retentionErr,
+  });
+  const maxGbAria = resolveFieldAriaProps(state, 'maxArchiveGb', {
+    errorId: 'nvr-storage-err',
+    externalError: maxGbErr,
+    displayedError: retentionErr,
+    hintIds: ['quota-hint'],
+  });
+  assert.deepEqual(retentionAria, {
+    'aria-invalid': true,
+    'aria-describedby': 'nvr-storage-err',
+  });
+  assert.deepEqual(maxGbAria, {
+    'aria-invalid': true,
+    'aria-describedby': 'quota-hint',
+  });
+
+  // Once retentionDays is fixed, banner advances to maxGbErr and aria-describedby follows.
+  state = clearFieldErrorState(state, 'retentionDays');
+  const fixedRetentionAria = resolveFieldAriaProps(state, 'retentionDays', {
+    errorId: 'nvr-storage-err',
+    externalError: null,
+    displayedError: maxGbErr,
+  });
+  const activeMaxGbAria = resolveFieldAriaProps(state, 'maxArchiveGb', {
+    errorId: 'nvr-storage-err',
+    externalError: maxGbErr,
+    displayedError: maxGbErr,
+  });
+  assert.deepEqual(fixedRetentionAria, {
+    'aria-invalid': undefined,
+    'aria-describedby': undefined,
+  });
+  assert.deepEqual(activeMaxGbAria, {
+    'aria-invalid': true,
+    'aria-describedby': 'nvr-storage-err',
+  });
+
+  // Multi-field fieldErrors without explicit displayedError only link the active banner field.
+  const multiState = setValidationErrorsState(
+    createFormValidationState<Field>(),
+    { retentionDays: retentionErr, maxArchiveGb: maxGbErr },
+    null,
+    true,
+  );
+  assert.deepEqual(resolveFieldAriaProps(multiState, 'retentionDays', { errorId: 'banner-err' }), {
+    'aria-invalid': true,
+    'aria-describedby': 'banner-err',
+  });
+  assert.deepEqual(resolveFieldAriaProps(multiState, 'maxArchiveGb', { errorId: 'banner-err' }), {
+    'aria-invalid': true,
+    'aria-describedby': undefined,
+  });
 });
 
 test('focusFirstInvalidField skips disabled/hidden elements and focuses first visible invalid control', () => {

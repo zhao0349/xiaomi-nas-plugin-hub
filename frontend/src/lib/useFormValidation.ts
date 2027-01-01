@@ -157,6 +157,33 @@ export function buildFieldAriaProps(options: {
   };
 }
 
+export function resolveFieldAriaProps<TField extends string>(
+  state: FormValidationState<TField>,
+  field: TField,
+  options?: {
+    errorId?: string | false | null;
+    hintIds?: ReadonlyArray<string | false | null | undefined>;
+    externalError?: string | null;
+    displayedError?: string | null;
+  },
+): FieldAriaProps {
+  const fieldError = resolveVisibleFieldError(state, field, options?.externalError);
+  const invalid = Boolean(fieldError);
+  const hasDisplayedError = options !== undefined && 'displayedError' in options;
+  const shouldDescribeError =
+    invalid &&
+    (hasDisplayedError
+      ? Boolean(options.displayedError) && fieldError === options.displayedError
+      : !options?.externalError
+        ? fieldError === resolveActiveFormError(state)
+        : true);
+  return buildFieldAriaProps({
+    invalid,
+    errorId: shouldDescribeError ? options?.errorId : undefined,
+    hintIds: options?.hintIds,
+  });
+}
+
 /**
  * Finds and focuses the first visible, enabled control with `aria-invalid="true"`
  * inside `container` (Document, Element, or ShadowRoot).
@@ -277,13 +304,9 @@ export function useFormValidation<TField extends string = string>() {
         errorId?: string | false | null;
         hintIds?: ReadonlyArray<string | false | null | undefined>;
         externalError?: string | null;
+        displayedError?: string | null;
       },
-    ): FieldAriaProps =>
-      buildFieldAriaProps({
-        invalid: Boolean(resolveVisibleFieldError(state, field, options?.externalError)),
-        errorId: options?.errorId,
-        hintIds: options?.hintIds,
-      }),
+    ): FieldAriaProps => resolveFieldAriaProps(state, field, options),
     [state],
   );
 
