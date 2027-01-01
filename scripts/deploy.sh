@@ -9,8 +9,8 @@ for _p in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
 done
 export PATH
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-APP_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+APP_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
 PYTHON_BIN=""
 if [ -x /usr/bin/python3 ]; then
