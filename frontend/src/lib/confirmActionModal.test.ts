@@ -8,12 +8,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   ConfirmActionModal,
   extractConfirmActionError,
+  isSilentConfirmActionFailure,
 } from '../components/ConfirmActionModal.tsx';
 
-const WORKBENCHES_DIR = path.resolve(
+const FRONTEND_SRC_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  '../workbenches',
+  '..',
 );
+const WORKBENCHES_DIR = path.join(FRONTEND_SRC_DIR, 'workbenches');
 
 test('extractConfirmActionError normalizes success and failure results', () => {
   assert.equal(extractConfirmActionError(undefined), null);
@@ -29,7 +31,79 @@ test('extractConfirmActionError normalizes success and failure results', () => {
     extractConfirmActionError({ ok: false, error: '连接正在被任务占用' }),
     '连接正在被任务占用',
   );
+  assert.equal(
+    extractConfirmActionError({ ok: false, error: '  连接正在被任务占用  ' }),
+    '连接正在被任务占用',
+  );
+  assert.equal(extractConfirmActionError({ ok: false, error: '' }), '操作失败，请稍后重试。');
+  assert.equal(extractConfirmActionError({ ok: false, error: '   ' }), '操作失败，请稍后重试。');
   assert.equal(extractConfirmActionError({ ok: false }), '操作失败，请稍后重试。');
+  assert.equal(extractConfirmActionError({ ok: false, silent: true }), null);
+
+  assert.equal(isSilentConfirmActionFailure({ ok: false, silent: true }), true);
+  assert.equal(isSilentConfirmActionFailure({ ok: false }), false);
+  assert.equal(isSilentConfirmActionFailure({ ok: true, silent: true }), false);
+  assert.equal(isSilentConfirmActionFailure(false), false);
+});
+
+test('structured confirm failure keeps modal open for non-empty, empty, and whitespace errors and clears on retry', async () => {
+  const outcomes: Array<() => Promise<void>> = [
+    async () => {
+      throw new Error('任务正在运行中');
+    },
+    async () => {
+      throw new Error('');
+    },
+    async () => {
+      throw new Error('   \t ');
+    },
+    async () => {},
+  ];
+
+  let attempt = 0;
+  let isOpen = true;
+  let error: string | null = null;
+
+  const runConfirm = async () => {
+    error = null;
+    const result = await (async () => {
+      try {
+        await outcomes[attempt++]();
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : '删除任务失败' };
+      }
+    })();
+    if (isSilentConfirmActionFailure(result)) {
+      return;
+    }
+    const errMsg = extractConfirmActionError(result);
+    if (errMsg) {
+      error = errMsg;
+      return;
+    }
+    isOpen = false;
+    error = null;
+  };
+
+  // 1. Non-empty Error message stays open with trimmed message
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '任务正在运行中');
+
+  // 2. Empty Error('') stays open with shared fallback instead of closing as success
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '操作失败，请稍后重试。');
+
+  // 3. Whitespace Error('   \t ') stays open with shared fallback instead of closing as success
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '操作失败，请稍后重试。');
+
+  // 4. Retry succeeds: clears inline error and closes modal
+  await runConfirm();
+  assert.equal(isOpen, false);
+  assert.equal(error, null);
 });
 
 test('ConfirmActionModal renders nothing when closed', () => {
@@ -106,6 +180,69 @@ test('ConfirmActionModal locks buttons with busyLabel and renders inline role="a
   );
 });
 
+test('ConfirmActionModal supports info callout, cancelAutoFocus, cancelButtonClassName, and ReactNode labels', () => {
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(ConfirmActionModal, {
+      isOpen: true,
+      modalId: 'webapp-delete-demo',
+      title: '删除「Demo」卡片？',
+      message: '删除操作会移除卡片记录。',
+      info: React.createElement(
+        React.Fragment,
+        null,
+        React.createElement('strong', null, '宿主机容器与数据完全不受影响'),
+        '：底层 Docker 容器保持原状。',
+      ),
+      confirmLabel: React.createElement(
+        React.Fragment,
+        null,
+        React.createElement('span', { 'data-icon': 'trash' }),
+        React.createElement('span', null, '确认删除'),
+      ),
+      busyLabel: React.createElement(
+        React.Fragment,
+        null,
+        React.createElement('span', { 'data-icon': 'spinner' }),
+        React.createElement('span', null, '正在删除…'),
+      ),
+      cancelAutoFocus: true,
+      cancelButtonClassName: 'hg-btn hg-btn-glass',
+      onClose: () => {},
+      onConfirm: () => {},
+    }),
+  );
+
+  assert.match(idleHtml, /class="hg-modal-info-box"/);
+  assert.match(idleHtml, /<strong>宿主机容器与数据完全不受影响<\/strong>/);
+  assert.match(
+    idleHtml,
+    /data-autofocus="true"[^>]*class="hg-btn hg-btn-glass"[^>]*data-testid="confirm-action-cancel-btn">取消<\/button>/,
+  );
+  assert.match(idleHtml, /<span data-icon="trash"><\/span><span>确认删除<\/span>/);
+  assert.doesNotMatch(idleHtml, /role="alert"/);
+
+  const busyHtml = renderToStaticMarkup(
+    React.createElement(ConfirmActionModal, {
+      isOpen: true,
+      modalId: 'webapp-delete-demo',
+      title: '删除「Demo」卡片？',
+      confirmLabel: React.createElement('span', null, '确认删除'),
+      busyLabel: React.createElement(
+        React.Fragment,
+        null,
+        React.createElement('span', { 'data-icon': 'spinner' }),
+        React.createElement('span', null, '正在删除…'),
+      ),
+      busy: true,
+      onClose: () => {},
+      onConfirm: () => {},
+    }),
+  );
+
+  assert.match(busyHtml, /<span data-icon="spinner"><\/span><span>正在删除…<\/span>/);
+  assert.doesNotMatch(busyHtml, /data-autofocus="true"/);
+});
+
 test('all nine destructive triggers across five workbenches use ConfirmActionModal and hg-btn-danger-subtle', () => {
   const cases = [
     {
@@ -178,6 +315,76 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
           source.includes(`triggerElementId: '${triggerId}'`),
         `${item.file} missing triggerElementId ${triggerId}`,
       );
+    }
+  }
+});
+
+test('all five migrated confirmation modals use ConfirmActionModal without custom HyperGlassModal', () => {
+  const cases = [
+    {
+      relPath: 'workbenches/MiCloudBackupWorkbench.tsx',
+      modalIds: ['mcb-delete-account-modal', 'mcb-delete-task-modal'],
+      tokens: [
+        'mcb-confirm-delete-account-btn',
+        'mcb-delete-account-error',
+        'mcb-confirm-delete-task-btn',
+        'mcb-delete-task-error',
+        'triggerElementId: `mcb-delete-account-${acct.accountId}`',
+        'triggerElementId: `mcb-delete-task-${task.id}`',
+        "{ ok: false, error: e instanceof Error ? e.message : '删除任务失败' }",
+        "{ ok: false, error: e instanceof Error ? e.message : '移除账号失败' }",
+      ],
+    },
+    {
+      relPath: 'workbenches/NvrWorkbench.tsx',
+      modalIds: ['nvr-delete-camera-modal'],
+      tokens: [
+        'nvr-confirm-delete-camera-btn',
+        'triggerRef: deleteCameraTriggerRef',
+        '{ ok: false, error: errMsg }',
+        'cameraError && !confirmAction.isOpen',
+      ],
+    },
+    {
+      relPath: 'workbenches/songloft/accounts.tsx',
+      modalIds: ['sl-logout-confirm'],
+      tokens: [
+        'sl-confirm-logout-btn',
+        'sl-logout-error',
+        'triggerElementId: `sl-logout-account-${account.id}`',
+        'triggerRef: bindButtonRef',
+        'confirmAction.busy',
+        "{ ok: false, error: e instanceof Error ? e.message : '退出登录失败，请稍后重试' }",
+      ],
+    },
+    {
+      relPath: 'components/WebAppSection.tsx',
+      modalIds: ['webapp-delete-${target.key}'],
+      tokens: [
+        'cancelAutoFocus: true',
+        "cancelButtonClassName: 'hg-btn hg-btn-glass'",
+        'triggerElementId: triggerId',
+        '{ ok: false, silent: true }',
+      ],
+    },
+  ];
+
+  for (const item of cases) {
+    const source = fs.readFileSync(path.join(FRONTEND_SRC_DIR, item.relPath), 'utf8');
+    assert.ok(
+      source.includes('<ConfirmActionModal {...confirmAction.modalProps} />'),
+      `${item.relPath} must render ConfirmActionModal`,
+    );
+    assert.equal(
+      source.includes('<HyperGlassModal'),
+      false,
+      `${item.relPath} must not render custom HyperGlassModal`,
+    );
+    for (const modalId of item.modalIds) {
+      assert.ok(source.includes(modalId), `${item.relPath} missing modalId ${modalId}`);
+    }
+    for (const token of item.tokens) {
+      assert.ok(source.includes(token), `${item.relPath} missing expected token ${token}`);
     }
   }
 });

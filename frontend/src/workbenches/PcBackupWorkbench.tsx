@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
+import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
@@ -219,6 +224,7 @@ export const PcBackupWorkbench: React.FC = () => {
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
   const mountedRef = useRef<boolean>(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const statusSeqRef = useRef<number>(0);
   const statusControllerRef = useRef<AbortController | null>(null);
   const jobsControllerRef = useRef<AbortController | null>(null);
@@ -658,6 +664,15 @@ export const PcBackupWorkbench: React.FC = () => {
     if (!ctx) {
       return '缺少 PC 备份后端会话上下文，无法执行任务操作。';
     }
+    const originEl = action === 'delete' ? getActiveElementInRoot(containerRef.current) : null;
+    const candidateIds =
+      action === 'delete'
+        ? [
+            ...resolveNeighborItemIds(jobs, jobId).map((id) => `pcbackup-delete-${id}`),
+            'pcbackup-create-job-btn',
+            'pcbackup-choose-nas-btn',
+          ]
+        : [];
     setMutationBusy(true);
     setActionError(null);
     try {
@@ -679,6 +694,9 @@ export const PcBackupWorkbench: React.FC = () => {
         delete: '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）',
       };
       toast(msgMap[action]);
+      if (action === 'delete' && mountedRef.current) {
+        scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      }
       return null;
     } finally {
       setMutationBusy(false);
@@ -973,7 +991,7 @@ export const PcBackupWorkbench: React.FC = () => {
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="pcbackup-workbench">
+    <div ref={containerRef} className="hg-workbench-stack" data-testid="pcbackup-workbench">
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-action-error">
           {actionError}
@@ -1369,6 +1387,7 @@ export const PcBackupWorkbench: React.FC = () => {
                     </span>
                   ) : null}
                   <button
+                    id="pcbackup-create-job-btn"
                     type="button"
                     className="hg-btn hg-btn-primary"
                     disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}

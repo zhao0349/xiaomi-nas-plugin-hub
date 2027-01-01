@@ -107,6 +107,71 @@ export function focusIfUninterrupted(
   return true;
 }
 
+type FocusLookupRoot = (Document | ShadowRoot) & {
+  getElementById?: (id: string) => HTMLElement | null;
+};
+
+/**
+ * Returns adjacent item IDs (next sibling first, then previous sibling) around a removed row
+ * so keyboard focus can stay in the list after the deleted row's trigger unmounts.
+ */
+export function resolveNeighborItemIds<T extends { id: string }>(
+  items: readonly T[],
+  removedId: string,
+): string[] {
+  const idx = items.findIndex((item) => item.id === removedId);
+  if (idx < 0) return [];
+  const ids: string[] = [];
+  if (idx + 1 < items.length) {
+    ids.push(items[idx + 1].id);
+  }
+  if (idx - 1 >= 0) {
+    ids.push(items[idx - 1].id);
+  }
+  return ids;
+}
+
+/**
+ * Resolves the first connected, enabled, visible control from `candidateIds` (ShadowRoot-safe)
+ * and hands off focus via `focusIfUninterrupted`, avoiding stealing focus if the user already moved it.
+ */
+export function handoffFocusAfterRemoval(
+  root: FocusLookupRoot | null,
+  candidateIds: readonly string[],
+  origin: HTMLElement | null = null,
+): boolean {
+  const doc = typeof document !== 'undefined' ? document : null;
+  for (const id of candidateIds) {
+    if (!id) continue;
+    const el = root?.getElementById?.(id) ?? doc?.getElementById?.(id) ?? null;
+    if (!el || !el.isConnected) continue;
+    if (isElementDisabledOrHidden(el, false)) {
+      continue;
+    }
+    return focusIfUninterrupted(el, origin);
+  }
+  return false;
+}
+
+/**
+ * Schedules a post-removal focus handoff on the next animation frame after the deleted row
+ * and confirmation modal unmount.
+ */
+export function scheduleFocusAfterRemoval(
+  node: Node | null | undefined,
+  candidateIds: readonly string[],
+  origin: HTMLElement | null = null,
+): void {
+  if (typeof window === 'undefined' || candidateIds.length === 0) {
+    return;
+  }
+  const root = (node?.getRootNode?.() ??
+    (typeof document !== 'undefined' ? document : null)) as FocusLookupRoot | null;
+  window.requestAnimationFrame(() => {
+    handoffFocusAfterRemoval(root, candidateIds, origin);
+  });
+}
+
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
   isOpen: boolean;

@@ -4252,6 +4252,14 @@ main.hg-main:focus:not(:focus-visible) {
     bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   }
 
+  .hg-app-shell:has(.hg-modal-backdrop) .hg-toast-host,
+  .hg-app-shell:has(.hg-modal-overlay) .hg-toast-host,
+  body:has(.hg-modal-backdrop) .hg-toast-host,
+  body:has(.hg-modal-overlay) .hg-toast-host {
+    top: calc(16px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+  }
+
   .hg-toast-banner,
   .toast-banner {
     max-width: calc(100vw - 32px);

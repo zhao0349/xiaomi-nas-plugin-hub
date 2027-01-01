@@ -2,6 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
+  getActiveElementInRoot,
+  resolveNeighborItemIds,
+  scheduleFocusAfterRemoval,
+} from '../components/useModalKeyboardFocus';
+import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
@@ -200,6 +205,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
 
   const mountedRef = useRef<boolean>(true);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const pollInFlightRef = useRef<boolean>(false);
   const statusControllerRef = useRef<AbortController | null>(null);
   const statusSeqRef = useRef<number>(0);
@@ -1029,6 +1035,16 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (!ctx) {
       return formatBackendUnavailableMessage('更新同步任务');
     }
+    const originEl = action === 'delete' ? getActiveElementInRoot(containerRef.current) : null;
+    const candidateIds =
+      action === 'delete'
+        ? [
+            ...resolveNeighborItemIds(getActiveAccountTasks(state), taskId).map(
+              (id) => `cloudsync-task-delete-${id}`,
+            ),
+            'cloudsync-open-new-task-btn',
+          ]
+        : [];
     setMutationBusy(true);
     setActionError(null);
     try {
@@ -1052,6 +1068,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         delete: '已删除同步任务',
       };
       toast(labelMap[action]);
+      if (action === 'delete' && mountedRef.current) {
+        scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      }
       return null;
     } finally {
       if (mountedRef.current) {
@@ -1127,7 +1146,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
+    <div ref={containerRef} className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="cloudsync-action-error">
           {actionError}

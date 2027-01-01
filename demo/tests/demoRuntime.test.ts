@@ -2195,8 +2195,41 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
       method: 'POST',
       bodyText: JSON.stringify({ provider: 'onedrive', name: '家庭 OneDrive', credential: '{}' }),
     })
-  ).json()) as { ok: boolean; connection: { url: string } };
+  ).json()) as { ok: boolean; connection: { id: string; url: string } };
   assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
+
+  // Deleting a connection referenced by an active task must return 409 CONNECTION_IN_USE with 0 changes
+  const deleteInUseRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'conn-home' }),
+  });
+  assert.equal(deleteInUseRes.status, 409);
+  const deleteInUseBody = (await deleteInUseRes.json()) as {
+    ok: boolean;
+    errorCode?: string;
+    error?: string;
+  };
+  assert.equal(deleteInUseBody.ok, false);
+  assert.equal(deleteInUseBody.errorCode, 'CONNECTION_IN_USE');
+  assert.match(deleteInUseBody.error ?? '', /先删除关联任务/);
+
+  // Deleting an unreferenced connection succeeds and removes it
+  const deleteFreeRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: oneDriveConn.connection.id }),
+  });
+  assert.equal(deleteFreeRes.status, 200);
+  const wdConnsAfterDelete = (await (
+    await router.handleFetch('/demo/webdav/api/connections')
+  ).json()) as { ok: boolean; connections: Array<{ id: string }> };
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === 'conn-home'),
+    true,
+  );
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === oneDriveConn.connection.id),
+    false,
+  );
 
   const wdTasksGet = await router.handleFetch('/demo/webdav/api/tasks');
   assert.equal(wdTasksGet.status, 200);
