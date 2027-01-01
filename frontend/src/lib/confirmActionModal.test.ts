@@ -4,6 +4,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   ConfirmActionModal,
@@ -176,8 +178,274 @@ test('ConfirmActionModal locks buttons with busyLabel and renders inline role="a
   );
   assert.match(
     html,
-    /class="hg-modal-danger-box"[^>]*role="alert"[^>]*data-testid="confirm-action-error"[^>]*>服务端停止超时，请稍后重试。<\/div>/,
+    /class="hg-modal-danger-box"[^>]*role="alert"[^>]*data-testid="confirm-action-error"[^>]*><p class="hg-scrollable-region hg-confirm-action-error-text">服务端停止超时，请稍后重试。<\/p><\/div>/,
   );
+  assert.doesNotMatch(html, /tabindex="0"|role="region"/);
+});
+
+test('ConfirmActionModal wraps error in named ScrollableRegion only when overflowing without adding Tab stops for short errors', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevDocument = g.document;
+  const prevResizeObserver = g.ResizeObserver;
+
+  interface MockElement {
+    nodeType: number;
+    tagName: string;
+    nodeName: string;
+    namespaceURI: string;
+    ownerDocument: Record<string, unknown>;
+    childNodes: Array<MockElement | { nodeType: number; nodeValue: string }>;
+    parentNode: MockElement | null;
+    style: Record<string, unknown>;
+    attributes: Map<string, string>;
+    scrollHeight: number;
+    clientHeight: number;
+    scrollWidth: number;
+    clientWidth: number;
+    scrollTop: number;
+    className: string;
+    tabIndex?: number;
+    appendChild: (child: MockElement) => MockElement;
+    removeChild: (child: MockElement) => MockElement;
+    insertBefore: (child: MockElement, ref: MockElement | null) => MockElement;
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    removeAttribute: (k: string) => void;
+    addEventListener: () => void;
+    removeEventListener: () => void;
+    querySelectorAll: (selector: string) => MockElement[];
+    contains: (target: unknown) => boolean;
+    closest: (selector: string) => MockElement | null;
+    matches: (selector: string) => boolean;
+    focus: () => void;
+    blur: () => void;
+    getRootNode: () => Record<string, unknown>;
+    textContent: string;
+  }
+
+  let resizeCallback: (() => void) | null = null;
+  let observedNode: MockElement | null = null;
+
+  class FakeResizeObserver {
+    constructor(cb: () => void) {
+      resizeCallback = cb;
+    }
+    observe(target: MockElement) {
+      observedNode = target;
+    }
+    disconnect() {}
+  }
+
+  const walk = (root: MockElement, predicate: (el: MockElement) => boolean, out: MockElement[] = []): MockElement[] => {
+    for (const child of root.childNodes) {
+      if ('tagName' in child) {
+        if (predicate(child)) out.push(child);
+        walk(child, predicate, out);
+      }
+    }
+    return out;
+  };
+
+  const doc: Record<string, unknown> = {
+    nodeType: 9,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+    getElementById: () => null,
+  };
+
+  const createNode = (tagName: string): MockElement => {
+    const node: MockElement = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      nodeName: tagName.toUpperCase(),
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      ownerDocument: doc,
+      childNodes: [],
+      parentNode: null,
+      style: {},
+      attributes: new Map<string, string>(),
+      scrollHeight: 40,
+      clientHeight: 120,
+      scrollWidth: 280,
+      clientWidth: 280,
+      scrollTop: 0,
+      className: '',
+      appendChild(child: MockElement) {
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      },
+      removeChild(child: MockElement) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      insertBefore(child: MockElement, ref: MockElement | null) {
+        child.parentNode = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx >= 0) this.childNodes.splice(idx, 0, child);
+        else this.childNodes.push(child);
+        return child;
+      },
+      setAttribute(k: string, v: string) {
+        this.attributes.set(k, String(v));
+        if (k === 'class') this.className = String(v);
+        if (k === 'tabindex') this.tabIndex = Number(v);
+      },
+      getAttribute(k: string) {
+        return this.attributes.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        this.attributes.delete(k);
+        if (k === 'tabindex') delete this.tabIndex;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelectorAll(selector: string) {
+        if (selector === '[role="alert"]') {
+          return walk(this, (el) => el.getAttribute('role') === 'alert');
+        }
+        return [];
+      },
+      contains(target: unknown) {
+        if (target === this) return true;
+        return walk(this, (el) => el === target).length > 0;
+      },
+      closest() {
+        return null;
+      },
+      matches() {
+        return false;
+      },
+      focus() {
+        doc.activeElement = this;
+      },
+      blur() {
+        if (doc.activeElement === this) doc.activeElement = null;
+      },
+      getRootNode() {
+        return doc;
+      },
+      set textContent(v: string) {
+        this.childNodes = v ? [{ nodeType: 3, nodeValue: v }] : [];
+      },
+      get textContent() {
+        return this.childNodes
+          .map((c) => ('nodeValue' in c ? c.nodeValue : c.textContent))
+          .join('');
+      },
+    };
+    return node;
+  };
+
+  const win: Record<string, unknown> = {
+    HTMLIFrameElement: class HTMLIFrameElement {},
+    document: doc,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+  };
+  const body = createNode('body');
+  doc.defaultView = win;
+  doc.body = body;
+  doc.createElement = (tag: string) => createNode(tag);
+  doc.createElementNS = (ns: string, tag: string) => {
+    const el = createNode(tag);
+    el.namespaceURI = ns;
+    return el;
+  };
+  doc.createTextNode = (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: doc });
+
+  g.window = win;
+  g.document = doc;
+  g.ResizeObserver = FakeResizeObserver;
+
+  const container = createNode('div');
+  body.appendChild(container);
+  let root: ReturnType<typeof createRoot> | null = null;
+
+  try {
+    root = createRoot(container as unknown as HTMLElement);
+
+    // 1. Short error: single alert container, inner ScrollableRegion has no extra Tab stop or region role.
+    flushSync(() => {
+      root?.render(
+        React.createElement(ConfirmActionModal, {
+          isOpen: true,
+          modalId: 'mcb-delete-task-modal',
+          title: '删除备份任务',
+          confirmLabel: '确认删除',
+          error: '删除失败：任务正在运行',
+          errorTestId: 'mcb-delete-task-error',
+          onClose: () => {},
+          onConfirm: () => {},
+        }),
+      );
+    });
+
+    const alerts = walk(body, (el) => el.getAttribute('role') === 'alert');
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].getAttribute('data-testid'), 'mcb-delete-task-error');
+
+    const region = walk(alerts[0], (el) => el.className.includes('hg-scrollable-region'))[0];
+    assert.ok(region, 'expected ScrollableRegion inside alert container');
+    assert.equal(region.tagName, 'P');
+    assert.equal(observedNode, region);
+    assert.equal(region.getAttribute('tabindex'), null);
+    assert.equal(region.getAttribute('role'), null);
+    assert.equal(region.getAttribute('aria-label'), null);
+
+    // 2. Long overflowing error: becomes keyboard-focusable named region ("错误详情") while preserving single alert.
+    region.scrollHeight = 420;
+    region.clientHeight = 140;
+    flushSync(() => {
+      resizeCallback?.();
+    });
+    assert.equal(walk(body, (el) => el.getAttribute('role') === 'alert').length, 1);
+    assert.equal(region.getAttribute('tabindex'), '0');
+    assert.equal(region.getAttribute('role'), 'region');
+    assert.equal(region.getAttribute('aria-label'), '错误详情');
+
+    // 3. Returns to short non-overflowing error: removes Tab stop and region attributes cleanly.
+    region.scrollHeight = 44;
+    region.clientHeight = 140;
+    flushSync(() => {
+      root?.render(
+        React.createElement(ConfirmActionModal, {
+          isOpen: true,
+          modalId: 'mcb-delete-task-modal',
+          title: '删除备份任务',
+          confirmLabel: '确认删除',
+          error: '短错误',
+          errorTestId: 'mcb-delete-task-error',
+          onClose: () => {},
+          onConfirm: () => {},
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(region.getAttribute('tabindex'), null);
+    assert.equal(region.getAttribute('role'), null);
+    assert.equal(region.getAttribute('aria-label'), null);
+  } finally {
+    if (root) {
+      flushSync(() => {
+        root?.unmount();
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+    if (prevResizeObserver === undefined) delete g.ResizeObserver;
+    else g.ResizeObserver = prevResizeObserver;
+  }
 });
 
 test('ConfirmActionModal supports info callout, cancelAutoFocus, cancelButtonClassName, and ReactNode labels', () => {

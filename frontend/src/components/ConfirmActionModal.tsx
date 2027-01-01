@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export type ConfirmActionResult =
   | void
@@ -293,7 +294,13 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             style={{ marginTop: 0 }}
             data-testid={errorTestId}
           >
-            {error}
+            <ScrollableRegion
+              as="p"
+              label="错误详情"
+              className="hg-confirm-action-error-text"
+            >
+              {error}
+            </ScrollableRegion>
           </div>
         ) : null}
       </div>
