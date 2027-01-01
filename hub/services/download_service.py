@@ -37,7 +37,8 @@ import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
+from collections.abc import Callable
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 from ..notification_reporter import HubNotificationReporter
@@ -74,7 +75,7 @@ except ImportError:  # pragma: no cover - isolated fallback
 
 
 def _dl_log(provider_id: str, level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
-    if _dl_log_utils is not None and provider_id in _dl_log_utils.SERVICE_LOG_FILENAMES:
+    if _dl_log_utils is not None and _dl_log_utils.persistent_log_filename(provider_id):
         _dl_log_utils.log_event(_dl_log_utils.get_service_logger(provider_id), level, event, persist=persist, **fields)
 
 

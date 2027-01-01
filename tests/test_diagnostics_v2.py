@@ -665,9 +665,9 @@ class DiagnosticsV2Test(unittest.TestCase):
         inspect_calls = []
         real_batch = d.legacy._batch_inspect_services
 
-        def spy_batch(units, execute_system):
+        def spy_batch(units, execute_system, **kwargs):
             inspect_calls.append((list(units), execute_system))
-            return real_batch(units, execute_system)
+            return real_batch(units, execute_system, **kwargs)
 
         filters = d.query_options("scope=plugins&pluginIds=oneapp,twoapp,otherapp,badsvc", preview=True)
         with patch.object(d.legacy, "_batch_inspect_services", side_effect=spy_batch):

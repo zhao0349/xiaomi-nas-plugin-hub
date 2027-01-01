@@ -15,13 +15,14 @@ import zipfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO
+from collections.abc import Callable, Iterable, Iterator
 from urllib.parse import parse_qs, urlencode
 
 from . import diagnostics as legacy
-from .log_utils import SERVICE_LOG_FILENAMES, log_event
+from .log_utils import HUB_CORE_LOG_FILENAMES, log_event
 import logging
-from .manifest import PLUGIN_ID_RE
+from .manifest import PLUGIN_ID_RE, resolve_manifest_diagnostics, resolve_manifest_logging
 
 RAW_LIMIT = 64 * 1024 * 1024
 MESSAGE_LIMIT = 64 * 1024
@@ -200,8 +201,9 @@ def _lines(chunks: Iterable[bytes], budget: RawBudget, *,
 
 def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
                     since: int | None = None, until: int | None = None,
-                    priority: str | None = None, max_entries: int | None = None) -> Iterator[bytes]:
-    if not legacy._is_allowed_log_target(target):
+                    priority: str | None = None, max_entries: int | None = None,
+                    extra_allowed_units: set[str] | frozenset[str] = frozenset()) -> Iterator[bytes]:
+    if not legacy._is_allowed_log_target(target, extra_allowed_units=extra_allowed_units):
         raise DiagnosticsError("不受支持的日志来源")
     until_epoch = captured + 1 if until is None else until
     args = ["journalctl", "--no-pager", "--quiet", "--output=json", "--all",
@@ -248,13 +250,22 @@ def _invoke_journal_chunks(journal_chunks: Callable[..., Iterable[bytes]], unit:
     return journal_chunks(unit, window, capture, deadline, **kwargs)
 
 
-def record_initial_install_failure(logger, plugin_id: str, unit: str, started_at: int) -> None:
+def record_initial_install_failure(
+    logger,
+    plugin_id: str,
+    unit: str,
+    started_at: int,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> None:
     """Best effort: preserve a few sanitized lines before first-install rollback."""
-    if unit != legacy.PLUGIN_DIAGNOSTIC_UNITS.get(plugin_id, f"xmhub-{plugin_id}.service"):
+    expected_unit = resolve_manifest_diagnostics(manifest, plugin_id=plugin_id)["unit"]
+    if unit != expected_unit:
         return
     try:
         with closing(_journal_chunks(unit, 0, int(time.time()), time.monotonic() + 2,
-                                                             since=started_at, max_entries=12)) as chunks:
+                                     since=started_at, max_entries=12,
+                                     extra_allowed_units={expected_unit})) as chunks:
             for raw, overflow, _raw_size in _lines(chunks, RawBudget(256 * 1024)):
                 if overflow:
                     continue
@@ -381,15 +392,18 @@ class SortedRuns:
         yield from (item[3] for item in heapq.merge(*(self._run(p) for p in self.runs)))
 
 
-def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: str) -> tuple[dict[str, str], set[str]]:
+def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: str) -> tuple[dict[str, str], dict[str, str]]:
     targets = dict(CORE_TARGETS) if scope == "all" else {}
-    persistent = set(legacy.SERVICE_LOG_FILENAMES) - set(legacy.PLUGIN_DIAGNOSTIC_UNITS) if scope == "all" else set()
-    for pid, (_, manifest) in selected.items():
+    persistent: dict[str, str] = dict(HUB_CORE_LOG_FILENAMES) if scope == "all" else {}
+    for pid, (st_obj, manifest) in selected.items():
+        sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+        diag_cfg = resolve_manifest_diagnostics(manifest, plugin_id=pid, signature_status=sig_status)
+        log_cfg = resolve_manifest_logging(manifest, plugin_id=pid, signature_status=sig_status)
         unit = manifest["service"]
-        if unit == legacy.PLUGIN_DIAGNOSTIC_UNITS.get(pid, f"xmhub-{pid}.service") and pid not in CORE_TARGETS:
+        if unit == diag_cfg["unit"] and pid not in CORE_TARGETS:
             targets[pid] = unit
-            if pid in legacy.PLUGIN_DIAGNOSTIC_UNITS:
-                persistent.add(pid)
+            if diag_cfg["persistentLog"] and log_cfg["persistent"] and log_cfg["filename"]:
+                persistent[pid] = log_cfg["filename"]
         else:
             report["logs"]["omittedUnits"].append({"unit": unit, "reason": "unsupported_service_unit"})
     return targets, persistent
@@ -403,7 +417,7 @@ def _matches_metadata(source: str, timestamp: str, priority: str, filters: dict)
             and (not filters["to"] or bool(timestamp) and _sort_timestamp(timestamp) <= _sort_timestamp(filters["to"], end=True)))
 
 
-def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: set[str],
+def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: dict[str, str],
                   capture: int, budget: RawBudget, spool: SortedRuns, execute: bool,
                   journal_chunks: Callable[..., Iterable[bytes]], capture_timeout: float, *,
                   preview_filters: dict | None = None) -> None:
@@ -412,7 +426,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
     window_since = capture - window * 60 if window else None
     stop = datetime.fromtimestamp(capture + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.monotonic() + capture_timeout
-    logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | persistent)]
+    logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | set(persistent))]
 
     active_targets = targets
     active_persistent = persistent
@@ -427,7 +441,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
         source_filter = preview_filters.get("source", "")
         if source_filter:
             active_targets = {source_filter: targets[source_filter]} if source_filter in targets else {}
-            active_persistent = {source_filter} if source_filter in persistent else set()
+            active_persistent = {source_filter: persistent[source_filter]} if source_filter in persistent else {}
         filter_from = preview_filters.get("from", "")
         filter_to = preview_filters.get("to", "")
         from_epoch = int(_timestamp(filter_from).timestamp()) if filter_from else None
@@ -497,7 +511,7 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
     logs_dir = root / "data/plugin/plugin-hub/logs"
     if not empty_range and active_persistent and legacy._has_non_symlink_ancestors(logs_dir, root):
         for source in sorted(active_persistent):
-            base = SERVICE_LOG_FILENAMES[source]
+            base = active_persistent[source]
             for name in (base + ".1", base):
                 path = logs_dir / name
                 if not path.exists() and not path.is_symlink():
@@ -565,12 +579,18 @@ def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str
         allowed_units: list[str] = []
         unit_info: dict[str, tuple[str, bool]] = {}
         for pid in plugin_ids:
-            unit = selected[pid][1]["service"]
-            unit_allowed = unit == legacy.PLUGIN_DIAGNOSTIC_UNITS.get(pid, f"xmhub-{pid}.service")
+            st_obj, manifest = selected[pid]
+            unit = manifest["service"]
+            sig_status = st_obj.get("signatureStatus") if isinstance(st_obj, dict) else None
+            expected_unit = resolve_manifest_diagnostics(manifest, plugin_id=pid, signature_status=sig_status)["unit"]
+            unit_allowed = unit == expected_unit
             unit_info[pid] = (unit, unit_allowed)
             if unit_allowed:
                 allowed_units.append(unit)
-        statuses = legacy._batch_inspect_services(allowed_units, eff_execute) if allowed_units else {}
+        statuses = (
+            legacy._batch_inspect_services(allowed_units, eff_execute, extra_allowed_units=frozenset(allowed_units))
+            if allowed_units else {}
+        )
         packages = []
         for pid in plugin_ids:
             unit, unit_allowed = unit_info[pid]
