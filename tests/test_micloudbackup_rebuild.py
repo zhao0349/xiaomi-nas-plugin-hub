@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from hub.security import DataPoolSandbox
+from hub.security import DataPoolSandbox, SecurityBoundaryError
 
 if __package__:
     from . import test_micloudbackup_backend as fixture
@@ -941,6 +941,109 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(res_multi["status"], "downloaded")
         self.assertEqual(res_multi["sha1"], expected_sha)
         self.assertEqual((dest_dir / "multi.bin").read_bytes(), payload)
+
+    def test_kss_multiblock_merge_rechecks_pool_space_before_creating_merged_file(self) -> None:
+        gallery = fixture.gallery
+        mib = 1024 * 1024
+        payload = bytes(range(256)) * ((8 * mib) // 256)
+        self.assertEqual(len(payload), 8 * mib)
+        part0 = payload[: 3 * mib]
+        part1 = payload[3 * mib :]
+        expected_sha = sha1(payload)
+
+        dest_dir = self.backup / "kss_space"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        existing_backup = dest_dir / "existing.bin"
+        existing_bytes = b"existing-backup-must-stay-intact"
+        existing_backup.write_bytes(existing_bytes)
+
+        pool_total = 64 * mib
+        initial_free = 13 * mib
+        reserve = 1 * mib
+
+        def _make_limited_sandbox(root_dir: Path) -> DataPoolSandbox:
+            baseline = sum(p.stat().st_size for p in root_dir.rglob("*") if p.is_file())
+
+            def _free_space_reader(_probe: Path) -> tuple[int, int]:
+                current = sum(p.stat().st_size for p in root_dir.rglob("*") if p.is_file())
+                used_delta = max(0, current - baseline)
+                return pool_total, max(0, initial_free - used_delta)
+
+            return DataPoolSandbox(
+                self.sandbox.pool_mount,
+                "u100",
+                require_ready=True,
+                require_mount=False,
+                free_space_reader=_free_space_reader,
+                min_free_reserve_bytes=reserve,
+            )
+
+        class _Synthetic8MiBClient:
+            def open_download_stream(self, url, timeout=90.0):
+                import io
+                if url == "mock://full":
+                    return io.BytesIO(payload)
+                if url == "mock://p0":
+                    return io.BytesIO(part0)
+                if url == "mock://p1":
+                    return io.BytesIO(part1)
+                raise AssertionError(url)
+
+        client = _Synthetic8MiBClient()
+
+        # Single-block 8 MiB download peaks at 8 MiB and succeeds under 13 MiB free / 1 MiB reserve.
+        single_sandbox = _make_limited_sandbox(dest_dir)
+        res_single = gallery.download_and_decrypt_kss_file(
+            client,
+            item_id="space_single",
+            expected_sha1=expected_sha,
+            expected_size=len(payload),
+            date_taken_ms=1700000000000,
+            app_keys={},
+            fetch_meta_fn=lambda: {"kss": {"blocks": [{"sha1": expected_sha, "urls": ["mock://full"]}]}},
+            sandbox=single_sandbox,
+            dest_dir=dest_dir,
+            final_filename="single8m.bin",
+            resume_enabled=False,
+        )
+        self.assertEqual(res_single["status"], "downloaded")
+        self.assertEqual((dest_dir / "single8m.bin").stat().st_size, 8 * mib)
+        self.assertEqual(sha1((dest_dir / "single8m.bin").read_bytes()), expected_sha)
+        (dest_dir / "single8m.bin").unlink()
+
+        # Multi-block 3 + 5 MiB download needs 8 MiB for parts + 8 MiB for merged_tmp;
+        # under 13 MiB free / 1 MiB reserve it must fail before creating merged_tmp and keep existing backup intact.
+        multi_sandbox = _make_limited_sandbox(dest_dir)
+        opened_write_names: list[str] = []
+        real_open_staging_write = gallery._open_staging_write
+
+        def tracked_staging_write(path: Path):
+            opened_write_names.append(path.name)
+            return real_open_staging_write(path)
+
+        with mock.patch.object(gallery, "_open_staging_write", side_effect=tracked_staging_write), \
+             self.assertRaises(SecurityBoundaryError) as ctx:
+            gallery.download_and_decrypt_kss_file(
+                client,
+                item_id="space_multi",
+                expected_sha1=expected_sha,
+                expected_size=len(payload),
+                date_taken_ms=1700000000000,
+                app_keys={},
+                fetch_meta_fn=lambda: {"kss": {"blocks": [
+                    {"sha1": sha1(part0), "urls": ["mock://p0"]},
+                    {"sha1": sha1(part1), "urls": ["mock://p1"]},
+                ]}},
+                sandbox=multi_sandbox,
+                dest_dir=dest_dir,
+                final_filename="multi8m.bin",
+                resume_enabled=False,
+            )
+        self.assertEqual(ctx.exception.code, "INSUFFICIENT_POOL_STORAGE")
+        self.assertFalse(any(name.endswith(".merged.tmp") for name in opened_write_names), opened_write_names)
+        self.assertFalse((dest_dir / "multi8m.bin").exists())
+        self.assertFalse((dest_dir / gallery.TEMP_STAGING_DIR_NAME).exists())
+        self.assertEqual(existing_backup.read_bytes(), existing_bytes)
 
 
 if __name__ == "__main__":

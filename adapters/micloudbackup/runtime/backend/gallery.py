@@ -1148,7 +1148,9 @@ def download_and_decrypt_kss_file(
             _assert_safe_staging_path(merged_tmp)
             os.replace(block_paths[0], merged_tmp)
         else:
-            # Merge blocks sequentially and verify full-file plaintext SHA-1
+            # Merge blocks sequentially and verify full-file plaintext SHA-1.
+            # All .part files remain on disk during merge, so verify remaining pool space for merged_tmp.
+            sandbox.assert_pool_space_available(total_bytes)
             h_full = hashlib.sha1()
             with _open_staging_write(merged_tmp) as wf:
                 for bp in block_paths:
