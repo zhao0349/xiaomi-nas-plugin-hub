@@ -172,7 +172,11 @@ class AccountLedger:
                 os.chmod(self.db_path, 0o600)
         except OSError:
             pass
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -335,18 +339,27 @@ class AccountLedger:
             if "cloud_deleted" not in cols:
                 cur.execute("ALTER TABLE synced_items ADD COLUMN cloud_deleted INTEGER NOT NULL DEFAULT 0")
             if "rel_path_key" not in cols:
-                cur.execute("ALTER TABLE synced_items ADD COLUMN rel_path_key TEXT NOT NULL DEFAULT ''")
-                missing_keys = cur.execute(
-                    "SELECT task_id, item_id, rel_path FROM synced_items WHERE rel_path_key = '' AND rel_path != ''"
-                ).fetchall()
-                if missing_keys:
-                    cur.executemany(
-                        "UPDATE synced_items SET rel_path_key = ? WHERE task_id = ? AND item_id = ?",
-                        (
-                            (self._choice_path_key(str(r[2] or "")), str(r[0]), str(r[1]))
-                            for r in missing_keys
-                        ),
-                    )
+                if self._conn.in_transaction:
+                    self._conn.commit()
+                cur.execute("BEGIN IMMEDIATE")
+                try:
+                    cur.execute("ALTER TABLE synced_items ADD COLUMN rel_path_key TEXT NOT NULL DEFAULT ''")
+                    missing_keys = cur.execute(
+                        "SELECT task_id, item_id, rel_path FROM synced_items WHERE rel_path_key = '' AND rel_path != ''"
+                    ).fetchall()
+                    if missing_keys:
+                        cur.executemany(
+                            "UPDATE synced_items SET rel_path_key = ? WHERE task_id = ? AND item_id = ?",
+                            (
+                                (self._choice_path_key(str(r[2] or "")), str(r[0]), str(r[1]))
+                                for r in missing_keys
+                            ),
+                        )
+                    self._conn.commit()
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
             vcols = {str(r[1]) for r in cur.execute("PRAGMA table_info(verify_reports)").fetchall()}
             if "pruned_deleted_count" not in vcols:
                 cur.execute("ALTER TABLE verify_reports ADD COLUMN pruned_deleted_count INTEGER NOT NULL DEFAULT 0")

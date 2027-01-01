@@ -10328,6 +10328,58 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 migrated.close()
 
+            # Interrupted first migration (backfill UPDATE fails) must roll back ALTER TABLE so
+            # reopening after removing the fault still backfills normalized keys for existing paths.
+            interrupted_db = Path(tmp) / "legacy_rel_key_interrupted.db"
+            with _sqlite3.connect(interrupted_db) as raw_conn:
+                raw_conn.execute(
+                    """
+                    CREATE TABLE synced_items (
+                        task_id TEXT NOT NULL, item_id TEXT NOT NULL, album_id TEXT NOT NULL,
+                        is_shared INTEGER NOT NULL DEFAULT 0, file_name TEXT NOT NULL, rel_path TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL DEFAULT 0, sha1 TEXT NOT NULL DEFAULT '',
+                        disk_sha1 TEXT NOT NULL DEFAULT '', media_type TEXT NOT NULL DEFAULT '',
+                        mime_type TEXT NOT NULL DEFAULT '', date_taken_ms INTEGER NOT NULL DEFAULT 0,
+                        cloud_deleted INTEGER NOT NULL DEFAULT 0, synced_at INTEGER NOT NULL,
+                        PRIMARY KEY (task_id, item_id)
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    "INSERT INTO synced_items VALUES ('t_mig','m1','1',0,'Stra\u00dfe.jpg','Camera/Stra\u00dfe.jpg',10,?,'','','',0,0,1)",
+                    ("e" * 40,),
+                )
+                raw_conn.execute(
+                    """
+                    CREATE TRIGGER fail_rel_path_key_backfill
+                    BEFORE UPDATE ON synced_items
+                    BEGIN
+                        SELECT RAISE(ABORT, 'simulated backfill failure');
+                    END;
+                    """
+                )
+                raw_conn.commit()
+            with self.assertRaises(_sqlite3.IntegrityError):
+                ledger.AccountLedger(interrupted_db)
+            with _sqlite3.connect(interrupted_db) as raw_conn:
+                cols_after_fail = {
+                    str(r[1]) for r in raw_conn.execute("PRAGMA table_info(synced_items)").fetchall()
+                }
+                self.assertNotIn("rel_path_key", cols_after_fail)
+                raw_conn.execute("DROP TRIGGER fail_rel_path_key_backfill")
+                raw_conn.commit()
+            recovered = ledger.AccountLedger(interrupted_db)
+            try:
+                key_row = recovered._conn.execute(
+                    "SELECT rel_path_key FROM synced_items WHERE task_id = 't_mig' AND item_id = 'm1'"
+                ).fetchone()
+                self.assertIsNotNone(key_row)
+                self.assertEqual(str(key_row["rel_path_key"]), "camera/strasse.jpg")
+                self.assertTrue(recovered.is_rel_path_owned_by_other("t_mig", "Camera/STRASSE.jpg", item_id="m2"))
+                self.assertFalse(recovered.is_rel_path_owned_by_other("t_mig", "Camera/STRASSE.jpg", item_id="m1"))
+            finally:
+                recovered.close()
+
     def test_gallery_sync_and_repair_enforce_ledger_path_ownership(self) -> None:
         payload = b"\xff\xd8\xff\xe0" + b"identical-gallery-bytes-0123456789"
         sha = hashlib.sha1(payload).hexdigest()
