@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { PluginCard } from '../components/PluginCard.tsx';
+import { PluginCard, signatureToastTones } from '../components/PluginCard.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import {
   buildPluginMetadataRows,
@@ -344,7 +344,7 @@ test('partitionOfficialApps hides uninstalled optional apps, splits system vs ot
 
   const markup = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, { apps: sampleApps }));
   assert.ok(markup.includes('其他应用监测'));
-  assert.ok(markup.includes('包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。'));
+  assert.ok(!markup.includes('包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。'));
   assert.ok(markup.includes('异常：百度网盘'));
   assert.ok(markup.includes('+3'));
 });
@@ -387,6 +387,11 @@ test('installed signature shields use the recorded signer and the corresponding 
     assert.ok(card.includes(`title="${notice}"`));
     assert.ok(card.includes(`aria-label="${notice}"`));
   }
+  assert.deepEqual(signatureToastTones, {
+    official: 'success',
+    thirdParty: 'warn',
+    unsigned: 'error',
+  });
   for (const pkg of [samplePackages[0], samplePackages[3], samplePackages[4]]) {
     assert.ok(!renderCard(pkg).includes('data-signature='));
   }

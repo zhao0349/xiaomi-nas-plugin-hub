@@ -23,12 +23,6 @@ export const STANDALONE_WORKBENCH_PLUGIN_IDS: readonly StandaloneWorkbenchPlugin
   'micloudbackup',
 ] as const;
 
-export function isStandaloneWorkbenchPluginId(
-  id: string | null | undefined,
-): id is StandaloneWorkbenchPluginId {
-  return Boolean(id && (STANDALONE_WORKBENCH_PLUGIN_IDS as readonly string[]).includes(id));
-}
-
 export function formatBackendUnavailableMessage(actionLabel: string): string {
   return `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`;
 }
@@ -43,41 +37,6 @@ export interface AdaptivePickerOption<T extends string = string> {
   description?: string;
   badge?: string;
   disabled?: boolean;
-}
-
-export interface WheelViewportSlot<T extends string = string> {
-  offset: -2 | -1 | 0 | 1 | 2;
-  index: number | null;
-  option: AdaptivePickerOption<T> | null;
-  distance: 0 | 1 | 2;
-}
-
-export function computeWheelViewport<T extends string>(
-  options: readonly AdaptivePickerOption<T>[],
-  selectedIndex: number,
-): WheelViewportSlot<T>[] {
-  const count = options.length;
-  const clampedSelected = count > 0 ? Math.max(0, Math.min(count - 1, selectedIndex)) : 0;
-  const offsets: readonly (-2 | -1 | 0 | 1 | 2)[] = [-2, -1, 0, 1, 2];
-
-  return offsets.map((offset) => {
-    const targetIndex = clampedSelected + offset;
-    const distance = Math.abs(offset) as 0 | 1 | 2;
-    if (targetIndex < 0 || targetIndex >= count) {
-      return {
-        offset,
-        index: null,
-        option: null,
-        distance,
-      };
-    }
-    return {
-      offset,
-      index: targetIndex,
-      option: options[targetIndex],
-      distance,
-    };
-  });
 }
 
 export function stepWheelIndex(optionsCount: number, currentIndex: number, delta: number): number {
@@ -805,7 +764,6 @@ export type DockerHostPrivilegeChallengeKind = 'request' | 'revoke';
 
 export const HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC = 3;
 export const HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC = 1;
-export const HOST_PRIVILEGE_CHALLENGE_TTL_SEC = 300;
 export const HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS = 30_000;
 export const HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS = 3_000;
 
@@ -1825,6 +1783,73 @@ export function getSelectableSourcesForDevice(
   return device.authorizedSources.filter((src) => !src.revoked);
 }
 
+function extractPcBackupCoreDeviceId(deviceId: string): string {
+  const trimmed = deviceId.trim();
+  const stripped = trimmed.replace(/^pc[-_]+/i, '');
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+/**
+ * Build a stable display-label map keyed by `deviceId`.
+ * - Unique device names remain concise (`deviceName`).
+ * - Duplicate device names receive a stable short identifier derived from
+ *   `deviceId` (`deviceName (#xxxx)`), expanding suffix length only if needed
+ *   to avoid collisions within the duplicate-name group.
+ */
+export function buildPcBackupDeviceDisplayLabels(
+  devices: readonly Pick<PcBackupDeviceItem, 'deviceId' | 'deviceName'>[],
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  const groups = new Map<string, Array<Pick<PcBackupDeviceItem, 'deviceId' | 'deviceName'>>>();
+
+  for (const dev of devices) {
+    const key = dev.deviceName.trim();
+    const list = groups.get(key);
+    if (list) {
+      list.push(dev);
+    } else {
+      groups.set(key, [dev]);
+    }
+  }
+
+  for (const group of groups.values()) {
+    if (group.length <= 1) {
+      const only = group[0];
+      if (only) {
+        labels.set(only.deviceId, only.deviceName);
+      }
+      continue;
+    }
+
+    const cores = group.map((dev) => extractPcBackupCoreDeviceId(dev.deviceId));
+    const maxCoreLen = cores.reduce((max, core) => Math.max(max, core.length), 0);
+    let chosenTags: string[] | null = null;
+
+    for (let len = 4; len <= Math.max(4, maxCoreLen); len += 2) {
+      const candidateTags = cores.map((core) => core.slice(-len));
+      if (new Set(candidateTags).size === group.length) {
+        chosenTags = candidateTags;
+        break;
+      }
+      if (len >= maxCoreLen) {
+        break;
+      }
+    }
+
+    if (!chosenTags) {
+      chosenTags = group.map((dev) => dev.deviceId.trim());
+    }
+
+    group.forEach((dev, index) => {
+      const tag = chosenTags[index] || dev.deviceId.trim();
+      const baseName = dev.deviceName.trim() || dev.deviceName;
+      labels.set(dev.deviceId, tag ? `${baseName} (#${tag})` : dev.deviceName);
+    });
+  }
+
+  return labels;
+}
+
 export interface PcBackupJobPresentation {
   badgeLabel: string;
   badgeTone: 'primary' | 'success' | 'warning' | 'danger' | 'neutral';
@@ -2411,55 +2436,6 @@ export function resolveVerifyAppIdFailure(
   };
 }
 
-export function resolveVerifyAppIdSuccess(
-  state: CloudSyncState,
-  verifiedAppId: string,
-): CloudSyncState {
-  const trimmed = verifiedAppId.trim();
-  return {
-    ...state,
-    phase: 'qr_connecting',
-    savedAppId: trimmed,
-    appIdInput: trimmed,
-    isVerifyingAppId: false,
-    appIdVerifyError: null,
-    qrExpired: false,
-    qrCodeToken: `${state.providerId}-qr-${trimmed}`,
-    activeAccount: null,
-    exceptionType: null,
-  };
-}
-
-export function connectCloudSyncAccount(
-  state: CloudSyncState,
-  accountId: string,
-): CloudSyncState {
-  const existing = state.knownAccounts[accountId];
-  const account: CloudSyncAccountProfile = existing ?? {
-    accountId,
-    accountName: `新授权账号 (${accountId})`,
-    quotaUsedText: '0 GB',
-    quotaTotalText: '5.00 TB',
-    completedPaths: [],
-  };
-
-  return {
-    ...state,
-    phase: 'connected',
-    qrExpired: false,
-    activeAccount: account,
-    knownAccounts: {
-      ...state.knownAccounts,
-      [accountId]: account,
-    },
-    tasksByAccountId: {
-      ...state.tasksByAccountId,
-      [accountId]: state.tasksByAccountId[accountId] ?? [],
-    },
-    exceptionType: null,
-  };
-}
-
 export function getActiveAccountTasks(state: CloudSyncState): CloudSyncTask[] {
   if (state.phase !== 'connected' || !state.activeAccount) {
     return [];
@@ -2987,52 +2963,6 @@ export function validateCreateSubfolderInput(
     nextPath: `${base}/${customSubfolder}`,
     error: null,
     isLiveError: false,
-  };
-}
-
-export interface DockerctlOverviewRequestTarget {
-  basePath: string;
-  url: string;
-  headers: Record<string, string>;
-}
-
-export function resolveDockerctlOverviewRequestTarget(
-  pathname: string,
-  metaBasePath?: string | null,
-  metaSessionToken?: string | null,
-): DockerctlOverviewRequestTarget | null {
-  const cleanMetaBase = (metaBasePath ?? '')
-    .trim()
-    .replace(/^\/[A-Za-z]:(?=\/|$)/, '')
-    .replace(/\/+$/, '');
-  let basePath = '';
-  if (
-    cleanMetaBase &&
-    !/^__[A-Z0-9_]+__$/.test(cleanMetaBase) &&
-    /^\/plugin\/[^/]+(?:\/pluginhub\/apps)?\/dockerctl$/i.test(cleanMetaBase)
-  ) {
-    basePath = cleanMetaBase;
-  } else {
-    const cleanPathname = (pathname ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
-    const match = cleanPathname.match(
-      /^(\/plugin\/[^/]+\/pluginhub\/apps\/dockerctl|\/plugin\/[^/]+\/dockerctl|\/dockerctl)(?:\/|$)/i,
-    );
-    if (match) {
-      basePath = match[1];
-    }
-  }
-  if (!basePath) {
-    return null;
-  }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  const cleanSession = (metaSessionToken ?? '').trim();
-  if (cleanSession && !/^__[A-Z0-9_]+__$/.test(cleanSession)) {
-    headers['X-Dockerctl-Session'] = cleanSession;
-  }
-  return {
-    basePath,
-    url: `${basePath}/api/overview`,
-    headers,
   };
 }
 

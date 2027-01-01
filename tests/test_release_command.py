@@ -5,7 +5,7 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shlex
 import shutil
 import subprocess
@@ -15,10 +15,12 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from hub import signing
 from hub.signing import SignatureError, ensure_signing_key, find_openssl, sha256_digest, sign_detached
-from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
+from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow, verify_release
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
+from scripts.verify_release import VerificationError
 from tests._helpers import REPO_ROOT
 
 
@@ -65,6 +67,120 @@ class ReleaseCommandTest(unittest.TestCase):
                 target.symlink_to(moved)
                 with self.assertRaisesRegex(ValueError, "备用 OpenSSL"):
                     selected.checked_path()
+
+    def test_signing_openssl_discovery_parity_with_sdk_downloader(self):
+        self.assertEqual(signing.OPENSSL_CANDIDATES, download_plugin_sdk.OPENSSL_CANDIDATES)
+
+        signing_src = (REPO_ROOT / "hub" / "signing.py").read_text(encoding="utf-8")
+        downloader_src = (REPO_ROOT / "scripts" / "download_plugin_sdk.py").read_text(encoding="utf-8")
+        signing_code = compile(signing_src, str(REPO_ROOT / "hub" / "signing.py"), "exec")
+        downloader_code = compile(downloader_src, str(REPO_ROOT / "scripts" / "download_plugin_sdk.py"), "exec")
+
+        candidates_by_platform = {}
+        for os_name, platform in (("nt", "win32"), ("posix", "darwin"), ("posix", "linux")):
+            with (self.subTest(os_name=os_name, platform=platform),
+                  patch.object(os, "name", os_name),
+                  patch.object(sys, "platform", platform)):
+                signing_ns: dict[str, object] = {"__name__": "_parity_signing"}
+                downloader_ns: dict[str, object] = {"__name__": "_parity_downloader"}
+                exec(signing_code, signing_ns)
+                exec(downloader_code, downloader_ns)
+                self.assertEqual(signing_ns["OPENSSL_CANDIDATES"], downloader_ns["OPENSSL_CANDIDATES"])
+                candidates_by_platform[platform] = signing_ns["OPENSSL_CANDIDATES"]
+
+        win_candidates = candidates_by_platform["win32"]
+        self.assertIn(r"C:\Program Files\Git\ucrt64\bin\openssl.exe", win_candidates)
+
+        mac_candidates = candidates_by_platform["darwin"]
+        self.assertLess(
+            mac_candidates.index("/opt/homebrew/opt/openssl@3/bin/openssl"),
+            mac_candidates.index("/usr/bin/openssl"),
+        )
+
+        # Verify fallback selection with synthetic platform paths and a pinned PATH lookup stub
+        # so the test behaves identically on Windows, macOS, and Linux hosts.
+        def synthetic_path_factory(pure_cls, existing):
+            existing_paths = {pure_cls(item) for item in existing}
+
+            class SyntheticPath:
+                def __init__(self, raw):
+                    self._pure = pure_cls(raw)
+
+                def resolve(self, strict=False):
+                    if self._pure in existing_paths:
+                        return self
+                    raise FileNotFoundError(str(self._pure))
+
+                def __str__(self):
+                    return str(self._pure)
+
+            return SyntheticPath
+
+        with patch.object(signing.shutil, "which", return_value=None) as which_mock:
+            ucrt64 = PureWindowsPath(r"C:\Program Files\Git\ucrt64\bin\openssl.exe")
+            with (patch.object(signing, "OPENSSL_CANDIDATES", win_candidates),
+                  patch.object(signing, "Path", synthetic_path_factory(PureWindowsPath, (ucrt64,))),
+                  patch.object(signing, "_fallback_identity", return_value=(1, 2))):
+                self.assertEqual(signing.find_openssl(), str(ucrt64))
+
+            homebrew = PurePosixPath("/opt/homebrew/opt/openssl@3/bin/openssl")
+            system_ssl = PurePosixPath("/usr/bin/openssl")
+            with (patch.object(signing, "OPENSSL_CANDIDATES", mac_candidates),
+                  patch.object(signing, "Path", synthetic_path_factory(PurePosixPath, (homebrew, system_ssl))),
+                  patch.object(signing, "_fallback_identity", return_value=(1, 3))):
+                self.assertEqual(signing.find_openssl(), str(homebrew))
+
+            self.assertEqual(which_mock.call_count, 2)
+
+        # Verify identical acceptance/rejection rules between hub.signing and scripts/download_plugin_sdk.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=""):
+            work = Path(tmp)
+            for candidates in ((), (str(work), str(work / "missing"))):
+                with (self.subTest(candidates=candidates),
+                      patch.object(signing, "OPENSSL_CANDIDATES", candidates),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", candidates)):
+                    with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                        signing.find_openssl()
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+
+            if os.name != "posix":
+                return
+
+            target = work / "tool"
+            target.touch()
+            link = work / "openssl"
+            link.symlink_to(target)
+            with (patch.object(signing, "OPENSSL_CANDIDATES", (str(link),)),
+                  patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(link),))):
+                for mode in (0o644, 0o775, 0o757):
+                    target.chmod(mode)
+                    with self.subTest(mode=oct(mode)):
+                        with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                            signing.find_openssl()
+                        with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                            download_plugin_sdk._find_openssl()
+
+                target.chmod(0o755)
+                expected_resolved = str(target.resolve())
+                self.assertEqual(signing.find_openssl(), expected_resolved)
+                self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), expected_resolved)
+
+                with patch.dict(os.environ, PATH=str(work)):
+                    self.assertEqual(signing.find_openssl(), str(link))
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), str(link))
+
+                with patch.object(Path, "lstat") as stat_target, patch.object(os, "getuid", return_value=1000):
+                    stat_target.return_value.st_mode = 0o100755
+                    stat_target.return_value.st_uid = 0
+                    self.assertEqual(signing.find_openssl(), expected_resolved)
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), expected_resolved)
+
+                    stat_target.return_value.st_uid = 1001
+                    with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                        signing.find_openssl()
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
 
     def test_download_sdk_supports_standalone_two_asset_and_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -225,7 +341,8 @@ class ReleaseCommandTest(unittest.TestCase):
                               "adapters/dockerctl", "adapters/pcbackup", "adapters/hub-store", "adapters/hub-restore"):
                 shutil.copytree(REPO_ROOT / directory, source / directory,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            for name in ("LICENSE", "COPYING.md", ".gitattributes"):
+            for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO_ROOT / name, source / name)
             (source / "docs/releases").mkdir(parents=True)
             docker_version = json.loads((source / "adapters/dockerctl/spec.json").read_text(encoding="utf-8"))["version"]
@@ -596,6 +713,29 @@ class ReleaseCommandTest(unittest.TestCase):
                     [sys.executable, str(work / "gh-releases" / sdk_tag / sdk_arch), "--help"],
                     check=True, cwd=work, stdout=subprocess.DEVNULL,
                 )
+                # Resolve the actual caller generated by the released zipapp against
+                # the remote tag, not the branch that happens to be checked out.
+                released = work / "gh-releases" / sdk_tag / sdk_arch
+                for template in ("static", "wsgi"):
+                    project = work / f"example-{template}"
+                    subprocess.run(
+                        [sys.executable, "-I", str(released), "init", str(project), "--template", template,
+                         "--id", "formats", "--plugin-id", "59014", "--port", "19884", "--author", "Example",
+                         "--source", "https://github.com/example/formats"],
+                        check=True, cwd=work, capture_output=True,
+                    )
+                    caller = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
+                    uses, = [line.split("uses: ")[1] for line in caller.splitlines() if "uses: " in line]
+                    path, ref = uses.split("@")
+                    self.assertEqual(ref, sdk_tag)
+                    self.assertEqual(path, f"{actions_release.REPOSITORY}/{sdk.PUBLISH_WORKFLOW}")
+                    self.assertIn(f"sdk_version: '{sdk_ver}'", caller)
+                    self.assertIn("PLUGIN_SOURCE_SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}", caller)
+                    self.assertNotIn("secrets: inherit", caller)
+                    called = git_raw(remote, "show", f"refs/tags/{ref}:{path.split('/', 2)[2]}")
+                    self.assertIn("workflow_call:", called)
+                    self.assertIn("sdk_version:", called)
+                    self.assertIn("PLUGIN_SOURCE_SIGNING_KEY:", called)
 
                 # Rehearsal never emits build provenance checksums and clears any stale file.
                 attest_rehearsal = work / "attest-rehearsal.sha256"
@@ -640,7 +780,8 @@ class ReleaseCommandTest(unittest.TestCase):
             for directory in ("scripts", "hub", "plugin_sdk", "companion"):
                 shutil.copytree(REPO_ROOT / directory, source / directory,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            for name in ("LICENSE", "COPYING.md", ".gitattributes"):
+            for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO_ROOT / name, source / name)
             private = work / "signing.pem"
             public = source / ".github/release-signing.pub"
@@ -772,8 +913,19 @@ class ReleaseCommandTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir=work) as s_tmp:
                     actions_release.assemble(ns_full, commit, Path(s_tmp))
                 self.assertFalse(attest_full_draft.exists())
+                self.assertEqual((st_full / "assets" / sdk_sig_name).read_bytes(), (orig_sdk / sdk_sig_name).read_bytes())
+
+                # A valid signature alone cannot bind a complete draft to this commit.
+                with zipfile.ZipFile(rdir / sdk_arch_name, "a") as other:
+                    other.writestr("different-source.txt", b"different source")
+                sign_detached(rdir / sdk_arch_name, private, rdir / sdk_sig_name)
+                ns_full.output = work / "st-sdk-full-other"
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaisesRegex(ValueError, "differs from commit"):
+                    actions_release.assemble(ns_full, commit, Path(s_tmp))
+                self.assertEqual(list((ns_full.output / "assets").iterdir()), [])
 
                 # SDK tampered archive-only draft -> must fail closed without signing.
+                (rdir / sdk_sig_name).unlink()
                 with zipfile.ZipFile(rdir / sdk_arch_name, "w") as tampered_pyz:
                     tampered_pyz.writestr(sdk.VERSION_PATH, f"{sdk_ver}\n")
                     tampered_pyz.writestr(sdk.MIN_HUB_PATH, (source / sdk.MIN_HUB_PATH).read_text(encoding="ascii"))
@@ -787,7 +939,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 ns_sdk_tampered = argparse.Namespace(target="plugin-sdk", output=st_sdk_tampered, signing_key=private,
                                                      rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
                 with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
-                      patch.object(actions_release, "sign_detached", side_effect=AssertionError("must not sign tampered draft")),
+                      patch.object(signing, "sign_detached", side_effect=AssertionError("must not sign tampered draft")),
                       self.assertRaisesRegex(ValueError, "differs from commit build")):
                     actions_release.assemble(ns_sdk_tampered, commit, Path(s_tmp))
                 self.assertFalse((st_sdk_tampered / "assets" / sdk_sig_name).exists())
@@ -808,6 +960,7 @@ class ReleaseCommandTest(unittest.TestCase):
                     actions_release.publish("plugin-sdk", commit, st2, Path(p_tmp))
                 self.assertEqual({a["name"] for a in drafts[sdk_tag]["assets"]}, {sdk_arch_name, sdk_sig_name})
 
+                (rdir / sdk_arch_name).unlink()
                 (rdir / sdk_sig_name).write_bytes(b"corrupted-sig")
                 drafts[sdk_tag] = {
                     "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
@@ -817,7 +970,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 st_bad = work / "st-sdk-bad"
                 ns_bad = argparse.Namespace(target="plugin-sdk", output=st_bad, signing_key=private,
                                             rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
-                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(Exception):
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(SignatureError):
                     actions_release.assemble(ns_bad, commit, Path(s_tmp))
 
                 # Companion unsigned ZIP-only draft -> must fail closed without signing (with or without --companion-zip).
@@ -971,3 +1124,194 @@ class ReleaseCommandTest(unittest.TestCase):
             self.assertEqual(sdk_tag, "sdk-v1.6.0")
             self.assertEqual(sdk_names, ["xmhub-plugin-1.6.0.pyz", "xmhub-plugin-1.6.0.pyz.sig"])
             self.assertIn("### SDK 更新\n\n- 独立发版", sdk_notes)
+
+    def test_sdk_assemble_uses_build_release_and_blocks_forbidden_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "src"
+            source.mkdir()
+            for directory in ("scripts", "hub", "plugin_sdk"):
+                shutil.copytree(REPO_ROOT / directory, source / directory,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / name, source / name)
+            private = work / "signing.pem"
+            public = source / ".github/release-signing.pub"
+            ensure_signing_key(private, public, create=True)
+
+            def git_raw(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "core.autocrlf=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=test@example.test", *args],
+                    cwd=source, text=True, encoding="utf-8",
+                ).strip()
+
+            git_raw("init", "-q", "-b", "main")
+            # A file on disk or on a newer branch cannot repair a missing tagged workflow.
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "no reusable workflow")
+            version = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            with self.assertRaisesRegex(ValueError, "Missing .*publish-extension.yml"):
+                sdk.build_release(work / "missing", source, version, "HEAD", private)
+            git_raw("add", ".")
+            git_raw("commit", "-qm", "clean sdk")
+            clean_commit = git_raw("rev-parse", "HEAD")
+
+            # Clean assemble must route through sdk.build_release and invoke verify_public_member.
+            clean_stage = work / "stage-clean"
+            clean_ns = argparse.Namespace(
+                target="plugin-sdk", output=clean_stage, signing_key=private,
+                rehearsal=True, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+            )
+            with (contextlib.chdir(source),
+                  patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  patch.object(sdk, "build_release", wraps=sdk.build_release) as wrapped_build_release,
+                  patch.object(verify_release, "verify_public_member", wraps=verify_release.verify_public_member) as wrapped_scan,
+                  tempfile.TemporaryDirectory(dir=work) as s_tmp):
+                actions_release.assemble(clean_ns, clean_commit, Path(s_tmp))
+            self.assertEqual(wrapped_build_release.call_count, 1)
+            self.assertGreater(wrapped_scan.call_count, 0)
+
+            # Inject a private key marker into a packaged SDK member and commit it.
+            cli_path = source / "plugin_sdk/cli.py"
+            secret_marker = "-----BEGIN " + "PRIVATE KEY-----"
+            cli_path.write_text(cli_path.read_text(encoding="utf-8") + f"\n# {secret_marker}\n", encoding="utf-8")
+            git_raw("add", "plugin_sdk/cli.py")
+            git_raw("commit", "-qm", "inject forbidden content")
+            bad_commit = git_raw("rev-parse", "HEAD")
+
+            bad_stage = work / "stage-bad"
+            bad_ns = argparse.Namespace(
+                target="plugin-sdk", output=bad_stage, signing_key=private,
+                rehearsal=True, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+            )
+            with (contextlib.chdir(source),
+                  patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                  self.assertRaises(VerificationError)):
+                actions_release.assemble(bad_ns, bad_commit, Path(s_tmp))
+            self.assertEqual(list((bad_stage / "assets").iterdir()), [])
+
+    def test_sdk_verify_release_rejects_signed_archive_with_secret_or_forbidden_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            private = work / "signing.pem"
+            public = work / "signing.pub"
+            ensure_signing_key(private, public, create=True)
+            sdk_ver = (REPO_ROOT / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            min_hub = (REPO_ROOT / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+            arch_name, sig_name = sdk.release_names(sdk_ver)
+
+            # 1. Validly signed archive containing a secret payload.
+            secret_dir = work / "secret-dist"
+            secret_dir.mkdir()
+            secret_arch = secret_dir / arch_name
+            sdk.build(secret_arch)
+            with zipfile.ZipFile(secret_arch, "a") as zf:
+                zf.writestr("plugin_sdk/leaked.txt", ("-----BEGIN " + "PRIVATE KEY-----\n").encode("ascii"))
+            sign_detached(secret_arch, private, secret_dir / sig_name)
+            with self.assertRaises(VerificationError):
+                sdk.verify_release(secret_dir, sdk_ver, min_hub, public)
+
+            # 2. Validly signed archive containing a forbidden file name (.env).
+            forbidden_dir = work / "forbidden-dist"
+            forbidden_dir.mkdir()
+            forbidden_arch = forbidden_dir / arch_name
+            sdk.build(forbidden_arch)
+            with zipfile.ZipFile(forbidden_arch, "a") as zf:
+                zf.writestr(".env", b"DEBUG=1\n")
+            sign_detached(forbidden_arch, private, forbidden_dir / sig_name)
+            with self.assertRaises(VerificationError):
+                sdk.verify_release(forbidden_dir, sdk_ver, min_hub, public)
+
+    def test_sdk_check_version_bump_enforces_version_update_on_packaged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "plugin_sdk").mkdir()
+            (repo / "plugin_sdk/VERSION").write_text("1.6.1\n", encoding="ascii")
+            (repo / "plugin_sdk/cli.py").write_text("def main():\n    return 0\n", encoding="utf-8")
+            (repo / "LICENSE").write_text("GPLv3\n", encoding="utf-8")
+            (repo / "COPYING.md").write_text("# Copying\n", encoding="utf-8")
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+
+            def git_raw(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "core.autocrlf=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=test@example.test", *args],
+                    cwd=repo, text=True, encoding="utf-8",
+                ).strip()
+
+            git_raw("init", "-q", "-b", "main")
+            git_raw("add", ".")
+            git_raw("commit", "-qm", "base")
+            base = git_raw("rev-parse", "HEAD")
+
+            # Unrelated file change passes.
+            (repo / "README.md").write_text("# Demo updated\n", encoding="utf-8")
+            git_raw("add", "README.md")
+            git_raw("commit", "-qm", "docs only")
+            docs_commit = git_raw("rev-parse", "HEAD")
+            self.assertEqual(sdk.check_version_bump(base, docs_commit, source=repo), [])
+
+            # Packaged SDK file change without VERSION bump fails.
+            (repo / "plugin_sdk/cli.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+            git_raw("add", "plugin_sdk/cli.py")
+            git_raw("commit", "-qm", "edit sdk cli without bump")
+            no_bump = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "plugin_sdk/cli.py"):
+                sdk.check_version_bump(base, no_bump, source=repo)
+
+            # Invalid new VERSION (non-3-part semver such as 1.6) fails.
+            (repo / "plugin_sdk/VERSION").write_text("1.6\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "invalid two-part sdk version")
+            invalid_ver = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "Invalid SDK version"):
+                sdk.check_version_bump(base, invalid_ver, source=repo)
+
+            # Downgrading VERSION (1.6.1 -> 1.6.0) also fails.
+            (repo / "plugin_sdk/VERSION").write_text("1.6.0\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "downgrade sdk version")
+            downgrade = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "without bumping"):
+                sdk.check_version_bump(base, downgrade, source=repo)
+
+            # Bumping VERSION (1.6.1 -> 1.6.2) passes.
+            (repo / "plugin_sdk/VERSION").write_text("1.6.2\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "bump sdk version")
+            bumped = git_raw("rev-parse", "HEAD")
+            self.assertEqual(sdk.check_version_bump(base, bumped, source=repo), ["plugin_sdk/cli.py"])
+
+            # Mapped notices, shared modules, the template and its target all follow the same version.
+            for extra_path in ("LICENSE", "COPYING.md", "hub/signing.py", "scripts/build_plugin_sdk.py",
+                               sdk.CALLER_TEMPLATE, sdk.PUBLISH_WORKFLOW):
+                git_raw("checkout", "-q", "--detach", base)
+                (repo / extra_path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / extra_path).write_text(f"updated {extra_path}\n", encoding="utf-8")
+                git_raw("add", extra_path)
+                git_raw("commit", "-qm", f"edit {extra_path} without bump")
+                extra_no_bump = git_raw("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, extra_path):
+                    sdk.check_version_bump(base, extra_no_bump, source=repo)
+
+                (repo / "plugin_sdk/VERSION").write_text("1.6.2\n", encoding="ascii")
+                git_raw("add", "plugin_sdk/VERSION")
+                git_raw("commit", "-qm", f"bump version for {extra_path}")
+                extra_bumped = git_raw("rev-parse", "HEAD")
+                self.assertEqual(sdk.check_version_bump(base, extra_bumped, source=repo), [extra_path])
+                # A parallel change already consumed this version on the target branch.
+                with self.assertRaisesRegex(ValueError, "without bumping"):
+                    sdk.check_version_bump(bumped, extra_bumped, source=repo)
+
+            # A version-only rollback must not make an immutable version reusable.
+            git_raw("checkout", "-q", "--detach", base)
+            (repo / sdk.VERSION_PATH).write_text("1.6.0\n", encoding="ascii")
+            git_raw("commit", "-qam", "rollback SDK version")
+            with self.assertRaisesRegex(ValueError, "without bumping"):
+                sdk.check_version_bump(base, "HEAD", source=repo)

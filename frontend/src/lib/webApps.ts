@@ -361,7 +361,7 @@ export function filterWebAppCards(
 ): WebAppCardItem[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
   if (!normalizedQuery) {
-    return apps.slice();
+    return [...apps];
   }
   return apps.filter((app) => {
     if (app.name.toLowerCase().includes(normalizedQuery)) {
@@ -373,16 +373,60 @@ export function filterWebAppCards(
     if ((app.summary || '').toLowerCase().includes(normalizedQuery)) {
       return true;
     }
-    if (String(app.target.port).includes(normalizedQuery)) {
+    if (app.container?.name && app.container.name.toLowerCase().includes(normalizedQuery)) {
       return true;
     }
-    if ((app.container?.name || '').toLowerCase().includes(normalizedQuery)) {
+    if (String(app.target.port).includes(normalizedQuery)) {
       return true;
     }
     return false;
   });
 }
 
+export type MarketEmptyDisplayState = 'none' | 'loading' | 'empty';
+
+export function resolveMarketEmptyDisplayState(params: {
+  catalogLoading: boolean;
+  webAppsLoading: boolean;
+  filteredPluginCount: number;
+  filteredWebAppCount: number;
+  hasActiveSearch: boolean;
+}): MarketEmptyDisplayState {
+  if (params.filteredPluginCount > 0) {
+    return 'none';
+  }
+  if (params.hasActiveSearch && params.filteredWebAppCount > 0) {
+    return 'none';
+  }
+  if (params.hasActiveSearch && (params.catalogLoading || params.webAppsLoading)) {
+    return 'loading';
+  }
+  return 'empty';
+}
+
+export function formatWebAppSectionSubCopy(params: {
+  hasActiveSearch: boolean;
+  matchedCount: number;
+  totalCount?: number;
+  loading: boolean;
+}): string {
+  if (params.hasActiveSearch) {
+    if (params.matchedCount > 0) {
+      return typeof params.totalCount === 'number' && params.totalCount > params.matchedCount
+        ? `已匹配 ${params.matchedCount} / ${params.totalCount} 个自定义 Web 应用`
+        : `已匹配 ${params.matchedCount} 个自定义 Web 应用`;
+    }
+    return params.loading
+      ? '正在读取已保存的自定义 Web 应用卡片…'
+      : '当前搜索下暂无匹配的自定义 Web 应用';
+  }
+  if (params.matchedCount > 0) {
+    return `已配置 ${params.matchedCount} 个入口，可按需固定到小米原生桌面`;
+  }
+  return params.loading
+    ? '正在读取已保存的自定义 Web 应用卡片…'
+    : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面';
+}
 function estimateBase64DecodedLength(b64: string): number {
   const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
   return Math.floor((b64.length * 3) / 4) - padding;

@@ -5,6 +5,7 @@ import {
   buildLanDirectUrl,
   filterWebAppCards,
   formatOpenModeLabel,
+  formatWebAppSectionSubCopy,
   isProxyOpenMode,
   type WebAppCardItem,
 } from '../lib/webApps';
@@ -14,6 +15,7 @@ import { SrOnly } from './SrOnly';
 
 export interface WebAppSectionProps {
   apps: WebAppCardItem[];
+  totalCount?: number;
   searchQuery?: string;
   loading: boolean;
   busyKey: string | null;
@@ -278,6 +280,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
 
 export const WebAppSection: React.FC<WebAppSectionProps> = ({
   apps,
+  totalCount,
   searchQuery = '',
   loading,
   busyKey,
@@ -293,11 +296,17 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
     triggerId: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const trimmedQuery = searchQuery.trim();
+  const hasActiveSearch = searchQuery.trim().length > 0;
   const visibleApps = useMemo(
     () => filterWebAppCards(apps, searchQuery),
     [apps, searchQuery],
   );
+  const sectionSubCopy = formatWebAppSectionSubCopy({
+    hasActiveSearch,
+    matchedCount: visibleApps.length,
+    totalCount: typeof totalCount === 'number' ? totalCount : apps.length,
+    loading,
+  });
 
   return (
     <section
@@ -309,15 +318,7 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
         <div className="hg-webapp-heading-group">
           <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
           <span className="hg-webapp-section-sub tabular-nums">
-            {apps.length > 0
-              ? trimmedQuery
-                ? `已匹配 ${visibleApps.length} / ${apps.length} 个自定义 Web 应用`
-                : `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
-              : trimmedQuery
-                ? '未匹配到自定义 Web 应用'
-                : loading
-                  ? '正在读取已保存的自定义 Web 应用卡片…'
-                  : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面'}
+            {sectionSubCopy}
           </span>
         </div>
         <button
@@ -348,7 +349,7 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
             />
           ))}
         </div>
-      ) : !trimmedQuery ? (
+      ) : !hasActiveSearch ? (
         <div className="hg-webapp-empty-strip" data-testid="webapp-empty-strip">
           <div className="hg-webapp-empty-icon" aria-hidden="true">
             <HyperGlassIcon name="docker-box" size={20} />
