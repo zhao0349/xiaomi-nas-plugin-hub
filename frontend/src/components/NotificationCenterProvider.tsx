@@ -12,12 +12,15 @@ import {
   NOTIFICATION_HEARTBEAT_INTERVAL_MS,
   NOTIFICATION_IDLE_POLL_MS,
   NotificationSyncController,
-  TOAST_AUTO_DISMISS_MS,
+  ToastAutoDismissController,
   bindGlobalToastHandler,
   createNotificationBroadcastChannel,
+  getToastAnnouncementPoliteness,
   isNotificationActive,
+  resolveToastDurationMs,
   summarizeNotifications,
   type GlobalToastHost,
+  type LiveAnnouncementPoliteness,
   type NotificationItem,
   type NotificationPublishInput,
   type NotificationPublishResult,
@@ -28,7 +31,7 @@ import {
 import { NotificationClient, type NotificationHeaderBuilder } from '../lib/notificationClient';
 import { ToastBanner } from './ToastBanner';
 
-export type { NotificationPublishResult, ToastOptions, ToastTone };
+export type { LiveAnnouncementPoliteness, NotificationPublishResult, ToastOptions, ToastTone };
 
 export interface NotificationCenterContextValue {
   notifications: NotificationItem[];
@@ -37,8 +40,10 @@ export interface NotificationCenterContextValue {
   setPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
   refresh: () => Promise<void>;
   toast: (message: string, options?: ToastOptions) => void;
-  announce: (message: string) => void;
+  announce: (message: string, politeness?: LiveAnnouncementPoliteness) => void;
   dismissToast: () => void;
+  setToastHoverPaused: (paused: boolean) => void;
+  setToastFocusPaused: (paused: boolean) => void;
   publish: (input: NotificationPublishInput) => Promise<NotificationPublishResult>;
   remove: (id: string) => Promise<void>;
   dismiss: (id: string) => Promise<boolean>;
@@ -58,6 +63,8 @@ const NOOP_SUMMARY: NotificationSummary = {
   hasError: false,
   badgeTone: 'primary',
   hasClearable: false,
+  clearableNoticeCount: 0,
+  clearableTerminalCount: 0,
 };
 
 const NotificationCenterContext = createContext<NotificationCenterContextValue | null>(null);
@@ -119,84 +126,145 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     tone: 'info',
     key: 0,
   });
-  const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
-  const liveAnnouncementRef = useRef<string>('');
-  const liveAnnounceTimerRef = useRef<number | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
+  const [politeAnnouncement, setPoliteAnnouncement] = useState<string>('');
+  const [assertiveAnnouncement, setAssertiveAnnouncement] = useState<string>('');
+  const politeAnnouncementRef = useRef<string>('');
+  const assertiveAnnouncementRef = useRef<string>('');
+  const politeAnnounceTimerRef = useRef<number | null>(null);
+  const assertiveAnnounceTimerRef = useRef<number | null>(null);
+  const toastControllerRef = useRef<ToastAutoDismissController | null>(null);
   const broadcastRef = useRef<ReturnType<typeof createNotificationBroadcastChannel>>(null);
   const mountedRef = useRef<boolean>(true);
+
+  if (toastControllerRef.current === null) {
+    toastControllerRef.current = new ToastAutoDismissController({
+      initiallyHidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+      scheduleTimer: (fn, delayMs) => {
+        if (typeof window === 'undefined') {
+          return 0;
+        }
+        const win = window as unknown as { __hgToastTimer?: number };
+        if (win.__hgToastTimer !== undefined) {
+          window.clearTimeout(win.__hgToastTimer);
+        }
+        const timerId = window.setTimeout(() => {
+          win.__hgToastTimer = undefined;
+          fn();
+        }, delayMs);
+        win.__hgToastTimer = timerId;
+        return timerId;
+      },
+      clearTimer: (id) => {
+        if (typeof window === 'undefined') {
+          return;
+        }
+        window.clearTimeout(id);
+        const win = window as unknown as { __hgToastTimer?: number };
+        if (win.__hgToastTimer === id) {
+          win.__hgToastTimer = undefined;
+        }
+      },
+      onExpire: () => {
+        if (mountedRef.current) {
+          setToastState((prev) => (prev.message === null ? prev : { ...prev, message: null }));
+        }
+      },
+    });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (liveAnnounceTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(liveAnnounceTimerRef.current);
-        liveAnnounceTimerRef.current = null;
+      if (typeof window !== 'undefined') {
+        if (politeAnnounceTimerRef.current !== null) {
+          window.clearTimeout(politeAnnounceTimerRef.current);
+          politeAnnounceTimerRef.current = null;
+        }
+        if (assertiveAnnounceTimerRef.current !== null) {
+          window.clearTimeout(assertiveAnnounceTimerRef.current);
+          assertiveAnnounceTimerRef.current = null;
+        }
       }
+      toastControllerRef.current?.stop();
     };
   }, []);
 
-  const announce = useCallback((message: string) => {
-    const clean = String(message ?? '').trim();
-    if (!clean) {
+  useEffect(() => {
+    if (typeof document === 'undefined') {
       return;
     }
-    if (liveAnnounceTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(liveAnnounceTimerRef.current);
-      liveAnnounceTimerRef.current = null;
-    }
-    if (liveAnnouncementRef.current === clean && typeof window !== 'undefined') {
-      liveAnnouncementRef.current = '';
-      setLiveAnnouncement('');
-      liveAnnounceTimerRef.current = window.setTimeout(() => {
-        liveAnnounceTimerRef.current = null;
-        if (mountedRef.current) {
-          liveAnnouncementRef.current = clean;
-          setLiveAnnouncement(clean);
-        }
-      }, 24);
-      return;
-    }
-    liveAnnouncementRef.current = clean;
-    setLiveAnnouncement(clean);
+    const handleVisibilityChange = () => {
+      toastControllerRef.current?.setPausedReason('hidden', document.visibilityState === 'hidden');
+    };
+    handleVisibilityChange();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  const announce = useCallback(
+    (message: string, politeness: LiveAnnouncementPoliteness = 'polite') => {
+      const clean = String(message ?? '').trim();
+      if (!clean) {
+        return;
+      }
+      const isAssertive = politeness === 'assertive';
+      const valueRef = isAssertive ? assertiveAnnouncementRef : politeAnnouncementRef;
+      const timerRef = isAssertive ? assertiveAnnounceTimerRef : politeAnnounceTimerRef;
+      const setAnnouncement = isAssertive ? setAssertiveAnnouncement : setPoliteAnnouncement;
+
+      if (timerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (valueRef.current === clean && typeof window !== 'undefined') {
+        valueRef.current = '';
+        setAnnouncement('');
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          if (mountedRef.current) {
+            valueRef.current = clean;
+            setAnnouncement(clean);
+          }
+        }, 24);
+        return;
+      }
+      valueRef.current = clean;
+      setAnnouncement(clean);
+    },
+    [],
+  );
+
+  const setToastHoverPaused = useCallback((paused: boolean) => {
+    toastControllerRef.current?.setPausedReason('hover', paused);
+  }, []);
+
+  const setToastFocusPaused = useCallback((paused: boolean) => {
+    toastControllerRef.current?.setPausedReason('focus', paused);
   }, []);
 
   const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
+    toastControllerRef.current?.stop();
     setToastState((prev) => (prev.message === null ? prev : { ...prev, message: null }));
   }, []);
 
-  const toast = useCallback((message: string, options?: ToastOptions) => {
-    const clean = String(message ?? '').trim();
-    if (!clean) {
-      return;
-    }
-    const tone: ToastTone = options?.tone ?? 'info';
-    announce(clean);
-    if (typeof window !== 'undefined') {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
+  const toast = useCallback(
+    (message: string, options?: ToastOptions) => {
+      const clean = String(message ?? '').trim();
+      if (!clean) {
+        return;
       }
-      const win = window as unknown as { __hgToastTimer?: number };
-      if (win.__hgToastTimer !== undefined) {
-        window.clearTimeout(win.__hgToastTimer);
-      }
-      const timerId = window.setTimeout(() => {
-        if (mountedRef.current) {
-          setToastState((prev) => (prev.message === null ? prev : { ...prev, message: null }));
-        }
-        toastTimerRef.current = null;
-        win.__hgToastTimer = undefined;
-      }, TOAST_AUTO_DISMISS_MS);
-      toastTimerRef.current = timerId;
-      win.__hgToastTimer = timerId;
-    }
-    setToastState((prev) => ({ message: clean, tone, key: prev.key + 1 }));
-  }, [announce]);
+      const tone: ToastTone = options?.tone ?? 'info';
+      const politeness = getToastAnnouncementPoliteness(tone);
+      announce(clean, politeness);
+      const durationMs = resolveToastDurationMs(options);
+      toastControllerRef.current?.start(durationMs);
+      setToastState((prev) => ({ message: clean, tone, key: prev.key + 1 }));
+    },
+    [announce],
+  );
 
   useEffect(() => {
     if (!registerGlobalToast || typeof window === 'undefined') {
@@ -204,15 +272,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     }
     return bindGlobalToastHandler(window as unknown as GlobalToastHost, toast);
   }, [registerGlobalToast, toast]);
-
-  useEffect(
-    () => () => {
-      if (toastTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(toastTimerRef.current);
-      }
-    },
-    [],
-  );
 
   const controllerRef = useRef<NotificationSyncController | null>(null);
   if (controllerRef.current === null) {
@@ -227,7 +286,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       },
       onAnnounce: (msg) => {
         if (mountedRef.current) {
-          announce(msg);
+          announce(msg, 'polite');
         }
       },
       onToast: (msg) => {
@@ -404,6 +463,8 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       toast,
       announce,
       dismissToast,
+      setToastHoverPaused,
+      setToastFocusPaused,
       publish,
       remove,
       dismiss,
@@ -427,6 +488,8 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       publish,
       refresh,
       remove,
+      setToastFocusPaused,
+      setToastHoverPaused,
       summary,
       toast,
       toastElementId,
@@ -446,7 +509,16 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
         aria-atomic="true"
         data-testid="hg-live-announcer"
       >
-        {liveAnnouncement}
+        {politeAnnouncement}
+      </div>
+      <div
+        className="hg-sr-only"
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+        data-testid="hg-live-announcer-assertive"
+      >
+        {assertiveAnnouncement}
       </div>
       {renderToast ? (
         <ToastBanner
@@ -455,6 +527,8 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
           toastKey={toastState.key}
           tone={toastState.tone}
           onDismiss={dismissToast}
+          onHoverChange={setToastHoverPaused}
+          onFocusChange={setToastFocusPaused}
         />
       ) : null}
     </NotificationCenterContext.Provider>
@@ -473,6 +547,8 @@ export const NotificationToastHost: React.FC<{ id?: string }> = ({ id }) => {
       toastKey={ctx.toastKey}
       tone={ctx.toastTone}
       onDismiss={ctx.dismissToast}
+      onHoverChange={ctx.setToastHoverPaused}
+      onFocusChange={ctx.setToastFocusPaused}
     />
   );
 };
@@ -491,6 +567,8 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     toast: () => {},
     announce: () => {},
     dismissToast: () => {},
+    setToastHoverPaused: () => {},
+    setToastFocusPaused: () => {},
     publish: async () => 'failed',
     remove: async () => {},
     dismiss: async () => false,
