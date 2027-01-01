@@ -32,7 +32,7 @@ from hub import deploy as deploy_mod
 from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import MANAGED_APP_BRIDGES, hub_log_settings_path, page_request
+from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -132,7 +132,6 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
     cmd = shlex.split(re.search(r"^ExecStart=(.+)$", unit, re.M)[1])  # type: ignore[index]
     cmd = [arg.replace(manifest["paths"]["releaseRoot"], str(release)) for arg in cmd]
     sock = str(work / pid / "http.sock")
-    ui, _, session_header, cookie = MANAGED_APP_BRIDGES[pid]
     cmd[cmd.index("--unix-socket") + 1] = sock
     cmd[cmd.index("--socket-group") + 1] = str(os.getgid())
     with socket.socket() as reservation:
@@ -159,7 +158,13 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
                         break
                 except OSError:
                     time.sleep(0.05)
-            with patch.dict(MANAGED_APP_BRIDGES, {pid: (ui, sock, session_header, cookie)}):
+            orig_sock_path = plugin_socket_path
+            def _patched_sock_path(app_id: str, app_manifest=None) -> str:
+                return sock if app_id == pid else orig_sock_path(app_id, app_manifest)
+            with (
+                patch("hub.native_entry.plugin_socket_path", side_effect=_patched_sock_path),
+                patch("hub.server.plugin_socket_path", side_effect=_patched_sock_path),
+            ):
                 yield
         finally:
             child.terminate()
