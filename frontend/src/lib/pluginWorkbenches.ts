@@ -1852,6 +1852,73 @@ export function getSelectableSourcesForDevice(
   return device.authorizedSources.filter((src) => !src.revoked);
 }
 
+function extractPcBackupCoreDeviceId(deviceId: string): string {
+  const trimmed = deviceId.trim();
+  const stripped = trimmed.replace(/^pc[-_]+/i, '');
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+/**
+ * Build a stable display-label map keyed by `deviceId`.
+ * - Unique device names remain concise (`deviceName`).
+ * - Duplicate device names receive a stable short identifier derived from
+ *   `deviceId` (`deviceName (#xxxx)`), expanding suffix length only if needed
+ *   to avoid collisions within the duplicate-name group.
+ */
+export function buildPcBackupDeviceDisplayLabels(
+  devices: readonly Pick<PcBackupDeviceItem, 'deviceId' | 'deviceName'>[],
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  const groups = new Map<string, Array<Pick<PcBackupDeviceItem, 'deviceId' | 'deviceName'>>>();
+
+  for (const dev of devices) {
+    const key = dev.deviceName.trim();
+    const list = groups.get(key);
+    if (list) {
+      list.push(dev);
+    } else {
+      groups.set(key, [dev]);
+    }
+  }
+
+  for (const group of groups.values()) {
+    if (group.length <= 1) {
+      const only = group[0];
+      if (only) {
+        labels.set(only.deviceId, only.deviceName);
+      }
+      continue;
+    }
+
+    const cores = group.map((dev) => extractPcBackupCoreDeviceId(dev.deviceId));
+    const maxCoreLen = cores.reduce((max, core) => Math.max(max, core.length), 0);
+    let chosenTags: string[] | null = null;
+
+    for (let len = 4; len <= Math.max(4, maxCoreLen); len += 2) {
+      const candidateTags = cores.map((core) => core.slice(-len));
+      if (new Set(candidateTags).size === group.length) {
+        chosenTags = candidateTags;
+        break;
+      }
+      if (len >= maxCoreLen) {
+        break;
+      }
+    }
+
+    if (!chosenTags) {
+      chosenTags = group.map((dev) => dev.deviceId.trim());
+    }
+
+    group.forEach((dev, index) => {
+      const tag = chosenTags[index] || dev.deviceId.trim();
+      const baseName = dev.deviceName.trim() || dev.deviceName;
+      labels.set(dev.deviceId, tag ? `${baseName} (#${tag})` : dev.deviceName);
+    });
+  }
+
+  return labels;
+}
+
 export interface PcBackupJobPresentation {
   badgeLabel: string;
   badgeTone: 'primary' | 'success' | 'warning' | 'danger' | 'neutral';

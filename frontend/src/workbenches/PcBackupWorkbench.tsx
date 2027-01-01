@@ -8,6 +8,7 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { ProgressBar } from '../components/ProgressBar';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
@@ -19,6 +20,7 @@ import {
 } from '../lib/workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
+  buildPcBackupDeviceDisplayLabels,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
   EMPTY_NAS_DIRECTORIES,
   formatPcBackupRetentionLabel,
@@ -238,6 +240,14 @@ export const PcBackupWorkbench: React.FC = () => {
   const companionDownloadUrl = companionRelease.available ? companionRelease.downloadUrl : null;
 
   const selectableDevices = useMemo(() => getSelectableDevices(devices), [devices]);
+  const deviceDisplayLabels = useMemo(
+    () => buildPcBackupDeviceDisplayLabels(devices),
+    [devices],
+  );
+  const deviceById = useMemo(
+    () => new Map(devices.map((dev) => [dev.deviceId, dev])),
+    [devices],
+  );
   const selectedDeviceObj = useMemo(
     () => selectableDevices.find((d) => d.deviceId === selectedDeviceId) ?? null,
     [selectableDevices, selectedDeviceId],
@@ -246,13 +256,21 @@ export const PcBackupWorkbench: React.FC = () => {
     () => getSelectableSourcesForDevice(selectedDeviceObj),
     [selectedDeviceObj],
   );
+  const selectedSourceObj = useMemo(
+    () => selectableSources.find((s) => s.sourceId === selectedSourceId) ?? null,
+    [selectableSources, selectedSourceId],
+  );
   const deviceOptions = useMemo<AdaptivePickerOption[]>(
-    () => selectableDevices.map((dev) => ({
-      value: dev.deviceId,
-      label: dev.deviceName,
-      description: `${dev.deviceId} · ${dev.online ? '在线' : '离线'}`,
-    })),
-    [selectableDevices],
+    () =>
+      selectableDevices.map((dev) => {
+        const authorizedCount = getSelectableSourcesForDevice(dev).length;
+        return {
+          value: dev.deviceId,
+          label: deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName,
+          description: `${dev.online ? '在线' : '离线'} · 已授权 ${authorizedCount} 个目录`,
+        };
+      }),
+    [selectableDevices, deviceDisplayLabels],
   );
   const sourceOptions = useMemo<AdaptivePickerOption[]>(
     () => selectableSources.map((src) => ({
@@ -575,8 +593,9 @@ export const PcBackupWorkbench: React.FC = () => {
       }
       setRevokeModalError(null);
       setRevokeTargetDevice(null);
+      const targetLabel = deviceDisplayLabels.get(target.deviceId) ?? target.deviceName;
       await fetchLiveStatus();
-      toast(`已吊销电脑「${target.deviceName}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
+      toast(`已吊销电脑「${targetLabel}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
     } finally {
       setMutationBusy(false);
     }
@@ -616,8 +635,13 @@ export const PcBackupWorkbench: React.FC = () => {
         return;
       }
       await fetchLiveStatus();
+      const createdDeviceLabel =
+        res.data.job.deviceId === dev.deviceId &&
+        dev.deviceName.trim() === res.data.job.pcName.trim()
+          ? (deviceDisplayLabels.get(dev.deviceId) ?? res.data.job.pcName)
+          : res.data.job.pcName;
       toast(
-        `已创建 PC 备份任务：${res.data.job.pcName} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
+        `已创建 PC 备份任务：${createdDeviceLabel} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
       );
     } finally {
       setMutationBusy(false);
@@ -1040,9 +1064,11 @@ export const PcBackupWorkbench: React.FC = () => {
                 >
                   <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                     <div className="hg-dm-drive-title-group" style={{ flex: '1 1 200px', minWidth: 0 }}>
-                      <span className="hg-dm-drive-dev">{dev.deviceName}</span>
+                      <span className="hg-dm-drive-dev">
+                        {deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName}
+                      </span>
                       <span className="hg-dm-drive-meta">
-                        {dev.deviceId} · v{dev.clientVersion}
+                        v{dev.clientVersion}
                       </span>
                     </div>
                     <div className="hg-wb-actions" style={{ minWidth: 0, maxWidth: '100%', flex: '0 1 auto' }}>
@@ -1106,7 +1132,7 @@ export const PcBackupWorkbench: React.FC = () => {
                             className="hg-info-code"
                             style={{ textAlign: 'left', overflowWrap: 'anywhere', wordBreak: 'break-all' }}
                           >
-                            {src.displayPath} ({src.sourceId})
+                            {src.displayPath}
                           </span>
                         </div>
                       ))}
@@ -1185,7 +1211,7 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               style={{ flex: '1 1 0', minWidth: 0 }}
               value={nasTargetPath}
-              placeholder="请点击右侧选择 NAS 目标备份目录"
+              placeholder="选择 NAS 目录"
             />
             <button
               id="pcbackup-choose-nas-btn"
@@ -1262,38 +1288,98 @@ export const PcBackupWorkbench: React.FC = () => {
           )}
         </div>
 
-        <div className="hg-wb-toolbar">
-          <div ref={schedulePicker.anchor}>
-            <AdaptivePicker
-              label="5 · 自动备份计划"
-              sheetTitle="选择自动备份频率"
-              variant="wheel"
-              options={WEBDAV_SCHEDULE_OPTIONS}
-              value={schedule}
-              onChange={setSchedule}
-              onOpen={(event, mobile) => {
-                if (mobile) return;
-                const shell = event.currentTarget.closest('.hg-app-shell');
-                setTopbarHeight(shell?.querySelector<HTMLElement>('.hg-topbar')?.offsetHeight ?? 0);
-                schedulePicker.show(event);
-              }}
-              onClose={schedulePicker.hide}
-              desktopPosition={{ ...schedulePicker, availableHeight: Math.max(0, Math.min(maxMenuHeight,
-                schedulePicker.availableHeight - (schedulePicker.flip ? topbarHeight : 0))) }}
-              testId="pcbackup-schedule-picker"
-            />
-          </div>
-          <button
-            type="button"
-            className="hg-btn hg-btn-primary"
-            disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
-            onClick={() => void handleCreateJob()}
-            data-testid="pcbackup-create-job-btn"
-          >
-            <HyperGlassIcon name="check-circle" size={15} />
-            <span>创建增量备份任务</span>
-          </button>
-        </div>
+        {(() => {
+          const pcBackupMissingHint = !selectedDeviceId
+            ? '请先在步骤 1 选择已配对 Windows 电脑，即可创建任务'
+            : !selectedSourceId
+              ? '请先在步骤 2 选择该电脑在本机已授权的目录，即可创建任务'
+              : !nasTargetPath.trim()
+                ? '请先在步骤 3 选择小米 NAS 目标目录，即可创建任务'
+                : null;
+          const selectedDeviceLabel = selectedDeviceObj
+            ? (deviceDisplayLabels.get(selectedDeviceObj.deviceId) ?? selectedDeviceObj.deviceName)
+            : '';
+          const pcBackupRouteSource =
+            selectedDeviceObj && selectedSourceObj
+              ? `${selectedDeviceLabel} · ${selectedSourceObj.displayPath}`
+              : selectedDeviceObj
+                ? `${selectedDeviceLabel} · 待选择`
+                : '待选择';
+          const pcBackupRouteDestination = nasTargetPath.trim()
+            ? `小米 NAS · ${nasTargetPath.trim()}`
+            : '小米 NAS · 待选择';
+          const pcBackupInlineHint = !selectedDeviceId
+            ? '请先选择已配对 Windows 电脑'
+            : !selectedSourceId
+              ? '请先选择已授权的本机目录'
+              : !nasTargetPath.trim()
+                ? '请先选择小米 NAS 目标目录'
+                : null;
+          return (
+            <>
+              <TransferRouteSummary
+                directionLabel="Windows → 小米 NAS（单向增量）"
+                source={pcBackupRouteSource}
+                destination={pcBackupRouteDestination}
+                sourcePending={!selectedDeviceObj || !selectedSourceObj}
+                destinationPending={!nasTargetPath.trim()}
+                statusHint={pcBackupMissingHint}
+                testId="pcbackup-route-summary"
+                directionTestId="pcbackup-summary-direction"
+                sourceTestId="pcbackup-summary-source"
+                destinationTestId="pcbackup-summary-destination"
+                statusHintTestId="pcbackup-route-summary-hint"
+              />
+
+              <div className="hg-wb-toolbar">
+                <div ref={schedulePicker.anchor}>
+                  <AdaptivePicker
+                    label="5 · 自动备份计划"
+                    sheetTitle="选择自动备份频率"
+                    variant="wheel"
+                    options={WEBDAV_SCHEDULE_OPTIONS}
+                    value={schedule}
+                    onChange={setSchedule}
+                    onOpen={(event, mobile) => {
+                      if (mobile) return;
+                      const shell = event.currentTarget.closest('.hg-app-shell');
+                      setTopbarHeight(shell?.querySelector<HTMLElement>('.hg-topbar')?.offsetHeight ?? 0);
+                      schedulePicker.show(event);
+                    }}
+                    onClose={schedulePicker.hide}
+                    desktopPosition={{ ...schedulePicker, availableHeight: Math.max(0, Math.min(maxMenuHeight,
+                      schedulePicker.availableHeight - (schedulePicker.flip ? topbarHeight : 0))) }}
+                    testId="pcbackup-schedule-picker"
+                  />
+                </div>
+                <div className="hg-submit-inline-wrap">
+                  {pcBackupInlineHint ? (
+                    <span
+                      id="pcbackup-create-job-hint"
+                      className="hg-submit-inline-hint"
+                      role="status"
+                      data-testid="pcbackup-create-job-hint"
+                    >
+                      <HyperGlassIcon name="info-circle" size={14} />
+                      <span>{pcBackupInlineHint}</span>
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-primary"
+                    disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
+                    aria-describedby={pcBackupInlineHint ? 'pcbackup-create-job-hint' : undefined}
+                    onClick={() => void handleCreateJob()}
+                    data-testid="pcbackup-create-job-btn"
+                  >
+                    <HyperGlassIcon name="check-circle" size={15} />
+                    <span>创建增量备份任务</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
       </section>
 
       {/* Panel 3: Active Backup Jobs, Progress & Recovery Guidance */}
@@ -1331,6 +1417,11 @@ export const PcBackupWorkbench: React.FC = () => {
             const issues = summary?.issues ?? [];
             const issuesExpanded = Boolean(expandedIssuesJobs[job.id]);
             const canPauseResume = !job.deviceRevoked;
+            const matchedDevice = job.deviceId ? deviceById.get(job.deviceId) : undefined;
+            const jobDeviceLabel =
+              matchedDevice && matchedDevice.deviceName.trim() === job.pcName.trim()
+                ? (deviceDisplayLabels.get(matchedDevice.deviceId) ?? job.pcName)
+                : job.pcName;
             return (
               <div
                 key={job.id}
@@ -1339,7 +1430,7 @@ export const PcBackupWorkbench: React.FC = () => {
               >
                 <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                   <div className="hg-dm-drive-title-group" style={{ flex: '1 1 220px', minWidth: 0 }}>
-                    <span className="hg-dm-drive-dev">{job.pcName}</span>
+                    <span className="hg-dm-drive-dev">{jobDeviceLabel}</span>
                     <span className="hg-dm-drive-model" title={job.sourcePath}>
                       {job.sourceName ? `${job.sourceName} (${job.sourcePath})` : job.sourcePath}
                     </span>
@@ -1674,7 +1765,11 @@ export const PcBackupWorkbench: React.FC = () => {
         isOpen={Boolean(revokeTargetDevice)}
         modalId="pcbackup-revoke-device-modal"
         title="吊销 Windows 电脑同步授权"
-        subtitle={revokeTargetDevice ? `${revokeTargetDevice.deviceName} (${revokeTargetDevice.deviceId})` : undefined}
+        subtitle={
+          revokeTargetDevice
+            ? (deviceDisplayLabels.get(revokeTargetDevice.deviceId) ?? revokeTargetDevice.deviceName)
+            : undefined
+        }
         closeDisabled={mutationBusy}
         dialogTestId="pcbackup-revoke-device-dialog"
         onClose={() => {

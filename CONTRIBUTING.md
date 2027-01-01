@@ -14,6 +14,10 @@
 提交前请按改动范围跑通对应的本地检查：
 
 ```bash
+# Python 静态检查（与 CI 门禁保持一致，规则见根目录 ruff.toml）
+python -m pip install ruff==0.17.6
+ruff check hub scripts companion plugin_sdk tests
+
 # 完整测试，包含前端单测、类型检查、构建及产物比对
 python -X utf8 -m unittest discover -s tests -v
 
@@ -22,6 +26,17 @@ python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
 
 # 涉及前端或演示站改动时，同步校验在线/离线演示站
 npm run typecheck:demo && npm run build:demo && npm run test:demo
+```
+
+仓库根目录提供了可选的 [`.pre-commit-config.yaml`](.pre-commit-config.yaml)，可在本地提交前检查冲突标记、YAML 语法、文件末尾换行与 Ruff 规则（CI 仍作为最终强制门禁）：
+
+```bash
+# 安装并启用本地 Git 钩子（可选）
+python -m pip install pre-commit
+pre-commit install
+
+# 手动对全仓运行所有钩子
+pre-commit run --all-files
 ```
 
 需要验证目录打包和签名链路时，可按 CI 的离线方式生成测试目录。以下命令跳过 WebDAV 外部程序、NVR 引擎及小爱点歌台的 Songloft 引擎与 MIoT 包，无需下载这些组件或安装 Go。产物仅供测试，正式打包请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)准备完整依赖。

@@ -1903,6 +1903,7 @@ class PcBackupBackend:
         expected_size: int,
         expected_sha256: str,
         saved_stat: Any = None,
+        full_verify: bool = False,
     ) -> list[int] | None:
         parts = PurePosixPath(rel_posix).parts
         if not parts:
@@ -1939,7 +1940,8 @@ class PcBackupBackend:
             except (TypeError, ValueError):
                 saved_vec = None
         if (
-            expected_size > cls.STREAM_BUFFER_BYTES
+            not full_verify
+            and expected_size > cls.STREAM_BUFFER_BYTES
             and saved_vec is not None
             and cur_stat == saved_vec
             and abs(time.time_ns() - cur_stat[1]) >= 200_000_000
@@ -2848,6 +2850,7 @@ class PcBackupBackend:
         mode: str = "full",
         run_id: str | None = None,
         auth_device_id: str | None = None,
+        full_verify: bool = False,
     ) -> dict[str, Any]:
         if mode not in ("full", "batch"):
             raise SecurityBoundaryError(
@@ -2948,6 +2951,7 @@ class PcBackupBackend:
                             int(meta["size"]),
                             str(meta["sha256"]),
                             prev.get("nasStat"),
+                            full_verify=bool(full_verify),
                         )
                         is not None
                     ):
@@ -6895,17 +6899,25 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(
                 max_bytes=10 * 1024 * 1024,
-                allowed_keys={"jobId", "files", "mode", "runId"},
+                allowed_keys={"jobId", "files", "mode", "runId", "fullVerify"},
             )
             files = body.get("files")
             if not isinstance(files, list):
                 raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
+            if "fullVerify" in body:
+                full_verify_raw = body["fullVerify"]
+                if not isinstance(full_verify_raw, bool):
+                    raise SecurityBoundaryError("INVALID_FIELD_TYPE", "fullVerify 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
+                full_verify = full_verify_raw
+            else:
+                full_verify = False
             res = self.pb_server.backend.plan_incremental_sync(
                 job_id=self._opt_str(body, "jobId"),
                 files=files,
                 mode=self._opt_str(body, "mode", default="full"),
                 run_id=self._opt_str(body, "runId") or None,
                 auth_device_id=auth_device_id,
+                full_verify=full_verify,
             )
             self._send_json(HTTPStatus.OK, res)
             return

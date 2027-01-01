@@ -2262,6 +2262,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 _expected_size: int,
                 _expected_sha256: str,
                 saved_stat: Any = None,
+                full_verify: bool = False,
             ) -> list[int] | None:
                 return list(saved_stat) if isinstance(saved_stat, list) else None
 
@@ -2369,9 +2370,17 @@ class PcBackupBackendTest(unittest.TestCase):
                 expected_size: int,
                 expected_sha256: str,
                 saved_stat: Any = None,
+                full_verify: bool = False,
             ) -> list[int] | None:
                 if rel_posix in changed_rels:
-                    return orig_verify(root_dir, rel_posix, expected_size, expected_sha256, saved_stat)
+                    return orig_verify(
+                        root_dir,
+                        rel_posix,
+                        expected_size,
+                        expected_sha256,
+                        saved_stat,
+                        full_verify=full_verify,
+                    )
                 return list(saved_stat) if isinstance(saved_stat, list) else None
 
             all_keys = list(entries_50k.keys())
@@ -4212,6 +4221,121 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertFalse((host_target / "old.bin").exists())
             # Normal commit cleanup still removes the now-empty staging parent directory.
             self.assertFalse(stg_root.exists())
+
+    def test_plan_full_verify_validation_and_corrupted_large_file_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            backend = PcBackupBackend(state_dir=root / "state", pool_mount=pool_mount, owner_id="u10001")
+            dev_id = self._pair_test_device(backend, label="VerifyPC", source_id="src-v", source_path=r"D:\Verify")
+            jid = backend.create_job(
+                device_id=dev_id,
+                source_id="src-v",
+                nas_target_path="/nas/pool0/u10001/data/FullVerifyTarget",
+                schedule="manual",
+            )["id"]
+
+            original_bytes = b"V" * (128 * 1024)
+            original_sha = hashlib.sha256(original_bytes).hexdigest()
+            manifest_entry = {"relPath": "large.bin", "size": len(original_bytes), "sha256": original_sha}
+
+            init_plan = backend.plan_incremental_sync(
+                job_id=jid,
+                files=[manifest_entry],
+                mode="batch",
+                run_id="run-init",
+                auth_device_id=dev_id,
+            )
+            backend.upload_chunk(
+                job_id=jid,
+                session_id=init_plan["sessionId"],
+                rel_path="large.bin",
+                offset=0,
+                chunk_bytes=original_bytes,
+                chunk_sha256=original_sha,
+                file_sha256=original_sha,
+                auth_device_id=dev_id,
+            )
+            backend.commit_incremental_sync(
+                job_id=jid,
+                session_id=init_plan["sessionId"],
+                auth_device_id=dev_id,
+            )
+
+            nas_file = pool_mount / "u10001" / "data" / "FullVerifyTarget" / "large.bin"
+            corrupted_bytes = b"X" * 4096 + original_bytes[4096:]
+            with nas_file.open("r+b") as fh:
+                fh.write(corrupted_bytes)
+            aged_ns = time.time_ns() - 5_000_000_000
+            os.utime(nas_file, ns=(aged_ns, aged_ns))
+            st_after = os.lstat(nas_file)
+            backend._manifests[jid]["large.bin"]["nasStat"] = [
+                int(st_after.st_ino),
+                int(st_after.st_mtime_ns),
+                int(getattr(st_after, "st_ctime_ns", st_after.st_mtime_ns)),
+            ]
+
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            try:
+                base, _get_headers, headers = _bootstrap_http_tokens(srv.server_address[1])
+
+                # Default (omitted fullVerify) keeps the stat shortcut for files > 64 KiB.
+                st_default, plan_default = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {"jobId": jid, "files": [manifest_entry], "mode": "batch", "runId": "run-default"},
+                    headers,
+                )
+                self.assertEqual(st_default, 200)
+                self.assertEqual(plan_default["unchangedPaths"], ["large.bin"])
+                self.assertEqual(plan_default["uploadPaths"], [])
+
+                # Explicit fullVerify=False also keeps the stat shortcut.
+                st_false, plan_false = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {"jobId": jid, "files": [manifest_entry], "mode": "batch", "runId": "run-false", "fullVerify": False},
+                    headers,
+                )
+                self.assertEqual(st_false, 200)
+                self.assertEqual(plan_false["unchangedPaths"], ["large.bin"])
+                self.assertEqual(plan_false["uploadPaths"], [])
+
+                # Non-boolean fullVerify values are rejected with HTTP 400.
+                for bad_val in ("true", 1, None, ["true"]):
+                    st_bad, err_bad = _http_post_json(
+                        f"{base}/api/jobs/plan",
+                        {"jobId": jid, "files": [manifest_entry], "mode": "batch", "fullVerify": bad_val},
+                        headers,
+                    )
+                    self.assertEqual(st_bad, 400, f"expected 400 for fullVerify={bad_val!r}")
+                    self.assertEqual(err_bad.get("errorCode"), "INVALID_FIELD_TYPE")
+
+                # fullVerify=True bypasses the stat shortcut, hashes disk bytes, and queues corrupted file.
+                st_full, plan_full = _http_post_json(
+                    f"{base}/api/jobs/plan",
+                    {"jobId": jid, "files": [manifest_entry], "mode": "batch", "runId": "run-full", "fullVerify": True},
+                    headers,
+                )
+                self.assertEqual(st_full, 200)
+                self.assertEqual(plan_full["unchangedPaths"], [])
+                self.assertEqual(plan_full["uploadPaths"], ["large.bin"])
+                self.assertEqual(plan_full["job"]["modifiedFiles"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
