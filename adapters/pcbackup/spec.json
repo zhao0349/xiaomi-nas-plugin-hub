@@ -28,6 +28,52 @@
   "nginx": "xiaomi-pcbackup.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-pcbackup/http.sock",
+    "sessionHeader": "X-Pcbackup-Session",
+    "sessionCookie": "xiaomi_pcbackup_session",
+    "projectionKey": "xmhubpcbackup",
+    "projectionId": 11103,
+    "routeMaxBodyBytes": {
+      "/api/companion/exchange": 16384,
+      "/api/companion/heartbeat": 262144,
+      "/api/companion/job-state": 131072,
+      "/api/jobs/plan": 10485760,
+      "/api/jobs/chunk": 12582912,
+      "/api/jobs/commit": 65536
+    },
+    "injectLanTlsHeaders": true,
+    "companionRoutes": [
+      "POST /api/companion/exchange",
+      "POST /api/companion/heartbeat",
+      "GET /api/companion/jobs",
+      "GET /api/jobs/session",
+      "POST /api/jobs/plan",
+      "POST /api/jobs/chunk",
+      "POST /api/jobs/commit",
+      "POST /api/companion/job-state"
+    ],
+    "companionAnonymousRoutes": [
+      "POST /api/companion/exchange"
+    ]
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/pcbackup/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-pcbackup.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
   "registry": {
     "icon": "/icon/pcbackup.icon?v=1.7.5",
     "progress": "100",

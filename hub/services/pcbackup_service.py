@@ -29,7 +29,8 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from ..security import (
     DataPoolSandbox,

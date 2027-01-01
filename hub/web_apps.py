@@ -23,11 +23,13 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Collection, Iterable, Mapping
+from typing import Any
+from collections.abc import Callable, Collection, Iterable, Mapping
 
 from . import log_utils
 from .installer import HubError
-from .native_entry import MANAGED_APP_PROJECTION_IDS, _norm_uid
+from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
+from .native_entry import _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
@@ -1693,7 +1695,7 @@ class WebAppStore:
             return ports
 
     def _occupied_numeric_ids(self, current_apps: Iterable[Mapping[str, Any]]) -> set[int]:
-        used = {HUB_SELF_APP_ID, *MANAGED_APP_PROJECTION_IDS.values()}
+        used = {HUB_SELF_APP_ID, *RESERVED_FIRST_PARTY_PROJECTION_IDS.values()}
         for app in current_apps:
             if type(app.get("id")) is int:
                 used.add(int(app["id"]))
