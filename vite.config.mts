@@ -191,7 +191,7 @@ export default defineConfig({
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
           const minified = transformSync(css, { loader: "css", minify: true }).code.trimEnd();
           if (minified) {
-            fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified);
+            fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified + "\n");
           }
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
