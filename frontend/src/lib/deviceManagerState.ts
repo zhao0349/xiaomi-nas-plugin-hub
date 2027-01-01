@@ -186,7 +186,7 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatRateBps(bps: number | null | undefined): string {
-  if (bps === null || bps === undefined || Number.isNaN(Number(bps))) {
+  if (typeof bps !== 'number' || !Number.isFinite(bps)) {
     return '不可用';
   }
   return `${formatBytes(bps)}/s`;

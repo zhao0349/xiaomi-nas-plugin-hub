@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatByteSize } from './byteFormat.ts';
-import { formatBytes as formatDeviceManagerBytes } from './deviceManagerState.ts';
+import {
+  formatBytes as formatDeviceManagerBytes,
+  formatRateBps,
+} from './deviceManagerState.ts';
 import { formatDiagnosticsBytes } from './diagnosticsClient.ts';
 import { formatStorageCapacity } from './nvrState.ts';
 import { formatStorageBytes } from './pluginCardState.ts';
@@ -70,6 +73,7 @@ test('deviceManagerState formatBytes clamps negatives, uses KB-PB labels, and fo
   assert.equal(formatDeviceManagerBytes(Number.NaN), '不可用');
   assert.equal(formatDeviceManagerBytes(Number.POSITIVE_INFINITY), '不可用');
   assert.equal(formatDeviceManagerBytes(Number.NEGATIVE_INFINITY), '不可用');
+  assert.equal(formatDeviceManagerBytes('1024' as unknown as number), '不可用');
 
   assert.equal(formatDeviceManagerBytes(-1), '0 B');
   assert.equal(formatDeviceManagerBytes(-500 * MIB), '0 B');
@@ -81,6 +85,30 @@ test('deviceManagerState formatBytes clamps negatives, uses KB-PB labels, and fo
   assert.equal(formatDeviceManagerBytes(1.5 * TIB), '1.50 TB');
   assert.equal(formatDeviceManagerBytes(2 * PIB), '2.00 PB');
   assert.equal(formatDeviceManagerBytes(2 * 1024 * PIB), '2048.00 PB');
+});
+
+test('deviceManagerState formatRateBps returns 不可用 without /s for invalid or non-finite inputs and preserves finite rates', () => {
+  for (const invalid of [
+    null,
+    undefined,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    '1024' as unknown as number,
+  ]) {
+    assert.equal(formatRateBps(invalid), '不可用');
+  }
+
+  assert.equal(formatRateBps(-1), '0 B/s');
+  assert.equal(formatRateBps(-500 * MIB), '0 B/s');
+  assert.equal(formatRateBps(0), '0 B/s');
+  assert.equal(formatRateBps(-0), '0 B/s');
+  assert.equal(formatRateBps(1023.6), '1024 B/s');
+  assert.equal(formatRateBps(KIB), '1.0 KB/s');
+  assert.equal(formatRateBps(2.5 * MIB), '2.5 MB/s');
+  assert.equal(formatRateBps(GIB), '1.00 GB/s');
+  assert.equal(formatRateBps(1.5 * TIB), '1.50 TB/s');
+  assert.equal(formatRateBps(2 * PIB), '2.00 PB/s');
 });
 
 test('pluginCardState formatStorageBytes uses KB-TB labels and two-tier adaptive decimals', () => {
