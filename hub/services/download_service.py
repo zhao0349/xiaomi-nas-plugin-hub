@@ -6842,7 +6842,7 @@ class DownloadBackend:
                 if not (status_engine["metadataPresent"] and state_matches(status_engine, True) and status_engine["ownershipVerified"]):
                     raise SecurityBoundaryError("ENGINE_DEPLOY_FAILED", "新引擎最终状态未通过确认。", 502)
                 confirm_candidate()
-            except Exception as exc:
+            except Exception:
                 try:
                     if metadata_attempted:
                         if old_meta is None:
