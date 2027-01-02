@@ -1,11 +1,5 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-import {
-  computeDirectoryConflicts,
-  computeIntraTaskPrivateConflict,
-  normalizeLogicalPath,
-  pathsOverlap,
-} from '../../../frontend/src/workbenches/micloudbackup/overlap';
-import { parseTaskLimit, type MiCloudTaskSummary } from '../../../frontend/src/workbenches/micloudbackup/types';
+import { parseTaskLimit } from '../../../frontend/src/workbenches/micloudbackup/types';
 
 type RebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
 interface RebuildEntry {
@@ -143,12 +137,60 @@ const DEMO_QR_SVG =
       '</svg>',
   );
 
-function sameDemoPath(a: string, b: string): boolean {
-  const na = normalizeLogicalPath(a);
-  const nb = normalizeLogicalPath(b);
-  if (!na || !nb) return na === nb;
-  if (na === '/' || nb === '/') return na === nb;
-  return pathsOverlap(`${na}/__a__`, `${nb}/__a__`) && pathsOverlap(`${na}/__b__`, `${nb}/__b__`);
+function unicodeCasefoldDemo(text: string): string {
+  return text
+    .replace(/\u00df/gi, 'ss')
+    .replace(/\u1e9e/g, 'ss')
+    .replace(/\u03c2/g, '\u03c3')
+    .replace(/\ufb00/g, 'ff')
+    .replace(/\ufb01/g, 'fi')
+    .replace(/\ufb02/g, 'fl')
+    .replace(/\ufb03/g, 'ffi')
+    .replace(/\ufb04/g, 'ffl')
+    .replace(/\ufb05/g, 'st')
+    .replace(/\ufb06/g, 'st')
+    .toLowerCase();
+}
+
+function normalizeDemoPathKey(p: string): string {
+  const collapsed = String(p || '').trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  if (!collapsed) return '';
+  if (collapsed === '/') return '/';
+  const parts = collapsed
+    .replace(/\/+$/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((s) => unicodeCasefoldDemo(s.normalize('NFC').replace(/[ .]+$/g, '')));
+  return `/${parts.join('/')}`;
+}
+
+function demoPathsOverlap(a: string, b: string): boolean {
+  const na = normalizeDemoPathKey(a);
+  const nb = normalizeDemoPathKey(b);
+  if (!na || !nb) return false;
+  if (na === '/' || nb === '/') return true;
+  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+function checkDemoIntraTaskPrivateConflict(
+  taskType: string,
+  targetDir: string,
+  privEff: string,
+): string | null {
+  const tgt = normalizeDemoPathKey(targetDir);
+  const priv = normalizeDemoPathKey(privEff);
+  if (!tgt || !priv) return null;
+  if (priv === tgt || (priv === '/' && tgt !== '/') || tgt.startsWith(`${priv}/`)) {
+    return '私密目录不能与主备份目录相同或位于其上级目录，请更换目录位置或名称';
+  }
+  if (taskType === 'note') {
+    for (const reserved of ['_history', 'todos']) {
+      if (demoPathsOverlap(priv, `${targetDir.replace(/\/+$/, '')}/${reserved}`)) {
+        return `私密笔记目录不能与主目录内的保留目录（${reserved}）重叠，请更换目录位置或名称`;
+      }
+    }
+  }
+  return null;
 }
 
 function findDemoDirConflict(
@@ -157,23 +199,20 @@ function findDemoDirConflict(
   targetDir: string,
   privEff: string,
 ): MockTask | null {
-  const conflicts = computeDirectoryConflicts(
-    {
-      id: excludeId || undefined,
-      accountId: '',
-      taskType: 'gallery',
-      targetDir,
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: Boolean(privEff),
-      privateEffectivePath: privEff,
-    },
-    tasks as unknown as MiCloudTaskSummary[],
-  );
-  if (conflicts.length === 0) return null;
-  const hitId = conflicts[0].task.id;
-  return tasks.find((t) => t.id === hitId) ?? null;
+  const candRoots = [targetDir, privEff].filter(Boolean);
+  for (const other of tasks) {
+    if (excludeId && other.id === excludeId) continue;
+    const otherRoots = [
+      other.targetDir,
+      other.includePrivateAlbum || other.includePrivateNotes ? other.privateEffectivePath : '',
+    ].filter(Boolean);
+    for (const cr of candRoots) {
+      for (const oroot of otherRoots) {
+        if (demoPathsOverlap(cr, oroot)) return other;
+      }
+    }
+  }
+  return null;
 }
 
 function decorateDemoTask(task: MockTask, allTasks: MockTask[]): MockTask & { blockedCode: string; blockedReason: string } {
@@ -286,11 +325,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private failedByTask = new Map<string, Array<Record<string, unknown>>>();
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
-  private nonEmptyDirs: string[] = [];
-
-  private isNonEmptyDir(dir: string): boolean {
-    return Boolean(dir) && this.nonEmptyDirs.some((entry) => sameDemoPath(entry, dir));
-  }
+  private nonEmptyDirs = new Set<string>();
   private rebuildJobs = new Map<string, RebuildJob>();
   private rebuildReports = new Map<string, string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
@@ -349,13 +384,13 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       `${DEMO_DATA_ROOT}/我的照片`,
       `${DEMO_DATA_ROOT}/原位重建演示目录`,
     ]);
-    this.nonEmptyDirs = [
-      `${DEMO_DATA_ROOT}/小米云相册`,
-      `${DEMO_DATA_ROOT}/小米云录音`,
-      `${DEMO_DATA_ROOT}/小米云盘`,
-      `${DEMO_DATA_ROOT}/我的照片`,
-      `${DEMO_DATA_ROOT}/原位重建演示目录`,
-    ];
+    this.nonEmptyDirs = new Set<string>([
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云相册`),
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云录音`),
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云盘`),
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/我的照片`),
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/原位重建演示目录`),
+    ]);
     this.accounts = [
       {
         accountId: 'mi_demo_main',
@@ -1323,7 +1358,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           privateFolderName = String(body.privateFolderName || '');
           const res = validateDemoPrivateFolder(privateParentPath, privateFolderName, privateHideDot);
           if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
-          const intraErr = computeIntraTaskPrivateConflict(taskType, targetDir, res.effectivePath);
+          const intraErr = checkDemoIntraTaskPrivateConflict(taskType, targetDir, res.effectivePath);
           if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
           privateEffectivePath = res.effectivePath;
         }
@@ -1332,9 +1367,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
       }
 
-      const targetChanged = !prevTask || prevTask.accountId !== accountId || !sameDemoPath(targetDir, prevTask.targetDir);
+      const samePath = (a: string, b: string) => normalizeDemoPathKey(a) === normalizeDemoPathKey(b);
+      const targetChanged = !prevTask || prevTask.accountId !== accountId || !samePath(targetDir, prevTask.targetDir);
       const privChanged = includePrivate !== wasPrivate ||
-        (includePrivate && !sameDemoPath(privateEffectivePath, prevTask?.privateEffectivePath || ''));
+        (includePrivate && !samePath(privateEffectivePath, prevTask?.privateEffectivePath || ''));
       const includeTodo = isNote && Boolean(body.includeTodo ?? true);
       const smsIncludeLocked = isSms && Boolean(body.smsIncludeLocked ?? true);
       if (prevTask?.runtimeState === 'running') {
@@ -1370,19 +1406,19 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { errorCode: 'TASK_DIR_CONFLICT' },
         );
       }
-      if (mode === 'normal' && targetChanged && this.isNonEmptyDir(targetDir)) {
+      if (mode === 'normal' && targetChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(targetDir))) {
         return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
-      if (mode === 'normal' && includePrivate && privChanged && this.isNonEmptyDir(privateEffectivePath)) {
+      if (mode === 'normal' && includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
         return errorResponse(`私密${isNote ? '笔记' : '相册'}目录非空，须选择空目录或尚未创建的目录`, 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
 
       if (mode === 'rebuild') {
-        if (![targetDir, privateEffectivePath].some((path) => this.isNonEmptyDir(path))) {
+        if (![targetDir, privateEffectivePath].some(path => path && this.nonEmptyDirs.has(normalizeDemoPathKey(path)))) {
           return errorResponse('目录为空，请直接创建普通任务', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
         }
       }

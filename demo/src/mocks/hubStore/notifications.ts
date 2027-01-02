@@ -19,9 +19,11 @@ type DemoStoredNotification = NotificationItem & {
 
 export class DemoNotificationStore {
   private readonly records = new Map<string, DemoStoredNotification>();
+  private seq = 0;
 
   clear(): void {
     this.records.clear();
+    this.seq = 0;
   }
 
   pruneExpired(nowMs = Date.now()): void {
@@ -39,9 +41,7 @@ export class DemoNotificationStore {
     this.pruneExpired(nowMs);
     const visible: NotificationItem[] = [];
     for (const rec of this.records.values()) {
-      if (rec.dismissed) {
-        continue;
-      }
+      if (rec.dismissed) continue;
       const { dismissed: _dismissed, lastHeartbeatAtMs: _hb, ...pub } = rec;
       visible.push(pub);
     }
@@ -93,52 +93,57 @@ export class DemoNotificationStore {
       return { ok: false, error: '通知内容格式无效', status: 400 };
     }
     const dismissed = Boolean(existing?.dismissed && !isNotificationActive(normalized));
-    this.records.set(id, {
-      ...normalized,
-      dismissed,
-      lastHeartbeatAtMs: nowMs,
-    });
+    this.records.set(id, { ...normalized, dismissed, lastHeartbeatAtMs: nowMs });
     this.pruneExpired(nowMs);
     return { ok: true, item: normalized };
+  }
+
+  recordHubOperation(op: string, title: string, detail: string, nowMs = Date.now()): void {
+    this.upsert(
+      {
+        id: `hub:op:${op}-${++this.seq}`,
+        ownerPluginId: 'hub',
+        ownerLabel: '插件中心',
+        title,
+        status: 'succeeded',
+        stage: '已完成',
+        progressMode: 'determinate',
+        percent: 100,
+        detail,
+      },
+      nowMs,
+    );
   }
 
   remove(id: string, owner: string): boolean {
     return this.records.get(id)?.ownerPluginId === owner && this.records.delete(id);
   }
 
+  private visibleResponse(nowMs: number, extra: Record<string, unknown> = {}): Response {
+    return jsonResponse({
+      ok: true,
+      ...extra,
+      notifications: this.listVisible(nowMs),
+      serverNowMs: nowMs,
+    });
+  }
+
   handle(req: DemoRequestContext): Response | null {
     const p = req.path;
-
     if (p === '/api/notifications' && req.method === 'GET') {
-      const nowMs = Date.now();
-      return jsonResponse({
-        ok: true,
-        notifications: this.listVisible(nowMs),
-        serverNowMs: nowMs,
-        csrfToken: 'demo-hub-csrf',
-      });
+      return this.visibleResponse(Date.now(), { csrfToken: 'demo-hub-csrf' });
     }
     if (p === '/api/notifications/upsert' && req.method === 'POST') {
       const nowMs = Date.now();
-      const body = req.bodyJson<Record<string, unknown>>();
-      const result = this.upsert(body, nowMs);
-      if (!result.ok) {
-        return errorResponse(result.error, result.status);
-      }
-      return jsonResponse({
-        ok: true,
-        notification: result.item,
-        notifications: this.listVisible(nowMs),
-        serverNowMs: nowMs,
-      });
+      const result = this.upsert(req.bodyJson<Record<string, unknown>>(), nowMs);
+      if (!result.ok) return errorResponse(result.error, result.status);
+      return this.visibleResponse(nowMs, { notification: result.item });
     }
     if (p === '/api/notifications/heartbeat' && req.method === 'POST') {
       const nowMs = Date.now();
       const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
       const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
+      if (!NOTIF_ID_REGEX.test(id)) return errorResponse('id 格式无效', 400);
       const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : null;
       const existing = this.records.get(id);
       if (
@@ -156,20 +161,12 @@ export class DemoNotificationStore {
       const nowMs = Date.now();
       const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
       const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
+      if (!NOTIF_ID_REGEX.test(id)) return errorResponse('id 格式无效', 400);
       const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : '';
       if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
         return errorResponse('ownerPluginId 格式无效', 400);
       }
-      const removed = this.remove(id, ownerFilter);
-      return jsonResponse({
-        ok: true,
-        removed,
-        notifications: this.listVisible(nowMs),
-        serverNowMs: nowMs,
-      });
+      return this.visibleResponse(nowMs, { removed: this.remove(id, ownerFilter) });
     }
     if (p === '/api/notifications/dismiss' && req.method === 'POST') {
       const nowMs = Date.now();
@@ -184,12 +181,8 @@ export class DemoNotificationStore {
         }
       } else {
         const id = typeof body.id === 'string' ? body.id.trim() : '';
-        if (!id) {
-          return errorResponse('必须指定 id 或 clearFinished=true', 400);
-        }
-        if (!NOTIF_ID_REGEX.test(id)) {
-          return errorResponse('id 格式无效', 400);
-        }
+        if (!id) return errorResponse('必须指定 id 或 clearFinished=true', 400);
+        if (!NOTIF_ID_REGEX.test(id)) return errorResponse('id 格式无效', 400);
         const rec = this.records.get(id);
         if (rec) {
           if (isNotificationActive(rec)) {
@@ -203,12 +196,7 @@ export class DemoNotificationStore {
           }
         }
       }
-      return jsonResponse({
-        ok: true,
-        dismissedCount,
-        notifications: this.listVisible(nowMs),
-        serverNowMs: nowMs,
-      });
+      return this.visibleResponse(nowMs, { dismissedCount });
     }
     return null;
   }

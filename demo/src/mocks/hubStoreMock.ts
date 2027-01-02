@@ -3,7 +3,6 @@ import { buildScopedDiagnosticsEndpoint, DEFAULT_VIEW_FILTERS, type DiagnosticsS
 import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   DEVELOPER_MODE_CLI_BASE,
-  normalizeDeveloperModePayload,
   type DeveloperModeState,
   type DeveloperModeStatus,
 } from '../../../frontend/src/lib/developerModeState';
@@ -667,7 +666,6 @@ export class HubStoreMock implements DemoEndpointHandler {
   private nextWebAppId = 12003;
   private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
   private readonly notificationStore = new DemoNotificationStore();
-  private notificationSeq = 0;
 
   constructor() {
     this.reset();
@@ -720,7 +718,6 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.webAppIcons.clear();
     this.nextWebAppId = 12003;
     this.notificationStore.clear();
-    this.notificationSeq = 0;
   }
 
   publishPluginNotification(payload: Record<string, unknown>): void {
@@ -1126,10 +1123,20 @@ export class HubStoreMock implements DemoEndpointHandler {
   }
 
   private createDisabledDeveloperMode(nowMs = Date.now()): DeveloperModeStatus {
-    return normalizeDeveloperModePayload({
+    return {
       state: 'DISABLED',
+      enabled: false,
+      pendingCode: '',
+      pendingExpiresAtMs: null,
+      pendingRemainingSec: 0,
+      enabledAtMs: null,
+      expiresAtMs: null,
+      enabledVia: null,
       updatedAtMs: nowMs,
-    })!;
+      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
+      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
+      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
+    };
   }
 
   private emitDeveloperModeState(): void {
@@ -1179,16 +1186,20 @@ export class HubStoreMock implements DemoEndpointHandler {
       return current;
     }
     const nowMs = Date.now();
-    this.setDeveloperMode(
-      normalizeDeveloperModePayload({
-        state: 'ENABLED',
-        enabled: true,
-        enabledAtMs: nowMs,
-        expiresAtMs: null,
-        enabledVia: 'ssh_approve',
-        updatedAtMs: nowMs,
-      })!,
-    );
+    this.setDeveloperMode({
+      state: 'ENABLED',
+      enabled: true,
+      pendingCode: '',
+      pendingExpiresAtMs: null,
+      pendingRemainingSec: 0,
+      enabledAtMs: nowMs,
+      expiresAtMs: null,
+      enabledVia: 'ssh_approve',
+      updatedAtMs: nowMs,
+      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
+      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
+      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
+    });
     return { ...this.developerMode };
   }
 
@@ -1590,17 +1601,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (rule && rule.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) >= 0) {
         this.updateIgnores.delete(`plugin:${pkg.id}`);
       }
-      this.notificationStore.upsert({
-        id: `hub:op:install-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `安装插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} (${pkg.version}) 部署`,
-      });
+      this.notificationStore.recordHubOperation(
+        'install',
+        `安装插件：${pkg.name}`,
+        `已完成 ${pkg.name} (${pkg.version}) 部署`,
+      );
       return jsonResponse({ ok: true, package: pkg });
     }
     if (p === '/api/uninstall' && req.method === 'POST') {
@@ -1672,17 +1677,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       }
       this.notificationStore.evictByOwner(pkg.id);
       this.updateIgnores.delete(`plugin:${pkg.id}`);
-      this.notificationStore.upsert({
-        id: `hub:op:uninstall-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `卸载插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} 卸载`,
-      });
+      this.notificationStore.recordHubOperation(
+        'uninstall',
+        `卸载插件：${pkg.name}`,
+        `已完成 ${pkg.name} 卸载`,
+      );
       return jsonResponse({ ok: true });
     }
     if (p === '/api/plugin/clean-data' && req.method === 'POST') {
@@ -1720,17 +1719,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       } else {
         this.finalizeClearedPackage(pkg);
       }
-      this.notificationStore.upsert({
-        id: `hub:op:clean-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理残留数据：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已清理 ${pkg.name} 残留数据`,
-      });
+      this.notificationStore.recordHubOperation(
+        'clean',
+        `清理残留数据：${pkg.name}`,
+        `已清理 ${pkg.name} 残留数据`,
+      );
       return jsonResponse({
         ok: true,
         id: pkg.id,
@@ -1783,17 +1776,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法清理缓存`, 400);
       }
       this.cacheClearedByPlugin.add(pkg.id);
-      this.notificationStore.upsert({
-        id: `hub:op:cache-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理插件缓存：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已释放 ${pkg.name} 缓存空间`,
-      });
+      this.notificationStore.recordHubOperation(
+        'cache',
+        `清理插件缓存：${pkg.name}`,
+        `已释放 ${pkg.name} 缓存空间`,
+      );
       return jsonResponse({
         ok: true,
         freedBytes: 38_400_000,
@@ -2245,16 +2232,20 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (conflict) return conflict;
       const nowMs = Date.now();
       const pendingCode = 'XMHUBDEV9';
-      this.setDeveloperMode(
-        normalizeDeveloperModePayload({
-          state: 'PENDING',
-          pendingCode,
-          pendingExpiresAtMs: nowMs + 600_000,
-          pendingRemainingSec: 600,
-          updatedAtMs: nowMs,
-          sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code ${pendingCode}`,
-        })!,
-      );
+      this.setDeveloperMode({
+        state: 'PENDING',
+        enabled: false,
+        pendingCode,
+        pendingExpiresAtMs: nowMs + 600_000,
+        pendingRemainingSec: 600,
+        enabledAtMs: null,
+        expiresAtMs: null,
+        enabledVia: null,
+        updatedAtMs: nowMs,
+        sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code ${pendingCode}`,
+        sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
+        sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
+      });
       return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
     }
     if (p === '/api/developer-mode/revoke' && req.method === 'POST') {
@@ -2345,17 +2336,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         pkg.retainedOnly = false;
         pkg.residualData = null;
         this.cacheClearedByPlugin.delete(pkg.id);
-        this.notificationStore.upsert({
-          id: `hub:op:manual-${++this.notificationSeq}`,
-          ownerPluginId: 'hub',
-          ownerLabel: '插件中心',
-          title: `手动安装插件：${pkg.name}`,
-          status: 'succeeded',
-          stage: '已完成',
-          progressMode: 'determinate',
-          percent: 100,
-          detail: `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
-        });
+        this.notificationStore.recordHubOperation(
+          'manual',
+          `手动安装插件：${pkg.name}`,
+          `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
+        );
       }
       this.manualUploadPreview = null;
       return jsonResponse({ ok: true });
