@@ -6674,6 +6674,19 @@ def _execute_bidirectional_sync(
                 next_baseline[rel] = dict(base)
             continue
 
+        if rel in remote_duplicates:
+            if base is not None:
+                next_baseline[rel] = dict(base)
+            unverified_paths.append(rel)
+            guard.record_transfer_event(
+                path=rel,
+                direction="bidirectional",
+                status="conflicted",
+                bytes_count=loc["size"] if loc is not None else 0,
+                reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
+            )
+            continue
+
         if loc is not None and rem is None:
             # Local-only: upload ONLY when the path has no existing baseline (new file).
             # When a baseline exists, remote was deleted: keep the local file and preserve
@@ -6693,19 +6706,6 @@ def _execute_bidirectional_sync(
             else:
                 next_baseline[rel] = dict(base)
         elif loc is not None and rem is not None:
-            if rel in remote_duplicates:
-                if base is not None:
-                    next_baseline[rel] = dict(base)
-                unverified_paths.append(rel)
-                guard.record_transfer_event(
-                    path=rel,
-                    direction="bidirectional",
-                    status="conflicted",
-                    bytes_count=loc["size"],
-                    reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
-                )
-                continue
-
             has_remote_digest = bool(rem["sha1"])
             same_content = (
                 has_remote_digest
