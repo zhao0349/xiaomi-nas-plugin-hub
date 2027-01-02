@@ -4,9 +4,12 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "_vendor"))
+_RUNTIME_DIR = Path(__file__).resolve().parent
+for _entry in (str(_RUNTIME_DIR / "_vendor"), str(_RUNTIME_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
-from hub.services.nvr_service import main
+from xmhub_nvr.service import main
 
 
 if __name__ == "__main__":

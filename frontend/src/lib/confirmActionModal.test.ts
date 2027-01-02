@@ -560,7 +560,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
       triggerIds: ['cloudsync-task-delete-${task.id}'],
     },
     {
-      file: 'WebdavWorkbench.tsx',
+      file: '../../../adapters/webdav/frontend/WebdavWorkbench.tsx',
       modalIds: [
         'webdav-confirm-delete-conn-modal',
         'webdav-confirm-delete-task-modal',
@@ -571,7 +571,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
       ],
     },
     {
-      file: 'WebdavSharePanel.tsx',
+      file: '../../../adapters/webdav/frontend/WebdavSharePanel.tsx',
       modalIds: ['webdav-confirm-stop-share-modal'],
       triggerIds: ['webdav-share-stop-btn'],
     },
@@ -623,7 +623,7 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
       ],
     },
     {
-      relPath: 'workbenches/NvrWorkbench.tsx',
+      relPath: '../../adapters/nvr/frontend/NvrWorkbench.tsx',
       modalIds: ['nvr-delete-camera-modal'],
       tokens: [
         'nvr-confirm-delete-camera-btn',
