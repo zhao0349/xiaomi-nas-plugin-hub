@@ -288,7 +288,7 @@ class PcBackupBackendTest(unittest.TestCase):
             orig_chmod = os.chmod
             with mock.patch("hub.security.os.chmod", side_effect=lambda p, m, *a, **k: (chmod_targets.append(Path(p).resolve()), orig_chmod(p, m, *a, **k))[1]):
                 b_res = PcBackupBackend(state_dir=root / "res-st", pool_mount=pool_mount, owner_id="u10001", free_space_reader=lambda _p: (100 * 1024**3, 128 * 1024**2), min_free_reserve_bytes=256 * 1024**2)
-                sub_s = b_res.sandbox.ensure_pool_staging_dir("115sync/acct/partials")
+                sub_s = b_res.sandbox.ensure_staging_dir("115sync/acct/partials")
             self.assertNotIn(pool_mount.resolve(), chmod_targets)
             self.assertNotIn(owner_root.resolve(), chmod_targets)
             if os.name != "nt":
@@ -563,7 +563,7 @@ class PcBackupBackendTest(unittest.TestCase):
             ghost_sid = "sync-ghost00000001"
             atomic_write_private_json(bj._session_plan_file(ghost_sid), {"sessionId": ghost_sid, "jobId": jj, "baseGeneration": 0, "uploadPaths": ["g.bin"], "deletedPaths": [], "totalBytes": 4, "targetManifest": {}}, mode=0o600)
             atomic_write_private_json(bj._session_offsets_file(ghost_sid), {"g.bin": 0}, mode=0o600)
-            (bj.staging_root / ghost_sid).mkdir(parents=True, exist_ok=True)
+            (bj._pool_staging_root() / ghost_sid).mkdir(parents=True, exist_ok=True)
             bj_swept = PcBackupBackend(state_dir=st_j, pool_mount=pool_mount, owner_id="u10001")
             self.assertFalse(bj_swept._session_plan_file(ghost_sid).exists())
 

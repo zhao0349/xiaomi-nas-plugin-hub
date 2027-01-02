@@ -22,6 +22,7 @@ from .version import HUB_VERSION, parse_version
 IGNORES_FILENAME = "update-ignores.json"
 BATCH_FILENAME = "batch-update.json"
 ACTIVE_BATCH_STATUSES = frozenset({"running", "waiting_hub_restart"})
+TERMINAL_BATCH_STATUSES = frozenset({"completed", "cancelled", "failed"})
 HUB_WATCH_INTERVAL_SEC = 1.5
 MAX_BATCH_TARGETS = 64
 

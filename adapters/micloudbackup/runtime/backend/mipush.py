@@ -499,6 +499,12 @@ def parse_watermarks_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, dict[str,
     return iq_type, watermarks, ack_bytes
 
 
+def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None, bytes | None]:
+    """Backward-compatible wrapper returning (iq_type, gallery_watermark_or_none, ack_bytes_or_none)."""
+    iq_type, watermarks, ack_bytes = parse_watermarks_xml_and_build_ack(xml_bytes)
+    return iq_type, watermarks.get(GALLERY_WATERMARK_NAME), ack_bytes
+
+
 # ---------------------------------------------------------------------------
 # GSLB Endpoint Resolution with Public-IP SSRF Guard
 # ---------------------------------------------------------------------------
@@ -653,6 +659,7 @@ class MiPushAccountListener:
 
         self._status = "connecting"
         self._last_event_at: int | None = None
+        self._last_watermark: str | None = None
         self._last_watermarks: dict[str, str] = {}
         self._seq = 0
         self._rand5 = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(5))
@@ -854,21 +861,35 @@ class MiPushAccountListener:
                     continue
                 is_watched = name in self._watched_watermarks
                 prev = self._last_watermarks.get(name)
+                if name == GALLERY_WATERMARK_NAME and prev is None and self._last_watermark is not None:
+                    prev = self._last_watermark
                 if iq_type == "result":
                     if prev is None:
                         self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
                     elif prev != val:
                         self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
                         if is_watched:
                             self._last_event_at = now_ts
                             changed.add(name)
                 elif iq_type == "set":
                     if prev != val:
                         self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
                         if is_watched:
                             self._last_event_at = now_ts
                             changed.add(name)
         return frozenset(changed)
+
+    def _handle_gallery_watermark(self, iq_type: str, gallery_wm: str | None) -> bool:
+        """Backward-compatible helper for gallery watermark baseline updates."""
+        if not gallery_wm:
+            return False
+        return GALLERY_WATERMARK_NAME in self._handle_watermarks(iq_type, {GALLERY_WATERMARK_NAME: gallery_wm})
 
     def _run(self) -> None:
         backoff = 2.0

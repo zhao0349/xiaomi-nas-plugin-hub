@@ -56,18 +56,16 @@ def seed_resolved_rebuild(book, task_id, *, synced_items, decisions=(), scope=No
     for choice in decisions:
         iid = choice["itemId"]
         if iid.startswith("local:"):
-            book.record_rebuild_local_only_batch(task_id, [(iid, choice["albumId"], choice["relPath"])])
+            book.record_rebuild_local_only(task_id, iid, choice["albumId"], choice["relPath"])
             continue
         book.record_rebuild_conflict(
             task_id, iid, choice["albumId"], False, choice["relPath"].rsplit("/", 1)[-1],
             choice["relPath"], "REBUILD_CONFLICT", "synthetic fixture", "{}", choice["cloudSha1"])
         action = choice["action"]
         row = rows.pop(iid, None)
-        book.resolve_rebuild_conflicts(task_id, [dict(
-            item_id=iid, action=action, actual_path=choice.get("actualPath", ""),
+        book.resolve_rebuild_conflict(task_id, iid, action, actual_path=choice.get("actualPath", ""),
             cloud_sha1=choice["cloudSha1"], synced_row=row,
-            disk_sha1=choice["cloudSha1"] if choice.get("generated") and action != "keep_local" else "",
-        )])
+            disk_sha1=choice["cloudSha1"] if choice.get("generated") and action != "keep_local" else "")
     for row in rows.values():
         book.record_synced_item(task_id=task_id, item_id=row["itemId"], album_id=row["albumId"],
             is_shared=row.get("isShared", False), file_name=row["fileName"], rel_path=row["relPath"],
@@ -412,7 +410,7 @@ class ContinuedRebuildTest(unittest.TestCase):
                         cancel_event=threading.Event(), stats=result)
                     self.assertEqual(result["failed"], failed)
                     self.assertEqual(result["skipped"], 1 - failed)
-                    self.assertIsNone(book.get_synced_item("t", "a"))
+                    self.assertFalse(book.is_item_synced("t", "a"))
                     self.assertEqual(dst.read_bytes(), b"owner original")
                     self.assertEqual([r["errorCode"] for r in book.list_failed_items("t")],
                                      ["REBUILD_LOCAL_RETAINED"] if failed else [])
@@ -483,7 +481,7 @@ class ContinuedRebuildTest(unittest.TestCase):
                 cancel_event=threading.Event(), stats=result)
             self.assertFalse(changed)
             self.assertEqual(result["failed"], 1)
-            self.assertIsNone(book.get_synced_item("t", "contact:json"))
+            self.assertFalse(book.is_item_synced("t", "contact:json"))
             self.assertEqual((root / "contacts_latest.json").read_bytes(), b"foreign")
 
     def test_sidecar_only_copy_updates_with_already_synced_primary(self):
@@ -507,7 +505,7 @@ class ContinuedRebuildTest(unittest.TestCase):
                     item=item, album_id="album", is_shared=False, cancel_event=threading.Event(), stats=stats())
             self.assertEqual((root / actual).read_bytes(), render_xmp_sidecar(item, album_name="album"))
             self.assertEqual((root / "photo.jpg.xmp").read_bytes(), b"retained")
-            self.assertIsNone(book.get_synced_item("t", "sidecar:a"))
+            self.assertFalse(book.is_item_synced("t", "sidecar:a"))
 
             item["geoInfo"] = {"address": "changed again"}
             mkstemp = tempfile.mkstemp

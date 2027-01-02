@@ -85,7 +85,7 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             merged_evidence = book.get_rebuild_evidence(scope)
             self.assertEqual([row["itemId"] for row in merged_evidence], ["partial", "photo"])
             self.assertEqual(next(row for row in merged_evidence if row["itemId"] == "photo"), evidence[0])
-            self.assertIsNone(book.get_synced_item(replacement, "partial"))
+            self.assertFalse(book.is_item_synced(replacement, "partial"))
             # The evidence is persistent, not an in-memory task tombstone.
             reopened = ledger.AccountLedger(book.db_path)
             try:
@@ -161,7 +161,7 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             self.assertEqual(failed.exception.code, "TASK_DELETE_SAVE_FAILED")
             self.assertIn(task_id, svc._tasks)
             self.assertEqual(svc._config_path.read_bytes(), config_before)
-            self.assertIsNotNone(book.get_synced_item(task_id, "current"))
+            self.assertTrue(book.is_item_synced(task_id, "current"))
             self.assertEqual([r["itemId"] for r in book.get_rebuild_evidence(scope)], ["prior"])
             svc.delete_task(task_id)
             self.assertEqual([r["itemId"] for r in book.get_rebuild_evidence(scope)], ["current"])
@@ -237,7 +237,7 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting Drive"):
                 book.commit_rebuild_manifest("new", scope=scope, drive_nodes=nodes, drive_cursor=("drive", "fresh"),
                     drive_segments=[*new_segments, ("folder", "different", "file_copy.bin", "FILE_COPY.BIN")])
-            self.assertIsNotNone(book.get_synced_item("new", "file"))
+            self.assertTrue(book.is_item_synced("new", "file"))
             self.assertEqual(book.get_cursor("new", "drive"), "0")
             self.assertEqual(book.list_drive_nodes("new"), [])
             self.assertEqual(book.list_drive_path_segments("new"), [])
@@ -302,7 +302,7 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             unavailable = next(r for r in reopened.list_rebuild_conflicts("new") if r["itemId"] == "unavailable")
             self.assertEqual(unavailable["allowedDecisions"], [])
             with self.assertRaisesRegex(ValueError, "permitted decision"):
-                reopened.resolve_rebuild_conflicts("new", [{"item_id": "unavailable", "action": "keep_local"}])
+                reopened.resolve_rebuild_conflict("new", "unavailable", "keep_local")
 
     def test_conflict_resolution_atomically_claims_only_verified_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,12 +315,12 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             row = dict(itemId="copy", albumId="album", fileName="copy-cloud.jpg", relPath="copy-cloud.jpg",
                        sizeBytes=5, sha1=sha(b"cloud"), diskSha1=sha(b"cloud"))
             with self.assertRaises(ValueError):
-                book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both", synced_row=dict(row, diskSha1=""))])
+                book.resolve_rebuild_conflict("t", "copy", "keep_both", synced_row=dict(row, diskSha1=""))
             with self.assertRaisesRegex(ValueError, "belongs to another choice"):
-                book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both",
-                    synced_row=dict(row, fileName="CLOUD.JPG", relPath="CLOUD.JPG"))])
+                book.resolve_rebuild_conflict("t", "copy", "keep_both",
+                    synced_row=dict(row, fileName="CLOUD.JPG", relPath="CLOUD.JPG"))
             self.assertTrue(book.is_rebuild_conflict_pending("t", "copy"))
-            self.assertIsNone(book.get_synced_item("t", "copy"))
+            self.assertFalse(book.is_item_synced("t", "copy"))
             self.assertEqual(book.count_failed("t"), 4)
             # If a related companion's verified output fails, the whole group
             # remains pending rather than publishing a disconnected primary row.
@@ -329,22 +329,20 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "verified companion digest"):
                 book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both", synced_row=row),
                     dict(item_id="sidecar:copy", action="keep_both", actual_path="copy-cloud.jpg.xmp", disk_sha1="")])
-            self.assertIsNone(book.get_synced_item("t", "copy"))
+            self.assertFalse(book.is_item_synced("t", "copy"))
             self.assertTrue(book.is_rebuild_conflict_pending("t", "copy"))
             self.assertTrue(book.is_rebuild_conflict_pending("t", "sidecar:copy"))
             with self.assertRaisesRegex(ValueError, "permitted decision"):
-                book.resolve_rebuild_conflicts("t", [{"item_id": "type", "action": "keep_cloud"}])
-            book.resolve_rebuild_conflicts("t", [
-                {"item_id": "type", "action": "keep_local"},
-                {"item_id": "local", "action": "keep_local"},
-                {"item_id": "cloud", "action": "keep_cloud",
-                 "synced_row": dict(row, itemId="cloud", relPath="cloud.jpg", fileName="cloud.jpg")},
-            ])
+                book.resolve_rebuild_conflict("t", "type", "keep_cloud")
+            book.resolve_rebuild_conflict("t", "type", "keep_local")
+            book.resolve_rebuild_conflict("t", "local", "keep_local")
+            book.resolve_rebuild_conflict("t", "cloud", "keep_cloud",
+                synced_row=dict(row, itemId="cloud", relPath="cloud.jpg", fileName="cloud.jpg"))
             book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both", synced_row=row),
                 dict(item_id="sidecar:copy", action="keep_both", actual_path="copy-cloud.jpg.xmp", disk_sha1=sha(b"generated"))])
             self.assertEqual(book.count_failed("t"), 0)
             self.assertEqual(book.get_rebuild_decision("t", "sidecar:copy")["actualPath"], "copy-cloud.jpg.xmp")
-            self.assertIsNone(book.get_synced_item("t", "local"))
+            self.assertFalse(book.is_item_synced("t", "local"))
             self.assertTrue(book.is_rebuild_path_retained("t", "local.jpg"))
             self.assertIsNone(book.get_rebuild_decision("t", "cloud"))
             self.assertEqual(book.get_synced_item("t", "cloud")["relPath"], "cloud.jpg")
@@ -362,18 +360,18 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
             self.addCleanup(book.close)
-            book.record_rebuild_local_only_batch("t", [("local:fixture", "local", "foreign.jpg")])
+            book.record_rebuild_local_only("t", "local:fixture", "local", "foreign.jpg")
             self.assertTrue(book.is_rebuild_path_retained("t", "foreign.jpg"))
-            book.record_rebuild_verified_batch("t", sidecars=[{"item_id": "sidecar:one", "rel_path": "one.xmp", "disk_sha1": sha(b"generated")}])
+            book.record_rebuild_sidecar("t", "sidecar:one", "one.xmp", sha(b"generated"))
             self.assertTrue(book.is_rebuild_path_retained("t", "one.xmp", item_id="another"))
             self.assertFalse(book.is_rebuild_path_retained("t", "one.xmp", item_id="sidecar:one"))
             book.record_rebuild_conflict("t", "sidecar:two", "album", False, "two.xmp", "two.xmp",
                                          "REBUILD_CONFLICT", "fixture", "{}", sha(b"generated"))
-            book.resolve_rebuild_conflicts("t", [dict(item_id="sidecar:two", action="keep_both", actual_path="two-cloud.xmp",
-                                           disk_sha1=sha(b"generated"))])
+            book.resolve_rebuild_conflict("t", "sidecar:two", "keep_both", actual_path="two-cloud.xmp",
+                                          disk_sha1=sha(b"generated"))
             self.assertTrue(book.is_rebuild_path_retained("t", "two.xmp"))
             self.assertEqual(book.get_rebuild_decision("t", "sidecar:two")["actualPath"], "two-cloud.xmp")
-            self.assertIsNone(book.get_synced_item("t", "sidecar:two"))
+            self.assertFalse(book.is_item_synced("t", "sidecar:two"))
 
     def test_report_path_migrates_and_belongs_to_the_recorded_task(self):
         with tempfile.TemporaryDirectory() as tmp:

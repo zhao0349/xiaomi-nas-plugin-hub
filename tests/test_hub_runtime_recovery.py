@@ -163,13 +163,13 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             atomic_write_private_json(config, {"autoUpdateHub": True, "autoUpdatePlugins": True})
             state.write_text("{", encoding="utf-8")
             au = self._auto(root)
-            self.assertEqual(au.status()["config"], {"autoUpdateHub": False, "autoUpdatePlugins": False, "includeThirdPartySources": False})
+            self.assertEqual(au.get_config(), {"autoUpdateHub": False, "autoUpdatePlugins": False, "includeThirdPartySources": False})
             self.assertEqual(state.read_text(), "{")
             self.assertFalse(json.loads(config.read_text())["autoUpdateHub"])
             au.run_once()
             state.unlink()
             config.write_text("{", encoding="utf-8")
-            self.assertFalse(self._auto(root).status()["config"]["autoUpdateHub"])
+            self.assertFalse(self._auto(root).get_config()["autoUpdateHub"])
 
     def test_damaged_auto_fields_do_not_break_startup_or_enable_unattended_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

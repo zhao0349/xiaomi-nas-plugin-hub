@@ -467,6 +467,14 @@ class AccountLedger:
                 (task_id, DRIVE_LOCAL_RECONCILE_KEY, str(token)),
             )
 
+    def is_item_synced(self, task_id: str, item_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM synced_items WHERE task_id = ? AND item_id = ?",
+                (task_id, str(item_id)),
+            ).fetchone()
+            return row is not None
+
     def count_synced(self, task_id: str) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -1455,6 +1463,11 @@ class AccountLedger:
             self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
+    def delete_drive_nodes(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+
     def _discard_rebuild_source_locked(self, source_key: str) -> None:
         self._conn.execute("DELETE FROM rebuild_source_items WHERE source_key = ?", (source_key,))
         self._conn.execute("DELETE FROM rebuild_source_drive_segments WHERE source_key = ?", (source_key,))
@@ -1875,6 +1888,16 @@ class AccountLedger:
         _relative_parts(rel_path.removeprefix("/"))
         return self._choice_path_key(rel_path)
 
+    def record_rebuild_local_only(self, task_id: str, item_id: str, album_id: str, rel_path: str) -> None:
+        """A local-only file remains outside the managed inventory, even on later syncs."""
+        key = self._validate_rebuild_local_only(task_id, item_id, album_id, rel_path)
+        with self._lock, self._conn:
+            if self._conn.execute("SELECT 1 FROM rebuild_choices WHERE task_id=? AND (path_key=? OR actual_key=?)",
+                                  (task_id, key, key)).fetchone():
+                return
+            self._conn.execute("INSERT OR IGNORE INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                               (task_id, item_id, "keep_local", rel_path, key, "", "", ""))
+
     def record_rebuild_local_only_batch(self, task_id: str, rows: Iterable[tuple[str, str, str]]) -> None:
         """Record a bounded chunk of unmatched local-only choices in one SQLite transaction."""
         prepared = [
@@ -1929,6 +1952,12 @@ class AccountLedger:
                 (task_id, item_id.removeprefix("sidecar:")),
             )
 
+    def record_rebuild_sidecar(self, task_id: str, item_id: str, rel_path: str, disk_sha1: str,
+                               *, finish_retry: bool = False) -> None:
+        """Remember a verified generated companion without inventing a primary synced row."""
+        with self._lock, self._conn:
+            self._record_rebuild_sidecar_locked(task_id, item_id, rel_path, disk_sha1, finish_retry=finish_retry)
+
     def record_rebuild_verified_batch(
         self,
         task_id: str,
@@ -1982,6 +2011,14 @@ class AccountLedger:
                     str(sc["disk_sha1"]),
                     finish_retry=bool(sc.get("finish_retry", False)),
                 )
+
+    def resolve_rebuild_conflict(self, task_id: str, item_id: str, action: str, *, actual_path: str = "",
+                                 cloud_sha1: str = "", disk_sha1: str = "",
+                                 synced_row: dict[str, Any] | None = None) -> None:
+        """Finalize one already safely processed choice and its verified output atomically."""
+        with self._lock, self._conn:
+            self._resolve_rebuild_conflict_locked(task_id, item_id, action, actual_path=actual_path,
+                cloud_sha1=cloud_sha1, disk_sha1=disk_sha1, synced_row=synced_row)
 
     def resolve_rebuild_conflicts(self, task_id: str, resolutions: Iterable[dict[str, Any]]) -> None:
         """Related outputs become resolved together, even if one final row is rejected."""

@@ -1171,7 +1171,7 @@ class AutoUpdaterSchedulingTests(unittest.TestCase):
                 work, initial_plugins=["alpha"], clock=clk, online_catalog=True
             )
             # Disabled by default.
-            self.assertFalse(au.status()["config"]["autoUpdateHub"])
+            self.assertFalse(au.get_config()["autoUpdateHub"])
             au.run_once()
             hub_updater.inspect_release.assert_not_called()
 
@@ -1551,7 +1551,10 @@ class HubAutoUpdateHTTPAndDiagnosticsTests(unittest.TestCase):
             # Restarted HubWebServer reloads persisted auto-update settings, and diagnostics summarizes them safely.
             with HubWebServer(("127.0.0.1", 0), installer=installer, trusted_proxy=False) as srv2:
                 assert srv2.auto_updater is not None
-                self.assertEqual(srv2.auto_updater.status()["config"], {"autoUpdateHub": True, "autoUpdatePlugins": True, "includeThirdPartySources": True})
+                self.assertEqual(
+                    srv2.auto_updater.get_config(),
+                    {"autoUpdateHub": True, "autoUpdatePlugins": True, "includeThirdPartySources": True},
+                )
             diag = diag_mod.collect_diagnostics(
                 root=root,
                 catalog_dir=hub_base / "catalog",

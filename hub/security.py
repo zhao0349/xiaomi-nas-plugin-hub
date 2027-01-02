@@ -98,6 +98,7 @@ FORBIDDEN_SYSTEM_PREFIXES = (
     "/data/docker",
     "/data/plugin",
 )
+SAFE_SUBFOLDER_NAME_RE = re.compile(r'^[^/\x00-\x1f\x7f\\<>:"|?*]{1,120}$')
 IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -1030,6 +1031,10 @@ class DataPoolSandbox:
             curr = ensure_private_dir(curr / seg, mode=mode)
         return curr
 
+    def ensure_staging_dir(self, namespace: str, mode: int = 0o700) -> Path:
+        """Create and return an owner-private staging directory on the external data pool (never /data eMMC)."""
+        return self.ensure_pool_staging_dir(namespace, mode=mode)
+
     def _query_pool_space(self) -> tuple[int, int] | None:
         probe = self.owner_root
         while not probe.exists() and probe.parent != probe:
@@ -1580,6 +1585,19 @@ class LoginRateLimiter:
             self._buckets[key] = (failures, cooldown_until)
             self._evict_buckets_locked(key, now)
             return True, 0, res_id, ""
+
+    def try_acquire(
+        self,
+        bucket_key: str,
+        *,
+        source_fingerprint: str | None = None,
+    ) -> tuple[bool, int, int]:
+        """Atomically reserve an attempt slot before slow password hashing (prevents parallel bypass)."""
+        allowed, retry_after, res_id, _scope = self.try_acquire_scoped(
+            bucket_key,
+            source_fingerprint=source_fingerprint,
+        )
+        return allowed, retry_after, res_id
 
     def commit_failure(self, bucket_key: str, reservation_id: int | None = None) -> int:
         now = self.clock()

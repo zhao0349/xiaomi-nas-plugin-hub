@@ -50,6 +50,7 @@ def hub_log_settings_path(root: Path = Path('/')) -> Path:
 
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
+TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
 HUB_CLEAN_SECURITY_FILES = (
     'developer-mode.json',
     'lan-auth.json',
@@ -121,6 +122,8 @@ def _sanitize_forwarded_query(
     return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
 
 # RP05's plugin_control HTTP handler accepts only alphanumeric plugin keys.
+NATIVE_PROJECTION_PREFIX = 'xmhub'
+NATIVE_PROJECTION_FILE = Path(BASE / 'native-projections.json')
 PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
     proj_key: app_id for app_id, proj_key in RESERVED_FIRST_PARTY_PROJECTION_KEYS.items()
 }

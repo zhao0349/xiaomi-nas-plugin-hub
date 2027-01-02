@@ -138,7 +138,7 @@ class HttpDeliveryUnitTest(unittest.TestCase):
             # Inserting b must evict a to honor max_bytes.
             entry_b = cache.get(b)
             assert entry_b is not None
-            self.assertLessEqual(cache._current_bytes, cache.max_bytes)
+            self.assertLessEqual(cache.current_bytes, cache.max_bytes)
 
             # Modifying b on disk invalidates the cached entry via mtime_ns/size.
             raw_b2 = raw_b + b"/* updated */\n"

@@ -35,11 +35,14 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
 
             def interrupted(**kw):
                 guard, factory = kw["io_guard"], kw["upload_state_factory"]
+                guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": first, "partialFiles": ["c"]},
+                    upload_state_factory=factory,
+                )
                 ledger = cloud._ShardedTransferLedger(
                     direction="upload", guard=guard, upload_state_factory=factory,
                     completed_files=dict(first), partial_files={"c"},
                 )
-                ledger.flush_all()
                 with guard.bind_transfer_ledger(ledger):
                     ledger.record_completed("b", both["b"])
                     ledger.flush()
@@ -1129,10 +1132,10 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 self.assertEqual(hash_spy.call_count, 0)
 
                 # 8. Active partial session prevents fast-skip and forces hashing.
-                cloud._ShardedTransferLedger(
-                    direction="upload", guard=guard, upload_state_factory=factory,
-                    completed_files={}, partial_files={"normal.bin"},
-                ).flush_all()
+                guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": {}, "partialFiles": ["normal.bin"]},
+                    upload_state_factory=factory,
+                )
                 guard.save_upload_state(
                     "ali-up-normal.bin",
                     {

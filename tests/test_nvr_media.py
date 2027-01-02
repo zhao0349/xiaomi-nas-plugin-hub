@@ -954,7 +954,7 @@ class NvrMediaTests(unittest.TestCase):
                 closed_flags.append(True)
 
         conn = DummyConn()
-        self.media._active_playlist_connections.add(conn)
+        self.media._register_playlist_connection(conn)
         self.assertIn(conn, self.media._active_playlist_connections)
         self.media.close()
         self.assertEqual(closed_flags, [True])

@@ -1926,6 +1926,21 @@ class WebdavBackend:
             with self._lock:
                 self._running_task_ids.discard(task_id)
 
+    def _execute_task_sync(self, task_id: str, *, raise_on_error: bool, scheduled: bool = False) -> dict[str, Any] | None:
+        prepared = self._prepare_task_run(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
+        if prepared is None:
+            return None
+        task_snapshot, host_nas_dir, remote_spec, connection = prepared
+        return self._finish_prepared_task(
+            task_id=task_id,
+            host_nas_dir=host_nas_dir,
+            remote_spec=remote_spec,
+            task_snapshot=task_snapshot,
+            connection=connection,
+            raise_on_error=raise_on_error,
+            scheduled=scheduled,
+        )
+
     def _start_task_async(self, task_id: str, *, raise_on_error: bool, scheduled: bool = False) -> dict[str, Any] | None:
         prepared = self._prepare_task_run(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
         if prepared is None:

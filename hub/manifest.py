@@ -97,6 +97,16 @@ MANIFEST_FORMATS = (MANIFEST_FORMAT_COMPAT, MANIFEST_FORMAT_DECLARATIVE)
 DATA_VERSION_MIN_HUB_VERSION = "1.3.4"
 
 
+def is_legacy_v16_compatible_manifest(data: Mapping[str, Any]) -> bool:
+    """Return True iff the manifest uses only keys accepted by Hub v1.6.1."""
+    if not isinstance(data, Mapping):
+        return False
+    keys = set(data.keys())
+    return REQUIRED_MANIFEST_KEYS.issubset(keys) and keys.issubset(
+        REQUIRED_MANIFEST_KEYS | LEGACY_V16_OPTIONAL_MANIFEST_KEYS
+    )
+
+
 def validate_legacy_v16_manifest_keys(data: Mapping[str, Any]) -> None:
     """Fail closed if a manifest contains keys that Hub v1.6.1 rejects during installation."""
     if not isinstance(data, Mapping):

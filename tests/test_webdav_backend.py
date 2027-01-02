@@ -35,7 +35,7 @@ from hub.services.webdav_service import (
     normalize_remote_dav_path,
     validate_remote_webdav_url,
 )
-from tests._helpers import run_webdav_task_sync as _run_task_sync, start_test_server
+from tests._helpers import start_test_server
 
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
@@ -226,7 +226,7 @@ class WebdavBackendTest(unittest.TestCase):
                     name="下载", connection_id=conn["id"], direction="download", remote_kind="file",
                     remote_path="/电影.mp4", nas_path="/nas/pool0/u10001/data/影视", schedule="manual",
                 )
-                result = _run_task_sync(backend, task["id"], raise_on_error=True)
+                result = backend._execute_task_sync(task["id"], raise_on_error=True)
                 self.assertTrue(result["task"]["serverConfirmedCompleted"])
                 self.assertEqual(observed, ["lsjson", "lsjson", "copyto"])
 
@@ -269,7 +269,7 @@ class WebdavBackendTest(unittest.TestCase):
                     name="download", direction="download", connection_id=conn["id"],
                     nas_path="/nas/pool0/u10001/data/Destination", remote_path="/source", schedule="manual",
                 )
-                result = _run_task_sync(backend, task["id"], raise_on_error=True)
+                result = backend._execute_task_sync(task["id"], raise_on_error=True)
                 self.assertTrue(result["task"]["serverConfirmedCompleted"])
             destination = data / "Destination"
             album = destination / "album"
@@ -552,7 +552,7 @@ class WebdavBackendTest(unittest.TestCase):
             photos_dir = pool_mount / "u10001" / "data" / "Photos"
             photos_dir.mkdir(parents=True)
             sb = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
-            sb.ensure_pool_staging_dir("pcbackup")
+            sb.ensure_staging_dir("pcbackup")
             for i in range(40):
                 (photos_dir / f"album-{i:04d}").mkdir(exist_ok=True)
             capped = sb.list_directories("/nas/pool0/u10001/data/Photos", max_entries=25)
@@ -733,7 +733,7 @@ class WebdavBackendTest(unittest.TestCase):
                     self.assertEqual((st_case, case_doc["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
 
                 task = b.create_task(name="空间同步", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/ Photos", remote_path="/Archive ", schedule="manual")
-                _run_task_sync(b, task["id"], raise_on_error=True, scheduled=False)
+                b._execute_task_sync(task["id"], raise_on_error=True, scheduled=False)
                 b.upsert_connection(connection_id=conn["id"], name="NodeA-Disp", url="https://node-a.example/dav", username="alice", password="")
                 self.assertEqual(b.get_status()["tasks"][0]["routeSummaryText"], "NAS (/nas/pool0/u10001/data/ Photos) → NodeA-Disp (/Archive )")
 

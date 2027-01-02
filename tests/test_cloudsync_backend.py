@@ -47,7 +47,7 @@ from hub.services.cloudsync_service import (
     normalize_cloud_remote_path,
     run_cloudsync_cli,
 )
-from tests._helpers import flush_transfer_ledger as _flush_ledger, seed_cloudsync_partial as _seed_partial, start_test_server
+from tests._helpers import start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -429,7 +429,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 with self.subTest("cleanup_incomplete_locks_and_continues_wipe"):
                     nested_dir = b._account_work_dir("acct-B") / "partials" / "nested-dir"
                     nested_dir.mkdir(parents=True)
-                    p_part = _seed_partial(b, task_id=tid_b, filename="chunk.bin", content=b"part")
+                    p_part = b.create_tracked_partial_artifact(task_id=tid_b, filename="chunk.bin", content=b"part")
                     blocked.add(p_part)
                     with mock.patch.object(b, "_wait_for_account_io_quiescence_locked", return_value=False):
                         st_q, body_q = post("/api/auth/logout", {"wipeLocalData": True, "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b2})
@@ -883,8 +883,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     try:
                         bali.verify_and_save_app_id("cjk-app-1"); bali.poll_qr_session()
                         t_cjk = bali.create_task(name="中文防碰撞", direction="download", nas_path="/nas/pool0/u10001/data/DocsCJK", cloud_path="/Festival", schedule="manual")
-                        p_s = _seed_partial(bali, task_id=t_cjk["id"], filename="a/b.bin", content=b"1", in_nas_dir=True)
-                        p_u = _seed_partial(bali, task_id=t_cjk["id"], filename="a_b.bin", content=b"2", in_nas_dir=True)
+                        p_s = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a/b.bin", content=b"1", in_nas_dir=True)
+                        p_u = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a_b.bin", content=b"2", in_nas_dir=True)
                         self.assertNotEqual(p_s, p_u); p_s.unlink(); p_u.unlink()
                         bali.mutate_task(task_id=t_cjk["id"], action="run_now")
                         self.assertTrue(st["mid_ent"].wait(timeout=4.0))
@@ -892,7 +892,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertTrue(_wait_until(lambda: any(p.is_file() and p.stat().st_size >= 65536 for p in docs_cjk.glob(".*.part")), 2.5))
                         bali.mutate_task(task_id=t_cjk["id"], action="pause")
                         time.sleep(0.1); st["mid_rel"].set(); time.sleep(0.05)
-                        _seed_partial(bali, task_id=t_cjk["id"], filename="元旦.bin", content=b"Z" * 65536, in_nas_dir=True)
+                        bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="元旦.bin", content=b"Z" * 65536, in_nas_dir=True)
                         st["cjk_items"] = [
                             {"file_id": "fid-yuandan", "name": "元旦.bin", "type": "file", "size": len(yuandan_b), "content_hash_name": "crc64", "content_hash": "99"},
                             {"file_id": "fid-chunjie", "name": "春节.bin", "type": "file", "size": len(chunjie_b), "content_hash_name": "crc64", "content_hash": "12"},
@@ -949,7 +949,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     led_g = root / "led-guard"; led_g.mkdir()
                     fac_g = lambda k: led_g / f"{k}.json"
                     exp_comp = {"keep.txt": {"size": 4, "sha1": "a" * 40}}
-                    self.assertTrue(_flush_ledger(guard, "download", exp_comp, fac_g))
+                    self.assertTrue(guard.save_transfer_ledger({"direction": "download", "completedFiles": exp_comp}, upload_state_factory=fac_g))
                     empty_dst = root / "empty-dst"; empty_dst.mkdir()
 
                     st["115_mode"] = "bad_count"
@@ -1216,7 +1216,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             try:
                 ep = _connect_stub(bm, stub_gateway, account_id="uid-100")["sessionEpoch"]
                 tm = bm.create_task(name="PoolStage", direction="download", nas_path="/nas/pool0/u10001/data/MediaLibrary", cloud_path="/Archive", schedule="manual")
-                part_p = _seed_partial(bm, task_id=tm["id"], filename="large.iso", content=b"partial-iso-payload", in_nas_dir=False)
+                part_p = bm.create_tracked_partial_artifact(task_id=tm["id"], filename="large.iso", content=b"partial-iso-payload", in_nas_dir=False)
                 self.assertTrue(str(part_p.resolve()).startswith(str((pool_mount / ".xiaomi-plugin-hub-staging" / "u10001").resolve())))
                 self.assertEqual(list(flash_st.rglob("*.part")), [])
 
@@ -1339,7 +1339,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             guard = TransferIoGuard()
             sha1_p = hashlib.sha1(b"photo").hexdigest().upper()
             photos = {f"DCIM/2026-11/Album_{i // 100:03d}/IMG_20261113_{i:06d}_{'X' * 120}.JPG": {"size": 4096, "sha1": sha1_p} for i in range(5500)}
-            self.assertTrue(_flush_ledger(guard, "upload", photos, fac))
+            self.assertTrue(guard.save_transfer_ledger({"direction": "upload", "completedFiles": photos, "partialFiles": []}, upload_state_factory=fac))
             self.assertGreater(sum(p.stat().st_size for p in led_dir.glob("*.upload-session.json")), 1_200_000)
             self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac)["completedFiles"], photos)
 
@@ -1347,9 +1347,9 @@ class CloudSyncBackendTest(unittest.TestCase):
             sg = TransferIoGuard(max_state_bytes=16384)
             sf = lambda k: small_dir / f"{k}.json"
             valid_sm = {f"A/I_{i:04d}.JPG": {"size": 128, "sha1": sha1_p} for i in range(30)}
-            self.assertTrue(_flush_ledger(sg, "upload", valid_sm, sf))
+            self.assertTrue(sg.save_transfer_ledger({"direction": "upload", "completedFiles": valid_sm}, upload_state_factory=sf))
             with self.assertRaises(SecurityBoundaryError) as ctx_fl:
-                _flush_ledger(sg, "upload", photos, sf)
+                sg.save_transfer_ledger({"direction": "upload", "completedFiles": photos}, upload_state_factory=sf)
             self.assertEqual((ctx_fl.exception.code, sg.read_transfer_ledger(upload_state_factory=sf)["completedFiles"]), ("FILE_TOO_LARGE", valid_sm))
 
             with self.subTest("committed_manifest_migrates_legacy_sha1_scope_on_save"):
@@ -1584,7 +1584,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertFalse((data_root / "RollbackD").exists())
 
                 td_off = bo.create_task(name="OffPart", direction="download", nas_path="/nas/pool0/u10001/data/Docs", cloud_path="/OffD", schedule="manual")
-                p_off = _seed_partial(bo, task_id=td_off["id"], filename="arc.zip", content=b"123", in_nas_dir=True)
+                p_off = bo.create_tracked_partial_artifact(task_id=td_off["id"], filename="arc.zip", content=b"123", in_nas_dir=True)
                 with mock.patch.object(bo, "_wait_for_task_io_quiescence_locked", return_value=False):
                     with self.assertRaises(SecurityBoundaryError) as ctx_busy:
                         bo.mutate_task(task_id=td_off["id"], action="delete")
@@ -3253,8 +3253,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     cloud_path="/Movies",
                     schedule="manual",
                 )
-                managed_partial = _seed_partial(
-                    backend,
+                managed_partial = backend.create_tracked_partial_artifact(
                     task_id=task["id"],
                     filename="movie.mkv.part",
                     content=b"PARTIAL-CHUNK-DATA",
@@ -3360,6 +3359,12 @@ class CloudSyncBackendTest(unittest.TestCase):
                     "remove.jpg": {"size": 20, "sha1": "2" * 40},
                     "update.jpg": {"size": 30, "sha1": "3" * 40},
                 }
+                self.assertTrue(
+                    guard.save_transfer_ledger(
+                        {"direction": "upload", "completedFiles": base, "partialFiles": []},
+                        upload_state_factory=fac,
+                    )
+                )
                 completed = {k: dict(v) for k, v in base.items()}
                 ledger = cs_mod._ShardedTransferLedger(
                     direction="upload",
@@ -3368,7 +3373,6 @@ class CloudSyncBackendTest(unittest.TestCase):
                     completed_files=completed,
                     partial_files=set(),
                 )
-                self.assertTrue(ledger.flush_all())
                 self.assertTrue(ledger.remove_completed("remove.jpg"))
                 self.assertTrue(ledger.record_completed("update.jpg", {"size": 35, "sha1": "4" * 40}))
                 self.assertTrue(ledger.record_completed("added.jpg", {"size": 40, "sha1": "5" * 40}))
