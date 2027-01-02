@@ -43,7 +43,7 @@ import {
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   parseHostPrivilegeConfirmPayload,
-} from '../../../frontend/src/lib/hostPrivilege.ts';
+} from '../../../frontend/src/lib/pluginWorkbenches.ts';
 import { computeScrollTargetTop } from '../../../frontend/src/lib/pickerState.ts';
 import { HostPrivilegeModals } from './HostPrivilegeModals.tsx';
 import { DockerWorkbench } from './DockerWorkbench.tsx';

@@ -21,7 +21,7 @@ import {
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   type DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/hostPrivilege';
+} from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,

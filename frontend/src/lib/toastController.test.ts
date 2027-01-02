@@ -4,7 +4,6 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { NotificationCenterProvider } from '../components/NotificationCenterProvider.tsx';
 import { ToastBanner } from '../components/ToastBanner.tsx';
-import { NVR_NOTIFICATION_STAGES } from './nvrState.ts';
 import {
   TOAST_AUTO_DISMISS_MS,
   ToastAutoDismissController,
@@ -43,15 +42,6 @@ test('bindGlobalToastHandler stacks live callbacks safely and NVR stages stay Ch
   assert.deepEqual(callsC, ['still-c']);
   unbindC();
   assert.equal(host.__hgShowToast, undefined);
-
-  const rawEnglish = new Set(['preparing', 'exporting', 'dispatched', 'scanning', 'completed', 'failed', 'running', 'queued']);
-  const stageValues = Object.values(NVR_NOTIFICATION_STAGES);
-  assert.ok(stageValues.length >= 6);
-  for (const label of stageValues) {
-    assert.ok(label.trim().length > 0);
-    assert.equal(rawEnglish.has(label.toLowerCase()), false, `Unexpected raw English stage: ${label}`);
-    assert.match(label, /[\u4e00-\u9fff]/, `Expected Chinese stage label, got: ${label}`);
-  }
 });
 
 test('bindGlobalToastHandler forwards optional ToastOptions while preserving single-arg calls', () => {

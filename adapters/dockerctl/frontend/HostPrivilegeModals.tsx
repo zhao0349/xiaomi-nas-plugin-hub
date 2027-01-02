@@ -11,7 +11,7 @@ import {
 import {
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
-} from '../../../frontend/src/lib/hostPrivilege';
+} from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   HOST_PRIVILEGE_RISK_ACK_TEXT,
   formatDigestTrustLabel,

@@ -31,7 +31,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/services/xiaomi_crypto.py",
             "hub/services/xiaomi_e2ee.py",
             "adapters/pcbackup/spec.json",
-            "adapters/pcbackup/runtime/server.py",
+            "adapters/115sync/runtime/server.py",
             "adapters/nvr/runtime/ui/helper.py",
             "adapters/hub-restore/boot-restore.sh",
             "adapters/hub-store/native-api.cgi",
@@ -115,8 +115,12 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/installer.py",
             "adapters/dockerctl/runtime/server.py",
             "adapters/dockerctl/runtime/xmhub_dockerctl/backend.py",
-            "hub/services/pcbackup_service.py",
-            "hub/services/nvr_service.py",
+            "adapters/pcbackup/runtime/server.py",
+            "adapters/pcbackup/runtime/xmhub_pcbackup/backend.py",
+            "adapters/webdav/runtime/server.py",
+            "adapters/webdav/runtime/xmhub_webdav/http_server.py",
+            "adapters/nvr/runtime/server.py",
+            "adapters/nvr/runtime/xmhub_nvr/service.py",
             "adapters/devicemanager/runtime/server.py",
             "adapters/devicemanager/assets/devicemanager.png",
             "adapters/nvr/assets/nvr.png",
@@ -358,15 +362,18 @@ class CiClassifyScopeTest(unittest.TestCase):
             "companion/pcbackup/app.py",
             "companion/pcbackup/requirements-build.txt",
             "adapters/pcbackup/spec.json",
+            "adapters/pcbackup/runtime/server.py",
+            "adapters/pcbackup/runtime/xmhub_pcbackup/backend.py",
             "hub/server.py",
             "hub/installer.py",
             "hub/signing.py",
             "hub/security.py",
             "hub/services/__init__.py",
-            "hub/services/pcbackup_service.py",
             "hub/VERSION",
             "tests/_helpers.py",
-            "tests/test_pcbackup_companion.py",
+            "tests/pcbackup/__init__.py",
+            "tests/pcbackup/test_companion_concurrency.py",
+            "tests/pcbackup/test_companion_sync_e2e.py",
             "tests/_pcbackup_tls.py",
             "tests/test_release_command.py",
             "scripts/download_plugin_sdk.py",
@@ -384,7 +391,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/web/index.html",
             "hub/services/xiaomi_crypto.py",
             "hub/services/cloudsync_service.py",
-            "tests/test_pcbackup_backend.py",
+            "tests/pcbackup/test_backend_sync_core.py",
             "scripts/ci_classify_scope.py",
             ".github/workflows/ci.yml",
         )
@@ -663,8 +670,8 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("VENV_CACHE_HIT", win_wf)
         self.assertIn("Remove-Item -LiteralPath $venvDir -Recurse -Force", win_wf)
         self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
-        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
-        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
+        self.assertIn('-m unittest discover -s tests/pcbackup -p "test_companion_*.py" -v', win_wf)
+        self.assertNotIn("test_backend_", win_wf)
         self.assertIn(
             "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
             win_wf,

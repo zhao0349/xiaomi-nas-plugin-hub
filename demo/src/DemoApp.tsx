@@ -15,10 +15,10 @@ import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWork
 import { DockerWorkbench } from '../../adapters/dockerctl/frontend/DockerWorkbench';
 import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbench';
 import { MiCloudBackupWorkbench } from '../../frontend/src/workbenches/MiCloudBackupWorkbench';
-import { NvrWorkbench } from '../../frontend/src/workbenches/NvrWorkbench';
-import { PcBackupWorkbench } from '../../frontend/src/workbenches/PcBackupWorkbench';
+import { NvrWorkbench } from '../../adapters/nvr/frontend/NvrWorkbench';
+import { PcBackupWorkbench } from '../../adapters/pcbackup/frontend/PcBackupWorkbench';
 import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
-import { WebdavWorkbench } from '../../frontend/src/workbenches/WebdavWorkbench';
+import { WebdavWorkbench } from '../../adapters/webdav/frontend/WebdavWorkbench';
 import { WorkbenchShell, type StandaloneWorkbenchMeta } from '../../frontend/src/workbenches/WorkbenchShell';
 import type { DeveloperModeState } from '../../frontend/src/lib/developerModeState';
 import type { DemoBackendRouter } from './mocks/router';
