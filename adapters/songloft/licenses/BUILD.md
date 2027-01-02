@@ -22,7 +22,7 @@ Songloft 使用 Apache-2.0 许可证。本插件通过 Go 1.26.2 编译 Linux AR
 
 `miot-login.patch` 修改引擎的 `internal/jsruntime/runtime.go`，避免在请求和认证日志中写入小米登录地址、请求头、响应正文和账号标识。`internal/jsplugin/api_bridge.go` 中的 MIoT 账号文件通过同目录临时文件原子替换，写入失败时保留先前的账号。
 
-派生版本为 `2026.12.21.0-hub.2`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
+派生版本为 `2026.12.21.0-hub.3`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
 
 要复现引擎和安装包，在对应版本的 Hub 源码根目录运行以下命令。需要 Git、Python 3.11 或更高版本、OpenSSL、Go 1.26.2，以及项目构建的前端文件。
 

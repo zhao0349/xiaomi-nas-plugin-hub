@@ -14,22 +14,20 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit
 
+from . import http_delivery
+from .manifest import resolve_manifest_bridge, resolve_manifest_lan_routing
 from .native_entry import (
-    MANAGED_APP_BRIDGES,
-    PCBACKUP_COMPANION_ALLOWED_ROUTES,
     UnixConnection,
     _load_bridged_app_runtime,
     page_request,
+    plugin_socket_path,
 )
-from .nvr_transport import relay as relay_nvr_media
+from .nvr_transport import relay as relay_media_stream
 from .security import SecurityBoundaryError
 from .web_apps import WEB_APP_COOKIE_PREFIX, probe_loopback_target
 
 DEFAULT_WEB_DIR = Path(__file__).resolve().parent / "web"
 
-NVR_MEDIA_QUERY_KEYS = frozenset(
-    {"quality", "audio", "audio_only", "mode", "download", "recordingId", "date", "from", "to"}
-)
 WEBAPP_PROXY_PATH_RE = re.compile(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?")
 WEBAPP_SHELL_PATH_RE = re.compile(r"/web-apps/(?:xmhubweb[0-9]+)/shell(?:/.*)?")
 
@@ -37,15 +35,19 @@ WEBAPP_SHELL_PATH_RE = re.compile(r"/web-apps/(?:xmhubweb[0-9]+)/shell(?:/.*)?")
 def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
     """Proxy an authenticated LAN request to a managed first-party plugin."""
     # The market authenticates every hop, including static files and POSTs.
-    # Scoped companion requests on LAN direct are strictly allowlisted for pcbackup only.
+    # Scoped companion requests on LAN direct are strictly allowlisted by manifest capability.
     handler.close_connection = True
     path_parts = req_path.split("/", 3)
     app_id = path_parts[2] if len(path_parts) > 2 else ""
     subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
-    if app_id == "nvr" and subpath.startswith("/media/"):
-        handler._serve_lan_nvr_media(subpath)
+    app_manifest = handler._load_installed_manifest(app_id)
+    bridge_cfg = resolve_manifest_bridge(app_manifest, app_id=app_id) if app_manifest is not None else None
+    lan_cfg = resolve_manifest_lan_routing(app_manifest, app_id=app_id) if app_manifest is not None else None
+    media_relay = lan_cfg["mediaRelay"] if lan_cfg is not None else None
+    if app_manifest is not None and media_relay and subpath.startswith(media_relay["pathPrefix"]):
+        handler._serve_lan_media_relay(app_id, app_manifest, media_relay, subpath)
         return
-    if app_id == "devicemanager" and subpath == "/api/ups/pairing" and handler.hub_server.ssl_context is None:
+    if lan_cfg is not None and subpath in lan_cfg["httpsRequiredPaths"] and handler.hub_server.ssl_context is None:
         handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_HTTPS_REQUIRED"})
         return
 
@@ -57,6 +59,9 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
         return
     has_bearer = bool(auth_vals and auth_vals[0].strip().lower().startswith("bearer "))
     has_hub_session = bool(handler._extract_session_token())
+
+    companion_routes = bridge_cfg["companionRoutes"] if bridge_cfg is not None else frozenset()
+    companion_anon_routes = bridge_cfg["companionAnonymousRoutes"] if bridge_cfg is not None else frozenset()
 
     companion_auth_mode = False
     is_lan_direct_listener = not handler.hub_server.is_unix_socket and not handler._is_trusted_proxy()
@@ -77,7 +82,7 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
                     {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
                 )
                 return
-            if app_id != "pcbackup" or (handler.command, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+            if (handler.command, subpath) not in companion_routes:
                 if handler.command == "POST":
                     handler._drain_small_request_body()
                 handler._send_json(
@@ -87,9 +92,7 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
                 return
             companion_auth_mode = True
         elif (
-            app_id == "pcbackup"
-            and handler.command == "POST"
-            and subpath == "/api/companion/exchange"
+            (handler.command, subpath) in companion_anon_routes
             and not handler.headers.get("Cookie")
         ):
             if handler._has_conflicting_client_identity():
@@ -114,7 +117,6 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
         if session["channel"] != "lan_direct":
             handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
             return
-    bridge = MANAGED_APP_BRIDGES.get(app_id)
     if not companion_auth_mode and handler.command == "POST" and not handler._check_same_origin_headers():
         handler._drain_small_request_body()
         handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
@@ -126,6 +128,7 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
         "REQUEST_METHOD": handler.command,
         "REMOTE_ADDR": handler._effective_client_ip(),
     }
+    session_hdr = bridge_cfg["sessionHeader"][1] if bridge_cfg and bridge_cfg["sessionHeader"] else None
     forward_headers = (
         ("Host", "User-Agent", "Content-Type", "Content-Length", "Transfer-Encoding", "Authorization")
         if companion_auth_mode
@@ -134,12 +137,14 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
             "Origin",
             "Sec-Fetch-Site",
             "User-Agent",
+            "Accept-Encoding",
+            "If-None-Match",
             "Cookie",
             "Content-Type",
             "Content-Length",
             "Transfer-Encoding",
             "X-CSRF-Token",
-            *((bridge[2][1],) if bridge else ()),
+            *((session_hdr,) if session_hdr else ()),
         )
     )
     for name in forward_headers:
@@ -168,6 +173,7 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
         handler._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
         return
     handler.send_response(status)
+    has_cache_control = False
     for name, value in headers:
         name_text = str(name)
         value_text = str(value)
@@ -176,23 +182,31 @@ def serve_lan_plugin(handler: Any, base_prefix: str, req_path: str) -> None:
             or "\r" in value_text or "\n" in value_text or "\x00" in value_text
         ):
             continue
+        if name_text.lower() == "cache-control":
+            has_cache_control = True
         handler.send_header(
             name_text.replace("\r", "").replace("\n", ""),
             value_text.replace("\r", "").replace("\n", ""),
         )
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Content-Length", str(len(body)))
+    if not has_cache_control:
+        handler.send_header("Cache-Control", "no-store")
+    if int(status) not in (204, 304):
+        handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    handler.wfile.write(body)
+    if int(status) not in (204, 304) and handler.command != "HEAD":
+        handler.wfile.write(body)
 
 
-def serve_lan_nvr_media(
+def serve_lan_media_relay(
     handler: Any,
+    app_id: str,
+    app_manifest: dict[str, Any],
+    media_relay: dict[str, Any],
     subpath: str,
     *,
     unix_connection_cls: Any = UnixConnection,
 ) -> None:
-    """Stream NVR media segments over the LAN direct listener."""
+    """Stream plugin media segments over the LAN direct listener."""
     handler.close_connection = True
     if handler.command not in ("GET", "HEAD"):
         handler.send_error(405)
@@ -201,9 +215,10 @@ def serve_lan_nvr_media(
     if not session or session["channel"] != "lan_direct" or handler._has_conflicting_client_identity():
         handler.send_error(403)
         return
+    path_prefix = str(media_relay["pathPrefix"])
     if (
         not isinstance(subpath, str)
-        or not subpath.startswith("/media/")
+        or not subpath.startswith(path_prefix)
         or "\\" in subpath
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in subpath)
         or any(
@@ -216,23 +231,24 @@ def serve_lan_nvr_media(
     owner = handler.hub_server.user_id
     installer = handler.hub_server.installer
     _, token, error = _load_bridged_app_runtime(
-        "nvr", owner, installer.state_dir, {}, proxy_token=handler.hub_server.cgi_proxy_token,
+        app_id, owner, installer.state_dir, {}, proxy_token=handler.hub_server.cgi_proxy_token,
         nas_root=installer.root, lan_market_prefix="",
     )
     if error or not token:
         handler.send_error(403)
         return
     headers = {"X-Xiaomi-Authenticated-User": owner, "X-Xiaomi-LAN-Proxy-Token": token}
+    allowed_query_keys = frozenset(media_relay.get("queryKeys") or ())
     raw_query = urlparse(handler.path).query
     safe_pairs = [
         (k, v)
         for k, v in parse_qsl(raw_query, keep_blank_values=True)
-        if k in NVR_MEDIA_QUERY_KEYS and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+        if k in allowed_query_keys and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
     ]
     safe_query = urlencode(safe_pairs)
-    target_path = "/apps/nvr" + subpath + (f"?{safe_query}" if safe_query else "")
-    conn = unix_connection_cls("localhost", timeout=300, socket_path=MANAGED_APP_BRIDGES["nvr"][1])
-    relay_nvr_media(handler, conn, target_path, headers)
+    target_path = f"/apps/{app_id}" + subpath + (f"?{safe_query}" if safe_query else "")
+    conn = unix_connection_cls("localhost", timeout=300, socket_path=plugin_socket_path(app_id, app_manifest))
+    relay_media_stream(handler, conn, target_path, headers)
 
 
 def serve_webapp_shell(
@@ -343,8 +359,8 @@ def serve_webapp_shell(
         target = handler._resolve_static(web_dir, subpath)
         if target is not None:
             mime = "application/javascript; charset=utf-8" if subpath.endswith(".js") else "text/css; charset=utf-8"
-            handler._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
-            return
+            if http_delivery.send_static_file(handler, target, content_type=mime):
+                return
 
     handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 

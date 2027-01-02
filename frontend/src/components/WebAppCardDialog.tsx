@@ -9,7 +9,7 @@ import {
   isProxyOpenMode,
   normalizeFaviconToPng256Base64,
   normalizeImageBlobToPng256Base64,
-  validateWebAppDraft,
+  validateWebAppDraftDetails,
   type DockerWebCandidate,
   type WebAppCardItem,
   type WebAppFormDraft,
@@ -17,7 +17,12 @@ import {
   type WebAppPreset,
   type WebAppProbeResult,
   type WebAppScheme,
+  type WebAppValidationField,
 } from '../lib/webApps';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
@@ -70,8 +75,11 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
   const isEdit = editingCard !== null;
   const uidPrefix = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const formBodyRef = useRef<HTMLDivElement | null>(null);
   const discoveryAbortRef = useRef<AbortController | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const validation = useFormValidation<WebAppValidationField>();
+  const { reset: resetValidation } = validation;
 
   const [step, setStep] = useState<'discover' | 'configure'>(isEdit ? 'configure' : 'discover');
   const [draft, setDraft] = useState<WebAppFormDraft>(() =>
@@ -211,6 +219,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
     setIconError(null);
     setProbeError(null);
     setProbeResult(null);
+    resetValidation();
     if (editingCard) {
       setStep('configure');
       setDraft(draftFromWebAppCard(editingCard));
@@ -223,7 +232,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
       discoveryAbortRef.current?.abort();
       probeAbortRef.current?.abort();
     };
-  }, [editingCard, isOpen, loadDiscovery]);
+  }, [editingCard, isOpen, loadDiscovery, resetValidation]);
 
   const handleSelectCandidate = (cand: DockerWebCandidate) => {
     const nextDraft = applyCandidateToDraft(createEmptyWebAppDraft(), cand, presets);
@@ -231,6 +240,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
     setProbeResult(null);
     setProbeError(null);
     setSubmitError(null);
+    resetValidation();
     setStep('configure');
     if (nextDraft.port) {
       void runProbe(nextDraft, !cand.presetId);
@@ -243,6 +253,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
     setProbeResult(null);
     setProbeError(null);
     setSubmitError(null);
+    resetValidation();
     setStep('configure');
     void runProbe(nextDraft, false);
   };
@@ -284,19 +295,32 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
     }
   };
 
-  const validationError = useMemo(
-    () => validateWebAppDraft(draft, reservedPorts),
+  const validationIssue = useMemo(
+    () => validateWebAppDraftDetails(draft, reservedPorts),
     [draft, reservedPorts],
   );
 
+  const visibleTouchedIssue =
+    validationIssue && validation.touched[validationIssue.field]
+      ? validationIssue
+      : null;
+
+  const activeFooterError =
+    step === 'configure'
+      ? submitError || validation.activeError || visibleTouchedIssue?.message || null
+      : null;
+
   const handleSave = async () => {
-    const errText = validateWebAppDraft(draft, reservedPorts);
-    if (errText) {
-      setSubmitError(errText);
+    const issue = validateWebAppDraftDetails(draft, reservedPorts);
+    if (issue) {
+      setSubmitError(null);
+      validation.setFieldErrors({ [issue.field]: issue.message }, null, true);
+      scheduleFocusFirstInvalidField(() => formBodyRef.current);
       return;
     }
     setSaving(true);
     setSubmitError(null);
+    validation.setFormError(null);
     try {
       const endpoint = isEdit ? 'api/web-apps/update' : 'api/web-apps/create';
       const payload = buildWebAppMutationPayload(draft, editingCard?.key);
@@ -336,6 +360,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
   const summaryId = `${uidPrefix}-summary`;
   const portId = `${uidPrefix}-port`;
   const pathId = `${uidPrefix}-path`;
+  const footerErrorId = `${uidPrefix}-error`;
 
   return (
     <HyperGlassModal
@@ -351,6 +376,9 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
       triggerElementId={triggerElementId}
       closeDisabled={saving || iconBusy}
       onClose={onClose}
+      footerError={activeFooterError}
+      footerErrorId={footerErrorId}
+      footerErrorTestId="webapp-dialog-error"
       footer={({ onRequestClose }) =>
         step === 'discover' ? (
           <>
@@ -372,6 +400,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                 setProbeError(null);
                 setIconError(null);
                 setSubmitError(null);
+                resetValidation();
                 setStep('configure');
               }}
             >
@@ -391,6 +420,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                   setProbeError(null);
                   setIconError(null);
                   setSubmitError(null);
+                  resetValidation();
                   setStep('discover');
                 }}
               >
@@ -410,7 +440,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
               type="button"
               className="hg-btn hg-btn-primary"
               data-testid="webapp-submit-btn"
-              disabled={saving || iconBusy || Boolean(validationError)}
+              disabled={saving || iconBusy}
               onClick={() => void handleSave()}
             >
               {saving ? (
@@ -429,7 +459,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
         )
       }
     >
-      <div className="hg-webapp-dialog-body">
+      <div ref={formBodyRef} className="hg-webapp-dialog-body">
         {!isEdit && (
           <div className="hg-webapp-step-bar">
             <span className="hg-webapp-step-pill">
@@ -538,7 +568,17 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                     maxLength={40}
                     placeholder="例如：Portainer、Jellyfin、Alist"
                     value={draft.name}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                    {...validation.getFieldAriaProps('name', {
+                      errorId: footerErrorId,
+                      externalError:
+                        visibleTouchedIssue?.field === 'name' ? visibleTouchedIssue.message : null,
+                    })}
+                    onBlur={() => validation.markTouched('name')}
+                    onChange={(e) => {
+                      setDraft((prev) => ({ ...prev, name: e.target.value }));
+                      setSubmitError(null);
+                      validation.clearFieldError('name');
+                    }}
                   />
                 </div>
 
@@ -553,7 +593,17 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                     maxLength={120}
                     placeholder="用于在插件中心与官方详情中展示用途"
                     value={draft.summary}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, summary: e.target.value }))}
+                    {...validation.getFieldAriaProps('summary', {
+                      errorId: footerErrorId,
+                      externalError:
+                        visibleTouchedIssue?.field === 'summary' ? visibleTouchedIssue.message : null,
+                    })}
+                    onBlur={() => validation.markTouched('summary')}
+                    onChange={(e) => {
+                      setDraft((prev) => ({ ...prev, summary: e.target.value }));
+                      setSubmitError(null);
+                      validation.clearFieldError('summary');
+                    }}
                   />
                 </div>
               </div>
@@ -591,7 +641,17 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                     stepper={false}
                     placeholder="9443"
                     value={draft.port}
-                    onChange={(nextPort) => setDraft((prev) => ({ ...prev, port: nextPort }))}
+                    {...validation.getFieldAriaProps('port', {
+                      errorId: footerErrorId,
+                      externalError:
+                        visibleTouchedIssue?.field === 'port' ? visibleTouchedIssue.message : null,
+                    })}
+                    onBlur={() => validation.markTouched('port')}
+                    onChange={(nextPort) => {
+                      setDraft((prev) => ({ ...prev, port: nextPort }));
+                      setSubmitError(null);
+                      validation.clearFieldError('port');
+                    }}
                   />
                 </div>
               </div>
@@ -608,7 +668,17 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                     maxLength={128}
                     placeholder="/"
                     value={draft.entryPath}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, entryPath: e.target.value }))}
+                    {...validation.getFieldAriaProps('entryPath', {
+                      errorId: footerErrorId,
+                      externalError:
+                        visibleTouchedIssue?.field === 'entryPath' ? visibleTouchedIssue.message : null,
+                    })}
+                    onBlur={() => validation.markTouched('entryPath')}
+                    onChange={(e) => {
+                      setDraft((prev) => ({ ...prev, entryPath: e.target.value }));
+                      setSubmitError(null);
+                      validation.clearFieldError('entryPath');
+                    }}
                   />
                 </div>
 
@@ -818,12 +888,6 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
                 </div>
               </div>
             </section>
-
-            {(submitError || validationError) && (
-              <div className="hg-modal-danger-box" role="alert" style={{ marginTop: 0 }}>
-                {submitError || validationError}
-              </div>
-            )}
           </>
         )}
       </div>

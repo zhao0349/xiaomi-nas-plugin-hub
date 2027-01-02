@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import logging
 import os
@@ -15,31 +14,31 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import catalog_query
 from . import log_utils
 from . import restore_runtime
 from .catalog_query import (
-    FALSY_REGISTRY_FLAGS,
-    UNINSTALLED_OFFICIAL_STATUSES,
+    FALSY_REGISTRY_FLAGS as FALSY_REGISTRY_FLAGS,
+    UNINSTALLED_OFFICIAL_STATUSES as UNINSTALLED_OFFICIAL_STATUSES,
     VALID_CLEAN_MODES,
     _is_official_app_installed,
-    _is_registry_flag_false,
+    _is_registry_flag_false as _is_registry_flag_false,
 )
 from .docker_mount_guard import check_and_correct_docker_mount
 from .download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 from .installer_primitives import (
-    DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE,
-    EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
+    DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE as DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE,
+    EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 as EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
     HubError,
     SOURCE_PUBLISHER_FILE,
     _atomic_write_file_bytes,
-    _copy_owned_snapshot,
+    _copy_owned_snapshot as _copy_owned_snapshot,
     _copy_tree_or_file,
     _is_same_dir,
     _link_or_copy_dir,
@@ -51,15 +50,16 @@ from .installer_primitives import (
     validate_rfc1918_ipv4_cidr,
 )
 from .manifest import (
-    CATEGORY_LABELS,
     PLUGIN_ID_RE,
+    RESERVED_FIRST_PARTY_PROJECTION_IDS,
     SEMVER_RE,
     compare_semver,
     load_verified_catalog,
+    resolve_manifest_lifecycle,
+    resolve_manifest_logging,
     validate_manifest,
 )
 from .native_paths import (
-    MANAGED_APP_PROJECTION_IDS,
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
     hub_log_dir,
@@ -70,21 +70,21 @@ from .native_paths import (
 )
 from .restore_runtime import (
     DEFAULT_DOCKER_BIN,
-    DEFAULT_HUB_BOOT_CRON_TEMPLATE,
-    DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE,
-    DEFAULT_HUB_RESTORE_TEMPLATE,
-    HUB_BOOT_CRON_FILENAME,
-    HUB_BOOT_CRON_TARGET,
-    HUB_BOOT_CRON_TEMPLATE_PATH,
-    HUB_BOOT_SCRIPT_TARGET,
-    HUB_BOOT_SCRIPT_TEMPLATE_PATH,
+    DEFAULT_HUB_BOOT_CRON_TEMPLATE as DEFAULT_HUB_BOOT_CRON_TEMPLATE,
+    DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE as DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE,
+    DEFAULT_HUB_RESTORE_TEMPLATE as DEFAULT_HUB_RESTORE_TEMPLATE,
+    HUB_BOOT_CRON_FILENAME as HUB_BOOT_CRON_FILENAME,
+    HUB_BOOT_CRON_TARGET as HUB_BOOT_CRON_TARGET,
+    HUB_BOOT_CRON_TEMPLATE_PATH as HUB_BOOT_CRON_TEMPLATE_PATH,
+    HUB_BOOT_SCRIPT_TARGET as HUB_BOOT_SCRIPT_TARGET,
+    HUB_BOOT_SCRIPT_TEMPLATE_PATH as HUB_BOOT_SCRIPT_TEMPLATE_PATH,
     HUB_PACKAGE_DIR,
-    HUB_POOL_HOTPLUG_FILENAME,
-    HUB_POOL_HOTPLUG_TARGET,
-    HUB_POOL_HOTPLUG_TEMPLATE_PATH,
-    HUB_RESTORE_TEMPLATE_PATH,
+    HUB_POOL_HOTPLUG_FILENAME as HUB_POOL_HOTPLUG_FILENAME,
+    HUB_POOL_HOTPLUG_TARGET as HUB_POOL_HOTPLUG_TARGET,
+    HUB_POOL_HOTPLUG_TEMPLATE_PATH as HUB_POOL_HOTPLUG_TEMPLATE_PATH,
+    HUB_RESTORE_TEMPLATE_PATH as HUB_RESTORE_TEMPLATE_PATH,
     HUB_RESTORE_UNIT_NAME,
-    HUB_STORE_UNIT_NAME,
+    HUB_STORE_UNIT_NAME as HUB_STORE_UNIT_NAME,
 )
 from .version import HUB_VERSION
 from .web_apps import (
@@ -96,7 +96,7 @@ from .web_apps import (
     load_web_apps_document,
     sync_card_icon_to_www,
 )
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
@@ -116,9 +116,16 @@ def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> No
     _primitives_replace_tree_or_file(src, dst, snapshot=snapshot, copy_fn=_copy_tree_or_file)
 
 
-def _inject_plugin_log_dir_env(plugin_id: str, svc_content: str) -> str:
-    """Pass host-owned log paths only when rendering managed first-party units."""
-    if plugin_id not in log_utils.PLUGIN_LOG_SERVICE_IDS or "[Service]\n" not in svc_content:
+def _inject_plugin_log_dir_env(
+    plugin_id: str,
+    svc_content: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    signature_status: str | None = None,
+) -> str:
+    """Pass host-owned log paths only when rendering managed units with persistent logging."""
+    log_cfg = resolve_manifest_logging(manifest, plugin_id=plugin_id, signature_status=signature_status)
+    if not log_cfg["persistent"] or "[Service]\n" not in svc_content:
         return svc_content
     paths = {"XMHUB_LOG_DIR": hub_log_dir(), "XMHUB_LOG_SETTINGS_FILE": hub_log_settings_path()}
     additions = "".join(f"Environment={name}={path}\n" for name, path in paths.items()
@@ -146,25 +153,6 @@ def _resolve_nginx_bin() -> str:
 
 
 STALE_TMP_MIN_AGE_SEC = 3600
-MANAGED_DOWNLOAD_ENGINE_CONTAINERS: dict[str, str] = {
-    "qbittorrent": "xiaomi-hub-qbittorrent",
-    "motrix": "xiaomi-hub-motrix",
-}
-FIRST_PARTY_PLUGIN_IDS = frozenset(
-    {
-        "devicemanager",
-        "dockerctl",
-        "pcbackup",
-        "motrix",
-        "webdav",
-        "qbittorrent",
-        "115sync",
-        "aliyundrivesync",
-        "nvr",
-        "songloft",
-        "micloudbackup",
-    }
-)
 
 
 class HubInstaller:
@@ -255,33 +243,42 @@ class HubInstaller:
             if current.is_symlink():
                 raise HubError(f"Refusing symlink in managed target parent: {current}")
 
-    def _resolve_clean_targets(self, plugin_id: str, clean_mode: str) -> list[str]:
+    def _manifest_for_plugin(self, plugin_id: str) -> dict[str, Any] | None:
+        if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+            return None
+        for path in (self.state_dir / f"{plugin_id}.json", self.retained_dir / f"{plugin_id}.json"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                data = self._read_state_file(path)
+            except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+                continue
+            manifest = data.get("manifest")
+            if isinstance(manifest, dict) and manifest.get("id") == plugin_id:
+                return manifest
+        return None
+
+    def _resolve_clean_targets(
+        self,
+        plugin_id: str,
+        clean_mode: str,
+        *,
+        manifest: dict[str, Any] | None = None,
+    ) -> list[str]:
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
             raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         if clean_mode == "none":
             return []
-        targets: list[str] = (
-            ["/data/plugin/xiaomi-device-manager/state"]
-            if plugin_id == "devicemanager"
-            else [f"/data/backup/plugins/{plugin_id}/state"]
-        )
-        if plugin_id in ("motrix", "qbittorrent"):
-            targets.append(f"/data/plugin/{plugin_id}/engine-config")
+        eff_manifest = manifest if manifest is not None else self._manifest_for_plugin(plugin_id)
+        lc = resolve_manifest_lifecycle(eff_manifest, plugin_id=plugin_id)
+        targets = list(lc["cleanTargets"]["config"])
         if clean_mode == "all":
-            if plugin_id == "dockerctl":
-                targets.extend(
-                    [
-                        "/data/backup/plugins/dockerctl/compose",
-                        "/data/plugin/dockerctl/bin",
-                    ]
-                )
-            elif plugin_id not in FIRST_PARTY_PLUGIN_IDS:
-                targets.append(f"/data/backup/plugins/{plugin_id}/data")
+            targets.extend(lc["cleanTargets"]["all"])
         return targets
 
-    @staticmethod
-    def _is_external_plugin(plugin_id: str) -> bool:
-        return plugin_id not in FIRST_PARTY_PLUGIN_IDS
+    def _is_external_plugin(self, plugin_id: str, *, manifest: dict[str, Any] | None = None) -> bool:
+        eff_manifest = manifest if manifest is not None else self._manifest_for_plugin(plugin_id)
+        return resolve_manifest_lifecycle(eff_manifest, plugin_id=plugin_id)["watermarkResetScope"] == "all"
 
     @staticmethod
     def _path_has_content(host_path: Path) -> bool:
@@ -308,18 +305,21 @@ class HubInstaller:
             dirnames[:] = [d for d in dirnames if not (Path(cur_root) / d).is_symlink()]
         return False
 
-    def _watermark_reset_clean_mode(self, plugin_id: str) -> str:
-        if plugin_id in FIRST_PARTY_PLUGIN_IDS:
+    def _watermark_reset_clean_mode(self, plugin_id: str, *, manifest: dict[str, Any] | None = None) -> str:
+        eff_manifest = manifest if manifest is not None else self._manifest_for_plugin(plugin_id)
+        lc = resolve_manifest_lifecycle(eff_manifest, plugin_id=plugin_id)
+        if lc["watermarkResetScope"] == "config":
             return "config"
-        if self._path_has_content(self._host(f"/data/backup/plugins/{plugin_id}/data")):
+        if any(self._path_has_content(self._host(p)) for p in lc["cleanTargets"]["all"]):
             return "all"
         return "config"
 
-    def _has_watermark_scoped_content(self, plugin_id: str) -> bool:
-        scope_mode = "config" if plugin_id in FIRST_PARTY_PLUGIN_IDS else "all"
+    def _has_watermark_scoped_content(self, plugin_id: str, *, manifest: dict[str, Any] | None = None) -> bool:
+        eff_manifest = manifest if manifest is not None else self._manifest_for_plugin(plugin_id)
+        scope_mode = resolve_manifest_lifecycle(eff_manifest, plugin_id=plugin_id)["watermarkResetScope"]
         return any(
             self._path_has_content(self._host(posix_p))
-            for posix_p in self._resolve_clean_targets(plugin_id, scope_mode)
+            for posix_p in self._resolve_clean_targets(plugin_id, scope_mode, manifest=eff_manifest)
         )
 
     def _read_retained_record(self, package_id: str) -> dict[str, Any] | None:
@@ -499,12 +499,16 @@ class HubInstaller:
             or managed_meta.is_symlink()
         )
 
-    def _check_download_engine_container_exists(self, plugin_id: str) -> tuple[bool, str]:
+    def _engine_container_name(self, plugin_id: str, *, manifest: dict[str, Any] | None = None) -> str | None:
+        eff_manifest = manifest if manifest is not None else self._manifest_for_plugin(plugin_id)
+        return resolve_manifest_lifecycle(eff_manifest, plugin_id=plugin_id)["engineContainer"]
+
+    def _check_download_engine_container_exists(self, plugin_id: str, *, manifest: dict[str, Any] | None = None) -> tuple[bool, str]:
         if self._engine_container_checker is not None:
             return self._engine_container_checker(plugin_id)
         if not self.execute_system:
             return False, ""
-        cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
+        cname = self._engine_container_name(plugin_id, manifest=manifest)
         if not cname:
             return False, ""
         has_artifacts = self._has_download_engine_artifacts(plugin_id)
@@ -605,12 +609,18 @@ class HubInstaller:
             return _fail_or_allow("Docker 挂载明细查询失败", cause=exc)
         return False, ""
 
-    def _ensure_clean_targets_not_in_use(self, plugin_id: str, clean_mode: str) -> None:
-        if clean_mode == "none" or plugin_id not in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+    def _ensure_clean_targets_not_in_use(
+        self,
+        plugin_id: str,
+        clean_mode: str,
+        *,
+        manifest: dict[str, Any] | None = None,
+    ) -> None:
+        cname = self._engine_container_name(plugin_id, manifest=manifest)
+        if clean_mode == "none" or not cname:
             return
-        in_use, detail = self._check_download_engine_container_exists(plugin_id)
+        in_use, detail = self._check_download_engine_container_exists(plugin_id, manifest=manifest)
         if in_use:
-            cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS[plugin_id]
             raise HubError(
                 detail
                 or f"检测到受管下载引擎容器 {cname} 仍存在，请先在插件内卸载受管下载引擎容器后再执行配置清理",
@@ -1159,8 +1169,8 @@ class HubInstaller:
     ) -> None:
         package_id = manifest["id"]
         if extension := manifest.get("extension"):
-            if package_id in (*MANAGED_APP_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
-                manifest["pluginId"] in (11002, *MANAGED_APP_PROJECTION_IDS.values())
+            if package_id in (*RESERVED_FIRST_PARTY_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
+                manifest["pluginId"] in (11002, *RESERVED_FIRST_PARTY_PROJECTION_IDS.values())
             ):
                 raise HubError("插件与内置入口的标识冲突。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
             effective_hub_version = hub_version if hub_version is not None else HUB_VERSION
@@ -1465,7 +1475,12 @@ class HubInstaller:
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
                 ).replace("__INSTALL_STATE_FILE__", "/" + state_file.relative_to(self.root).as_posix()).replace("\r\n", "\n")
-                svc_content = _inject_plugin_log_dir_env(manifest["id"], svc_content)
+                svc_content = _inject_plugin_log_dir_env(
+                    manifest["id"],
+                    svc_content,
+                    manifest=manifest,
+                    signature_status=signature_status,
+                )
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                 ).replace("\r\n", "\n")
@@ -1733,21 +1748,21 @@ class HubInstaller:
 
         clean_targets = [
             (posix_p, self._verify_safe_clean_target(posix_p))
-            for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
+            for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode, manifest=manifest)
         ]
-        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode, manifest=manifest)
 
-        if clean_targets and manifest["id"] in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+        if clean_targets and self._engine_container_name(manifest["id"], manifest=manifest):
             was_service_active = self._unit_query("is-active", manifest["service"])
             self._stop_and_confirm_service_stopped(manifest["service"])
             try:
-                self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+                self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode, manifest=manifest)
             except Exception:
                 if was_service_active:
                     self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
                 raise
 
-        required_clean_mode = self._watermark_reset_clean_mode(package_id)
+        required_clean_mode = self._watermark_reset_clean_mode(package_id, manifest=manifest)
         clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
         existing_retained = self._read_retained_record(package_id)
         installed_icon = self.hub_root / "installed-icons" / f"{package_id}.png"
@@ -1805,8 +1820,9 @@ class HubInstaller:
 
         self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
         _remove_path(state_file)
-        if package_id == "nvr":
-            state_file.with_suffix(".media-epoch").unlink(missing_ok=True)
+        lifecycle_cfg = resolve_manifest_lifecycle(manifest, plugin_id=package_id)
+        for state_suffix in lifecycle_cfg["uninstallStateSuffixes"]:
+            state_file.with_suffix(state_suffix).unlink(missing_ok=True)
         residual_after = self._inspect_residual_data(package_id, retained=existing_retained)
         if residual_after["present"]:
             sig_status, sig_fp = self.installed_signer(state)
@@ -1828,7 +1844,7 @@ class HubInstaller:
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
         self._run_cmd(["systemctl", "reload", "nginx"])
-        if clean_mode == "all" and package_id in log_utils.PLUGIN_LOG_SERVICE_IDS:
+        if clean_mode == "all" and resolve_manifest_logging(manifest, plugin_id=package_id)["persistent"]:
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
         self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
@@ -1878,8 +1894,9 @@ class HubInstaller:
             if host_p.exists():
                 _remove_path(host_p)
                 cleaned_posix.append(posix_p)
+        retained_manifest = self._manifest_for_plugin(package_id)
         self._prune_or_update_retained_after_clean(package_id)
-        if clean_mode == "all" and package_id in log_utils.PLUGIN_LOG_SERVICE_IDS:
+        if clean_mode == "all" and resolve_manifest_logging(retained_manifest, plugin_id=package_id)["persistent"]:
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
         self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
@@ -2095,8 +2112,9 @@ class HubInstaller:
                 status_code=400,
             )
         updated = {**state, "nativeProjected": enabled}
-        if package_id == "nvr" and enabled != bool(state.get("nativeProjected")):
-            updated["nvrProjectionEpoch"] = secrets.token_hex(16)
+        proj_epoch_key = resolve_manifest_lifecycle(manifest, plugin_id=package_id)["projectionEpochKey"]
+        if proj_epoch_key and enabled != bool(state.get("nativeProjected")):
+            updated[proj_epoch_key] = secrets.token_hex(16)
         atomic_write_json(state_file, updated, mode=0o600)
         try:
             self.sync_native_projections()
@@ -2240,7 +2258,7 @@ class HubInstaller:
         return targets
 
     def _inspect_managed_container_storage(self, plugin_id: str) -> dict[str, Any] | None:
-        cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
+        cname = self._engine_container_name(plugin_id)
         if not cname:
             return None
         if self._container_storage_inspector is not None:
@@ -2309,6 +2327,41 @@ class HubInstaller:
             return "unknown"
         val = (res.stdout or res.stderr or "").strip().splitlines()
         return val[0].strip() if val else ("active" if res.returncode == 0 else "inactive")
+
+    def _inspect_services_status(self, unit_names: list[str]) -> dict[str, str]:
+        unique_units: list[str] = []
+        seen: set[str] = set()
+        for raw_unit in unit_names:
+            unit = raw_unit.strip() if isinstance(raw_unit, str) else ""
+            if unit and unit not in seen:
+                seen.add(unit)
+                unique_units.append(unit)
+        if not unique_units:
+            return {}
+        if not self.execute_system:
+            return {unit: "unknown" for unit in unique_units}
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", *unique_units],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return {unit: "unknown" for unit in unique_units}
+        lines = [line.strip() for line in (res.stdout or "").splitlines()]
+        if not lines and len(unique_units) == 1:
+            err_lines = [line.strip() for line in (res.stderr or "").splitlines() if line.strip()]
+            if err_lines:
+                return {unique_units[0]: err_lines[0]}
+            return {unique_units[0]: "active" if res.returncode == 0 else "inactive"}
+        statuses: dict[str, str] = {}
+        fallback = "active" if res.returncode == 0 else "unknown"
+        for idx, unit in enumerate(unique_units):
+            val = lines[idx] if idx < len(lines) and lines[idx] else fallback
+            statuses[unit] = val
+        return statuses
 
     def _measure_data_paths(
         self,
@@ -2474,6 +2527,97 @@ class HubInstaller:
             "freedBytes": freed,
             "removedPaths": removed_posix,
             "plugin": self.plugin_info(package_id),
+        }
+
+    def control_plugin_service(self, package_id: str, action: str) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        action_labels = {
+            "start": "启动",
+            "stop": "停止",
+            "restart": "重启",
+        }
+        if action not in action_labels:
+            raise HubError("不支持的服务控制操作。", code="INVALID_SERVICE_ACTION", status_code=400)
+        states = self._load_valid_managed_states()
+        if package_id not in states:
+            raise HubError(
+                f"插件 {package_id} 未由社区插件中心托管安装，无法执行服务控制。",
+                code="PLUGIN_NOT_MANAGED",
+                status_code=400,
+            )
+        _, manifest = states[package_id]
+        raw_unit = manifest.get("service")
+        service_unit = raw_unit.strip() if isinstance(raw_unit, str) else ""
+        if not service_unit:
+            raise HubError(
+                f"插件 {package_id} 未配置受管系统服务。",
+                code="PLUGIN_SERVICE_UNAVAILABLE",
+                status_code=400,
+            )
+        if self.execute_system:
+            try:
+                res = subprocess.run(
+                    ["systemctl", action, service_unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_timeout",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}超时，请稍后刷新状态重试。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=504,
+                ) from exc
+            except OSError as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_failed",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                    exc_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}失败，请检查宿主机服务状态后重试。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=500,
+                ) from exc
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "command failed").strip()
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_failed",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                    rc=res.returncode,
+                    detail=detail,
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}失败，请检查服务运行状态或导出诊断信息排查。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=500,
+                )
+        service_status = self._inspect_service_status(service_unit)
+        return {
+            "ok": True,
+            "id": package_id,
+            "action": action,
+            "service": service_unit,
+            "serviceStatus": service_status,
         }
 
     def _emit_plugin_lifecycle(self, plugin_id: str, event: str) -> None:

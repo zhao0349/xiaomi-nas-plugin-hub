@@ -322,6 +322,12 @@ def catalog_status(
     inv = installer.inventory()
     reg = installer.registry.load()
     managed_states = installer._load_valid_managed_states()
+    managed_units = [
+        manifest["service"]
+        for _, manifest in managed_states.values()
+        if isinstance(manifest.get("service"), str) and manifest["service"].strip()
+    ]
+    service_statuses = installer._inspect_services_status(managed_units)
     suppressed_by_id: dict[str, dict[str, Any]] = {}
     packages: dict[str, dict[str, Any]] = {}
     for pkg in catalog["packages"]:
@@ -546,6 +552,10 @@ def catalog_status(
         pkg["nativeProjectionAvailable"] = proj_available
         pkg["nativeProjected"] = proj_enabled
         pkg["nativeProjectionKey"] = proj_key if proj_enabled else None
+        if pkg["managed"] and state_entry is not None:
+            raw_service = state_entry[1].get("service")
+            service_unit = raw_service.strip() if isinstance(raw_service, str) else ""
+            pkg["serviceStatus"] = service_statuses.get(service_unit, "unknown") if service_unit else "unknown"
 
         enriched.append(pkg)
 

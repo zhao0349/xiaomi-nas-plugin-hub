@@ -2,31 +2,33 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NVR_LIVE_QUALITY_STORAGE_KEY,
+  applyBatchDeviceOutcome,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
+  applyOnvifResolveToDraft,
   buildNvrPageNumbers,
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
-  findNextSegmentAfter,
+  mergePendingBatchOutcomes,
+  resolveBatchDeviceCredentials,
+  resolveOnvifSelectionAction,
+  selectPendingBatchDevices,
   formatClockTime,
-  isNvrQualityMode,
+  paginateEnabledNvrGridCameras,
   recordingDayStartMs,
   recordingLocalTimeToIso,
   playbackSecondsToWallTime,
   wallTimeToPlaybackSeconds,
-  findSegmentAtDaySeconds,
   readStoredNvrLiveQuality,
   resolveLiveSettingsHints,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
-  resolvePlaybackSegmentSource,
   resolveRtspEditPasswordPolicy,
   selectVisibleNvrPageItems,
   writeStoredNvrLiveQuality,
   type NvrCameraDraft,
   type NvrCameraItem,
-  type NvrTimelinePayload,
 } from './nvrState';
 import {
   computeRotatedTrackFraction,
@@ -43,7 +45,6 @@ import {
   parseNvrWsAudioFrame,
 } from './nvrAudioDecoder';
 import {
-  detectNvrClientPlatform,
   dispatchNvrPreparedDownload,
   extractWebdavAliasRoot,
   joinAliasRootAndFileServicePath,
@@ -94,69 +95,6 @@ function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
       error: null,
     },
     ...overrides,
-  };
-}
-
-function makeTimeline(cameraId: string, date: string, audioCodec: string): NvrTimelinePayload {
-  const from = `${date}T00:00:00+08:00`;
-  const to = `${date}T23:59:59+08:00`;
-  return {
-    cameraId,
-    from,
-    to,
-    deviceTimeZone: 'Asia/Shanghai',
-    deviceUtcOffsetMinutes: 480,
-    segments: [
-      {
-        id: 'seg-1',
-        cameraId,
-        startTime: `${date}T08:00:00+08:00`,
-        endTime: `${date}T08:30:00+08:00`,
-        durationSec: 1800,
-        fileSize: 240 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-1/file?download=0`,
-        aacHlsUrl: `recordings/seg-1/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-1/file?download=1`,
-      },
-      {
-        id: 'seg-2',
-        cameraId,
-        startTime: `${date}T08:30:00+08:00`,
-        endTime: `${date}T09:00:00+08:00`,
-        durationSec: 1800,
-        fileSize: 220 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-2/file?download=0`,
-        aacHlsUrl: `recordings/seg-2/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-2/file?download=1`,
-      },
-      {
-        id: 'seg-3',
-        cameraId,
-        startTime: `${date}T13:00:00+08:00`,
-        endTime: `${date}T13:30:00+08:00`,
-        durationSec: 1800,
-        fileSize: 210 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-3/file?download=0`,
-        aacHlsUrl: `recordings/seg-3/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-3/file?download=1`,
-      },
-    ],
-    gaps: [{ startTime: `${date}T09:00:00+08:00`, endTime: `${date}T13:00:00+08:00` }],
   };
 }
 
@@ -281,39 +219,6 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
   assert.equal(hevcNoFlv.canUseFlv, false);
   assert.equal(hevcNoFlv.transport, 'hls');
   assert.equal(hevcNoFlv.audioChannel, 'none');
-});
-
-test('resolvePlaybackSegmentSource & timeline helpers handle G.711 vs AAC/Opus and scrubbing', () => {
-  const tlG711 = makeTimeline('cam-entrance', '2026-11-30', 'pcm_alaw');
-  const tlAac = makeTimeline('cam-yard', '2026-11-30', 'aac');
-
-  const g711Source = resolvePlaybackSegmentSource(tlG711.segments[0], true);
-  assert.equal(g711Source.kind, 'hls');
-  assert.equal(g711Source.relativeUrl, tlG711.segments[0].aacHlsUrl);
-  assert.equal(g711Source.fallbackRelativeUrl, tlG711.segments[0].playUrl);
-  assert.equal(g711Source.isTranscodedAudio, true);
-
-  const aacSource = resolvePlaybackSegmentSource(tlAac.segments[0], true);
-  assert.equal(aacSource.kind, 'mp4');
-  assert.equal(aacSource.relativeUrl, tlAac.segments[0].playUrl);
-  assert.equal(aacSource.isTranscodedAudio, false);
-
-  const dayStartMs = Date.parse(tlG711.from);
-  // Inside first segment (480 min + 5 min)
-  const hit = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 485 * 60);
-  assert.ok(hit);
-  assert.equal(hit.segment.id, tlG711.segments[0].id);
-  assert.equal(Math.round(hit.offsetSec), 300);
-
-  // Gap at 600 min -> advances to seg-3 (780 min)
-  const gapJump = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 600 * 60);
-  assert.ok(gapJump);
-  assert.equal(gapJump.segment.id, tlG711.segments[2].id);
-  assert.equal(gapJump.offsetSec, 0);
-
-  // Next segment lookup
-  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[0].id)?.id, tlG711.segments[1].id);
-  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[2].id), null);
 });
 
 test('RTSP edit password policy and request builders keep vs require credentials cleanly', () => {
@@ -475,7 +380,6 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
       cb?.({ code: 0 });
     },
   };
-  assert.equal(detectNvrClientPlatform(androidEnv), 'mobile_app_webview');
   const androidRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -503,7 +407,6 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
       },
     },
   };
-  assert.equal(detectNvrClientPlatform(winEnv), 'desktop_micro_app');
   const winRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr', assetBase: 'http://192.168.31.10/plugin/10001/pluginhub/' },
@@ -864,7 +767,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
     },
   };
   const childWin: NvrWindowBridgeEnv = { parent: parentWin };
-  assert.equal(detectNvrClientPlatform(childWin), 'mobile_app_webview');
 
   const okRes = await dispatchNvrPreparedDownload({
     prepared,
@@ -997,7 +899,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
       },
     },
   };
-  assert.equal(detectNvrClientPlatform(desktopEnv), 'desktop_micro_app');
   const desktopRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -1060,7 +961,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
     location: { protocol: 'file:', pathname: '/C:/plugin/10001/pluginhub/apps/nvr/' },
     document: desktopDoc,
   };
-  assert.equal(detectNvrClientPlatform(electronNoBridgeEnv, '/plugin/10001/pluginhub/apps/nvr'), 'desktop_micro_app');
   const electronBlockedRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -1605,12 +1505,6 @@ test('nvrFullscreenOrientation detects mobile touch, gravity landscape direction
 });
 
 test('NVR live quality persistence and hints handle auto/main/sub, missing sub-stream, and storage errors', () => {
-  assert.equal(isNvrQualityMode('auto'), true);
-  assert.equal(isNvrQualityMode('main'), true);
-  assert.equal(isNvrQualityMode('sub'), true);
-  assert.equal(isNvrQualityMode('uhd'), false);
-  assert.equal(isNvrQualityMode(null), false);
-
   const mem = new Map<string, string>();
   const storage = {
     getItem: (key: string) => mem.get(key) ?? null,
@@ -1718,4 +1612,324 @@ test('NVR live quality persistence and hints handle auto/main/sub, missing sub-s
     qualityPref: 'auto',
   });
   assert.match(mainOnlyAutoHints.qualityHint || '', /未配置子码流.*高清主码流/);
+});
+
+test('paginateEnabledNvrGridCameras slices 4-up pages and clamps after camera disable or removal', () => {
+  const empty = paginateEnabledNvrGridCameras([makeCamera({ id: 'off-1', enabled: false })], 1);
+  assert.deepEqual(empty, {
+    items: [],
+    page: 1,
+    totalPages: 1,
+    totalEnabled: 0,
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  const fourEnabled = [
+    makeCamera({ id: 'cam-1', enabled: true }),
+    makeCamera({ id: 'cam-off', enabled: false }),
+    makeCamera({ id: 'cam-2', enabled: true }),
+    makeCamera({ id: 'cam-3', enabled: true }),
+    makeCamera({ id: 'cam-4', enabled: true }),
+  ];
+  const singlePage = paginateEnabledNvrGridCameras(fourEnabled, 1);
+  assert.deepEqual(
+    singlePage.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3', 'cam-4'],
+  );
+  assert.equal(singlePage.page, 1);
+  assert.equal(singlePage.totalPages, 1);
+  assert.equal(singlePage.totalEnabled, 4);
+  assert.equal(singlePage.startIndex, 1);
+  assert.equal(singlePage.endIndex, 4);
+
+  const sixEnabled = [
+    ...fourEnabled,
+    makeCamera({ id: 'cam-5', enabled: true }),
+    makeCamera({ id: 'cam-6', enabled: true }),
+  ];
+  const page1 = paginateEnabledNvrGridCameras(sixEnabled, 1);
+  assert.deepEqual(
+    page1.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3', 'cam-4'],
+  );
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.totalEnabled, 6);
+  assert.equal(page1.startIndex, 1);
+  assert.equal(page1.endIndex, 4);
+
+  const page2 = paginateEnabledNvrGridCameras(sixEnabled, 2);
+  assert.deepEqual(
+    page2.items.map((c) => c.id),
+    ['cam-5', 'cam-6'],
+  );
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.totalEnabled, 6);
+  assert.equal(page2.startIndex, 5);
+  assert.equal(page2.endIndex, 6);
+
+  // Five enabled cameras: page 2 has a single camera (startIndex === endIndex === 5).
+  const fiveEnabled = sixEnabled.slice(0, -1);
+  const fivePage2 = paginateEnabledNvrGridCameras(fiveEnabled, 2);
+  assert.deepEqual(
+    fivePage2.items.map((c) => c.id),
+    ['cam-5'],
+  );
+  assert.equal(fivePage2.startIndex, 5);
+  assert.equal(fivePage2.endIndex, 5);
+
+  // Disabling or removing cameras while on page 2 clamps back to page 1 with non-empty items.
+  const reduced = sixEnabled.map((cam) =>
+    cam.id === 'cam-4' || cam.id === 'cam-5' || cam.id === 'cam-6' ? { ...cam, enabled: false } : cam,
+  );
+  const clampedAfterDisable = paginateEnabledNvrGridCameras(reduced, 2);
+  assert.deepEqual(
+    clampedAfterDisable.items.map((c) => c.id),
+    ['cam-1', 'cam-2', 'cam-3'],
+  );
+  assert.equal(clampedAfterDisable.page, 1);
+  assert.equal(clampedAfterDisable.totalPages, 1);
+  assert.equal(clampedAfterDisable.totalEnabled, 3);
+  assert.equal(clampedAfterDisable.startIndex, 1);
+  assert.equal(clampedAfterDisable.endIndex, 3);
+
+  // Invalid / out-of-range page numbers clamp safely.
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, 0).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, -3).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, Number.NaN).page, 1);
+  assert.equal(paginateEnabledNvrGridCameras(sixEnabled, 99).page, 2);
+});
+
+test('applyOnvifResolveToDraft prefills main/sub RTSP URLs, credentials, and suggested name', () => {
+  const emptyDraft: NvrCameraDraft = {
+    name: '',
+    mainUrl: '',
+    mainUrlDirty: true,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const resolved = {
+    device: {
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      manufacturer: 'TP-LINK',
+      model: 'IPC44AW',
+      firmwareVersion: '1.0',
+      serialNumber: 'SN1',
+      suggestedName: 'TP-LINK IPC44AW',
+    },
+    mainUrl: 'rtsp://192.168.31.126:554/stream1',
+    subUrl: 'rtsp://192.168.31.126:554/stream2',
+    profiles: [],
+  };
+  const next = applyOnvifResolveToDraft(emptyDraft, resolved, { username: ' admin ', password: 'secret' });
+  assert.equal(next.name, 'TP-LINK IPC44AW');
+  assert.equal(next.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(next.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  assert.equal(next.mainUsername, 'admin');
+  assert.equal(next.mainPassword, 'secret');
+  assert.equal(next.subUsername, 'admin');
+  assert.equal(next.subPassword, 'secret');
+  assert.equal(next.subCleared, false);
+
+  const probeBody = buildProbeCameraRequestBody(next, null);
+  assert.equal(probeBody.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(probeBody.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  const saveBody = buildSaveCameraRequestBody(next, null);
+  assert.equal(saveBody.name, 'TP-LINK IPC44AW');
+  assert.equal(saveBody.mainUsername, 'admin');
+  assert.equal(saveBody.mainPassword, 'secret');
+});
+
+test('resolveBatchDeviceCredentials prefers per-device overrides and falls back to shared credentials', () => {
+  const shared = { username: ' admin ', password: 'shared-pass' };
+  const overrides = {
+    'cam-b': { username: ' operator ', password: 'custom-pass' },
+  };
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-a', shared, overrides), {
+    username: 'admin',
+    password: 'shared-pass',
+  });
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-b', shared, overrides), {
+    username: 'operator',
+    password: 'custom-pass',
+  });
+});
+
+test('batch partial failure preserves saved outcomes, removes succeeded items, and retries only failed items', () => {
+  const devices = [
+    {
+      id: 'dev-a',
+      ip: '192.168.31.125',
+      port: 80,
+      xaddr: 'http://192.168.31.125/onvif/device_service',
+      name: 'Cam A',
+      manufacturer: 'BrandA',
+      model: 'ModelA',
+      hardware: 'ModelA',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+    {
+      id: 'dev-b',
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      name: 'Cam B',
+      manufacturer: 'BrandB',
+      model: 'ModelB',
+      hardware: 'ModelB',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+  ];
+
+  // Attempt 1: both A and B are selected.
+  let selectedIds = ['dev-a', 'dev-b'];
+  let outcomes = mergePendingBatchOutcomes({}, selectPendingBatchDevices(devices, selectedIds, {}));
+  assert.equal(outcomes['dev-a']?.status, 'pending');
+  assert.equal(outcomes['dev-b']?.status, 'pending');
+
+  // A succeeds -> removed from selectedIds, outcome preserved.
+  const afterA = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-a', {
+    status: 'saved',
+    message: '已添加为「Cam A」',
+  });
+  selectedIds = afterA.selectedIds;
+  outcomes = afterA.outcomes;
+
+  // B fails -> stays in selectedIds with error outcome.
+  const afterB = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-b', {
+    status: 'error',
+    message: '认证失败',
+  });
+  selectedIds = afterB.selectedIds;
+  outcomes = afterB.outcomes;
+
+  assert.deepEqual(selectedIds, ['dev-b']);
+  assert.equal(outcomes['dev-a']?.status, 'saved');
+  assert.equal(outcomes['dev-b']?.status, 'error');
+
+  // Attempt 2 (retry): pending set contains ONLY B, and merging pending preserves A's saved outcome.
+  const retryTargets = selectPendingBatchDevices(devices, selectedIds, outcomes);
+  assert.deepEqual(retryTargets.map((d) => d.id), ['dev-b']);
+  const retryOutcomes = mergePendingBatchOutcomes(outcomes, retryTargets);
+  assert.equal(retryOutcomes['dev-a']?.status, 'saved');
+  assert.equal(retryOutcomes['dev-a']?.message, '已添加为「Cam A」');
+  assert.equal(retryOutcomes['dev-b']?.status, 'pending');
+
+  // Even if dev-a were still in selectedIds, selectPendingBatchDevices excludes saved items.
+  assert.deepEqual(
+    selectPendingBatchDevices(devices, ['dev-a', 'dev-b'], outcomes).map((d) => d.id),
+    ['dev-b'],
+  );
+
+  // Action resolution after A succeeded and B failed:
+  const devC = {
+    id: 'dev-c',
+    ip: '192.168.31.127',
+    port: 80,
+    xaddr: 'http://192.168.31.127/onvif/device_service',
+    name: 'Cam C',
+    manufacturer: 'BrandC',
+    model: 'ModelC',
+    hardware: 'ModelC',
+    source: 'ws-discovery',
+    alreadyAdded: false,
+    existingCameraId: null,
+    existingCameraName: null,
+  };
+  const allDevices = [...devices, devC];
+
+  // 1) Only failed B selected -> retry-only batch action (1 device).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: true, count: 1 },
+  );
+
+  // 2) Uncheck B and select untried C -> single-device resolve/prefill flow, not retry.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-c'], outcomes), outcomes),
+    { mode: 'single', isRetryOnly: false, count: 1 },
+  );
+
+  // 3) Mixed selection (failed B + untried C) -> normal batch add (not retry-only).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: false, count: 2 },
+  );
+
+  // 4) Multiple failed devices selected -> retry-only batch action.
+  const bothFailedOutcomes = {
+    ...outcomes,
+    'dev-c': { status: 'error' as const, message: '超时' },
+  };
+  assert.deepEqual(
+    resolveOnvifSelectionAction(
+      selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], bothFailedOutcomes),
+      bothFailedOutcomes,
+    ),
+    { mode: 'batch', isRetryOnly: true, count: 2 },
+  );
+
+  // 5) In-flight retry of single failed B (status transitioned to pending) keeps batch mode.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(retryTargets, retryOutcomes, 'batch'),
+    { mode: 'batch', isRetryOnly: false, count: 1 },
+  );
+});
+
+test('buildSaveCameraRequestBody serializes per-camera retentionDays override and blank reset', () => {
+  const baseDraft = {
+    name: '客厅',
+    mainUrl: 'rtsp://192.168.31.120:554/stream1',
+    mainUrlDirty: true,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const withOverride = buildSaveCameraRequestBody({ ...baseDraft, retentionDays: '14' }, null);
+  assert.equal(withOverride.retentionDays, 14);
+
+  const cleared = buildSaveCameraRequestBody({ ...baseDraft, retentionDays: '' }, null);
+  assert.equal(cleared.retentionDays, null);
+});
+
+test('findAdjacentMotionEvent steps to previous and next motion events with boundary checks', async () => {
+  const { findAdjacentMotionEvent } = await import('../workbenches/nvr/nvrTimelineWindow');
+  const events: Array<[number, number]> = [
+    [100_000, 120_000],
+    [200_000, 230_000],
+    [300_000, 315_000],
+  ];
+  assert.equal(findAdjacentMotionEvent([], 150_000, 'next'), null);
+  assert.equal(findAdjacentMotionEvent(events, 50_000, 'prev'), null);
+  assert.equal(findAdjacentMotionEvent(events, 50_000, 'next'), 100_000);
+  assert.equal(findAdjacentMotionEvent(events, 100_000, 'next'), 200_000);
+  assert.equal(findAdjacentMotionEvent(events, 200_000, 'prev'), 100_000);
+  assert.equal(findAdjacentMotionEvent(events, 200_000, 'next'), 300_000);
+  assert.equal(findAdjacentMotionEvent(events, 300_000, 'next'), null);
+  assert.equal(findAdjacentMotionEvent(events, 350_000, 'prev'), 300_000);
 });

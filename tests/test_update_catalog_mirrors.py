@@ -9,12 +9,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hub.manifest import load_verified_catalog
-from hub.signing import ensure_signing_key
-from scripts.build_catalog import build_plugin_bundle
-from scripts.prepare_catalog_branch import make_candidate, make_mirrors_candidate, verify_mirrors_candidate
+from hub.manifest import MANIFEST_FORMAT_COMPAT, MANIFEST_FORMAT_DECLARATIVE, load_verified_catalog
+from scripts.prepare_catalog_branch import (
+    entry_from_asset,
+    make_batch_candidate,
+    make_candidate,
+    make_mirrors_candidate,
+    verify_mirrors_candidate,
+)
 from scripts.update_catalog_mirrors import prepare_mirrors_update, publish_mirrors_update
-from tests._helpers import REPO_ROOT
+from tests._helpers import full_catalog_fixture, full_declarative_catalog_fixture
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -25,19 +29,18 @@ class UpdateCatalogMirrorsTest(unittest.TestCase):
     def test_make_and_verify_mirrors_candidate_preserves_plugins_and_supports_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            priv, pub = work / "priv.pem", work / "pub.pem"
-            ensure_signing_key(priv, pub, create=True)
-
-            adapter = work / "adapter"
-            shutil.copytree(REPO_ROOT / "adapters/devicemanager", adapter)
-            spec = json.loads((adapter / "spec.json").read_text(encoding="utf-8"))
-            built = work / "built"
-            entry = build_plugin_bundle(adapter, built, priv, release_tag=f"plugin-devicemanager-v{spec['version']}")
+            compat_src, pub, priv = full_catalog_fixture()
+            compat_doc = json.loads((compat_src / "catalog.json").read_text(encoding="utf-8"))
+            pkg = next(p for p in compat_doc["packages"] if p["id"] == "devicemanager")
+            asset = compat_src / "bundles" / pkg["assetName"]
+            entry, _ = entry_from_asset(
+                asset, pkg["releaseTag"], pub, pkg["channel"], manifest_format=MANIFEST_FORMAT_COMPAT
+            )
             cat1 = work / "cat1"
             make_candidate(
                 current=None,
                 entry=entry,
-                asset=built / "bundles" / entry["assetName"],
+                asset=asset,
                 tag=entry["releaseTag"],
                 public_key=pub,
                 signing_key=priv,
@@ -92,19 +95,18 @@ class UpdateCatalogMirrorsTest(unittest.TestCase):
     def test_prepare_and_publish_mirrors_update_advances_catalog_branch_and_guards_race(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            priv, pub = work / "priv.pem", work / "pub.pem"
-            ensure_signing_key(priv, pub, create=True)
-
-            adapter = work / "adapter"
-            shutil.copytree(REPO_ROOT / "adapters/devicemanager", adapter)
-            spec = json.loads((adapter / "spec.json").read_text(encoding="utf-8"))
-            built = work / "built"
-            entry = build_plugin_bundle(adapter, built, priv, release_tag=f"plugin-devicemanager-v{spec['version']}")
+            compat_src, pub, priv = full_catalog_fixture()
+            compat_doc = json.loads((compat_src / "catalog.json").read_text(encoding="utf-8"))
+            pkg = next(p for p in compat_doc["packages"] if p["id"] == "devicemanager")
+            asset = compat_src / "bundles" / pkg["assetName"]
+            entry, _ = entry_from_asset(
+                asset, pkg["releaseTag"], pub, pkg["channel"], manifest_format=MANIFEST_FORMAT_COMPAT
+            )
             cat = work / "initial-cat"
             make_candidate(
                 current=None,
                 entry=entry,
-                asset=built / "bundles" / entry["assetName"],
+                asset=asset,
                 tag=entry["releaseTag"],
                 public_key=pub,
                 signing_key=priv,
@@ -148,3 +150,133 @@ class UpdateCatalogMirrorsTest(unittest.TestCase):
 
             # Re-publishing the same stage when catalog is already updated returns False (idempotent).
             self.assertFalse(publish_mirrors_update(mirrors=new_mirrors, input_dir=staged, repo_dir=repo, public_key=pub))
+
+            # Non-existent catalog-v2 must not be staged or created by mirror maintenance.
+            self.assertFalse((staged / "base-v2.txt").exists())
+            self.assertFalse((staged / "catalog-v2").exists())
+            self.assertEqual(_git(repo, "ls-remote", "--refs", "origin", "refs/heads/catalog-v2"), "")
+
+    @unittest.skipUnless(shutil.which("git") is not None, "git executable required")
+    def test_prepare_and_publish_mirrors_update_syncs_existing_catalog_v2_and_preserves_empty_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            compat_src, pub, priv = full_catalog_fixture()
+            decl_src, _, _ = full_declarative_catalog_fixture()
+
+            def _build_two_plugin_catalog(
+                src_dir: Path, out_dir: Path, *, manifest_format: str, tag: str
+            ) -> list[str]:
+                doc = json.loads((src_dir / "catalog.json").read_text(encoding="utf-8"))
+                by_id = {p["id"]: p for p in doc["packages"]}
+                items = []
+                for pid in ("devicemanager", "webdav"):
+                    pkg = by_id[pid]
+                    asset = src_dir / "bundles" / pkg["assetName"]
+                    entry, _ = entry_from_asset(
+                        asset, tag, pub, pkg["channel"], manifest_format=manifest_format
+                    )
+                    items.append((entry, asset))
+                make_batch_candidate(
+                    current=None,
+                    items=items,
+                    tag=tag,
+                    public_key=pub,
+                    signing_key=priv,
+                    output=out_dir,
+                    manifest_format=manifest_format,
+                )
+                return sorted(entry["id"] for entry, _ in items)
+
+            compat_cat = work / "compat-cat"
+            compat_ids = _build_two_plugin_catalog(
+                compat_src, compat_cat, manifest_format=MANIFEST_FORMAT_COMPAT, tag="plugins"
+            )
+            decl_cat = work / "decl-cat"
+            decl_ids = _build_two_plugin_catalog(
+                decl_src, decl_cat, manifest_format=MANIFEST_FORMAT_DECLARATIVE, tag="plugins-v2"
+            )
+
+            # Simulate synthetic drift: compat catalog explicitly cleared to [], while catalog-v2 still has 3 defaults.
+            compat_cleared = work / "compat-cleared"
+            make_mirrors_candidate(
+                current=compat_cat,
+                github_mirrors=[],
+                public_key=pub,
+                signing_key=priv,
+                output=compat_cleared,
+                manifest_format=MANIFEST_FORMAT_COMPAT,
+            )
+
+            bare = work / "origin.git"
+            _git(work, "init", "--bare", str(bare))
+            repo = work / "repo"
+            _git(work, "clone", str(bare), str(repo))
+            _git(repo, "config", "user.name", "Tester")
+            _git(repo, "config", "user.email", "tester@example.invalid")
+
+            for branch, src in (("catalog", compat_cleared), ("catalog-v2", decl_cat)):
+                _git(repo, "checkout", "--orphan", branch)
+                _git(repo, "rm", "-rf", "--ignore-unmatch", ".")
+                shutil.copytree(src, repo, dirs_exist_ok=True)
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", f"initial {branch}")
+                _git(repo, "push", "origin", branch)
+
+            def _read_remote(branch: str, target: Path) -> dict:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "icons").mkdir(exist_ok=True)
+                for line in _git(repo, "ls-tree", "-r", "--name-only", f"origin/{branch}").splitlines():
+                    dest = target / line
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(subprocess.check_output(["git", "show", f"origin/{branch}:{line}"], cwd=repo))
+                return load_verified_catalog(target, pub)
+
+            # 1. Clearing mirrors to [] refreshes drifted catalog-v2 while keeping compat [] and both plugin lists.
+            staged_clear = work / "staged-clear"
+            prepare_mirrors_update(
+                mirrors=[],
+                signing_key=priv,
+                output=staged_clear,
+                repo_dir=repo,
+                public_key=pub,
+                allow_custom_key=True,
+            )
+            self.assertTrue((staged_clear / "base-v2.txt").is_file())
+            self.assertTrue((staged_clear / "catalog-v2" / "catalog.json").is_file())
+            self.assertTrue(
+                publish_mirrors_update(mirrors=[], input_dir=staged_clear, repo_dir=repo, public_key=pub)
+            )
+            doc_compat = _read_remote("catalog", work / "export-compat-1")
+            doc_v2 = _read_remote("catalog-v2", work / "export-v2-1")
+            self.assertEqual(doc_compat["githubMirrors"], [])
+            self.assertEqual(doc_v2["githubMirrors"], [])
+            self.assertEqual(doc_v2.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+            self.assertNotIn("manifestFormat", doc_compat)
+            self.assertEqual(sorted(p["id"] for p in doc_compat["packages"]), compat_ids)
+            self.assertEqual(sorted(p["id"] for p in doc_v2["packages"]), decl_ids)
+
+            # Re-publishing the same stage is idempotent (returns False).
+            self.assertFalse(
+                publish_mirrors_update(mirrors=[], input_dir=staged_clear, repo_dir=repo, public_key=pub)
+            )
+
+            # 2. Updating to a custom mirror list updates both branches consistently and preserves plugins.
+            custom = ["https://fast-one.example"]
+            staged_custom = work / "staged-custom"
+            prepare_mirrors_update(
+                mirrors=custom,
+                signing_key=priv,
+                output=staged_custom,
+                repo_dir=repo,
+                public_key=pub,
+                allow_custom_key=True,
+            )
+            self.assertTrue(
+                publish_mirrors_update(mirrors=custom, input_dir=staged_custom, repo_dir=repo, public_key=pub)
+            )
+            doc_compat2 = _read_remote("catalog", work / "export-compat-2")
+            doc_v2_2 = _read_remote("catalog-v2", work / "export-v2-2")
+            self.assertEqual(doc_compat2["githubMirrors"], custom)
+            self.assertEqual(doc_v2_2["githubMirrors"], custom)
+            self.assertEqual(sorted(p["id"] for p in doc_compat2["packages"]), compat_ids)
+            self.assertEqual(sorted(p["id"] for p in doc_v2_2["packages"]), decl_ids)

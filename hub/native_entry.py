@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import http.client
 import json
 import os
@@ -16,8 +15,9 @@ import sys
 from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Mapping, NamedTuple
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from typing import Any, BinaryIO, NamedTuple
+from collections.abc import Mapping
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .deploy_lock import (
     _list_valid_managed_plugin_ids,
@@ -26,24 +26,29 @@ from .deploy_lock import (
 )
 from .installer import HubInstaller
 from .installer_primitives import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE, _atomic_write_file_bytes
-from .log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES, cleanup_service_logs
-from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
+from .log_utils import HUB_CORE_LOG_FILENAMES, HUB_OWN_LOG_SERVICES, cleanup_service_logs
+from .manifest import (
+    LEGACY_V16_MANIFEST_FALLBACKS,
+    MAX_PACKAGE_BYTES,
+    PLUGIN_ID_RE,
+    RESERVED_FIRST_PARTY_PROJECTION_IDS,
+    RESERVED_FIRST_PARTY_PROJECTION_KEYS,
+    resolve_manifest_bridge,
+    resolve_manifest_lan_routing,
+)
 from .native_paths import (
     BASE,
     EXTERNAL_PROJECTION_PATTERN,
-    MANAGED_APP_BRIDGES,
-    MANAGED_APP_PROJECTION_IDS,
-    MANAGED_APP_PROJECTION_KEYS,
-    NATIVE_PROJECTION_FILE,
-    NATIVE_PROJECTION_PREFIX,
+    NATIVE_PROJECTION_FILE as NATIVE_PROJECTION_FILE,
+    NATIVE_PROJECTION_PREFIX as NATIVE_PROJECTION_PREFIX,
     PROJECTION_KEY_TO_APP_ID,
     TRUSTED_PUBLIC_KEY_FILE,
     WEB_APP_PROJECTION_PATTERN,
     WEBAPP_PROXY_SOCKET,
     _norm_uid,
     build_plugin_projection_descriptor,
-    hub_log_dir,
-    hub_log_settings_path,
+    hub_log_dir as hub_log_dir,
+    hub_log_settings_path as hub_log_settings_path,
     plugin_projection_key,
     plugin_socket_path,
     socket_bridge_enabled,
@@ -76,26 +81,7 @@ ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     (None, '/api/install/preview'): MAX_PACKAGE_BYTES,
     (None, '/api/web-apps/create'): 1024 * 1024,
     (None, '/api/web-apps/update'): 1024 * 1024,
-    ('pcbackup', '/api/companion/exchange'): 16384,
-    ('pcbackup', '/api/companion/heartbeat'): 262144,
-    ('pcbackup', '/api/companion/job-state'): 131072,
-    ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
-    ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
-    ('pcbackup', '/api/jobs/commit'): 65536,
-    ('webdav', '/api/connections'): 80 * 1024,
-    ('dockerctl', '/api/compose/up'): 256 * 1024,
-    ('nvr', '/api/snapshots/prepare-download'): 8 * 1024 * 1024,
 }
-PCBACKUP_COMPANION_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ('POST', '/api/companion/exchange'),
-    ('POST', '/api/companion/heartbeat'),
-    ('GET', '/api/companion/jobs'),
-    ('GET', '/api/jobs/session'),
-    ('POST', '/api/jobs/plan'),
-    ('POST', '/api/jobs/chunk'),
-    ('POST', '/api/jobs/commit'),
-    ('POST', '/api/companion/job-state'),
-})
 ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'target',
     'connectionId',
@@ -124,37 +110,29 @@ def _is_valid_gateway_token(token: str) -> bool:
     return len(token) >= 20 and all(0x20 < ord(ch) < 0x7F for ch in token)
 
 
-def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> str:
+def _sanitize_forwarded_query(
+    raw_query: str,
+    *,
+    app_id: str | None = None,
+    bridge_cfg: Mapping[str, Any] | None = None,
+) -> str:
     if not raw_query:
         return ''
     pairs = parse_qsl(raw_query, keep_blank_values=True)
-    if app_id is not None and app_id not in MANAGED_APP_BRIDGES:
+    if app_id is not None and bridge_cfg is None:
+        bridge_cfg = resolve_manifest_bridge(None, app_id=app_id)
+    if app_id is not None and not bridge_cfg.get('isLegacyFirstPartyBridge'):
         # page_request has already resolved this app from the installed Unix HTTP entry.
         pairs = [
             (k, v) for k, v in pairs
             if k and not _has_control_chars(k) and k.strip().lower() not in FIRMWARE_QUERY_CREDENTIALS
         ]
     else:
-        allowed = ALLOWED_BRIDGE_QUERY_KEYS | (
-            {'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at', 'filename'}
-            if app_id == 'nvr'
-            else set()
-        )
+        extra_keys = bridge_cfg.get('extraQueryKeys', frozenset()) if bridge_cfg else frozenset()
+        allowed = ALLOWED_BRIDGE_QUERY_KEYS | extra_keys
         pairs = [(k, v) for k, v in pairs if k in allowed]
     return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
 
-
-MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
-    'nvr': '/data/plugin/nvr',
-    'devicemanager': '/data/plugin/xiaomi-device-manager',
-    'dockerctl': '/data/plugin/dockerctl',
-    'pcbackup': '/data/plugin/pcbackup',
-    'motrix': '/data/plugin/motrix',
-    'webdav': '/data/plugin/webdav',
-    'qbittorrent': '/data/plugin/qbittorrent',
-    '115sync': '/data/plugin/115-sync',
-    'aliyundrivesync': '/data/plugin/aliyundrive-sync',
-}
 
 
 def _resolve_plugin_proxy_token_file(
@@ -351,7 +329,7 @@ def render_nginx(user_id: str) -> str:
 }}''')
     keys_alt = '|'.join((
         'pluginhub',
-        *MANAGED_APP_PROJECTION_KEYS.values(),
+        *RESERVED_FIRST_PARTY_PROJECTION_KEYS.values(),
         EXTERNAL_PROJECTION_PATTERN,
         WEB_APP_PROJECTION_PATTERN,
     ))
@@ -537,7 +515,9 @@ def _load_bridged_app_runtime(
     elif isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root):
         effective_release_root = raw_rel_root
     else:
-        effective_release_root = MANAGED_APP_RELEASE_ROOTS[app_id]
+        effective_release_root = str(
+            LEGACY_V16_MANIFEST_FALLBACKS.get(app_id, {}).get('releaseRoot') or f'/data/plugin/{app_id}'
+        )
     plugin_tok_file = _resolve_plugin_proxy_token_file(
         state_dir,
         effective_release_root,
@@ -654,7 +634,7 @@ def page_request(
     owner = str(access['user_id'])
     owner_u = _norm_uid(owner)
     owner_num = owner_u.lstrip('u')
-    proj_alt = '|'.join((*MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN, WEB_APP_PROJECTION_PATTERN))
+    proj_alt = '|'.join((*RESERVED_FIRST_PARTY_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN, WEB_APP_PROJECTION_PATTERN))
     match = re.fullmatch(
         r'(/plugin/(' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/(pluginhub|' + proj_alt + r'))(/.*)?',
         path,
@@ -678,6 +658,8 @@ def page_request(
     app_id: str | None = None
     app_manifest: dict[str, Any] | None = None
     app_proxy_token: str | None = None
+    bridge_cfg: dict[str, Any] | None = None
+    lan_cfg: dict[str, Any] | None = None
     web_app_card: dict[str, Any] | None = None
     is_web_app = bool(re.fullmatch(WEB_APP_PROJECTION_PATTERN, entry_key))
     is_direct_projection = entry_key != 'pluginhub' and not is_web_app
@@ -731,10 +713,13 @@ def page_request(
             return err_resp or (404, [], b'Plugin is not installed')
         if is_direct_projection and plugin_projection_key(app_id, app_manifest) != entry_key:
             return 404, [], b'Plugin native entry changed'
-        ui_key = app_id
-        socket_path = plugin_socket_path(app_id)
-        if app_id in MANAGED_APP_BRIDGES:
-            ui_key, _, session_header, cookie_name = MANAGED_APP_BRIDGES[app_id]
+        bridge_cfg = resolve_manifest_bridge(app_manifest, app_id=app_id)
+        lan_cfg = resolve_manifest_lan_routing(app_manifest, app_id=app_id)
+        ui_key = bridge_cfg['uiKey']
+        socket_path = plugin_socket_path(app_id, app_manifest)
+        if bridge_cfg['isLegacyFirstPartyBridge']:
+            session_header = bridge_cfg['sessionHeader']
+            cookie_name = bridge_cfg['sessionCookie']
         else:
             if len(query.encode('utf-8')) > MAX_EXTENSION_QUERY_BYTES:
                 return 414, [], b'Query string too long'
@@ -743,16 +728,18 @@ def page_request(
                 socket_path = str(nas_root / socket_path.lstrip('/'))
         backend_prefix = f'/plugin/{owner_u}/{ui_key}'
     if subpath == '/' and not path.endswith('/'):
-        safe_query = _sanitize_forwarded_query(query, app_id=app_id)
+        safe_query = _sanitize_forwarded_query(query, app_id=app_id, bridge_cfg=bridge_cfg)
         loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
-    if app_id == 'nvr' and subpath.startswith('/media/'):
+    media_relay = lan_cfg.get('mediaRelay') if lan_cfg else None
+    if media_relay and subpath.startswith(media_relay['pathPrefix']):
         return 403, [], b'Media gateway required'
-    if method not in ('GET', 'POST'):
+    if method not in ('GET', 'HEAD', 'POST'):
         return 405, [], b'Method not allowed'
     if companion_auth_mode:
-        if lan_market_prefix is None or is_direct_projection or app_id != 'pcbackup' or (method, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+        allowed_companion = bridge_cfg['companionRoutes'] if bridge_cfg else frozenset()
+        if lan_market_prefix is None or is_direct_projection or (method, subpath) not in allowed_companion:
             return (
                 403,
                 [('Content-Type', 'application/json; charset=utf-8')],
@@ -775,10 +762,16 @@ def page_request(
         length = int(raw_len)
     else:
         length = 0
-    max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else 0
+    if method == 'POST':
+        if app_id is not None and bridge_cfg is not None:
+            max_body = bridge_cfg['routeMaxBodyBytes'].get(subpath, DEFAULT_MAX_BODY_BYTES)
+        else:
+            max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES)
+    else:
+        max_body = 0
     if length < 0:
         return 400, [], b'Invalid Content-Length'
-    if method == 'GET' and length > 0:
+    if method in ('GET', 'HEAD') and length > 0:
         return 400, [], b'GET requests must not include a body'
     if length > max_body:
         return 413, [], b'Request too large'
@@ -823,9 +816,12 @@ def page_request(
     headers = {'X-Xiaomi-Authenticated-User': forwarded_account, **verified_gateway_headers}
     if is_web_app:
         headers['X-Xiaomi-Webapp-Public-Prefix'] = public_prefix
-    if app_id == 'nvr':
-        headers['X-Xiaomi-Nvr-Entry'] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
-        headers['X-Xiaomi-Nvr-Prefix'] = public_prefix
+    if bridge_cfg and bridge_cfg['injectEntryHeaders']:
+        entry_hdrs = bridge_cfg['injectEntryHeaders']
+        if entry_hdrs.get('entry'):
+            headers[entry_hdrs['entry']] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
+        if entry_hdrs.get('prefix'):
+            headers[entry_hdrs['prefix']] = public_prefix
     if app_id is not None:
         effective_proxy_token = app_proxy_token or ''
     else:
@@ -853,7 +849,7 @@ def page_request(
             if ct_val:
                 headers['Content-Type'] = ct_val
     else:
-        if app_id == 'pcbackup':
+        if bridge_cfg and bridge_cfg['injectLanTlsHeaders']:
             cert_fp = _read_lan_tls_cert_sha256(nas_root, cert_path=lan_tls_cert_path)
             if cert_fp:
                 headers['X-Xiaomi-LAN-TLS-Cert-SHA256'] = cert_fp
@@ -861,7 +857,12 @@ def page_request(
         cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
         if cookie_val is not None:
             headers['Cookie'] = cookie_name + '=' + cookie_val
-        forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')] if session_header else []
+        forward_header_map = [
+            ('HTTP_ACCEPT_ENCODING', 'Accept-Encoding'),
+            ('HTTP_IF_NONE_MATCH', 'If-None-Match'),
+        ]
+        if session_header:
+            forward_header_map.extend([session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')])
         if method == 'POST':
             forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
         for cgi_name, header in forward_header_map:
@@ -874,7 +875,7 @@ def page_request(
             return 400, [('Content-Type', 'application/json')], b'{"ok":false,"errorCode":"INVALID_REQUEST"}'
         forwarded_query = urlencode(options)
     else:
-        forwarded_query = _sanitize_forwarded_query(query, app_id=app_id)
+        forwarded_query = _sanitize_forwarded_query(query, app_id=app_id, bridge_cfg=bridge_cfg)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     is_upload = app_id is None and method == 'POST' and subpath == '/api/install/preview'
     if is_upload:
@@ -897,17 +898,10 @@ def page_request(
         upstream_timeout = 300
     elif app_id is None and subpath in ('/api/diagnostics', '/api/diagnostics/prepare-download'):
         upstream_timeout = 85
-    elif app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
-        upstream_timeout = 1815
     elif app_id is None and subpath in ('/api/install', '/api/uninstall', '/api/plugin/clean-data'):
         upstream_timeout = 85
-    elif app_id == 'dockerctl' and subpath in (
-        '/api/images/pull',
-        '/api/compose/up',
-        '/api/containers/upgrade',
-        '/api/containers/upgrade/recover',
-    ):
-        upstream_timeout = 75
+    elif bridge_cfg and subpath in bridge_cfg['routeTimeouts']:
+        upstream_timeout = bridge_cfg['routeTimeouts'][subpath]
     else:
         upstream_timeout = 60
     connection = UnixConnection('localhost', timeout=upstream_timeout, socket_path=socket_path)
@@ -916,6 +910,10 @@ def page_request(
         response = connection.getresponse()
         allowed = {
             'content-type',
+            'content-encoding',
+            'cache-control',
+            'etag',
+            'vary',
             'set-cookie',
             'location',
             'retry-after',
@@ -936,7 +934,7 @@ def page_request(
                 if is_web_app and not v.startswith(cookie_name + '='):
                     continue
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
-                if app_id == 'nvr' and '; Secure' in v:
+                if bridge_cfg and bridge_cfg['partitionedSecureCookies'] and '; Secure' in v:
                     v = v.replace('SameSite=Strict', 'SameSite=None; Partitioned')
             elif kl == 'location' and (
                 v == backend_prefix
@@ -947,9 +945,15 @@ def page_request(
             response_headers.append((k, v))
         raw_ct = next((v for k, v in response_headers if k.lower() == 'content-type'), '').lower()
         ct_media = raw_ct.split(';', 1)[0].strip()
+        has_content_encoding = any(k.lower() == 'content-encoding' for k, _ in response_headers)
         body = response.read()
-        if ct_media in ('text/html', 'application/xhtml+xml') or (
-            not ct_media and body.lstrip().startswith(b'<')
+        if (
+            response.status != 304
+            and not has_content_encoding
+            and (
+                ct_media in ('text/html', 'application/xhtml+xml')
+                or (not ct_media and body.lstrip().startswith(b'<'))
+            )
         ):
             body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
             body = body.replace(b'__PLUGIN_MARKET_PATH__', (market_prefix + '/').encode())
@@ -977,14 +981,20 @@ def cgi_main() -> None:
         status, headers, body = 504, [], b'Community market request timed out'
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
-    output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
     safe_headers = [
         (name, value)
         for name, value in headers
         if not _has_control_chars(str(name)) and not _has_control_chars(str(value))
     ]
+    has_cache_control = any(str(name).lower() == 'cache-control' for name, _ in safe_headers)
+    output = f'Status: {status}\r\n'.encode()
+    if not has_cache_control:
+        output += b'Cache-Control: no-store\r\n'
     output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in safe_headers)
-    sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+    if int(status) in (204, 304):
+        sys.stdout.buffer.write(output + b'\r\n')
+    else:
+        sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
 def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
@@ -1076,13 +1086,13 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     entry = entry_descriptor(runtime_version)
     entry['desktopLaunchers'] = [
         {
-            'id': MANAGED_APP_PROJECTION_IDS[package['id']],
-            'plugin': MANAGED_APP_PROJECTION_KEYS[package['id']],
+            'id': RESERVED_FIRST_PARTY_PROJECTION_IDS[package['id']],
+            'plugin': RESERVED_FIRST_PARTY_PROJECTION_KEYS[package['id']],
             'name': package['name'],
             'icon': package['icon'],
         }
         for package in catalog_packages
-        if package['id'] in MANAGED_APP_PROJECTION_IDS and package.get('firstPartySocketBridge') is True
+        if package['id'] in RESERVED_FIRST_PARTY_PROJECTION_IDS and package.get('firstPartySocketBridge') is True
     ]
     atomic_write_json(base / 'native-entry.json', entry, mode=0o644)
     proj_file = base / 'native-projections.json'
@@ -1348,9 +1358,20 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         trust_anchor_target.unlink(missing_ok=True)
     try:
         base_dir, resolved_root = _assert_base_path_safe(root, action_label='cleaning Hub logs')
+        if no_managed_plugins:
+            log_services: set[str] = set(HUB_CORE_LOG_FILENAMES.keys())
+            logs_dir = base_dir / 'logs'
+            if not logs_dir.is_symlink() and logs_dir.is_dir():
+                for entry in logs_dir.iterdir():
+                    if entry.name.endswith('.log'):
+                        log_services.add(entry.name[:-4])
+                    elif entry.name.endswith('.log.1'):
+                        log_services.add(entry.name[:-6])
+        else:
+            log_services = set(HUB_OWN_LOG_SERVICES)
         cleanup_service_logs(
             base_dir / 'logs',
-            SERVICE_LOG_FILENAMES.keys() if no_managed_plugins else HUB_OWN_LOG_SERVICES,
+            log_services,
             remove_empty_dir=no_managed_plugins,
             stop_at=resolved_root,
         )

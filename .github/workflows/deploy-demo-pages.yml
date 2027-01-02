@@ -9,10 +9,13 @@ on:
       - 'demo/**'
       - 'assets/icons/**'
       - 'hub/web/icon.png'
+      - 'hub/web/theme-init.js'
       - 'adapters/qbittorrent/licenses/qbittorrent-tray.svg'
       - 'adapters/motrix/assets/motrix.png'
       - 'package.json'
       - 'package-lock.json'
+      - 'eslint.config.mjs'
+      - 'vite.config.mts'
       - '.nvmrc'
       - '.github/workflows/deploy-demo-pages.yml'
   pull_request:
@@ -21,10 +24,13 @@ on:
       - 'demo/**'
       - 'assets/icons/**'
       - 'hub/web/icon.png'
+      - 'hub/web/theme-init.js'
       - 'adapters/qbittorrent/licenses/qbittorrent-tray.svg'
       - 'adapters/motrix/assets/motrix.png'
       - 'package.json'
       - 'package-lock.json'
+      - 'eslint.config.mjs'
+      - 'vite.config.mts'
       - '.nvmrc'
       - '.github/workflows/deploy-demo-pages.yml'
   workflow_dispatch:
@@ -39,6 +45,7 @@ concurrency:
 jobs:
   verify-demo:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,6 +59,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
+
+      - name: Run frontend lint (ESLint)
+        run: npm run lint
 
       - name: Typecheck and build interactive demo
         run: npm run typecheck:demo && npm run build:demo
@@ -74,6 +84,7 @@ jobs:
       id-token: write
       contents: read
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

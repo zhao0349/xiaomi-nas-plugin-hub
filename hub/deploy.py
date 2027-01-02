@@ -20,7 +20,8 @@ import tempfile
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable
 
 try:
     import fcntl
@@ -34,7 +35,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from . import log_utils, native_entry
 from .deploy_lock import (
-    DEPLOY_LOCK_POSIX,
+    DEPLOY_LOCK_POSIX as DEPLOY_LOCK_POSIX,
     HUB_BASE_POSIX,
     DeployError,
     _deploy_lock,
@@ -46,15 +47,15 @@ from .deploy_lock import (
 from .installer import HubInstaller
 from .installer_primitives import (
     EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
-    SOURCE_PUBLISHER_FILE,
+    SOURCE_PUBLISHER_FILE as SOURCE_PUBLISHER_FILE,
     HubError,
     _atomic_write_file_bytes,
     _mkdir_traversable,
     _remove_path,
     _replace_tree_or_file,
 )
-from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
-from .registry import RegistryError, atomic_write_json
+from .manifest import copy_catalog_index, verify_signed_catalog_dir
+from .registry import RegistryError
 from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
@@ -1063,7 +1064,7 @@ def deploy_repair(
     resolved_root, isolated_root = _validate_root(root)
     effective_execute_system = False if isolated_root else bool(execute_system)
 
-    preflight = _run_preflight_or_raise(resolved_root, uid)
+    _run_preflight_or_raise(resolved_root, uid)
 
     installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
     anchor_res = resolve_and_verify_trust_anchor(

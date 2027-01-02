@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard';
 import type { UpsSnapshot } from '../lib/deviceManagerState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { useToast } from './NotificationCenterProvider';
@@ -190,16 +191,14 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
   };
   const copyCode = async () => {
     if (!identity) return;
-    try {
-      await navigator.clipboard.writeText(identity.id);
+    const copied = await copyTextToClipboard(identity.id, { focusAnchor: codeInput.current });
+    if (copied) {
       toast('已复制本机配对码。');
-    } catch {
-      codeInput.current?.focus();
-      codeInput.current?.select();
-      let copied = false;
-      try { copied = document.execCommand('copy'); } catch { /* The selected code can be copied manually. */ }
-      toast(copied ? '已复制本机配对码。' : '配对码已选中，请按 Ctrl+C 复制。');
+      return;
     }
+    codeInput.current?.focus();
+    codeInput.current?.select();
+    toast('配对码已选中，请按 Ctrl+C 复制。');
   };
   const status = WINDOWS_STATUS[identity && paused ? 'paused' : identity && hidden ? 'hidden' : connection];
   return (

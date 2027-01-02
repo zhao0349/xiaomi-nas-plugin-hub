@@ -9,11 +9,11 @@ import logging
 import math
 import random
 import re
-import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import log_utils
 from .deploy_lock import _deploy_lock
@@ -289,7 +289,7 @@ def probe_plugin_healthz(
             "deferReason": reason,
             "lastUserActivityAt": last_act,
         }
-    except (OSError, http.client.HTTPException, TimeoutError, ValueError, socket.timeout):
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError):
         return {
             "reachable": False,
             "deferUpdate": True,

@@ -4,11 +4,12 @@ import type { NvrPlaybackClip } from '../../lib/nvrContinuousPlayback';
 
 interface Props {
   clip: NvrPlaybackClip | null;
+  cameraName?: string;
   playing: boolean;
   rate: number;
   muted: boolean;
-  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
-  playerRef: React.MutableRefObject<NvrVideoPlayerHandle | null>;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  playerRef: React.RefObject<NvrVideoPlayerHandle | null>;
   ensureSession: (force?: boolean) => Promise<boolean>;
   onStatusChange: (status: NvrVideoPlayerStatus, detail?: string) => void;
   onProgress: (clip: NvrPlaybackClip, seconds: number) => void;
@@ -19,7 +20,8 @@ interface Props {
 }
 
 export function NvrPlaybackVideo(props: Props) {
-  const { clip, playing, muted, rate, videoRef, playerRef } = props;
+  const { clip, cameraName, playing, muted, rate, videoRef, playerRef } = props;
+  const trimmedCameraName = cameraName?.trim();
   const latest = useRef(props);
   latest.current = props;
 
@@ -71,6 +73,7 @@ export function NvrPlaybackVideo(props: Props) {
 
   useEffect(() => {
     syncPlayState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncPlayState reads latest.current and videoRef; effect is intentionally keyed on playing.
   }, [playing]);
 
   useEffect(() => {
@@ -88,6 +91,7 @@ export function NvrPlaybackVideo(props: Props) {
       ref={videoRef}
       className="hg-nvr-video"
       data-testid="nvr-playback-video"
+      aria-label={trimmedCameraName ? `${trimmedCameraName} 历史回放视频` : '历史回放视频'}
       playsInline
       controls={false}
       preload="auto"

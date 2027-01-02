@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import log_utils
 from .docker_mount_guard import check_and_correct_docker_mount
@@ -22,9 +24,10 @@ from .installer_primitives import (
     _mkdir_traversable,
     _replace_tree_or_file,
 )
-from .manifest import compare_semver, validate_manifest
+from .manifest import compare_semver, resolve_manifest_lifecycle, validate_manifest
 from .native_paths import socket_bridge_enabled
 from .registry import atomic_write_json
+from .security import SecurityBoundaryError
 
 HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
@@ -484,6 +487,27 @@ def deploy_hub_restore_runtime(
         _link_or_copy_dir(hub_release, hub_current)
 
     rendered_unit = installer._render_template(raw_unit).replace("\r\n", "\n")
+    extra_before_units: list[str] = []
+    if installer.state_dir.is_dir() and not installer.state_dir.is_symlink():
+        for st_path in sorted(installer.state_dir.glob("*.json")):
+            if st_path.is_symlink() or not st_path.is_file():
+                continue
+            try:
+                st_data = installer._read_state_file(st_path)
+                st_manifest = st_data.get("manifest")
+                if isinstance(st_manifest, dict) and st_data.get("managed") is True:
+                    lc = resolve_manifest_lifecycle(st_manifest, plugin_id=st_manifest.get("id"))
+                    unit_name = st_manifest.get("service")
+                    if lc["bootRestoreBefore"] and isinstance(unit_name, str) and unit_name not in extra_before_units:
+                        extra_before_units.append(unit_name)
+            except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+                continue
+    if extra_before_units:
+        def _append_before(match: re.Match[str]) -> str:
+            existing = match.group(1).split()
+            additions = [u for u in extra_before_units if u not in existing]
+            return "Before=" + " ".join((*existing, *additions))
+        rendered_unit = re.sub(r"^Before=(.+)$", _append_before, rendered_unit, count=1, flags=re.M)
     restore_unit_target = installer._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
     _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
     raw_cron_tpl = (

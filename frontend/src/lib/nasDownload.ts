@@ -79,6 +79,7 @@ export interface DispatchNasDownloadOptions {
   filename: string;
   browserDownloadUrl?: string | null;
   blob?: Blob | null;
+  prepareBrowserFile?: () => Promise<{ blob: Blob; filename: string }>;
   nativeFile?: NasPreparedNativeFile | null;
   prepareNativeFile?: () => Promise<NasPreparedNativeFile>;
   ctx?: NasDownloadContext | null;
@@ -491,6 +492,7 @@ export function joinAliasRootAndFileServicePath(aliasRoot: string, fileServicePa
     return '';
   }
   const segments = [...cleanAlias.split('/'), ...cleanFile.split('/')].filter(Boolean);
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in path segments
   if (segments.some((part) => part === '.' || part === '..' || /[\x00-\x1f\x7f]/.test(part))) {
     return '';
   }
@@ -865,13 +867,23 @@ export async function dispatchNasDownload(
     };
   }
 
-  if (blob && triggerBrowserBlobDownload(blob, filename, rootWin?.document)) {
+  let browserFile = { blob, filename };
+  if (options.prepareBrowserFile) {
+    try {
+      const prepared = await options.prepareBrowserFile();
+      browserFile = { blob: prepared.blob, filename: prepared.filename || filename };
+    } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : '准备浏览器下载文件失败';
+      return { ok: false, state: 'failed', platform, dispatchedVia: 'none', message, error: message, fallbackBrowserUrl: null };
+    }
+  }
+  if (browserFile.blob && triggerBrowserBlobDownload(browserFile.blob, browserFile.filename, rootWin?.document)) {
     return {
       ok: true,
       state: 'called',
       platform,
       dispatchedVia: 'browser_blob',
-      message: `已保存 ${filename}，请在浏览器下载列表确认完成。`,
+      message: `已请求浏览器保存 ${browserFile.filename}，请在浏览器下载列表确认完成。`,
       error: null,
       fallbackBrowserUrl: null,
     };

@@ -88,6 +88,8 @@ def _adapt_miot_login(script: str) -> str:
         ("async validateToken(){", "buildApiCookies(){",
          "async validateToken(){try{await hubVerifySpeaker(this,$i);return true}"
          "catch(err){this.hubValidationDenied=err.message===\"QR_HTTP_401\";return false}}"),
+        ("async setToken(e,t,i){", "async startQRCodeLogin(e){",
+         "async setToken(e,t,i,c,d){return hubSetToken(this,new ke,gi,$i,t,i,c,d)}"),
         ("async startQRCodeLogin(e){", "async getAuthStatus(e){",
          "async startQRCodeLogin(e){return hubStartQr(this,e,new Sa)}"
          "async pollQRCode(e){return hubPollQrLogin(this,e)}"),
@@ -159,11 +161,13 @@ def _adapt_miot_login(script: str) -> str:
         ("let o=e;return r.setOnTokenExpired(async()=>this.handleTokenExpired(o)),"
          "this.accountManager.setMinaClient(e,r),await this.accountManager.setAccountLoggedIn(e,r.getTokenInfo()),!0",
          "return this.setupMinaClient(e,r.getTokenInfo(),undefined,{epoch,cached:i})"),
-        ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass,expected){"),
+        ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass,expected,method){"),
         ("this.accountManager.setMinaClient(e,i),await this.accountManager.setAccountLoggedIn(e,t)",
          "i.hubCurrent=()=>this.accountManager.getMinaClient(e);"
          "return hubSaveQrAccount(this.configManager,e,t,qrPass,expected,committed=>{"
-         "i.updateTokenInfo(committed);this.accountManager.setMinaClient(e,i);if(qrPass&&!expected)this.lastReloginTime.delete(e)})"),
+         "i.updateTokenInfo(committed);this.accountManager.setMinaClient(e,i);if(qrPass&&!expected)this.lastReloginTime.delete(e)},method)"),
+        ('let n=qt(i),{account_id:s,user_id:r,pass_token:o}=n;if(!r||!o)return m({success:!1,error:"user_id and pass_token are required"});let u=s||r,l=await e.setToken(u,o,r);return m({success:!0,...l})',
+         'let n=qt(i),{account_id:s,user_id:r,pass_token:o,c_user_id:c,device_id:d}=n;if(!r||!o)return m({success:!1,error:"QR_INVALID"});let u=s||r,l=await e.setToken(u,o,r,c,d);return m({success:!0,...l})'),
         ('a.post("/auth/qrcode/poll",',
          'a.post("/auth/qrcode/cancel",async i=>{hubCancelQr(e,qt(i).account_id);return m({success:true})}),'
          'a.post("/auth/qrcode/poll",'),

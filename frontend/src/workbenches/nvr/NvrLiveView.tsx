@@ -12,12 +12,14 @@ import {
   type NvrVideoPlayerStatus,
 } from '../../lib/nvrPlayer';
 import {
+  NVR_LIVE_GRID_PAGE_SIZE,
   NVR_LIVE_QUALITY_STORAGE_KEY,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
   buildNvrWebSocketUrl,
   detectBrowserHevcSupport,
   hasConfiguredSubStream,
+  paginateEnabledNvrGridCameras,
   readStoredNvrLiveQuality,
   resolveLiveSettingsHints,
   resolveLiveStreamPlan,
@@ -73,7 +75,9 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
   onFocusCamera,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const retryRequestedRef = useRef<boolean>(false);
   const [status, setStatus] = useState<NvrVideoPlayerStatus>('idle');
+  const [retryNonce, setRetryNonce] = useState<number>(0);
 
   const quality = hasConfiguredSubStream(camera) ? 'sub' : 'main';
   const relPath = `live/${encodeURIComponent(camera.id)}/hls/index.m3u8?quality=${quality}&audio=none`;
@@ -87,14 +91,20 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
       !camera.enabled ||
       !isVisible
     ) {
+      retryRequestedRef.current = false;
       setStatus('idle');
       return undefined;
     }
 
     let handle: NvrVideoPlayerHandle | null = null;
     let cancelled = false;
+    const forceSession = retryRequestedRef.current;
+    retryRequestedRef.current = false;
+    if (forceSession) {
+      setStatus('connecting');
+    }
 
-    void ensureMediaSession(false).then((ok) => {
+    void ensureMediaSession(forceSession).then((ok) => {
       if (cancelled || !videoEl) {
         return;
       }
@@ -122,16 +132,22 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
       cancelled = true;
       handle?.destroy();
     };
-  }, [runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession]);
+  }, [runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession, retryNonce]);
 
   const badge = STATUS_BADGE_MAP[status];
 
   return (
     <div className="hg-nvr-grid-tile">
       <div className="hg-nvr-stage-box is-grid">
-        <video ref={videoRef} className="hg-nvr-video" muted playsInline />
+        <video
+          ref={videoRef}
+          className="hg-nvr-video"
+          muted
+          playsInline
+          aria-label={`${camera.name} 实时画面`}
+        />
         <div className="hg-nvr-grid-overlay">
-          <span className="hg-nvr-tile-name">{camera.name}</span>
+          <span className="hg-nvr-tile-name" title={camera.name}>{camera.name}</span>
           <span className={`hg-dm-status-pill ${badge.cls}`}>{badge.label}</span>
         </div>
       </div>
@@ -139,13 +155,30 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
         <span className="hg-nvr-codec-text">
           {quality === 'sub' ? '子码流（静音）' : '主码流（静音）'}
         </span>
-        <button
-          type="button"
-          className="hg-btn hg-btn-sm"
-          onClick={() => onFocusCamera(camera.id)}
-        >
-          单路放大
-        </button>
+        <div className="hg-nvr-grid-foot-actions">
+          {status === 'error' ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              aria-label={`重试 ${camera.name}`}
+              onClick={() => {
+                retryRequestedRef.current = true;
+                setRetryNonce((n) => n + 1);
+              }}
+              data-testid={`nvr-grid-retry-${camera.id}`}
+            >
+              重试
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm"
+            aria-label={`单路放大 ${camera.name}`}
+            onClick={() => onFocusCamera(camera.id)}
+          >
+            单路放大
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -173,6 +206,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     () => cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? '',
   );
   const [viewMode, setViewMode] = useState<'single' | 'grid'>('single');
+  const [gridPage, setGridPage] = useState<number>(1);
   const [qualityPref, setQualityPref] = useState<NvrQualityMode>(() => readStoredNvrLiveQuality());
   const [muted, setMuted] = useState<boolean>(true);
   const [audioMode, setAudioMode] = useState<NvrLiveAudioMode>('hls_aac');
@@ -332,6 +366,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       handle?.destroy();
       playerHandleRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on primitive camera/plan fields so metadata refreshes do not tear down the live stream.
   }, [
     viewMode,
     runtimeCtx,
@@ -511,6 +546,16 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     }
   }, [activeCamera?.name, downloadBridge, runtimeCtx, snapshotBusy, toast]);
 
+  const gridPageState = useMemo(
+    () => paginateEnabledNvrGridCameras(cameras, gridPage, NVR_LIVE_GRID_PAGE_SIZE),
+    [cameras, gridPage],
+  );
+  useEffect(() => {
+    if (gridPage !== gridPageState.page) {
+      setGridPage(gridPageState.page);
+    }
+  }, [gridPage, gridPageState.page]);
+
   if (!activeCamera) {
     return (
       <div className="hg-dm-panel">
@@ -529,7 +574,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         : playerStatus === 'idle'
           ? 'is-idle'
           : 'is-warn';
-  const gridCameras = cameras.filter((c) => c.enabled).slice(0, 4);
+  const gridCameras = gridPageState.items;
+  const gridRangeLabel =
+    gridPageState.startIndex === gridPageState.endIndex
+      ? `${gridPageState.startIndex}`
+      : `${gridPageState.startIndex}–${gridPageState.endIndex}`;
   const canToggleAudio = Boolean(plan?.hasAudioTrack);
   const settingsHints = plan
     ? resolveLiveSettingsHints({ camera: activeCamera, plan, hasFfmpeg, qualityPref })
@@ -541,12 +590,13 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     <div className="hg-nvr-live-root" data-testid="nvr-live-view">
       {/* Camera Switcher & Layout Toggle */}
       <div className="hg-nvr-camera-strip">
-        <div className="hg-nvr-chip-row" role="list" aria-label="切换摄像机">
+        <div className="hg-nvr-chip-row" role="group" aria-label="切换摄像机">
           {cameras.map((cam) => (
             <button
               key={cam.id}
               type="button"
               className={`hg-btn hg-btn-sm ${cam.id === activeCamera.id && viewMode === 'single' ? 'hg-btn-primary' : ''}`}
+              aria-pressed={cam.id === activeCamera.id && viewMode === 'single'}
               onClick={() => {
                 setSelectedCameraId(cam.id);
                 setViewMode('single');
@@ -573,7 +623,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       </div>
 
       {engineStatus !== 'running' ? (
-        <div className="hg-nvr-banner is-warn">
+        <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
           <span>
             录像引擎当前处于「{engineStatus === 'starting' ? '启动恢复中' : engineStatus === 'failed' ? '异常' : '已停止'}」，实时流暂不可用。
           </span>
@@ -588,27 +638,61 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       ) : null}
 
       {viewMode === 'grid' ? (
-        <div className="hg-nvr-grid-2x2" data-testid="nvr-grid-2x2">
-          {gridCameras.length > 0 ? (
-            gridCameras.map((cam) => (
-              <LiveGridTile
-                key={cam.id}
-                camera={cam}
-                engineStatus={engineStatus}
-                mediaBasePath={mediaBasePath}
-                runtimeCtx={runtimeCtx}
-                ensureMediaSession={ensureMediaSession}
-                isVisible={isVisible}
-                onFocusCamera={(id) => {
-                  setSelectedCameraId(id);
-                  setViewMode('single');
-                }}
-              />
-            ))
-          ) : (
-            <div className="hg-dm-panel">当前没有启用的摄像机，请在「摄像机」页启用设备。</div>
-          )}
-        </div>
+        <>
+          <div className="hg-nvr-grid-2x2" data-testid="nvr-grid-2x2">
+            {gridCameras.length > 0 ? (
+              gridCameras.map((cam) => (
+                <LiveGridTile
+                  key={cam.id}
+                  camera={cam}
+                  engineStatus={engineStatus}
+                  mediaBasePath={mediaBasePath}
+                  runtimeCtx={runtimeCtx}
+                  ensureMediaSession={ensureMediaSession}
+                  isVisible={isVisible}
+                  onFocusCamera={(id) => {
+                    setSelectedCameraId(id);
+                    setViewMode('single');
+                  }}
+                />
+              ))
+            ) : (
+              <div className="hg-dm-panel">当前没有启用的摄像机，请在「摄像机」页启用设备。</div>
+            )}
+          </div>
+          {gridPageState.totalEnabled > NVR_LIVE_GRID_PAGE_SIZE ? (
+            <nav
+              className="hg-nvr-grid-pagination"
+              aria-label="监控画面分页"
+              data-testid="nvr-grid-pagination"
+            >
+              <p className="hg-nvr-grid-pagination-summary hg-tabular-nums">
+                当前显示第 {gridRangeLabel} 路，共 {gridPageState.totalEnabled} 路已启用（第{' '}
+                {gridPageState.page} / {gridPageState.totalPages} 页）
+              </p>
+              <div className="hg-nvr-grid-pagination-actions">
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={gridPageState.page <= 1}
+                  onClick={() => setGridPage(Math.max(1, gridPageState.page - 1))}
+                  data-testid="nvr-grid-prev-page-btn"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={gridPageState.page >= gridPageState.totalPages}
+                  onClick={() => setGridPage(Math.min(gridPageState.totalPages, gridPageState.page + 1))}
+                  data-testid="nvr-grid-next-page-btn"
+                >
+                  下一页
+                </button>
+              </div>
+            </nav>
+          ) : null}
+        </>
       ) : (
         <div className="hg-dm-panel hg-nvr-stage-card">
           <div className="hg-nvr-stage-header">
@@ -700,6 +784,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               className="hg-nvr-video"
               muted
               playsInline
+              aria-label={`${activeCamera.name} 实时画面`}
               onPlaying={(event) => {
                 if (wantsPlayback.current) setPaused(false);
                 else event.currentTarget.pause();
@@ -712,15 +797,15 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           </NvrFullscreenStage>
 
           {statusDetail && playerStatus !== 'playing' && playerStatus !== 'idle' ? (
-            <p className="hg-field-hint">{statusDetail}</p>
+            <p className="hg-field-hint" role="status" aria-live="polite">{statusDetail}</p>
           ) : null}
 
           {plan?.fallbackNotice ? (
-            <div className="hg-nvr-banner is-info">{plan.fallbackNotice}</div>
+            <div className="hg-nvr-banner is-info" role="status" aria-live="polite">{plan.fallbackNotice}</div>
           ) : null}
 
           {wsAudioNotice ? (
-            <div className="hg-nvr-banner is-warn">
+            <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
               <span>{wsAudioNotice}</span>
               <button
                 type="button"

@@ -9,13 +9,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import __version__
 from .autostart import get_autostart_status, set_autostart as apply_autostart
 from .cache_db import CacheDB
 from .config import (
-    AuthorizedSource,
     CompanionConfigStore,
     parse_pairing_bundle,
 )
@@ -807,7 +807,12 @@ class CompanionController:
                     run_id=run_id,
                 )
                 plan = self._call_with_retry(
-                    lambda me=manifest_entries: client.plan_batch(job_id=job_id, files=me, run_id=run_id),
+                    lambda me=manifest_entries: client.plan_batch(
+                        job_id=job_id,
+                        files=me,
+                        run_id=run_id,
+                        full_verify=full_verify,
+                    ),
                     job_id=job_id,
                 )
                 unchanged_total += len(plan.get("unchangedPaths") or [])
@@ -899,6 +904,44 @@ class CompanionController:
                     self._connection_state = "revoked"
                 self._last_error = exc.message
             self.logger.error("Sync failed with NAS error (%s): %s", exc.error_code, exc.message)
+            reason = f"{exc.error_code}: {exc.message}" if exc.error_code else exc.message
+            summary_doc = {
+                "backedUp": 0,
+                "unchanged": 0,
+                "filtered": 0,
+                "skipped": 0,
+                "failed": 1,
+                "issues": [{"path": ".", "kind": "failed", "reason": reason}],
+            }
+            self.cache_db.record_run(
+                run_id=run_id,
+                job_id=job_id,
+                started_at=started_at,
+                finished_at=int(time.time()),
+                phase="failed",
+                summary=summary_doc,
+            )
+            skip_remote_report = exc.status == 401 or exc.error_code in ("DEVICE_REVOKED", "JOB_PAUSED")
+            if not skip_remote_report:
+                try:
+                    client.report_job_state(
+                        job_id=job_id,
+                        phase="failed",
+                        command_ack={"id": cmd_id, "status": "rejected"} if cmd_id else None,
+                        last_sync_at=(
+                            f"NAS 同步失败 ({exc.error_code}): {exc.message}"
+                            if exc.error_code
+                            else f"NAS 同步失败: {exc.message}"
+                        ),
+                        report_summary=summary_doc,
+                        run_id=run_id,
+                    )
+                except Exception as report_exc:
+                    self.logger.warning(
+                        "Failed to report NAS error state for job %s: %s",
+                        job_id,
+                        redact_sensitive_text(str(report_exc)),
+                    )
             return {"jobId": job_id, "phase": "failed", "error": exc.message, "errorCode": exc.error_code}
         except LocalPathSecurityError as exc:
             try:

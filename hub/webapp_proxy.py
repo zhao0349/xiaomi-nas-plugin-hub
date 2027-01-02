@@ -19,7 +19,8 @@ import urllib.parse
 import zlib
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from . import log_utils
 from .native_entry import _extract_cookie_value

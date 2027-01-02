@@ -15,12 +15,27 @@ from hub.signing import (MAX_BUNDLE_BYTES, SignatureError, ensure_signing_key, p
 from scripts.prepare_catalog_branch import entry_from_asset
 
 
+_REQUIRED_EXTENSION_KEYS = ("author", "source", "license", "minHubVersion", "architecture")
+_REQUIRED_MANIFEST_KEYS = ("id", "name", "version", "summary", "category", "pluginId", "port")
+_OPTIONAL_DATA_KEYS = ("dataVersion", "minDataVersion")
+_OPTIONAL_UPDATE_KEYS = ("autoUpdate", "suppressUpdate")
+
+REQUIRED_PLUGIN_JSON_KEYS = frozenset((*_REQUIRED_MANIFEST_KEYS, *_REQUIRED_EXTENSION_KEYS))
+OPTIONAL_PLUGIN_JSON_KEYS = frozenset((*_OPTIONAL_DATA_KEYS, *_OPTIONAL_UPDATE_KEYS))
+ALLOWED_PLUGIN_JSON_KEYS = REQUIRED_PLUGIN_JSON_KEYS | OPTIONAL_PLUGIN_JSON_KEYS
+
+
 def project_manifest(project):
     meta = json.loads((project / "plugin.json").read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("plugin.json must be a JSON object")
+    unexpected = sorted(set(meta) - ALLOWED_PLUGIN_JSON_KEYS)
+    if unexpected:
+        raise ValueError(f"Unsupported plugin.json keys: {', '.join(unexpected)}")
     pid = meta["id"]
-    author_info = {key: meta[key] for key in ("author", "source", "license", "minHubVersion", "architecture")}
+    author_info = {key: meta[key] for key in _REQUIRED_EXTENSION_KEYS}
     icon = f"{pid}.icon"
-    manifest = {key: meta[key] for key in ("id", "name", "version", "summary", "category", "pluginId", "port")}
+    manifest = {key: meta[key] for key in _REQUIRED_MANIFEST_KEYS}
     manifest.update({
         "schemaVersion": 1, "entry": {"type": "unix-http"}, "extension": author_info,
         "paths": {"releaseRoot": f"/data/plugin/{pid}", "uiKey": pid, "iconName": icon},
@@ -30,10 +45,10 @@ def project_manifest(project):
                                   "permission": ["admin"], "dev_type": [1, 2, 3, 4], "sortid": meta["pluginId"]},
                      "info": {"publisher": meta["author"], "desc": meta["summary"], "ext": {"admin": True}}},
     })
-    for key in ("dataVersion", "minDataVersion"):
+    for key in _OPTIONAL_DATA_KEYS:
         if key in meta:
             manifest[key] = meta[key]
-    for key in ("autoUpdate", "suppressUpdate"):
+    for key in _OPTIONAL_UPDATE_KEYS:
         if key in meta:
             if type(meta[key]) is not bool:
                 raise ValueError(f"Invalid plugin.json {key}")
@@ -121,6 +136,13 @@ def pack(project, out, key):
         shutil.copyfile(project / "icon.png", stage / "icon")
         sdk = resources.files("plugin_sdk")
         (runtime / "sdk_http.py").write_bytes(sdk.joinpath("runtime.py").read_bytes())
+        vendor_hub = runtime / "_vendor" / "hub"
+        vendor_hub.mkdir(parents=True, exist_ok=True)
+        (vendor_hub / "__init__.py").write_text("", encoding="utf-8")
+        http_delivery_src = resources.files("hub").joinpath("http_delivery.py")
+        if not http_delivery_src.is_file():
+            http_delivery_src = Path(__file__).resolve().parents[1] / "hub" / "http_delivery.py"
+        (vendor_hub / "http_delivery.py").write_bytes(http_delivery_src.read_bytes())
         for name in ("LICENSE", "COPYING.md"):
             notice = sdk.joinpath(name)
             if not notice.is_file():
@@ -177,9 +199,19 @@ def publish_index(assets, output, key, name=None):
     return pin
 
 
+def sdk_version():
+    try:
+        return resources.files("plugin_sdk").joinpath("VERSION").read_text(encoding="utf-8").strip() or "unknown"
+    except (OSError, UnicodeError):
+        return "unknown"
+
+
 def main():
+    version = sdk_version()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-V", "--version", action="version", version=version)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="Print the SDK version")
     init = commands.add_parser("init", help="Create a static or WSGI starter in a new or empty directory")
     init.add_argument("project", type=Path)
     init.add_argument("--template", choices=("static", "wsgi"), default="static")
@@ -229,6 +261,8 @@ def main():
         elif args.command == "publish":
             from .publisher import publish
             publish(args.project, args.key)
+        elif args.command == "version":
+            print(version)
         else:
             if args.private.resolve() == args.public.resolve():
                 raise ValueError("Use separate paths for the private and public key")

@@ -20,7 +20,6 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
 from .installer_primitives import (
-    EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
     SOURCE_PUBLISHER_FILE,
     _atomic_write_file_bytes,
     _mkdir_traversable,

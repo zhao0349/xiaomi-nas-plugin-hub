@@ -345,6 +345,32 @@ function installDemoLinkClickInterceptor(
 
 let demoPreviewSeq = 0;
 
+export interface DemoReservedPopupHandle {
+  opener: unknown;
+  closed: boolean;
+  close: () => void;
+  location: { replace: (nextUrl: string) => void };
+}
+
+export function createDemoReservedPopup(onNavigate: (nextUrl: string) => void): DemoReservedPopupHandle {
+  const handle: DemoReservedPopupHandle = {
+    opener: typeof window !== 'undefined' ? window : null,
+    closed: false,
+    close() {
+      handle.closed = true;
+    },
+    location: {
+      replace(nextUrl: string) {
+        if (handle.closed) return;
+        const cleanUrl = String(nextUrl ?? '').trim();
+        if (!cleanUrl) return;
+        onNavigate(cleanUrl);
+      },
+    },
+  };
+  return handle;
+}
+
 function installWindowOpenInterceptor(
   router: DemoBackendRouter,
   onDemoNotice?: (message: string) => void,
@@ -371,9 +397,9 @@ function installWindowOpenInterceptor(
     const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : '';
     const notify = win.__xmhubDemoNotice ?? onDemoNotice;
     const openPreview = win.__xmhubDemoOpenWebApp ?? onOpenDemoWebApp;
-    if (rawUrl) {
+    const dispatchUrl = (targetUrl: string): Window | null => {
       const activeRouter = win.__xmhubDemoRouter ?? router;
-      const webAppMatch = classifyDemoWindowOpen(rawUrl, {
+      const webAppMatch = classifyDemoWindowOpen(targetUrl, {
         currentHref: window.location.href,
         webApps: activeRouter.hubStore.getWebApps(),
       });
@@ -389,11 +415,20 @@ function installWindowOpenInterceptor(
         }
         return null;
       }
-      const anchorResult = classifyDemoAnchorInterception(rawUrl);
+      const anchorResult = classifyDemoAnchorInterception(targetUrl);
       if (anchorResult.intercepted && anchorResult.message) {
         notify?.(anchorResult.message);
         return null;
       }
+      return nativeOpen(targetUrl, target, features);
+    };
+    if (rawUrl.trim().toLowerCase() === 'about:blank') {
+      return createDemoReservedPopup((nextUrl) => {
+        void dispatchUrl(nextUrl);
+      }) as unknown as Window;
+    }
+    if (rawUrl) {
+      return dispatchUrl(rawUrl);
     }
     return nativeOpen(url, target, features);
   };

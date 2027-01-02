@@ -11,6 +11,7 @@ import json
 import posixpath
 from copy import deepcopy
 from pathlib import Path
+import os
 import hashlib
 import re
 import threading
@@ -20,7 +21,8 @@ from hub.security import DataPoolSandbox
 from ledger import AccountLedger
 from paths import drive_disambiguated_segment, drive_smb_name_key
 from notes import note_xml_to_markdown, stage_verified_attachment
-from rebuild import RebuildError, _checked_path
+from rebuild import LocalEntry, RebuildError, _checked_path, _stamp
+from auth import MiCloudError
 from structured_io import MAX_STRUCTURED_JSON_BYTES, open_regular_read
 from rebuild_provider import snapshot_from_allocated_rows
 
@@ -119,7 +121,7 @@ class _StructuredSource:
         self.staging.cleanup()
 
 
-def _matching_attachment(service, staged_sandbox, task, cancel, descriptor, folder, name, create):
+def _matching_attachment(service, staged_sandbox, task, cancel, known_local, descriptor, folder, name, create):
     # A live note descriptor may supply a real plaintext digest but no size.
     # Only that current digest (never an old SQLite row) can authorize reuse.
     expected = str(descriptor.get("digest") or "").lower()
@@ -134,28 +136,35 @@ def _matching_attachment(service, staged_sandbox, task, cancel, descriptor, fold
         raise RebuildError("附件不属于本次重建目录")
     _, real_root = service.sandbox.normalize_logical_and_host_path(root)
     source = _checked_path(service.sandbox, real_root, root, logical[len(root) + 1:])
-    with open_regular_read(source, unsafe_error=RebuildError("本地附件不是普通文件")) as opened:
-        if opened is None:
+    try:
+        with open_regular_read(source, unsafe_error=RebuildError("本地附件不是普通文件")) as opened:
+            if opened is None:
+                return None
+            stream, before = opened
+            def chunks():
+                for block in iter(lambda: stream.read(65536), b""):
+                    if cancel.is_set():
+                        raise RebuildError("重建已取消", code="REBUILD_CANCELLED")
+                    yield block
+            # The private staging copy validates SHA-1 as it streams. No
+            # prehash or second read of the actual user file is needed.
+            result = stage_verified_attachment(staged_sandbox, folder, name, chunks(), digest=expected,
+                                               ensure_dest_dir=create, cancel_event=cancel)
+            if (_stamp(source.lstat()) == _stamp(before) == _stamp(os.fstat(stream.fileno()))
+                    and result["fileSize"] == before.st_size):
+                known_local[logical] = LocalEntry(logical, "file", before.st_size, expected, _stamp(before))
+            return result
+    except MiCloudError as exc:
+        if exc.code == "NOTE_ATTACHMENT_SHA1_MISMATCH":
             return None
-        stream, _ = opened
-        def chunks():
-            for block in iter(lambda: stream.read(65536), b""):
-                if cancel.is_set():
-                    raise RebuildError("重建已取消", code="REBUILD_CANCELLED")
-                yield block
-        digest = hashlib.sha1()
-        for chunk in chunks():
-            digest.update(chunk)
-        if digest.hexdigest() != expected:
-            return None
-        stream.seek(0)
-        # Recheck the staged copy itself, so a local edit between hash and copy
-        # cannot manufacture a valid manifest entry or leak into cloud output.
-        return stage_verified_attachment(staged_sandbox, folder, name, chunks(), digest=expected,
-                                         ensure_dest_dir=create, cancel_event=cancel)
+        raise
+    except (OSError, RebuildError):
+        if cancel.is_set():
+            raise
+        return None
 
 
-def build_source(service, task, *, drive_segments, evidence, cancel):
+def build_source(service, task, *, drive_segments, evidence, cancel, progress=None):
     """Render one complete, privately staged candidate tree on the external pool."""
     kind = task["taskType"]
     if kind not in ("note", "contact", "sms", "calllog"):
@@ -177,6 +186,10 @@ def build_source(service, task, *, drive_segments, evidence, cancel):
         renderer = type(service)(base / "state", sandbox, start_scheduler=False, start_realtime=False,
                                  retry_backoff_sec=service._retry_backoff_sec)
         try:
+            if progress:
+                renderer._update_progress = lambda **kw: progress(
+                    phase="scanning", processed=kw.get("processed", 0), totalItems=kw.get("totalItems"), percent=None)
+            known_local = {}
             book = _RenderLedger(base / "render.sqlite3")
             try:
                 args = deepcopy(task)
@@ -191,13 +204,13 @@ def build_source(service, task, *, drive_segments, evidence, cancel):
                         links[f"note_md:{nid}"] = (nid, folder, private, dict(paths))
                     options["capture_links"] = capture
                     options["allocate_attachment"] = book.allocate_attachment
-                    options["matched_attachment"] = lambda *a: _matching_attachment(service, sandbox, args, cancel, *a)
+                    options["matched_attachment"] = lambda *a: _matching_attachment(service, sandbox, args, cancel, known_local, *a)
                 status, _ = getattr(renderer, f"_execute_{kind}_sync")(
                     task=args, client=client, ledger=book, cancel_event=cancel, stats=stats,
                     rebuild_snapshot=True, **options,
                 )
                 if status != "succeeded" or stats["failed"]:
-                    raise RebuildError("云端归档或附件获取不完整，请重试预检")
+                    raise RebuildError("云端归档或附件获取不完整，请重试重建")
                 if cancel.is_set():
                     raise RebuildError("重建已取消", code="REBUILD_CANCELLED")
                 rows, files = [], {}
@@ -218,7 +231,18 @@ def build_source(service, task, *, drive_segments, evidence, cancel):
                         nid, _, _, paths = links[item_id]
                         rows[-1]["dependsOn"] = tuple(f"note_att:{nid}:{fid}" for fid in paths)
                     files[item_id] = host
-                return _StructuredSource(staging, rows, files, links)
+                # Markdown may change solely because a confirmed attachment
+                # copy now has a different local name. Its underlying note JSON
+                # identifies the note content independently of those links.
+                by_id = {row["itemId"]: row for row in rows}
+                for iid, (nid, _, _, _) in links.items():
+                    md = by_id.get(iid)
+                    note = by_id.get(f"note_json:{nid}")
+                    if md is not None and note is not None:
+                        md["revision"] = note["sha1"]
+                result = _StructuredSource(staging, rows, files, links)
+                result.known_local = known_local
+                return result
             finally:
                 book.close()
         finally:

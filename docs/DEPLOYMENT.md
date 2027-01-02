@@ -45,7 +45,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 早期联合 Release 及历史单插件 Release 中的签名附件仍可从对应标签获取；精简发版流程后，市场会统一根据在线签名清单中各插件记录的标签按需拉取安装。
 
-当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.6.1.md`、`sdk-v1.6.0.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
+当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 [`v1.6.1.md`](releases/v1.6.1.md)、[`sdk-v1.6.1.md`](releases/sdk-v1.6.1.md) 或 [`plugin-nvr-v0.1.2.md`](releases/plugin-nvr-v0.1.2.md)），发行流程会自动将其附入对应 Release 的版本说明中。
 
 所有正式发行均通过 GitHub 的 **Actions → Release → Run workflow**（选择 `main`）统一完成。默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；勾选 `publish` 后才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。[Actions 发版工作流](../.github/workflows/release.yml)
 
@@ -57,6 +57,21 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为对应标签生成仓库源码归档；镜像用户也可从发行说明中的源码链接取得对应版本的前端、插件、Windows 伴侣源码、依赖锁文件、构建脚本与补丁。各组件固定上游源码、重建及重链接说明均随附于组件文档中，正式发布前请务必以接收者身份核实链接和匿名下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
 勾选 `publish` 正式构建出的安装包（`xmhub-bootstrap.tar.gz`、第一方插件 `.mihub`、独立 SDK `.pyz` 与 Windows 伴侣便携 ZIP）还会由 GitHub Actions 签发 SLSA Build Provenance Attestation，并托管在仓库的 **Actions → Attestations** 页面中，不会向 Release 增加额外附件（演练运行、纯复用旧附件及纯策略更新不签发新的构建证明）。NAS 端与安装脚本继续离线校验官方 P-256 分离签名；需要额外核验供应链构建出处时，可在装有 GitHub CLI 的电脑上执行 `gh attestation verify <文件> -R zhao0349/xiaomi-nas-plugin-hub`。
+
+#### SDK 与示例插件的发布顺序
+
+1. 将 SDK 的打包输入、脚手架模板、[可复用工作流](../.github/workflows/publish-extension.yml)和 `plugin_sdk/VERSION` 的递增一起合入 `main`。SDK 和 Hub 的版本独立。选择 `plugin-sdk` 先演练，检查版本查询和两个模板的 `init`、`check`，无需预先创建标签。
+2. 演练通过后在同一提交上执行正式发布。流程会核对远端 `sdk-vX.Y.Z` 标签指向当前提交，确认该标签下的工作流可复用，再公开并回读签名附件。若标签已指向其他提交，请递增版本，不能移动旧标签。
+3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.5 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
+
+   ```sh
+   git fetch --no-tags origin refs/tags/sdk-v1.6.5
+   git show FETCH_HEAD:.github/workflows/publish-extension.yml
+   python scripts/download_plugin_sdk.py 1.6.5 --output ../xmhub-plugin.pyz
+   python ../xmhub-plugin.pyz --version
+   ```
+
+4. 确认标签里的 `workflow_call` 接受 `sdk_version` 和 `PLUGIN_SOURCE_SIGNING_KEY`，再合入[便笺](https://github.com/zhao0349/xmhub-quicknote)和[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)的工作流改动。每个插件要用各自的软件源密钥和新插件版本[独立发布](EXTENSION_DEVELOPMENT.md#从-github-actions-发布单个插件)。此前请保留既有发布入口，SDK 1.6.1 仍支持手动打包和生成清单。
 
 ### 同步发行产物到 CNB 与动态加速源维护
 
@@ -138,6 +153,8 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 
   Hub 升级本身不会改动已装插件的运行版本；第一方业务插件由市场并发核对 CNB 镜像、动态下发的 GitHub 加速前缀与 GitHub `catalog` 分支上的签名清单（优先采用较新版本，外部源插件仍只按各自绑定的软件源查询），并在卡片点击「安装」或「更新」后对第一方插件并发试读 CNB 镜像、动态加速前缀与 GitHub Release 以自动选用更快的源下载、在断流、持续低速或校验异常时自动回退，最后完成验签并部署（下载阶段支持确认取消，进入安装后须等待完成）。命令行也可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件 ID>`，装完后核对版本号与服务状态即可。
 
+  115 云备份和阿里云盘备份从 `0.1.14` 起使用增量账本日志。需要保留断点时，请勿强制安装仅识别账本快照的旧版，详见[云盘同步的升级与回退](CLOUDSYNC_API_CONTRACT.md#升级与回退)。
+
   若 NAS 暂无法直接连通 Release，可在联网设备上下载对应插件的 `.mihub`，到市场右上角的「自定义安装 → 手动安装」上传；仓内第一方签名包即使关闭开发者模式也可直接安装。Hub 验签后会在确认卡展示名称、图标、版本与数据格式版本信息（已安装或存在留存数据时同时对照当前记录），确认即可部署。另外，单独安装或更新 NVR 插件时，前提是当前已装的 Hub 本身支持 NVR 原生入口。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
 - **开机或意外损坏后的修复**：用本机已保留的模板重建入口、服务和易失文件（如果连运行时文件都已丢失，直接用完整源码/安装脚本对签名目录再执行一次 `upgrade`）：
@@ -218,6 +235,8 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
 | `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。**需要在重装后继续使用原录像库和时间轴，请选择默认卸载**；清除配置后将删除索引和已登记录像库记录（重装无法直接复用非空旧目录），已有原片仍可通过文件管理器或 SMB 读取。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |
+| `micloudbackup` | 账号凭据、E2EE 密钥、任务配置与 SQLite 同步账本位于 `/data/backup/plugins/micloudbackup/state/`（权限 `0700`），默认卸载保留；`--clean-config` 清除该状态目录，不删除 `/nas/pool0` 中已备份的云端数据。 |
+| `songloft` | 曲库索引、歌单、小米账号授权与配置位于 `/data/backup/plugins/songloft/state/`，默认卸载保留；`--clean-config` 清除配置、账号绑定与曲库索引，数据池中的音乐原文件始终保留。 |
 | 独立外部扩展插件 | 配置与状态位于 `/data/backup/plugins/<id>/state/`（`XMHUB_STATE_DIR`），持久化数据位于 `/data/backup/plugins/<id>/data/`（`XMHUB_DATA_DIR`），默认卸载均保留。`--clean-config` 仅清 `state/`；`--clean-all` 连同清除 `data/`。当 `data/` 非空时，须清理至 `--clean-all` 才会重置该插件的 `storedDataVersion` 水位。 |
 
 ### 两档受控清理契约（`hub/installer.py` / CLI / Web 弹窗）
