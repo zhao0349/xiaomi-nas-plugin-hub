@@ -106,6 +106,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           'cs-115-1': [
             { id: 'h-115-1', timestamp: 1775989080, path: '2026-04/IMG_4821.HEIC', direction: 'bidirectional', status: 'transferred', bytes: 4_820_112, reason: '双向同步上传完成' },
             { id: 'h-115-2', timestamp: 1775989065, path: '2026-04/album-notes.md', direction: 'bidirectional', status: 'conflicted', bytes: 18_432, reason: '双端均有变更，已生成冲突副本' },
+            { id: 'h-115-3', timestamp: 1775989030, path: '.DS_Store', direction: 'bidirectional', status: 'skipped', bytes: 6148, reason: '命中排除规则' },
           ],
           'cs-115-2': [{ id: 'h-115-4', timestamp: 1775987412, path: 'Episode01.mkv', direction: 'download', status: 'transferred', bytes: 2_415_919_104 }],
         }
@@ -113,6 +114,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           'cs-ali-1': [
             { id: 'h-ali-1', timestamp: 1775989800, path: 'Q2-Plan.docx', direction: 'bidirectional', status: 'transferred', bytes: 524_288 },
             { id: 'h-ali-2', timestamp: 1775989780, path: 'Budget.xlsx', direction: 'bidirectional', status: 'conflicted', bytes: 131_072, reason: '双端均有变更，已生成冲突副本' },
+            { id: 'h-ali-3', timestamp: 1775989755, path: 'draft.tmp', direction: 'bidirectional', status: 'skipped', bytes: 6148, reason: '命中排除规则' },
           ],
         };
     this.qrCodeToken = '';
@@ -226,6 +228,12 @@ export class CloudSyncMock implements DemoEndpointHandler {
           downloadLimitKbps: b.downloadLimitKbps !== undefined ? Math.max(0, Number(b.downloadLimitKbps) || 0) : cur.downloadLimitKbps,
           conflictPolicy: (b.conflictPolicy as CloudSyncConflictPolicy) ?? cur.conflictPolicy,
         };
+        if (updated.direction !== cur.direction || updated.nasPath !== cur.nasPath || updated.cloudPath !== cur.cloudPath) {
+          updated.percent = 0;
+          updated.serverConfirmedCompleted = false;
+          updated.status = 'transferring';
+          updated.lastRunText = '同步路径或方向已变更，等待重新同步';
+        }
         this.tasks[idx] = updated;
         return okResponse({ task: updated, sessionEpoch: this.sessionEpoch });
       },

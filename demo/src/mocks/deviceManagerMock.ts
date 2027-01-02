@@ -151,8 +151,20 @@ export class DeviceManagerMock implements DemoEndpointHandler {
         this.policyEnabled = Boolean(req.bodyJson<{ enabled?: boolean }>().enabled);
         return okResponse({ applied: true, ups: this.ups() });
       },
-      'GET /api/ups/watch': () => {
-        if (req.signal?.aborted) return Promise.reject(new DOMException('The user aborted a request.', 'AbortError'));
+      'GET /api/ups/watch': async () => {
+        // The client reconnects immediately after each successful long poll.
+        const { signal } = req;
+        signal?.throwIfAborted();
+        if (req.searchParams.has('mode')) {
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', abort);
+              resolve();
+            }, 2600);
+            signal?.addEventListener('abort', abort, { once: true });
+          });
+        }
         const nowMs = Date.now();
         return okResponse({ sampledAtMs: nowMs, ups: this.ups(nowMs) });
       },

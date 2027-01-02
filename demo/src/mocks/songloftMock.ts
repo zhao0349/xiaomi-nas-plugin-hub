@@ -1,3 +1,4 @@
+import { createPasswordRoutes, type PasswordFlow } from './xiaomiPasswordMock';
 import { deriveImmediateChildDirectories, normalizeDirectoryPath } from '../../../frontend/src/lib/folderBrowserState';
 import { SONGLOFT_COVER_SVGS } from '../shims/songloftCovers';
 import {
@@ -37,12 +38,7 @@ const INITIAL_SONGS: SongRecord[] = [
   { id: 104, title: '霓虹雨夜 FM', artist: 'Clockwork Trio', album: 'City Lights FM', duration: 196 },
   { id: 105, title: '松风与月', artist: '沈舟', album: 'Midnight Studio', duration: 263 },
   { id: 106, title: '海平面以北', artist: '远航电台', album: 'Morning Breeze', duration: 231 },
-];
-
-const TWOFA_CHANNELS = [
-  { channel: 'device_push', label: '小米设备推送', devices: ['Xiaomi 14 Pro (Demo)'] },
-  { channel: 'phone', label: '手机短信', maskedTarget: '188****8820' },
-  { channel: 'email', label: '邮箱', maskedTarget: 'd***@example.com' },
+  { id: 107, title: '木吉他即兴 No.3', artist: '白屿乐队', album: 'Acoustic Session', duration: 184 },
 ];
 
 export class SongloftMock implements DemoEndpointHandler {
@@ -56,6 +52,10 @@ export class SongloftMock implements DemoEndpointHandler {
   private nextPlaylistId = 10;
   private accounts: Array<{ id: string; name: string; loggedIn: boolean }> = [];
   private seq = 0;
+  private readonly qrPolls = new Map<string, number>();
+  private readonly passwordFlows = new Map<string, PasswordFlow>();
+  private readonly passwordRoutes = createPasswordRoutes('/api/auth/password', this.passwordFlows,
+    () => this.addDemoAccount(`mi-pw-${++this.seq}`, '密码验证账号（演示）'));
   private cloudPlayback!: PlaybackState;
   private localPlayback!: PlaybackState;
 
@@ -64,6 +64,8 @@ export class SongloftMock implements DemoEndpointHandler {
   }
 
   reset(): void {
+    this.qrPolls.clear();
+    this.passwordFlows.clear();
     this.running = true;
     this.sources = [`${POOL_ROOT}/Music/HiRes`, `${POOL_ROOT}/Music/Lossless`];
     this.includeVideo = false;
@@ -72,7 +74,7 @@ export class SongloftMock implements DemoEndpointHandler {
     this.songs = INITIAL_SONGS.map((s) => ({ ...s }));
     this.playlists = [
       { id: 1, name: '全部曲库', isLibrary: true, songIds: INITIAL_SONGS.map((s) => s.id) },
-      { id: 2, name: '客厅晚安歌单', isLibrary: false, songIds: [101, 102, 105] },
+      { id: 2, name: '客厅晚安歌单', isLibrary: false, songIds: [101, 102, 105, 107] },
       { id: 3, name: '周末宅家氛围', isLibrary: false, songIds: [103, 104, 106] },
     ];
     this.nextPlaylistId = 10;
@@ -152,41 +154,30 @@ export class SongloftMock implements DemoEndpointHandler {
       'GET /api/accounts': () => okResponse({ accounts: this.accounts }),
       'POST /api/auth/qrcode': () => {
         const accountId = `mi-demo-${++this.seq}`;
+        this.qrPolls.set(accountId, 0);
         return okResponse({ accountId, loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${accountId}`, qrUrl: DEMO_QR_PNG });
       },
-      'POST /api/auth/cancel': () => okResponse(),
+      'POST /api/auth/cancel': () => {
+        this.qrPolls.delete(req.bodyJson<{ accountId: string }>().accountId);
+        return okResponse();
+      },
       'POST /api/auth/poll': () => {
-        const id = req.bodyJson<{ accountId?: string }>().accountId || `mi-demo-${this.seq}`;
-        this.addDemoAccount(id, '书房小米账号 (Demo)');
+        const { accountId } = req.bodyJson<{ accountId: string }>();
+        const polls = this.qrPolls.get(accountId);
+        if (polls === undefined) return okResponse({ state: 'error', message: '登录已取消或失效' });
+        if (polls < 2) {
+          this.qrPolls.set(accountId, polls + 1);
+          return okResponse({ state: 'waiting', message: '等待授权中…' });
+        }
+        this.qrPolls.delete(accountId);
+        this.addDemoAccount(accountId, '书房小米账号 (Demo)');
         return okResponse({ state: 'success', message: '小米账号已绑定。' });
       },
-      'POST /api/auth/password/start': () => {
-        const b = req.bodyJson<{ account?: string; password?: string; flowId?: string }>();
-        if (!String(b.account || '').trim() || !b.password) return errorResponse('请填写小米账号和密码', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
-        const flowId = b.flowId || `sl-pw-demo-${++this.seq}`;
-        return okResponse({ status: 'twofa_required', flowId, channel: 'device_push', devices: ['Xiaomi 14 Pro (Demo)'], challengeSent: false, availableChannels: TWOFA_CHANNELS });
-      },
-      'POST /api/auth/password/captcha-refresh': () => okResponse({ flowId: req.bodyJson<{ flowId?: string }>().flowId || 'sl-pw-demo', captchaDataUrl: DEMO_QR_PNG }),
-      'POST /api/auth/password/twofa-select': () => {
-        const b = req.bodyJson<{ flowId?: string; channel?: string }>();
-        const channel = b.channel || 'device_push';
-        return okResponse({ status: 'twofa_required', flowId: b.flowId || 'sl-pw-demo', channel, maskedTarget: channel === 'phone' ? '188****8820' : '', devices: channel === 'device_push' ? ['Xiaomi 14 Pro (Demo)'] : [], challengeSent: true, resendCooldownSec: 30, availableChannels: TWOFA_CHANNELS });
-      },
-      'GET /api/auth/password/twofa-status': () => {
-        const flowId = req.searchParams.get('flowId') || 'sl-pw-demo';
-        const account = this.addDemoAccount(`mi-pw-${this.seq || 1}`, '密码验证账号 (Demo)');
-        return okResponse({ flowId, channel: 'device_push', status: 'completed', error: null, account });
-      },
-      'POST /api/auth/password/verify': () => {
-        const code = String(req.bodyJson<{ code?: string }>().code || '').trim();
-        if (!/^\d{6}$/.test(code)) return errorResponse('请输入 6 位数字验证码', 400, { errorCode: 'LOGIN_2FA_WRONG' });
-        return okResponse({ status: 'completed', account: this.addDemoAccount(`mi-pw-${this.seq || 1}`, '密码验证账号 (Demo)') });
-      },
-      'POST /api/auth/password/cancel': () => okResponse({ cancelled: true }),
+      ...this.passwordRoutes,
       'POST /api/auth/import': () => {
         const b = req.bodyJson<{ curlText?: string; userId?: string; passToken?: string }>();
         const id = String(b.userId || '').trim() || String(b.curlText || '').match(/userId=(\d+)/)?.[1] || '';
-        if (!id) return errorResponse('请提供包含 userId 和 passToken 的凭据', 400, { errorCode: 'IMPORT_INVALID' });
+        if (!id || (!b.passToken && !b.curlText?.includes('passToken='))) return errorResponse('请提供包含 userId 和 passToken 的凭据', 400, { errorCode: 'IMPORT_INVALID' });
         return okResponse({ account: this.addDemoAccount(id, id.length > 4 ? `${id.slice(0, 2)}****${id.slice(-2)}` : id) });
       },
       'POST /api/auth/logout': () => {
@@ -252,7 +243,9 @@ export class SongloftMock implements DemoEndpointHandler {
           const neighborId = Number(b.beforeId ?? b.afterId);
           const rest = pl.songIds.filter((id) => id !== songId);
           const idx = rest.indexOf(neighborId);
-          if (idx >= 0) rest.splice(b.beforeId !== undefined ? idx : idx + 1, 0, songId);
+          if (b.beforeId !== undefined && b.afterId !== undefined) return errorResponse('请选择一个移动位置');
+          if (idx < 0 || !pl.songIds.includes(songId)) return errorResponse('歌单已变更，请刷新后重试', 409);
+          rest.splice(b.beforeId !== undefined ? idx : idx + 1, 0, songId);
           pl.songIds = rest;
         } else if (typeof b.fromIndex === 'number' && typeof b.toIndex === 'number') {
           const [item] = pl.songIds.splice(b.fromIndex, 1);

@@ -1,6 +1,7 @@
 import {
   inferDownloadTaskName,
   normalizeDownloadSpeedSchedule,
+  resolveDownloadDeleteModalModel,
   type DownloadSpeedSchedule,
   type DownloadTaskItem,
 } from '../../../frontend/src/lib/pluginWorkbenches';
@@ -199,14 +200,19 @@ export class DownloadMock implements DemoEndpointHandler {
         return okResponse({ action: b.action, succeededCount: updated.length, failedCount: results.length - updated.length, tasks: updated, results });
       },
       'POST /api/tasks/action': () => {
-        const b = req.bodyJson<{ taskId?: string; id?: string; action?: string; deleteWithFiles?: unknown }>();
+        const b = req.bodyJson<{ taskId?: string; id?: string; action?: string; deleteWithFiles?: unknown; expectedCompleted?: boolean }>();
         const tid = b.taskId ?? b.id;
         if (b.deleteWithFiles !== undefined && typeof b.deleteWithFiles !== 'boolean') {
           return errorResponse('deleteWithFiles must be a boolean', 400);
         }
         if (b.action === 'delete') {
-          this.tasks = this.tasks.filter((t) => t.id !== tid);
-          return okResponse({ deletedTaskId: tid });
+          const task = this.tasks.find(t => t.id === tid);
+          if (!task) return errorResponse('下载任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+          if (b.deleteWithFiles && resolveDownloadDeleteModalModel(task).isCompleted !== (b.expectedCompleted ?? false)) {
+            return errorResponse('下载状态已变化，请重新打开删除确认', 409, { errorCode: 'DELETE_SCOPE_CHANGED' });
+          }
+          this.tasks = this.tasks.filter(t => t !== task);
+          return okResponse({ deletedTaskId: tid, ...(b.deleteWithFiles && tid === 'qb-task-3' ? { unverifiedFilesKept: 1 } : {}) });
         }
         let updated: DownloadTaskItem | undefined;
         this.tasks = this.tasks.map((t) => {
@@ -217,7 +223,11 @@ export class DownloadMock implements DemoEndpointHandler {
         });
         return okResponse(updated ? { task: updated } : undefined);
       },
-      'POST /api/tasks/orphans/clear': () => okResponse({ clearedCount: 0, cleanedFilesCount: 0, tempCleanupSkipped: false, orphanTasks: [] }),
+      'POST /api/tasks/orphans/clear': () => {
+        const { deleteTempFiles } = req.bodyJson<{ deleteTempFiles?: unknown }>();
+        if (deleteTempFiles !== undefined && typeof deleteTempFiles !== 'boolean') return errorResponse('deleteTempFiles must be a boolean');
+        return okResponse({ clearedCount: 0, cleanedFilesCount: 0, tempCleanupSkipped: false, orphanTasks: [] });
+      },
     }, this.providerId) as Response;
   }
 }

@@ -136,9 +136,12 @@ export class PcBackupMock implements DemoEndpointHandler {
   handle(req: DemoRequestContext): Response {
     return dispatchRoutes(req, {
       'GET /api/status': () => jsonResponse(this.fullStatusPayload()),
-      'GET /api/jobs': () => req.searchParams.get('mode') === 'light'
-        ? okResponse({ jobs: this.jobs, devices: this.devices })
-        : jsonResponse(this.fullStatusPayload()),
+      'GET /api/jobs': () => {
+        const mode = req.searchParams.get('mode') || 'full';
+        if (mode === 'light') return okResponse({ jobs: this.jobs, devices: this.devices });
+        if (mode !== 'full') return errorResponse('任务列表模式无效', 400, { errorCode: 'INVALID_MODE' });
+        return jsonResponse(this.fullStatusPayload());
+      },
       'POST /api/companion/pairings': () => {
         const b = req.bodyJson<{ nasUrl?: string; label?: string }>();
         const nasUrl = String(b.nasUrl || 'https://192.168.31.10:18443').trim();

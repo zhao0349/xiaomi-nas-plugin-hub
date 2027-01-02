@@ -205,7 +205,13 @@ export class WebdavMock implements DemoEndpointHandler {
           return okResponse({ share: this.share });
         }
         const port = Number(b.port ?? this.share.port);
-        const certificateMode = b.certificateMode === 'custom' ? 'custom' : 'selfSigned';
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) return errorResponse('请输入 1024 到 65535 之间的端口');
+        const certificateMode = b.certificateMode ?? this.share.certificateMode;
+        const cert = String(b.certificatePem || '').trim();
+        const keyProvided = Boolean(String(b.privateKeyPem || '').trim());
+        if (certificateMode === 'custom' && (Boolean(cert) !== keyProvided || (!cert && this.share.certificateMode !== 'custom'))) {
+          return errorResponse('请同时填写证书链和私钥');
+        }
         this.share = {
           ...this.share,
           enabled: true, running: true, error: '', port,
@@ -214,7 +220,7 @@ export class WebdavMock implements DemoEndpointHandler {
           readOnly: b.readOnly !== undefined ? Boolean(b.readOnly) : this.share.readOnly,
           address: `https://192.168.31.10:${port}/dav`,
           certificateMode,
-          certificatePem: typeof b.certificatePem === 'string' && b.certificatePem.trim() ? b.certificatePem.trim() : DEMO_CERT,
+          certificatePem: certificateMode === 'custom' ? cert || this.share.certificatePem : DEMO_CERT,
           trustCertificatePem: certificateMode === 'selfSigned' ? DEMO_CA : '',
           hasPassword: true,
         };
