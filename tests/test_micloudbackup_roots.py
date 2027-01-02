@@ -5,7 +5,6 @@ import errno
 import hashlib
 import json
 import os
-import sqlite3
 import threading
 import unittest
 from contextlib import ExitStack
@@ -18,7 +17,7 @@ if __package__:
 else:  # unittest discover -s tests
     import test_micloudbackup_backend as fixture
 
-import structured_io
+from xmhub_micloudbackup import structured_io
 
 service = fixture.service
 auth = fixture.auth

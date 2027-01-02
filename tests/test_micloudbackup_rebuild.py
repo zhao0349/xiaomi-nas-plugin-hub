@@ -7,10 +7,8 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import importlib.util
 import os
 import stat
-import sys
 import tempfile
 import threading
 import unittest
@@ -25,14 +23,7 @@ if __package__:
 else:  # unittest discover -s tests
     import test_micloudbackup_backend as fixture
 
-# The plugin's production modules use a flat import layout. Give the prototype
-# its own module key, consistent with the existing backend fixture loader.
-_spec = importlib.util.spec_from_file_location("mcb_rebuild", fixture.BACKEND_DIR / "rebuild.py")
-assert _spec and _spec.loader
-rebuild = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = rebuild
-with mock.patch.object(sys, "path", [str(fixture.BACKEND_DIR), *sys.path]):
-    _spec.loader.exec_module(rebuild)
+from xmhub_micloudbackup import rebuild
 
 
 def sha1(data: bytes) -> str:
@@ -522,8 +513,7 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.book.count_synced("new"), 0)
 
     def test_drive_rebuild_uses_persisted_colliding_folder_path_ownership(self) -> None:
-        with mock.patch.object(sys, "path", [str(fixture.BACKEND_DIR), *sys.path]):
-            import drive
+        from xmhub_micloudbackup import drive
 
         def node(nid, parent, name, kind="file"):
             return {"id": nid, "parentId": parent, "name": name, "type": kind,

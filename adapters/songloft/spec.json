@@ -12,6 +12,7 @@
   "iconName": "songloft.icon",
   "runtime": {
     "runtime/backend": "backend",
+    "runtime/xmhub_songloft": "xmhub_songloft",
     "licenses": "licenses",
     "ui": "ui"
   },
@@ -19,7 +20,12 @@
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/security.py",
-    "hub/services/xiaomi_auth.py"
+    "shared/plugin_families/xiaomi_account/__init__.py",
+    "shared/plugin_families/xiaomi_account/common.py",
+    "shared/plugin_families/xiaomi_account/credentials.py",
+    "shared/plugin_families/xiaomi_account/qr_login.py",
+    "shared/plugin_families/xiaomi_account/twofa.py",
+    "shared/plugin_families/xiaomi_account/password_login.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xmhub-songloft.service",
@@ -67,9 +73,16 @@
     "requiredRuntimeFiles": [
       "sdk_http.py",
       "backend/app.py",
-      "backend/engine.py",
-      "backend/songloft_api.py",
-      "_vendor/hub/services/xiaomi_auth.py"
+      "xmhub_songloft/__init__.py",
+      "xmhub_songloft/app.py",
+      "xmhub_songloft/engine.py",
+      "xmhub_songloft/songloft_api.py",
+      "_vendor/shared/plugin_families/xiaomi_account/__init__.py",
+      "_vendor/shared/plugin_families/xiaomi_account/common.py",
+      "_vendor/shared/plugin_families/xiaomi_account/credentials.py",
+      "_vendor/shared/plugin_families/xiaomi_account/qr_login.py",
+      "_vendor/shared/plugin_families/xiaomi_account/twofa.py",
+      "_vendor/shared/plugin_families/xiaomi_account/password_login.py"
     ],
     "pinnedBinaries": [
       {

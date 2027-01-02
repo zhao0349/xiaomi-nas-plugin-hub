@@ -15,7 +15,7 @@ if __package__:
 else:  # unittest discover -s tests
     import test_micloudbackup_backend as fixture
 
-import notes
+from xmhub_micloudbackup import notes
 
 service = fixture.service
 _isolated_micloud_fixture = fixture._isolated_micloud_fixture
@@ -844,7 +844,7 @@ class NoteSummaryTest(unittest.TestCase):
 
     def test_fetch_sms_threads_concurrent_throttle_and_abort(self):
         import threading
-        import sms as sms_mod
+        from xmhub_micloudbackup import sms as sms_mod
 
         lock = threading.Lock()
         rate_limited = {"done": False}

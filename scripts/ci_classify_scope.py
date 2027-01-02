@@ -69,9 +69,6 @@ UI_SMOKE_EXCLUDED_FILES = frozenset(
         "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
         "frontend/src/workbenches/SongloftWorkbench.tsx",
         "hub/cli.py",
-        "hub/services/xiaomi_auth.py",
-        "hub/services/xiaomi_crypto.py",
-        "hub/services/xiaomi_e2ee.py",
     }
 )
 
@@ -86,6 +83,7 @@ UI_SMOKE_EXCLUDED_DIRS = (
     "adapters/micloudbackup/",
     "frontend/src/workbenches/micloudbackup/",
     "frontend/src/workbenches/songloft/",
+    "shared/plugin_families/xiaomi_account/",
 )
 
 FRONTEND_FILES = frozenset(
