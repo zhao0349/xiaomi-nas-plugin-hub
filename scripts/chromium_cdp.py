@@ -1,17 +1,137 @@
-"""Chromium DevTools client shared by the browser walkthroughs."""
+"""Chromium DevTools client and browser harness shared by browser verification scripts."""
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+import errno
+from functools import partial
 import hashlib
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import shutil
 import socket
 import struct
-import urllib.parse
-from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
 from typing import Any
+import urllib.parse
+import urllib.request
+
+no_proxy_open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+DEFAULT_CHROMIUM_ARGS: tuple[str, ...] = (
+    "--headless=new",
+    "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-dev-shm-usage",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--hide-scrollbars",
+)
+
+_KEY_CODES: dict[str, int] = {
+    "Tab": 9,
+    "Enter": 13,
+    "Escape": 27,
+    " ": 32,
+    "End": 35,
+    "Home": 36,
+    "ArrowLeft": 37,
+    "ArrowUp": 38,
+    "ArrowRight": 39,
+    "ArrowDown": 40,
+}
+
+WAIT_FOR_JS = """window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
+  const deadline = Date.now() + timeoutMs;
+  const evalCond = () => {
+    const r = document.body?.shadowRoot || document;
+    const q = s => r.querySelector(s);
+    return Boolean(predicate(r, q));
+  };
+  try {
+    if (evalCond()) { resolve(true); return; }
+  } catch (err) {
+    reject(err);
+    return;
+  }
+  let done = false;
+  let rafId = 0;
+  let scheduledTimer = 0;
+  let observedShadow = null;
+  const docObserver = new MutationObserver(() => scheduleCheck());
+  const shadowObserver = new MutationObserver(() => scheduleCheck());
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    docObserver.disconnect();
+    shadowObserver.disconnect();
+    document.removeEventListener('focusin', scheduleCheck, true);
+    if (rafId) cancelAnimationFrame(rafId);
+    if (scheduledTimer) clearTimeout(scheduledTimer);
+    clearTimeout(timerId);
+  };
+  const attachShadowObserver = () => {
+    const sr = document.body?.shadowRoot;
+    if (sr && sr !== observedShadow) {
+      shadowObserver.disconnect();
+      observedShadow = sr;
+      shadowObserver.observe(sr, {subtree: true, childList: true, attributes: true, characterData: true});
+    }
+  };
+  const check = () => {
+    if (done) return;
+    attachShadowObserver();
+    try {
+      if (evalCond()) { cleanup(); resolve(true); return; }
+    } catch (err) {
+      cleanup();
+      reject(err);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      cleanup();
+      resolve(false);
+    }
+  };
+  const scheduleCheck = () => {
+    if (done || scheduledTimer) return;
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = 0;
+      check();
+    }, 0);
+  };
+  const rootNode = document.documentElement || document;
+  if (rootNode) {
+    docObserver.observe(rootNode, {subtree: true, childList: true, attributes: true, characterData: true});
+  }
+  attachShadowObserver();
+  document.addEventListener('focusin', scheduleCheck, true);
+  const tick = () => {
+    if (done) return;
+    check();
+    if (!done) rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+  const timerId = setTimeout(() => {
+    if (done) return;
+    check();
+    if (!done) { cleanup(); resolve(false); }
+  }, timeoutMs);
+});"""
 
 
 def find_chromium_binary() -> str:
@@ -31,6 +151,24 @@ def find_chromium_binary() -> str:
         if cand.is_file():
             return str(cand)
     raise RuntimeError("No Chromium/Chrome/Edge executable found on this machine")
+
+
+@contextmanager
+def chrome_profile_dir(parent: Path | None = None, *, prefix: str = "chrome-") -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+    try:
+        yield Path(directory.name)
+    finally:
+        # A Chrome helper can still write between scandir and rmdir after the
+        # browser process has been reaped. Retry only removal of this profile.
+        for delay in (0.05, 0.1, 0.2, None):
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY or delay is None:
+                    raise
+                time.sleep(delay)
 
 
 class CDPClient:
@@ -146,3 +284,214 @@ class CDPClient:
                 self.eval_js("for (const r of [document, document.getElementById('managedPluginView')?.shadowRoot]) { const tb = r?.querySelector?.('.hg-topbar'); if (tb) tb.style.position = tb.dataset.prevPos || ''; }")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(base64.b64decode(res["data"]))
+
+    def set_device_metrics(
+        self,
+        width: int,
+        height: int,
+        *,
+        dpr: float = 1.0,
+        mobile: bool = False,
+        touch: bool | None = None,
+        color_scheme: str | None = None,
+    ) -> None:
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": dpr,
+                "mobile": mobile,
+                "screenWidth": width,
+                "screenHeight": height,
+            },
+        )
+        enable_touch = mobile if touch is None else touch
+        self.call(
+            "Emulation.setTouchEmulationEnabled",
+            {"enabled": True, "maxTouchPoints": 5} if enable_touch else {"enabled": False},
+        )
+        if color_scheme is not None:
+            self.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "prefers-color-scheme", "value": color_scheme}]},
+            )
+
+    def wait_until(
+        self,
+        predicate_js: str,
+        timeout: float = 12.0,
+        *,
+        poll_interval: float = 0.02,
+        description: str | None = None,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.eval_js(predicate_js):
+                return True
+            time.sleep(poll_interval)
+        raise TimeoutError(f"Timed out waiting for: {description or predicate_js}")
+
+    def wait_for_js(
+        self,
+        expr: str,
+        timeout: float = 5.0,
+        *,
+        label: str = "",
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            script = (
+                f"(typeof window.__waitFor === 'function' "
+                f"? window.__waitFor((r, q) => ({expr}), {remaining_ms}) "
+                f": '__not_ready__')"
+            )
+            try:
+                res = self.eval_js(script)
+                if res is True:
+                    return
+                if res == "__not_ready__" and time.monotonic() < deadline:
+                    time.sleep(0.015)
+                    continue
+                suffix = f" ({label})" if label else ""
+                raise AssertionError(f"Condition failed{suffix}: {expr}")
+            except RuntimeError as exc:
+                msg = str(exc)
+                if (
+                    "Execution context was destroyed" in msg
+                    or "Cannot find context" in msg
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    continue
+                raise
+
+    def press_key(
+        self,
+        key: str,
+        *,
+        virtual_key_code: int | None = None,
+        shift: bool = False,
+    ) -> None:
+        code = virtual_key_code if virtual_key_code is not None else _KEY_CODES[key]
+        for event_type in ("keyDown", "keyUp"):
+            event: dict[str, Any] = {
+                "type": event_type,
+                "key": key,
+                "code": "Space" if key == " " else key,
+                "windowsVirtualKeyCode": code,
+                "modifiers": 8 if shift else 0,
+            }
+            # With no text, CDP keyDown does not synthesize Enter's
+            # native button activation (Chromium's keypress event).
+            if key == "Enter" and event_type == "keyDown":
+                event["text"] = "\r"
+                event["unmodifiedText"] = "\r"
+            self.call("Input.dispatchKeyEvent", event)
+
+
+class _QuietFixtureHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def terminate_process(proc: subprocess.Popen[Any], timeout: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        finally:
+            proc.wait(timeout=timeout)
+    except ProcessLookupError:
+        pass
+
+
+def serve_fixture_dir(
+    directory: Path,
+    stack: ExitStack,
+    *,
+    quiet: bool = True,
+) -> str:
+    """Serve a local directory over 127.0.0.1 with ExitStack-managed teardown."""
+    handler_cls = _QuietFixtureHandler if quiet else SimpleHTTPRequestHandler
+    srv = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        partial(handler_cls, directory=str(directory)),
+    )
+    stack.callback(srv.server_close)
+    server_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    server_thread.start()
+    stack.callback(server_thread.join, 5.0)
+    stack.callback(srv.shutdown)
+    return f"http://127.0.0.1:{srv.server_port}"
+
+
+def launch_chromium(
+    profile_root: Path | None,
+    stack: ExitStack,
+    *,
+    chrome_bin: str | None = None,
+    extra_args: Sequence[str] = (),
+    enable_domains: Sequence[str] = ("Page", "Runtime", "DOM"),
+    startup_timeout: float = 45.0,
+    retries: int = 2,
+    terminate_timeout: float = 5.0,
+    cwd: Path | str | None = None,
+) -> CDPClient:
+    """Launch an isolated headless Chromium instance and return a CDPClient."""
+    binary = chrome_bin or find_chromium_binary()
+    for idx in range(max(1, retries)):
+        with ExitStack() as attempt_stack:
+            prof = attempt_stack.enter_context(
+                chrome_profile_dir(parent=profile_root, prefix=f"chrome-prof-{idx}-")
+            )
+            cmd = [
+                binary,
+                *DEFAULT_CHROMIUM_ARGS,
+                f"--user-data-dir={prof}",
+                *extra_args,
+                "about:blank",
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if cwd is not None:
+                popen_kwargs["cwd"] = cwd
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            attempt_stack.callback(terminate_process, proc, terminate_timeout)
+            port_f = prof / "DevToolsActivePort"
+            deadline = time.time() + startup_timeout
+            cdp_port: int | None = None
+            ws_url = ""
+            while time.time() < deadline and proc.poll() is None:
+                if cdp_port is None and port_f.is_file():
+                    lines = port_f.read_text(encoding="utf-8").splitlines()
+                    cdp_port = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
+                if cdp_port is not None:
+                    try:
+                        with no_proxy_open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=2.0) as resp:
+                            pages = [
+                                target
+                                for target in json.loads(resp.read().decode("utf-8"))
+                                if target.get("type") == "page" and target.get("webSocketDebuggerUrl")
+                            ]
+                            if pages:
+                                ws_url = str(pages[0]["webSocketDebuggerUrl"])
+                                break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            if not ws_url:
+                continue
+            cdp = CDPClient(ws_url)
+            attempt_stack.callback(cdp.close)
+            for domain in enable_domains:
+                cdp.call(f"{domain}.enable")
+            stack.push(attempt_stack.pop_all())
+            return cdp
+    raise RuntimeError("Timed out waiting for headless Chromium CDP target")

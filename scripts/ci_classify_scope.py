@@ -34,6 +34,7 @@ UI_SMOKE_FILES = frozenset(
         "package-lock.json",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
+        "scripts/ui_smoke_session.py",
         "scripts/ui_smoke_walkthrough.py",
         "tests/webapp_shell_copy.html",
         "tsconfig.json",
