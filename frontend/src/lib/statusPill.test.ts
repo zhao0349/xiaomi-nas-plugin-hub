@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { InteractiveChart, type InteractiveChartProps } from '../components/InteractiveChart.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import { StatusPill, type AccessibleTooltipProps, type StatusPillProps } from '../components/StatusPill.tsx';
-import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
+import { DockerWorkbench } from '../../../adapters/dockerctl/frontend/DockerWorkbench.tsx';
 import {
   formatChartSliderValueText,
   INITIAL_STATUS_PILL_TOOLTIP_STATE,
