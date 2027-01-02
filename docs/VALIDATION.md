@@ -54,7 +54,8 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
   - 超限文件改名或搬迁后，新路径一律按默认上限计算，不沿用旧路径预算。极少数合法例外须由维护者单独登记在 `scripts/refactor_gate_exceptions.json`（仅接受仓库相对精确路径与非空理由，禁止通配符）。
 - **静态依赖边界与只减不增**：生产 Python 的 AST 静态导入与 `adapters/*/spec.json` 的 `vendorModules` 按“来源组件 → 目标模块”合并。组件内拆分、换文件或改用另一种引用方式可沿用同一条边。候选的违规边集合必须是基线的子集，不能用删除旧边抵消新增边。报错保留具体来源路径。门禁不推断动态导入。
   - Hub 核心（`hub/` 除 `hub/services/` 外）和 `plugin_sdk/` 分别计为组件，不能依赖遗留服务、具体插件或业务族。`hub/services/` 单独计为一个组件，禁止新增文件或引用插件、业务族。Hub 内仍按文件检查新增循环导入。
-  - 每个 `adapters/<id>/` 只能依赖自身、公开 SDK、公共运行时、所属业务族和精确登记的 Hub 共享模块（`log_utils.py`、`http_delivery.py`、`notification_reporter.py`、`download_labels.py`）。对合法插件 ID，将连字符换成下划线并加上 `xmhub_` 前缀。门禁把这种包名的导入映射回对应的 `runtime/` 子包，例如 `xmhub_115sync`。
+  - 每个 `adapters/<id>/` 只能依赖自身、公开 SDK、公共运行时、所属业务族和精确登记的 Hub 共享模块（`log_utils.py`、`http_delivery.py`、`notification_reporter.py`）。对合法插件 ID，将连字符换成下划线并加上 `xmhub_` 前缀。门禁把这种包名的导入映射回对应的 `runtime/` 子包，例如 `xmhub_115sync`。
+  - `hub/download_labels.py` 定义受管下载容器的归属标签。下载器写入并核验标签，Hub 据此盘点容器，Docker 管理插件据此阻止重建升级受管容器。共享范围待维护者确认，当前仅按基线保留 `dockerctl`、`motrix` 和 `qbittorrent` 的存量边。其他插件或业务族（包括 `downloader`）新增引用仍会被拦截，已删除的边也不能重新引入。
   - `shared/plugin_runtime/` 仅可依赖自身和 Python 标准库。对仓内索引未解析的静态导入，按运行门禁的 Python 标准库顶层模块名检查，不加载待验代码。每个 `shared/plugin_families/<family>/` 仅能依赖本族、公共运行时和已登记的 Hub 共享模块。共享目录的公共包入口不得转引其他组件。
   - 族外仅登记成员可导入或随包引入该族模块。`cloudsync` 包含 `115sync` 和 `aliyundrivesync`，`downloader` 包含 `qbittorrent` 和 `motrix`，`xiaomi_account` 包含 `micloudbackup` 和 `songloft`。未登记的共享路径不开放。
 
