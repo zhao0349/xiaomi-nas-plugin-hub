@@ -10,3 +10,4 @@
 - `dev` 预览的 `GET /healthz` 支持检查更新推迟原因及最近一次用户活动。预览和受管服务都向后端报告 `wsgi.multithread=True`。停止服务时，先通知后端停止任务，等在途请求结束后再执行清理钩子。
 - 本地预览与受管服务的静态资源分发支持内存缓存与 Gzip 压缩，大文件自动绕过内存缓存，并增强静态路径边界与响应头校验。
 - 签名命令支持 Git for Windows 的 UCRT64 路径和 macOS Homebrew OpenSSL 3。Linux 与 macOS 的备用路径还会检查可执行文件的属主和写权限。
+- 未压缩 P-256 公钥指纹改为在 Python 内直接解析 SPKI DER 并缓存结果，减少重复启动 OpenSSL 子进程；非 P-256 或异常 PEM 继续回退至 OpenSSL 校验并保持原有报错语义。

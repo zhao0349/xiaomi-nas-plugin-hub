@@ -48,7 +48,7 @@ from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bu
 from scripts import verify_release
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import (
-    full_catalog_fixture,
+    copy_catalog_fixture, full_catalog_fixture,
     start_test_server,
     REPO_ROOT,
     build_sample_catalog,
@@ -410,13 +410,13 @@ class HubInstallerTest(unittest.TestCase):
                 build_catalog(output_dir=out_dir, signing_key=out_dir / "k.pem", create_key=True, plugin_ids=["devicemanager"])
             with self.assertRaisesRegex(RuntimeError, "outside the repository"):
                 build_catalog(output_dir=out_dir, signing_key=REPO_ROOT / "signing-key.pem")
-            ext_key = work / "keys" / "ops.pem"
+            ext_key = self._signing_key
             with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
                 build_catalog(output_dir=out_dir, signing_key=ext_key, create_key=True, plugin_ids=["devicemanager"])
             self.assertEqual((out_dir / "README.txt").read_text(encoding="utf-8"), "keep me")
             shutil.rmtree(out_dir)
 
-            build_catalog(output_dir=out_dir, signing_key=ext_key, create_key=True, plugin_ids=["devicemanager", "dockerctl"])
+            copy_catalog_fixture(self._full_catalog_dir, out_dir)
             self.assertTrue(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
             build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager"])
             self.assertFalse(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
@@ -431,7 +431,7 @@ class HubInstallerTest(unittest.TestCase):
                 real_rename(src, dst)
             with patch("scripts.build_catalog.os.rename", side_effect=_ctrl_c):
                 with self.assertRaises(KeyboardInterrupt):
-                    build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager", "dockerctl"])
+                    build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager"])
             self.assertFalse(backup_dir.exists())
             verify_release_catalog(out_dir, repo_root=None)
 

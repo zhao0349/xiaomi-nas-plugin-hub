@@ -405,6 +405,18 @@ def json_request(
         return code, body, hdrs
 
 
+@cache
+def default_test_signing_key() -> tuple[Path, Path, str]:
+    """Generate one ephemeral P-256 test keypair per test process, distinct from full_catalog_fixture()."""
+    temp = tempfile.TemporaryDirectory()
+    atexit.register(temp.cleanup)
+    base = Path(temp.name)
+    private_key = base / "test-signing.pem"
+    public_key = base / "public.pem"
+    fingerprint = ensure_signing_key(private_key, public_key, create=True)
+    return private_key, public_key, fingerprint
+
+
 def build_sample_catalog(
     work_dir: Path,
     plugin_id: str = "demoapp",
@@ -418,10 +430,28 @@ def build_sample_catalog(
     min_data_version: int | None = None,
 ) -> tuple[Path, Path, str]:
     """Return a signed single-plugin catalog, an external trust anchor, and its fingerprint."""
-    key_path = signing_key or work_dir / "keys" / "test-signing.pem"
     catalog_dir = work_dir / "catalog"
     pub_key = work_dir / "keys" / "public.pem"
-    fingerprint = ensure_signing_key(key_path, pub_key, create=True)
+    if signing_key is None:
+        cached_priv, cached_pub, fingerprint = default_test_signing_key()
+        key_path = work_dir / "keys" / "test-signing.pem"
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_bytes(cached_priv.read_bytes())
+        if os.name == "posix":
+            key_path.chmod(0o600)
+        pub_key.write_bytes(cached_pub.read_bytes())
+    else:
+        key_path = signing_key
+        if not key_path.is_symlink() and key_path.is_file():
+            cached_priv, cached_pub, cached_fp = default_test_signing_key()
+            if key_path.read_bytes() == cached_priv.read_bytes():
+                pub_key.parent.mkdir(parents=True, exist_ok=True)
+                pub_key.write_bytes(cached_pub.read_bytes())
+                fingerprint = cached_fp
+            else:
+                fingerprint = ensure_signing_key(key_path, pub_key, create=True)
+        else:
+            fingerprint = ensure_signing_key(key_path, pub_key, create=True)
     catalog_dir.mkdir(parents=True, exist_ok=True)
     (catalog_dir / "repository-public.pem").write_bytes(pub_key.read_bytes())
     (catalog_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
