@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { HyperGlassModal } from '../components/HyperGlassModal';
-import { resolveWorkbenchRuntimeContext, workbenchApiGet } from '../lib/workbenchClient';
-import type { WebdavConnection } from '../lib/pluginWorkbenches';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { resolveWorkbenchRuntimeContext, workbenchApiGet } from '../../../frontend/src/lib/workbenchClient';
+import type { WebdavConnection } from './webdavModels';
 
 interface Entry {
   path: string;

@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AdaptivePicker } from '../components/AdaptivePicker';
-import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
-import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
-import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
-import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
-import { useToast } from '../components/NotificationCenterProvider';
-import { copyTextToClipboard } from '../lib/clipboard';
-import { getParentDirectoryPath } from '../lib/folderBrowserState';
-import type { AdaptivePickerOption } from '../lib/pickerState';
-import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../../../frontend/src/components/ConfirmActionModal';
+import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../../../frontend/src/components/HyperGlassNumberInput';
+import { HyperGlassTextarea } from '../../../frontend/src/components/HyperGlassTextarea';
+import { useToast } from '../../../frontend/src/components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../../../frontend/src/lib/clipboard';
+import { getParentDirectoryPath } from '../../../frontend/src/lib/folderBrowserState';
+import type { AdaptivePickerOption } from '../../../frontend/src/lib/pickerState';
+import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../../frontend/src/lib/workbenchClient';
 
 type CertificateMode = 'selfSigned' | 'custom';
 type Share = {
