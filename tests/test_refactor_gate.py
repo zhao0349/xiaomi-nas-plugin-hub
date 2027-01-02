@@ -341,6 +341,34 @@ class RefactorGateTest(unittest.TestCase):
         self.assertTrue(any("adapters/foo/" in e and " -> hub/two.py" in e for e in errors))
         self.assertTrue(any("adapters/bar/" in e and " -> hub/one.py" in e for e in errors))
 
+    def test_download_label_edges_cannot_expand_beyond_existing_consumers(self) -> None:
+        labels = "hub/download_labels.py"
+        spec = json.dumps({"vendorModules": [labels]})
+        self._write(labels, "")
+        for plugin in ("dockerctl", "motrix", "qbittorrent"):
+            self._write(f"adapters/{plugin}/spec.json", spec)
+        base = self._commit("existing download label consumers")
+
+        # An existing member can reuse its edge, but the family cannot inherit it.
+        self._write("adapters/motrix/runtime/server.py", "from hub import download_labels\n")
+        self._write("adapters/dockerctl/spec.json", '{"vendorModules": []}')
+        reduced = self._commit("reuse one component edge and drop another")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, reduced), [])
+
+        self._write("adapters/dockerctl/spec.json", spec)
+        self._write("adapters/nvr/spec.json", spec)
+        sources = (
+            "adapters/webdav/runtime/server.py",
+            "shared/plugin_families/downloader/engine.py",
+            "shared/plugin_families/cloudsync/engine.py",
+        )
+        for source in sources:
+            self._write(source, "from hub import download_labels\n")
+        bad = self._commit("restore a removed edge and add new plugin and family consumers")
+        errors = gate.evaluate_refs(self.repo, reduced, bad)
+        for source in ("adapters/dockerctl/spec.json", "adapters/nvr/spec.json", *sources):
+            self.assertTrue(any(f"{source} -> {labels}" in e for e in errors), source)
+
     def test_registered_family_consumers_and_shared_layer_directions(self) -> None:
         families = {
             "cloudsync": ("115sync", "aliyundrivesync"),
@@ -350,6 +378,9 @@ class RefactorGateTest(unittest.TestCase):
         self._write("hub/services/legacy.py", "")
         self._write("hub/private.py", "")
         self._write("hub/log_utils.py", "")
+        restricted = ("security", "operations", "root_approval", "download_bridge", "nvr_transport")
+        for name in restricted:
+            self._write(f"hub/{name}.py", "")
         self._write("plugin_sdk/client.py", "")
         base = self._commit("before shared layers")
 
@@ -386,6 +417,8 @@ class RefactorGateTest(unittest.TestCase):
         for source in non_members:
             self._write(source, "from shared.plugin_families.cloudsync import engine\n")
         self._write("adapters/dockerctl/spec.json", json.dumps({"vendorModules": [cloud]}))
+        restricted_import = f"from hub import {', '.join(restricted)}\n"
+        self._write("adapters/dockerctl/runtime/extra.py", restricted_import)
         self._write("shared/plugin_families/unknown/engine.py", "")
         self._write("adapters/115sync/runtime/extra.py", "import shared.plugin_families.unknown.engine\n")
         runtime = "shared/plugin_runtime/util.py"
@@ -397,13 +430,16 @@ class RefactorGateTest(unittest.TestCase):
         )
         self._write(
             cloud,
-            "from hub import private\nfrom adapters.aliyundrivesync.runtime import server\n"
+            f"{restricted_import}from hub import private\nfrom adapters.aliyundrivesync.runtime import server\n"
             "from ..downloader import engine\n",
         )
         bad = self._commit("foreign consumers, unknown family and reverse dependencies")
         errors = gate.evaluate_refs(self.repo, allowed, bad)
         for source in non_members:
             self.assertTrue(any(f"{source} -> {cloud}" in e for e in errors), source)
+        for mod in restricted:
+            self.assertTrue(any(f"adapters/dockerctl/runtime/extra.py -> hub/{mod}.py" in e for e in errors), mod)
+            self.assertTrue(any(f"{cloud} -> hub/{mod}.py" in e for e in errors), mod)
         for source, target in (
             ("adapters/dockerctl/spec.json", cloud),
             ("adapters/115sync/runtime/extra.py", "shared/plugin_families/unknown/engine.py"),
