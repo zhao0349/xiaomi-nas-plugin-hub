@@ -1,6 +1,8 @@
 import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../../frontend/src/index.css';
+import '../../frontend/src/components/PreferenceGroup.css';
+import '../../frontend/src/components/NotificationBell.css';
 import '../../frontend/src/components/HubAboutDialog.css';
 import '../../frontend/src/components/UpdateCenterDialog.css';
 import '../../frontend/src/components/PluginInstall.css';
@@ -9,6 +11,7 @@ import '../../frontend/src/components/DiagnosticsModal.css';
 import '../../frontend/src/components/WebAppCards.css';
 import '../../frontend/src/components/UpsMonitorConnection.css';
 import '../../frontend/src/components/TimePicker.css';
+import '../../frontend/src/workbenches/nvr/NvrWorkbench.css';
 import '../../frontend/src/workbenches/nvr/nvrTimeline.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingsView.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingFilters.css';

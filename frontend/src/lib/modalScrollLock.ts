@@ -20,10 +20,15 @@ export function computeScrollbarCompensation(
   };
 }
 
+export function hasStableScrollbarGutter(raw: string | undefined | null): boolean {
+  return typeof raw === 'string' && /\bstable\b/.test(raw);
+}
+
 export interface ScrollLockTargetLike {
   nodeName?: string;
   clientWidth: number;
   offsetWidth?: number;
+  getBoundingClientRect?: () => unknown;
   style: {
     overflow: string;
     overflowY?: string;
@@ -44,7 +49,7 @@ export interface ScrollLockTargetLike {
     body?: ScrollLockTargetLike | null;
     defaultView?: {
       innerWidth: number;
-      getComputedStyle?: (el: unknown) => { paddingRight?: string };
+      getComputedStyle?: (el: unknown) => { paddingRight?: string; scrollbarGutter?: string };
     } | null;
   } | null;
 }
@@ -134,22 +139,53 @@ export function createModalScrollLockManager() {
     const prevPaddingRight = resolvedTarget.style.paddingRight ?? '';
     const prevScrollbarComp = docEl?.style?.getPropertyValue?.('--hg-scrollbar-comp') ?? '';
 
-    const computedPadStr = win?.getComputedStyle?.(resolvedTarget)?.paddingRight;
+    const targetComputed = win?.getComputedStyle?.(resolvedTarget);
+    const computedPadStr = targetComputed?.paddingRight;
     const basePaddingPx = parsePaddingPx(prevPaddingRight || computedPadStr);
+    const docGutter = isBodyTarget && docEl ? win?.getComputedStyle?.(docEl)?.scrollbarGutter : undefined;
+    const targetGutter = targetComputed?.scrollbarGutter;
+    const stableGutter =
+      hasStableScrollbarGutter(docGutter) || hasStableScrollbarGutter(targetGutter);
 
-    const comp = isBodyTarget
-      ? computeScrollbarCompensation(
-          win?.innerWidth ?? docEl?.clientWidth ?? 0,
-          docEl?.clientWidth ?? win?.innerWidth ?? 0,
-          basePaddingPx,
-        )
-      : computeScrollbarCompensation(
-          typeof resolvedTarget.offsetWidth === 'number'
-            ? resolvedTarget.offsetWidth
-            : resolvedTarget.clientWidth,
-          resolvedTarget.clientWidth,
-          basePaddingPx,
-        );
+    const beforeClientWidth = resolvedTarget.clientWidth;
+
+    if (isBodyTarget) {
+      resolvedTarget.style.overflow = 'hidden';
+    } else {
+      resolvedTarget.style.overflowY = 'hidden';
+    }
+
+    const afterClientWidth = resolvedTarget.clientWidth;
+    let comp: ScrollbarCompensationResult;
+    if (stableGutter) {
+      comp = { scrollbarWidth: 0, nextPaddingRightPx: basePaddingPx };
+    } else if (
+      Number.isFinite(beforeClientWidth) &&
+      Number.isFinite(afterClientWidth) &&
+      afterClientWidth !== beforeClientWidth
+    ) {
+      const delta = Math.max(0, Math.round(afterClientWidth - beforeClientWidth));
+      comp = { scrollbarWidth: delta, nextPaddingRightPx: basePaddingPx + delta };
+    } else if (typeof resolvedTarget.getBoundingClientRect === 'function') {
+      // Live DOM node whose clientWidth did not change when overflow became hidden
+      // (stable gutter, overlay scrollbar, or non-overflowing content).
+      comp = { scrollbarWidth: 0, nextPaddingRightPx: basePaddingPx };
+    } else {
+      // Non-DOM static unit-test mock object fallback
+      comp = isBodyTarget
+        ? computeScrollbarCompensation(
+            win?.innerWidth ?? docEl?.clientWidth ?? 0,
+            docEl?.clientWidth ?? win?.innerWidth ?? 0,
+            basePaddingPx,
+          )
+        : computeScrollbarCompensation(
+            typeof resolvedTarget.offsetWidth === 'number'
+              ? resolvedTarget.offsetWidth
+              : beforeClientWidth,
+            beforeClientWidth,
+            basePaddingPx,
+          );
+    }
 
     activeLocks.set(resolvedTarget, {
       count: 1,
@@ -160,16 +196,10 @@ export function createModalScrollLockManager() {
       scrollbarWidth: comp.scrollbarWidth,
     });
 
-    if (isBodyTarget) {
-      resolvedTarget.style.overflow = 'hidden';
-      if (comp.scrollbarWidth > 0) {
-        resolvedTarget.style.paddingRight = `${comp.nextPaddingRightPx}px`;
+    if (comp.scrollbarWidth > 0) {
+      resolvedTarget.style.paddingRight = `${comp.nextPaddingRightPx}px`;
+      if (isBodyTarget) {
         docEl?.style?.setProperty?.('--hg-scrollbar-comp', `${comp.scrollbarWidth}px`);
-      }
-    } else {
-      resolvedTarget.style.overflowY = 'hidden';
-      if (comp.scrollbarWidth > 0) {
-        resolvedTarget.style.paddingRight = `${comp.nextPaddingRightPx}px`;
       }
     }
 

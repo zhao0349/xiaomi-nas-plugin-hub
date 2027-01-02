@@ -35,6 +35,7 @@ test('normalizeDeveloperModePayload handles invalid inputs and all three states'
   assert.equal(disabled.sshApproveCommand, `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`);
   assert.equal(disabled.sshRequestCommand, `${DEVELOPER_MODE_CLI_BASE} request`);
   assert.equal(disabled.sshRevokeCommand, `${DEVELOPER_MODE_CLI_BASE} revoke`);
+  assert.equal(DEVELOPER_MODE_CLI_BASE.includes('cd '), false);
 
   const pending = normalizeDeveloperModePayload({
     state: 'pending',
@@ -184,6 +185,7 @@ test('DeveloperModeControl and DeveloperModeWarning render all three states and 
   assert.ok(pendingHtml.includes('class="hg-modal-warn-box hg-dev-mode-banner"'));
   assert.ok(pendingHtml.includes('tabindex="-1"'));
   assert.ok(pendingHtml.includes('hg-host-priv-code-chip'));
+  assert.ok(pendingHtml.includes('hg-host-priv-cmd-code'));
   assert.ok(pendingHtml.includes('ABCD1234'));
   assert.ok(pendingHtml.includes('剩余有效期 590 秒'));
   assert.ok(pendingHtml.includes('data-testid="hub-developer-mode-copy-cmd-btn"'));

@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { useOverlaySheetPresence } from '../lib/bottomSheetDrag';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
-import { prefersReducedMotion } from '../lib/pluginWorkbenches';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 export interface PortalOriginLike {
@@ -47,7 +47,7 @@ export interface MobilePickerSheetProps {
   children: React.ReactNode;
 }
 
-const SHEET_EXIT_FALLBACK_MS = 260;
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
 
 /**
  * Unified HyperGlass mobile bottom-sheet shell featuring Gaussian blur backdrop,
@@ -76,61 +76,7 @@ export function MobilePickerSheet({
 
   const sheetBackdropRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
-  const closeTimerRef = useRef<number | null>(null);
-  const closingRef = useRef(false);
   const lastPortalTargetRef = useRef<Element | DocumentFragment | null>(null);
-  const onAfterCloseRef = useRef(onAfterClose);
-  onAfterCloseRef.current = onAfterClose;
-
-  const [rendered, setRendered] = useState(isOpen);
-  const [closing, setClosing] = useState(false);
-
-  if (isOpen && (!rendered || closing)) {
-    setRendered(true);
-    setClosing(false);
-  }
-
-  const clearCloseTimer = useCallback(() => {
-    if (closeTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  }, []);
-
-  const finishClosing = useCallback(() => {
-    clearCloseTimer();
-    if (!closingRef.current) {
-      return;
-    }
-    closingRef.current = false;
-    setClosing(false);
-    setRendered(false);
-    onAfterCloseRef.current?.();
-  }, [clearCloseTimer]);
-
-  useEffect(() => clearCloseTimer, [clearCloseTimer]);
-
-  useLayoutEffect(() => {
-    clearCloseTimer();
-    if (isOpen) {
-      closingRef.current = false;
-      return;
-    }
-    if (!rendered) {
-      closingRef.current = false;
-      return;
-    }
-    if (prefersReducedMotion() || typeof window === 'undefined') {
-      closingRef.current = false;
-      setClosing(false);
-      setRendered(false);
-      onAfterCloseRef.current?.();
-      return;
-    }
-    closingRef.current = true;
-    setClosing(true);
-    closeTimerRef.current = window.setTimeout(finishClosing, SHEET_EXIT_FALLBACK_MS);
-  }, [isOpen, rendered, clearCloseTimer, finishClosing]);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({
     layerId: resolvedLayerId,
@@ -140,7 +86,29 @@ export function MobilePickerSheet({
     onCancel,
   });
 
-  useEffect(() => {
+  const handleDragDismissCommit = useCallback(() => {
+    onCancel();
+    restoreTriggerFocus();
+  }, [onCancel, restoreTriggerFocus]);
+
+  const {
+    rendered,
+    closing,
+    isClosingOrDismissing,
+    dragHandlers,
+    onSurfaceAnimationEnd,
+  } = useOverlaySheetPresence({
+    isOpen,
+    isSheetMode: true,
+    dragEnabled: true,
+    sheetRef,
+    backdropRef: sheetBackdropRef,
+    baseAlpha: 0.48,
+    onDismissCommit: handleDragDismissCommit,
+    onAfterClose,
+  });
+
+  useIsomorphicLayoutEffect(() => {
     if (!rendered || typeof document === 'undefined') {
       return undefined;
     }
@@ -155,7 +123,7 @@ export function MobilePickerSheet({
   }
 
   const handleCancel = () => {
-    if (!isOpen || closingRef.current) {
+    if (!isOpen || isClosingOrDismissing()) {
       return;
     }
     onCancel();
@@ -163,7 +131,7 @@ export function MobilePickerSheet({
   };
 
   const handleConfirm = () => {
-    if (!isOpen || closingRef.current || confirmDisabled) {
+    if (!isOpen || isClosingOrDismissing() || confirmDisabled) {
       return;
     }
     onConfirm();
@@ -199,14 +167,20 @@ export function MobilePickerSheet({
         aria-modal="true"
         aria-label={title}
         tabIndex={-1}
-        onAnimationEnd={(e) => {
-          if (closingRef.current && e.target === e.currentTarget) {
-            finishClosing();
-          }
-        }}
+        onAnimationEnd={onSurfaceAnimationEnd}
         data-testid={testId ? `${testId}-sheet` : undefined}
       >
-        <div className="hg-picker-sheet-topbar">
+        <div
+          className="hg-picker-sheet-grabber-zone"
+          aria-hidden="true"
+          {...dragHandlers}
+        >
+          <span className="hg-picker-sheet-grabber" />
+        </div>
+        <div
+          className="hg-picker-sheet-topbar"
+          {...dragHandlers}
+        >
           <button
             type="button"
             className="hg-picker-sheet-action is-cancel"

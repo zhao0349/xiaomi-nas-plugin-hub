@@ -35,6 +35,15 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
   const [exiting, setExiting] = useState<{ text: string; tone: ToastTone } | null>(null);
   const lastToastRef = useRef<{ text: string; tone: ToastTone } | null>(null);
   const exitTimerRef = useRef<number | null>(null);
+  const toastElRef = useRef<HTMLDivElement | null>(null);
+  const swipeTimerRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+  const swipeRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (exitTimerRef.current !== null && typeof window !== 'undefined') {
@@ -76,11 +85,114 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       if (exitTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(exitTimerRef.current);
       }
+      if (swipeTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(swipeTimerRef.current);
+      }
       onHoverChange?.(false);
       onFocusChange?.(false);
     },
     [onFocusChange, onHoverChange],
   );
+
+  const clearSwipeStyles = () => {
+    if (swipeTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(swipeTimerRef.current);
+      swipeTimerRef.current = null;
+    }
+    const el = toastElRef.current;
+    if (el) {
+      el.style.transform = '';
+      el.style.opacity = '';
+      el.style.transition = '';
+    }
+  };
+
+  const handleToastPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isEntering || event.button !== 0) {
+      return;
+    }
+    if ((event.target as Element | null)?.closest('.hg-toast-dismiss-btn')) {
+      return;
+    }
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+      return;
+    }
+    clearSwipeStyles();
+    suppressClickRef.current = false;
+    swipeRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+    };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* Ignore synthetic pointer events */
+    }
+  };
+
+  const handleToastPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const swipe = swipeRef.current;
+    if (!swipe || swipe.pointerId !== event.pointerId) {
+      return;
+    }
+    const dx = event.clientX - swipe.startX;
+    const dy = Math.max(0, event.clientY - swipe.startY);
+    if (!swipe.active && Math.hypot(dx, dy) <= 6) {
+      return;
+    }
+    swipe.active = true;
+    suppressClickRef.current = true;
+    const el = toastElRef.current;
+    if (el) {
+      const progress = Math.min(1, Math.max(Math.abs(dx) / 140, dy / 80));
+      el.style.transition = 'none';
+      el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      el.style.opacity = String(Math.max(0.25, 1 - progress * 0.65));
+    }
+  };
+
+  const handleToastPointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    const swipe = swipeRef.current;
+    if (!swipe || swipe.pointerId !== event.pointerId) {
+      return;
+    }
+    swipeRef.current = null;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      /* Ignore release errors */
+    }
+    if (!swipe.active) {
+      return;
+    }
+    const dx = event.clientX - swipe.startX;
+    const dy = Math.max(0, event.clientY - swipe.startY);
+    if (event.type === 'pointerup' && (Math.abs(dx) > 56 || dy > 28)) {
+      clearSwipeStyles();
+      onDismiss();
+      return;
+    }
+    const el = toastElRef.current;
+    if (el) {
+      el.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease';
+      el.style.transform = 'translate3d(0, 0, 0)';
+      el.style.opacity = '';
+    }
+    if (typeof window !== 'undefined') {
+      swipeTimerRef.current = window.setTimeout(() => {
+        clearSwipeStyles();
+        suppressClickRef.current = false;
+      }, 190);
+    }
+  };
 
   const isEntering = Boolean(message);
   const activeText = message || exiting?.text || null;
@@ -91,6 +203,7 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
   return (
     <div className="hg-toast-host" hidden={isHidden}>
       <div
+        ref={toastElRef}
         key={isEntering ? toastKey : isExiting ? `exit-${toastKey}` : 'idle'}
         id={id}
         className={`hg-toast-banner toast-banner hg-toast-tone-${activeTone}${
@@ -100,6 +213,10 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
         aria-hidden={isExiting ? true : undefined}
         data-tone={activeTone}
         data-testid="hg-toast-banner"
+        onPointerDown={handleToastPointerDown}
+        onPointerMove={handleToastPointerMove}
+        onPointerUp={handleToastPointerEnd}
+        onPointerCancel={handleToastPointerEnd}
         onMouseEnter={() => {
           if (isEntering) {
             onHoverChange?.(true);
@@ -126,6 +243,10 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
           }
         }}
         onClick={() => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            return;
+          }
           if (isEntering) {
             onDismiss();
           }

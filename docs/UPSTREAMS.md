@@ -61,7 +61,13 @@ Hub 的补丁将局域网访问限制为带 Songloft 凭据的本地歌曲播放
 
 便携 ZIP 的 `licenses/` 目录收录了构建所用 Windows CPython、Tcl/Tk、Pillow 及其图像库、`six` 与 PyInstaller 的许可声明；系统托盘库 `pystray` 采用 LGPL-3.0-or-later，包内同步提供该库的原始 Python 源码、许可证以及使用修改后库重建 EXE 的步骤说明。对外发布伴侣时，同时提供对应版本的完整项目源码、依赖锁文件与 PyInstaller 构建脚本。[随包说明](../companion/pcbackup/licenses/README.txt) · [PyInstaller 引导程序许可例外](https://pyinstaller.org/en/stable/license.html)
 
-## 5. 早期参考仓库及许可核对（2026-11-29 复核）
+## 5. MiSans 网页字体（按需运行期获取）
+
+本项目代码仓库、演示站与 `.mihub` 安装包均不内置任何字体文件。在未预装 `MiSans` 的设备浏览器上为保持字形与排版一致，Hub 服务会在联网状态下静默通过 HTTP Range 请求从小米官方发行包 [`MiSans.zip`](https://hyperos.mi.com/font-download/MiSans.zip) 仅提取未经修改的 4 个原版 WOFF2 静态字重（`Regular`、`Medium`、`Semibold`、`Bold`，合计约 19 MB），保存至宿主机持久目录 `/data/plugin/plugin-hub/fonts/`，随后经动态 `./fonts.css` 由 Hub 与各插件同源共享复用。
+
+- **许可与署名**：MiSans 版权归小米科技有限责任公司所有，依据[《MiSans 字体知识产权许可协议》](https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf)全球免费商用并允许软件嵌入使用，但须保留注明、禁止修改字形或二次开发，亦不得单独再分发字体软件。协议记录统一留存在本仓库，不向用户设备额外拉取 PDF 副本。该字体不适用本项目主体的 `GPL-3.0-only` 许可；未下载完成或离线环境下界面平滑回退至平台系统无衬线字体，不影响功能使用。
+
+## 6. 早期参考仓库及许可核对（2026-11-29 复核）
 
 早期设计参考过下列两个小米 NAS 社区仓库。核心底座和插件适配器由本项目维护。下表保留两处历史参考的版本、用途与许可核对记录。
 

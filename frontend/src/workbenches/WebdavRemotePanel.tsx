@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
+import { HyperGlassPasswordInput } from '../components/HyperGlassPasswordInput';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
@@ -179,8 +180,9 @@ export function WebdavRemotePanel() {
                 value={form.serverPort || ''} onChange={v => change('serverPort', Number(v))} />)}
             </>}
           </div>
-          {field(form.mode === 'frp' ? 'frps 认证令牌' : 'DDNS 令牌', <input className="hg-input" type="password"
+          {pickerField(form.mode === 'frp' ? 'frps 认证令牌' : 'DDNS 令牌', 'dav-remote-token', <HyperGlassPasswordInput id="dav-remote-token" className="hg-input"
             autoComplete="new-password" value={token} onChange={e => setToken(e.target.value)}
+            revealLabel="显示令牌" hideLabel="隐藏令牌"
             placeholder={saved?.hasToken ? '同一服务留空沿用；切换服务时请重新填写' : '输入令牌'} />)}
           {form.mode === 'ddns' && form.provider === 'cloudflare' && <p className="hg-field-hint">令牌需要该区域的 DNS 编辑权限。请使用专用的 DNS only 域名。</p>}
         </>}

@@ -43,11 +43,15 @@ export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
         checked={checked}
         disabled={disabled}
         aria-label={ariaLabel}
+        data-indeterminate={indeterminate ? 'true' : undefined}
         onChange={(event) => onChange(event.target.checked)}
         data-testid={testId}
       />
       <span className="hg-check-box" aria-hidden="true">
-        {checked ? '✓' : indeterminate ? '−' : ''}
+        <svg className="hg-check-svg" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <polyline className="hg-check-mark" points="2.3 6.2 5.0 8.9 9.7 3.4" />
+          <line className="hg-check-dash" x1="2.7" y1="6" x2="9.3" y2="6" />
+        </svg>
       </span>
       {label !== undefined && label !== null ? (
         <span className="hg-check-copy">{label}</span>

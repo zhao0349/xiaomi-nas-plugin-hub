@@ -117,7 +117,7 @@ export function useNvrFullscreen() {
     return () => stage.removeEventListener('fullscreenchange', sync);
   }, [stage]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!stage || mode !== 'window') return;
     // The top layer escapes the clipping and stacking of an embedded workbench without moving its video.
     if (stage.showPopover) {

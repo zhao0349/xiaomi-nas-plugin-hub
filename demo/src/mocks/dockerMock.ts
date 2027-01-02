@@ -12,7 +12,7 @@ import {
   type DockerVolumeItem,
 } from '../../../frontend/src/lib/pluginWorkbenches';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-
+const DOCKER_HOST_PRIV_CLI = 'python3 /data/plugin/dockerctl/current/server.py host-privilege';
 export class DockerMock implements DemoEndpointHandler {
   private containers: DockerContainerItem[] = [];
   private images: DockerImageItem[] = [];
@@ -286,8 +286,8 @@ export class DockerMock implements DemoEndpointHandler {
       enabledVia: null,
       updatedAtMs: Date.now(),
       sshApproveCommand: '',
-      sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
-      sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+      sshRequestCommand: `${DOCKER_HOST_PRIV_CLI} request`,
+      sshRevokeCommand: `${DOCKER_HOST_PRIV_CLI} revoke`,
     };
     this.pendingChallengeNonce = '';
   }
@@ -313,8 +313,8 @@ export class DockerMock implements DemoEndpointHandler {
         enabledVia: null,
         updatedAtMs: nowMs,
         sshApproveCommand: '',
-        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
-        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+        sshRequestCommand: `${DOCKER_HOST_PRIV_CLI} request`,
+        sshRevokeCommand: `${DOCKER_HOST_PRIV_CLI} revoke`,
       };
     }
     return { ...this.hostPrivilege };
@@ -1000,9 +1000,9 @@ export class DockerMock implements DemoEndpointHandler {
         expiresAtMs: null,
         enabledVia: null,
         updatedAtMs: Date.now(),
-        sshApproveCommand: 'sudo xmhub-dockerctl-hostpriv approve XMHUB-7A9C',
-        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
-        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+        sshApproveCommand: `${DOCKER_HOST_PRIV_CLI} approve --code XMHUB-7A9C`,
+        sshRequestCommand: `${DOCKER_HOST_PRIV_CLI} request`,
+        sshRevokeCommand: `${DOCKER_HOST_PRIV_CLI} revoke`,
       };
       return jsonResponse({ ok: true, hostPrivilege: this.hostPrivilege });
     }
@@ -1018,8 +1018,8 @@ export class DockerMock implements DemoEndpointHandler {
         enabledVia: null,
         updatedAtMs: Date.now(),
         sshApproveCommand: '',
-        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
-        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+        sshRequestCommand: `${DOCKER_HOST_PRIV_CLI} request`,
+        sshRevokeCommand: `${DOCKER_HOST_PRIV_CLI} revoke`,
       };
       return jsonResponse({ ok: true, hostPrivilege: this.hostPrivilege });
     }

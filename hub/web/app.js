@@ -534,6 +534,24 @@ async function openManagedPlugin(pkg) {
     const declaredStyles = page.querySelector('link[rel="stylesheet"][href]')?.getAttribute?.('href');
     styles.href = assetUrl(isSafeRelativePluginAsset(declaredStyles) || 'styles.css');
     root.appendChild(styles);
+    if (!styles.sheet && typeof styles.addEventListener === 'function') {
+      await new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          styles.removeEventListener('load', done);
+          styles.removeEventListener('error', done);
+          resolve();
+        };
+        styles.addEventListener('load', done, { once: true });
+        styles.addEventListener('error', done, { once: true });
+        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+          window.setTimeout(done, 1500);
+        }
+      });
+    }
+    if (seq !== openPluginSeq) return;
     const mount = document.importNode(inlineShell, true);
     root.appendChild(mount);
     const restoreDesktopView = hostChannel === 'desktop_micro_app'

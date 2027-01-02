@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 
 import { usePickerPosition } from '../../components/usePickerPosition';
 import { useMobilePicker } from '../../components/AdaptivePicker';
+import { usePopoverPresence } from '../../components/AnimatedPopover';
 import { MobilePickerSheet } from '../../components/MobilePickerSheet';
 import { WheelColumn, WheelGroup } from '../../components/WheelPicker';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
@@ -45,6 +46,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const list = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(pad(value));
   const { anchor, open, show: positionPicker, hide, flip, availableHeight, portalTarget, portalStyle } = usePickerPosition(224, true);
+  const { rendered: popoverRendered, closing: popoverClosing, handleAnimationEnd } = usePopoverPresence(open && !disabled, list);
   const [highlight, setHighlight] = useState<number | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
@@ -111,9 +113,16 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     return /^\d+$/.test(draft) && num >= min && num <= max ? num : value;
   }
 
-  const options = open && !disabled && <div ref={list} id={id} role="listbox" aria-label={'选择' + label} tabIndex={-1}
+  const options = popoverRendered && <div ref={list} id={popoverClosing ? undefined : id}
+    role={popoverClosing ? 'presentation' : 'listbox'}
+    aria-label={popoverClosing ? undefined : '选择' + label}
+    aria-hidden={popoverClosing ? 'true' : undefined}
+    inert={popoverClosing || undefined}
+    tabIndex={popoverClosing ? undefined : -1}
     style={{ ...(portalTarget && portalStyle), maxHeight: availableHeight }}
-    className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '')} onMouseDown={e => e.preventDefault()}>
+    className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '') + (popoverClosing ? ' is-closing' : '')}
+    onMouseDown={popoverClosing ? undefined : e => e.preventDefault()}
+    onAnimationEnd={handleAnimationEnd}>
     {Array.from({ length: max - min + 1 }, (_, i) => min + i).map(n =>
       <button type="button" role="option" id={id + '-' + n} key={n} tabIndex={-1} aria-selected={value === n}
         className={'hg-picker-option' + (value === n ? ' is-selected' : '') + (highlight === n ? ' is-highlighted' : '')}

@@ -6,6 +6,7 @@ import {
   type CatalogPackage,
   type PluginServiceAction,
 } from '../lib/pluginCardState';
+import { AnimatedPopover } from './AnimatedPopover';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { PluginInstallButton } from './PluginInstallButton';
 import { SrOnly } from './SrOnly';
@@ -148,14 +149,14 @@ export const PluginCard: React.FC<PluginCardProps> = ({
         )}
       </button>
 
-      {menuOpen && (
-        <div
-          className="hg-card-menu-popover"
-          role="menu"
-          id={menuTriggerId + "-menu"}
-          onKeyDown={menuKeys.onMenuKeyDown}
-          aria-label={`${pkg.name} 操作菜单`}
-        >
+      <AnimatedPopover
+        isOpen={menuOpen}
+        className="hg-card-menu-popover"
+        role="menu"
+        id={menuTriggerId + '-menu'}
+        onKeyDown={menuKeys.onMenuKeyDown}
+        ariaLabel={`${pkg.name} 操作菜单`}
+      >
           {canControlService && (
             <>
               {showStartMenuItem && (
@@ -350,8 +351,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               </button>
             </>
           )}
-        </div>
-      )}
+      </AnimatedPopover>
     </div>
   );
 

@@ -62,12 +62,12 @@ GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为�
 
 1. 将 SDK 的打包输入、脚手架模板、[可复用工作流](../.github/workflows/publish-extension.yml)和 `plugin_sdk/VERSION` 的递增一起合入 `main`。SDK 和 Hub 的版本独立。选择 `plugin-sdk` 先演练，检查版本查询和两个模板的 `init`、`check`，无需预先创建标签。
 2. 演练通过后在同一提交上执行正式发布。流程会核对远端 `sdk-vX.Y.Z` 标签指向当前提交，确认该标签下的工作流可复用，再公开并回读签名附件。若标签已指向其他提交，请递增版本，不能移动旧标签。
-3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.5 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
+3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以当前 SDK 1.6.6 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
 
    ```sh
-   git fetch --no-tags origin refs/tags/sdk-v1.6.5
+   git fetch --no-tags origin refs/tags/sdk-v1.6.6
    git show FETCH_HEAD:.github/workflows/publish-extension.yml
-   python scripts/download_plugin_sdk.py 1.6.5 --output ../xmhub-plugin.pyz
+   python scripts/download_plugin_sdk.py 1.6.6 --output ../xmhub-plugin.pyz
    python ../xmhub-plugin.pyz --version
    ```
 
@@ -206,7 +206,7 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
 ### 手动安装第三方插件
 
 1. **开启开发者模式**：在市场右上角打开 **自定义安装**（依次包含 **开发者模式**、**手动安装** 和 **自定义源** 三栏）。在第一栏拨动开关发起开启申请，弹窗取得凭证后开始 3 秒倒计时；阅读风险提示、勾选确认且倒计时结束后即可提交申请，弹窗内会自动滚动聚焦并高亮显示待审批栏。由于插件包可以注册系统服务并以 `root` 权限运行，请务必自行确认安装包来源可信。
-2. **SSH 批准并上传安装**：通过 `root SSH` 登录 NAS，在 10 分钟有效期内执行弹窗给出的批准命令（弹窗会本地按秒倒计时，并低频静默校准与在切回页面时同步状态）。批准后刷新显示已开启（也可查看长期或临时有效期），再到 **手动安装** 栏选择 `.mihub` 文件，核对展示的名称、ID、版本、签名状态与公钥指纹后确认安装。装好后即可在第一栏关闭开发者模式——已安装的插件仍可正常打开和卸载，已启用的第三方软件源也会继续保留在线安装与更新能力。命令行同样可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.developer_mode <status|request|approve|revoke>`（`approve --code <CODE>` 可附加 `--ttl-hours <N>` 指定有效期小时数，`status` 可直接查看当前状态，其余变更命令需 `root` 执行，且均可按需指定 `--state-dir`）。[管理第三方软件源](PLUGIN_SOURCES.md)
+2. **SSH 批准并上传安装**：通过 `root SSH` 登录 NAS，在 10 分钟有效期内执行弹窗给出的批准命令（弹窗会本地按秒倒计时，并低频静默校准与在切回页面时同步状态）。批准后刷新显示已开启（也可查看长期或临时有效期），再到 **手动安装** 栏选择 `.mihub` 文件，核对展示的名称、ID、版本、签名状态与公钥指纹后确认安装。装好后即可在第一栏关闭开发者模式——已安装的插件仍可正常打开和卸载，已启用的第三方软件源也会继续保留在线安装与更新能力。命令行可直接运行一行命令 `python3 /data/plugin/plugin-hub/current/hub/developer_mode.py <status|request|approve|revoke>`（仍兼容在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.developer_mode`；`approve --code <CODE>` 可附加 `--ttl-hours <N>` 指定有效期小时数，`status` 可直接查看当前状态，其余变更命令需 `root` 执行，且均可按需指定 `--state-dir`）。[管理第三方软件源](PLUGIN_SOURCES.md)
 3. **升级、降级、数据格式版本与换签规则**：
    - **在线软件源**：严格禁止任何程序版本（SemVer）降级，并校验磁盘留存数据的整数格式版本（`storedDataVersion`）是否落在新版支持的 `[minDataVersion, dataVersion]` 范围内。
    - **手动安装与保留数据校验**：Hub 会在独立元数据目录记录各插件磁盘留存数据的版本水位。在签名身份一致的前提下，如果程序版本回退但目标包与留存记录均显式声明了 `dataVersion` 且满足兼容范围，确认卡会提示「版本降级（数据格式兼容，保留配置）」，确认即可一步保留数据降级，无需先卸载；若跨 `dataVersion` 不兼容，或任一方为未声明 `dataVersion` 的旧版且设备上留有配置数据，无论直接覆盖还是先留数据卸载后再装，安装器均会拦截，并可在确认卡内勾选对应档位清理数据后再继续安装（开启开发者模式时还可额外勾选风险确认以强行保留数据安装）。未声明 `dataVersion` 的存量旧版按 `1` 参与向上升级。

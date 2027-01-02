@@ -26,6 +26,9 @@ import {
   type DeveloperModeStatus,
 } from '../lib/developerModeState';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { HyperGlassSwitch } from './HyperGlassSwitch';
+import { PreferenceGroup, PreferenceRow } from './PreferenceGroup';
+import { ScrollableRegion } from './ScrollableRegion';
 import { useToast } from './NotificationCenterProvider';
 
 type Action = 'request' | 'revoke';
@@ -718,11 +721,13 @@ export function DeveloperModeControl({ mode, disabled }: { mode: Mode; disabled:
 
   return (
     <>
-      <label className="hg-ups-switch-label" htmlFor="install-developer-mode-switch">
-        <span className="hg-ups-switch-copy">
-          <span className="hg-ups-switch-title">开发者模式</span>
-          <span className="hg-ups-switch-note">
-            {enabled
+      <PreferenceGroup recessed>
+        <PreferenceRow
+          htmlFor="install-developer-mode-switch"
+          disabled={busy || !state || state === 'PENDING'}
+          title="开发者模式"
+          description={
+            enabled
               ? '已开启，可手动安装第三方插件，也可添加或启用软件源。'
               : state === 'PENDING'
                 ? '等待 NAS 机主通过 root SSH 授权。'
@@ -730,23 +735,19 @@ export function DeveloperModeControl({ mode, disabled }: { mode: Mode; disabled:
                   ? '已关闭，手动安装仅接受本仓库签名的插件包。'
                   : initialLoading
                     ? '正在读取授权状态…'
-                    : '授权状态暂不可用。'}
-          </span>
-        </span>
-        <span className="hg-ups-switch-control">
-          <input
-            id="install-developer-mode-switch"
-            type="checkbox"
-            role="switch"
-            aria-label="开发者模式"
-            className="hg-ups-checkbox"
-            checked={enabled}
-            disabled={busy || !state || state === 'PENDING'}
-            onChange={() => void mode.open()}
-          />
-          <span className="hg-ups-slider" aria-hidden="true" />
-        </span>
-      </label>
+                    : '授权状态暂不可用。'
+          }
+          control={(
+            <HyperGlassSwitch
+              id="install-developer-mode-switch"
+              ariaLabel="开发者模式"
+              checked={enabled}
+              disabled={busy || !state || state === 'PENDING'}
+              onChange={() => void mode.open()}
+            />
+          )}
+        />
+      </PreferenceGroup>
 
       {state === 'PENDING' && mode.status && (
         <div
@@ -780,10 +781,14 @@ export function DeveloperModeControl({ mode, disabled }: { mode: Mode; disabled:
             </span>
           </div>
           <div className="hg-dev-mode-banner-note">
-            请在 NAS 的 root SSH 终端执行：
-            <code className="hg-tabular-nums hg-host-priv-cmd-code">
+            <span className="hg-host-priv-cmd-label">请在 NAS 的 root SSH 终端执行：</span>
+            <ScrollableRegion
+              as="code"
+              label="root SSH 授权命令"
+              className="hg-tabular-nums hg-host-priv-cmd-code"
+            >
               {mode.status.sshApproveCommand}
-            </code>
+            </ScrollableRegion>
           </div>
           <div className="hg-wb-actions">
             <button

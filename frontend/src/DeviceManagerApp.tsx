@@ -36,9 +36,9 @@ import {
   type UpsSnapshot,
 } from './lib/deviceManagerState';
 import { AdaptivePicker } from './components/AdaptivePicker';
-import { HyperGlassCheckbox } from './components/HyperGlassCheckbox';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassNumberInput } from './components/HyperGlassNumberInput';
+import { HyperGlassSwitch, HyperGlassSwitchField } from './components/HyperGlassSwitch';
 import { InteractiveChart } from './components/InteractiveChart';
 import { NotificationBell } from './components/NotificationBell';
 import {
@@ -1518,18 +1518,17 @@ export const DeviceManagerWorkbench: React.FC<{
                       : upsModel.policyOffNotice}
               </span>
             </div>
-            {upsModel.toggleChecked !== null && <span className="hg-ups-switch-control">
-              <input
+            {upsModel.toggleChecked !== null && (
+              <HyperGlassSwitch
                 id="upsPolicyToggle"
-                type="checkbox"
-                role="switch"
-                className="hg-ups-checkbox"
                 checked={upsModel.toggleChecked}
                 disabled={upsModel.toggleDisabled || upsMutating || Boolean(liveError)}
-                onChange={(e) => void handleToggleUpsPolicy(e.target.checked)}
+                controlClassName="hg-ups-switch-control"
+                inputClassName="hg-ups-checkbox"
+                trackClassName="hg-ups-slider"
+                onChange={(checked) => void handleToggleUpsPolicy(checked)}
               />
-              <span className="hg-ups-slider" aria-hidden="true" />
-            </span>}
+            )}
           </label>
           {upsPolicySyncState === 'unconfirmed' && (
             <div id="upsSyncUnconfirmedBanner" className="hg-ups-unconfirmed-banner" role="alert">
@@ -2011,14 +2010,12 @@ export const DeviceManagerWorkbench: React.FC<{
             <div id="smartSchedulerPanel" className="hg-dm-subpanel" role="region" aria-label="SMART 定时自检计划">
               <div className="hg-dm-subpanel-head">
                 <strong>SMART 定时自检计划</strong>
-                <HyperGlassCheckbox
+                <HyperGlassSwitchField
                   id="smartSkipStandby"
-                  checked={scheduleDraft.skipStandby}
+                  labelClassName="hg-dm-config-switch-label"
                   label="跳过休眠硬盘（不主动唤醒待机磁盘）"
-                  onChange={(checked) => {
-                    setScheduleDirty(true);
-                    setScheduleDraft((prev) => ({ ...prev, skipStandby: checked }));
-                  }}
+                  checked={scheduleDraft.skipStandby}
+                  onChange={(checked) => { setScheduleDirty(true); setScheduleDraft((prev) => ({ ...prev, skipStandby: checked })); }}
                 />
               </div>
               <div className="hg-dm-config-grid">
@@ -2032,16 +2029,15 @@ export const DeviceManagerWorkbench: React.FC<{
                   return (
                     <div key={key} className="hg-dm-config-card">
                       <div className="hg-dm-config-row">
-                        <HyperGlassCheckbox
+                        <HyperGlassSwitchField
                           id={`sched-${key}-enabled`}
-                          checked={cfg.enabled}
+                          labelClassName="hg-dm-config-switch-label is-full"
                           label={<strong>{label}</strong>}
+                          ariaLabel={`启用${label}`}
+                          checked={cfg.enabled}
                           onChange={(checked) => {
                             setScheduleDirty(true);
-                            setScheduleDraft((prev) => ({
-                              ...prev,
-                              [key]: { ...prev[key], enabled: checked },
-                            }));
+                            setScheduleDraft((prev) => ({ ...prev, [key]: { ...prev[key], enabled: checked } }));
                           }}
                         />
                       </div>
@@ -2292,20 +2288,20 @@ export const DeviceManagerWorkbench: React.FC<{
                   ] as const
                 ).map(({ key, label, min, max }) => {
                   const r = alertDraft.rules[key];
+                  const patchRule = (patch: Partial<typeof r>) => {
+                    setAlertDirty(true);
+                    setAlertDraft((prev) => ({ ...prev, rules: { ...prev.rules, [key]: { ...prev.rules[key], ...patch } } }));
+                  };
                   return (
                     <div key={key} className="hg-dm-config-card">
                       <div className="hg-dm-config-row">
-                        <HyperGlassCheckbox
+                        <HyperGlassSwitchField
                           id={`alert-${key}-en`}
-                          checked={r.enabled}
+                          labelClassName="hg-dm-config-switch-label is-full"
                           label={<strong>{label}</strong>}
-                          onChange={(checked) => {
-                            setAlertDirty(true);
-                            setAlertDraft((prev) => ({
-                              ...prev,
-                              rules: { ...prev.rules, [key]: { ...prev.rules[key], enabled: checked } },
-                            }));
-                          }}
+                          ariaLabel={`启用${label}告警`}
+                          checked={r.enabled}
+                          onChange={(enabled) => patchRule({ enabled })}
                         />
                       </div>
                       <div className="hg-dm-config-row">
@@ -2316,13 +2312,7 @@ export const DeviceManagerWorkbench: React.FC<{
                           min={min}
                           max={max}
                           value={r.warn}
-                          onChange={(raw) => {
-                            setAlertDirty(true);
-                            setAlertDraft((prev) => ({
-                              ...prev,
-                              rules: { ...prev.rules, [key]: { ...prev.rules[key], warn: Number(raw) } },
-                            }));
-                          }}
+                          onChange={(raw) => patchRule({ warn: Number(raw) })}
                         />
                       </div>
                       <div className="hg-dm-config-row">
@@ -2333,13 +2323,7 @@ export const DeviceManagerWorkbench: React.FC<{
                           min={min}
                           max={max}
                           value={r.critical}
-                          onChange={(raw) => {
-                            setAlertDirty(true);
-                            setAlertDraft((prev) => ({
-                              ...prev,
-                              rules: { ...prev.rules, [key]: { ...prev.rules[key], critical: Number(raw) } },
-                            }));
-                          }}
+                          onChange={(raw) => patchRule({ critical: Number(raw) })}
                         />
                       </div>
                     </div>
@@ -2349,16 +2333,15 @@ export const DeviceManagerWorkbench: React.FC<{
 
               <div className="hg-dm-config-card">
                 <div className="hg-dm-config-row">
-                  <HyperGlassCheckbox
+                  <HyperGlassSwitchField
                     id="alert-smartHealth-en"
-                    checked={alertDraft.rules.smartHealth.enabled}
+                    labelClassName="hg-dm-config-switch-label is-full"
                     label={<strong>SMART 整体健康检测失败即刻告警</strong>}
+                    ariaLabel="SMART 整体健康检测失败即刻告警"
+                    checked={alertDraft.rules.smartHealth.enabled}
                     onChange={(checked) => {
                       setAlertDirty(true);
-                      setAlertDraft((prev) => ({
-                        ...prev,
-                        rules: { ...prev.rules, smartHealth: { enabled: checked } },
-                      }));
+                      setAlertDraft((prev) => ({ ...prev, rules: { ...prev.rules, smartHealth: { enabled: checked } } }));
                     }}
                   />
                 </div>
@@ -2377,17 +2360,12 @@ export const DeviceManagerWorkbench: React.FC<{
                   />
                 </div>
                 <div className="hg-dm-config-row">
-                  <HyperGlassCheckbox
+                  <HyperGlassSwitchField
                     id="alert-webhook-en"
-                    checked={alertDraft.webhook.enabled}
+                    labelClassName="hg-dm-config-switch-label is-full"
                     label="启用外部 Webhook 通知（仅支持 HTTP/HTTPS）"
-                    onChange={(checked) => {
-                      setAlertDirty(true);
-                      setAlertDraft((prev) => ({
-                        ...prev,
-                        webhook: { ...prev.webhook, enabled: checked },
-                      }));
-                    }}
+                    checked={alertDraft.webhook.enabled}
+                    onChange={(checked) => { setAlertDirty(true); setAlertDraft((prev) => ({ ...prev, webhook: { ...prev.webhook, enabled: checked } })); }}
                   />
                 </div>
                 <div className="hg-dm-config-row">

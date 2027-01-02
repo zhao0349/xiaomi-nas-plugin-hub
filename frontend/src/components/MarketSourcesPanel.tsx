@@ -146,8 +146,8 @@ export function MarketSourcesPanel({
   }
 
   return <section aria-labelledby="hg-custom-sources-title" className="hg-custom-install-section hg-sources">
-      <h3 id="hg-custom-sources-title" ref={heading} tabIndex={-1}>自定义源</h3>
-      {!developerEnabled && <p>添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
+      <h3 id="hg-custom-sources-title" ref={heading} tabIndex={-1} className="hg-pref-section-title">自定义源</h3>
+      {!developerEnabled && <p className="hg-sources-hint">添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
       {sources.map(source => {
         const actionAria = getMarketSourceActionAria({
           sourceId: source.id,
@@ -156,10 +156,18 @@ export function MarketSourcesPanel({
           confirmation,
           removeId,
         });
+        const badgeLabel = source.id === 'official' ? '内置源' : source.enabled ? '已启用' : '已停用';
+        const badgeTone = source.id === 'official' || source.enabled ? 'hg-pill-ok' : 'hg-pill-neutral';
         return <section key={source.id} className="hg-source-item">
-        <strong>{source.name}</strong>
-        <small>{source.url}</small>
-        <small>SHA-256 指纹 <code>{source.fingerprint || '不可用'}</code></small>
+        <div className="hg-source-item-head">
+          <strong>{source.name}</strong>
+          <span className={`hg-dm-status-pill ${badgeTone}`}>{badgeLabel}</span>
+        </div>
+        <small className="hg-source-url">{source.url}</small>
+        <div className="hg-source-fp">
+          <span className="hg-source-fp-label">SHA-256 指纹</span>
+          <code className="hg-fingerprint-code">{source.fingerprint || '不可用'}</code>
+        </div>
         {source.error && source.enabled && <p role="status">{source.error}</p>}
         {removeId === source.id && <>
           <p>移除后，已安装插件会保留，并停止从此源接收更新。</p>
@@ -235,18 +243,25 @@ export function MarketSourcesPanel({
         </div>
       </section>;
       })}
-      <form onSubmit={event => {
+      <form className="hg-source-add-card" onSubmit={event => {
         event.preventDefault();
         if (!busy && developerEnabled) void run('preview', {url: url.trim()});
       }}>
-        <label htmlFor="hg-source-url">添加软件源</label>
+        <label htmlFor="hg-source-url" className="hg-source-add-label">添加软件源</label>
         <input type="url" id="hg-source-url" value={url} placeholder="https://…/catalog.json" required
           disabled={busy || !developerEnabled} onChange={e => { setUrl(e.target.value); setCandidate(null); }}/>
         {!candidate && <button className="hg-btn hg-btn-glass" disabled={busy || !url.trim() || !developerEnabled}>查看来源与签名</button>}
       </form>
       {candidate && <section className="hg-source-item">
-        <strong>{candidate.name}</strong><small>{candidate.url}</small>
-        <small>SHA-256 指纹 <code>{candidate.fingerprint}</code></small>
+        <div className="hg-source-item-head">
+          <strong>{candidate.name}</strong>
+          <span className="hg-dm-status-pill hg-pill-warn">待信任</span>
+        </div>
+        <small className="hg-source-url">{candidate.url}</small>
+        <div className="hg-source-fp">
+          <span className="hg-source-fp-label">SHA-256 指纹</span>
+          <code className="hg-fingerprint-code">{candidate.fingerprint}</code>
+        </div>
         <p>此发布者的插件可以在 NAS 上运行服务并访问数据。请核对来源和公钥指纹后再信任。</p>
         <button type="button" className="hg-btn hg-btn-primary" disabled={busy || !developerEnabled}
           onClick={() => void run('add', {url: candidate.url, fingerprint: candidate.fingerprint})}>信任并添加</button>

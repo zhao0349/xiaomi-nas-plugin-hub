@@ -4,6 +4,7 @@ import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActio
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
+import { HyperGlassPasswordInput } from '../components/HyperGlassPasswordInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -267,10 +268,12 @@ export function WebdavSharePanel() {
             <label><span className="hg-field-label">WebDAV 用户名</span>
               <input className={field} required maxLength={128} autoComplete="off" disabled={formDisabled} value={username}
                 onChange={e => setUsername(e.target.value)} /></label>
-            <label><span className="hg-field-label">{share.hasPassword ? '更换密码' : 'WebDAV 密码'}</span>
-              <input className={field} type="password" autoComplete="new-password" required={!share.hasPassword}
+            <div>
+              <label htmlFor="dav-share-password" className="hg-field-label">{share.hasPassword ? '更换密码' : 'WebDAV 密码'}</label>
+              <HyperGlassPasswordInput id="dav-share-password" className={field} autoComplete="new-password" required={!share.hasPassword}
                 disabled={formDisabled} maxLength={1024} value={password} placeholder={share.hasPassword ? '留空沿用现有密码' : '设置共享专用密码'}
-                onChange={e => setPassword(e.target.value)} /></label>
+                onChange={e => setPassword(e.target.value)} />
+            </div>
           </div>
           <div className="hg-wb-grid-2">
             <div>

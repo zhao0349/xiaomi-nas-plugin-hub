@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
+import { PreferenceGroup, PreferenceRow } from './PreferenceGroup';
 
 interface Props {
+  isOpen?: boolean;
   apiUrl: string;
   currentVersion?: string;
   buildHeaders: (json?: boolean, csrf?: boolean) => Record<string, string>;
@@ -16,6 +18,7 @@ const authorUrl = `https://github.com/${author}`;
 const project = 'xiaomi-nas-plugin-hub';
 
 export function HubAboutDialog({
+  isOpen = true,
   apiUrl,
   currentVersion,
   buildHeaders,
@@ -26,6 +29,9 @@ export function HubAboutDialog({
   const [loading, setLoading] = useState<boolean>(!currentVersion);
 
   useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
     if (currentVersion) {
       setLoadedVersion(currentVersion);
       setLoading(false);
@@ -61,11 +67,11 @@ export function HubAboutDialog({
         }
       });
     return () => controller.abort();
-  }, [apiUrl, buildHeaders, currentVersion, onAuthExpired]);
+  }, [apiUrl, buildHeaders, currentVersion, isOpen, onAuthExpired]);
 
   return (
     <HyperGlassModal
-      isOpen
+      isOpen={isOpen}
       modalId="hub-about"
       triggerElementId="hubMoreMenuBtn"
       closeButtonAutoFocus
@@ -87,22 +93,28 @@ export function HubAboutDialog({
         </span>
       }
     >
-      <dl className="hub-about-details">
-        <dt>作者</dt>
-        <dd>
-          <a href={authorUrl} target="_blank" rel="noopener noreferrer">
-            <span>{author}</span><HyperGlassIcon name="open-external" size={13} />
-          </a>
-        </dd>
-        <dt>开源地址</dt>
-        <dd>
-          <a href={`${authorUrl}/${project}`} target="_blank" rel="noopener noreferrer">
-            <span>github.com/<wbr />{author}/<wbr />{project}</span><HyperGlassIcon name="open-external" size={13} />
-          </a>
-        </dd>
-        <dt>开源协议</dt>
-        <dd><code>GPL-v3-only</code></dd>
-      </dl>
+      <PreferenceGroup className="hub-about-details" recessed>
+        <PreferenceRow
+          title="作者"
+          value={(
+            <a href={authorUrl} target="_blank" rel="noopener noreferrer">
+              <span>{author}</span><HyperGlassIcon name="open-external" size={13} />
+            </a>
+          )}
+        />
+        <PreferenceRow
+          title="开源地址"
+          value={(
+            <a href={`${authorUrl}/${project}`} target="_blank" rel="noopener noreferrer">
+              <span>github.com/<wbr />{author}/<wbr />{project}</span><HyperGlassIcon name="open-external" size={13} />
+            </a>
+          )}
+        />
+        <PreferenceRow
+          title="开源协议"
+          value={<code>GPL-v3-only</code>}
+        />
+      </PreferenceGroup>
     </HyperGlassModal>
   );
 }

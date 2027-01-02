@@ -9,6 +9,7 @@ import { isTransientModalLayerTop, registerTransientModalLayer } from './useModa
 
 export interface UseDesktopPopoverOptions {
   open: boolean;
+  present?: boolean;
   layerId: string;
   containerRef: React.RefObject<HTMLElement | null>;
   triggerRef: React.RefObject<HTMLElement | null>;
@@ -31,6 +32,7 @@ export interface UseDesktopPopoverResult {
 
 export function useDesktopPopover({
   open,
+  present = open,
   layerId,
   containerRef,
   triggerRef,
@@ -116,11 +118,15 @@ export function useDesktopPopover({
   }, [containerRef, layerId, open, outsideEvent, popoverRef]);
 
   useLayoutEffect(() => {
-    if (!open) {
+    if (!present) {
       setPortalTarget(null);
       setInModalBackdrop(false);
       setFlipUpward(false);
       setPopoverStyle({});
+      return;
+    }
+    if (!open) {
+      // Freeze the popover at its last anchor position during exit animation.
       return;
     }
     const triggerEl = triggerRef.current;
@@ -279,6 +285,13 @@ export function useDesktopPopover({
           ? Math.max(0, Math.min(layout.maxHeight, availableHeightCap))
           : layout.maxHeight;
 
+      const triggerCenterX =
+        (trigRect.left + trigRect.width / 2 - containerCoords.left) / containerCoords.scaleX;
+      const originX = Math.round(
+        Math.min(Math.max(triggerCenterX - layout.left, 16), Math.max(16, layout.width - 16)),
+      );
+      const transformOrigin = `${originX}px ${layout.flipUpward ? '100%' : '0%'}`;
+
       setFlipUpward(layout.flipUpward);
       setPopoverStyle({
         left: `${layout.left}px`,
@@ -286,6 +299,7 @@ export function useDesktopPopover({
         top: layout.top !== null ? `${layout.top}px` : 'auto',
         bottom: layout.bottom !== null ? `${layout.bottom}px` : 'auto',
         maxHeight: `${cappedHeight}px`,
+        transformOrigin,
       });
     };
 
@@ -310,7 +324,7 @@ export function useDesktopPopover({
       viewport?.removeEventListener('resize', updatePosition);
       viewport?.removeEventListener('scroll', updatePosition);
     };
-  }, [availableHeightCap, containerRef, minWidth, open, preferredMaxHeight, triggerRef]);
+  }, [availableHeightCap, containerRef, minWidth, open, preferredMaxHeight, present, triggerRef]);
 
   return {
     portalTarget,

@@ -80,7 +80,7 @@ function syncDomTheme(
   const root = document.documentElement;
   root.setAttribute('data-theme', resolved);
   root.setAttribute('data-theme-mode', mode);
-  const themeColor = resolved === 'dark' ? '#0B0F17' : '#F2F5F9';
+  const themeColor = resolved === 'dark' ? '#0E1117' : '#F4F6F9';
   let meta = document.querySelector('meta[name="theme-color"]');
   if (!meta && document.head) {
     meta = document.createElement('meta');

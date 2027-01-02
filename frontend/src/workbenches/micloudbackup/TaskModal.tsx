@@ -3,6 +3,7 @@ import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { TaskOptionsGroup } from './TaskOptionsGroup';
 import { focusIfLost } from '../../components/useModalKeyboardFocus';
 import { focusFirstInvalidField } from '../../lib/useFormValidation';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
@@ -1980,139 +1981,47 @@ export function TaskModal({
             </p>
           ) : null}
 
-          <div className="mcb-field">
-            {!isContact && !isSms && !isCalllog ? (
+          {!isContact && !isSms && !isCalllog ? (
+            <div className="mcb-field">
               <label className="mcb-field-label" htmlFor={fieldId('speed')}>下载限速（0 为不限速）</label>
-            ) : null}
-            <div className="mcb-field-row">
-              {!isContact && !isSms && !isCalllog ? (
-                <HyperGlassNumberInput
-                  id={fieldId('speed')}
-                  {...fieldErrors('speed')}
-                  aria-describedby={numberFieldDescriptions('speed')}
-                  value={speedLimitKBps}
-                  onChange={(v) => { clearFieldSaveError('speed'); setSpeedLimitKBps(v); }}
-                  min={0}
-                  max={1048576}
-                  step={512}
-                  unit="KB/s"
-                  stepperLabel="下载限速"
-                />
-              ) : null}
-              <HyperGlassCheckbox
-                checked={enabled}
-                onChange={setEnabled}
-                label="启用此任务（自动触发）"
+              <HyperGlassNumberInput
+                id={fieldId('speed')}
+                {...fieldErrors('speed')}
+                aria-describedby={numberFieldDescriptions('speed')}
+                value={speedLimitKBps}
+                onChange={(v) => { clearFieldSaveError('speed'); setSpeedLimitKBps(v); }}
+                min={0}
+                max={1048576}
+                step={512}
+                unit="KB/s"
+                stepperLabel="下载限速"
               />
             </div>
-          </div>
+          ) : null}
 
-          {isRecorder ? (
-            <>
-              <div className="mcb-field">
-                <HyperGlassCheckbox
-                  checked={metadataSidecar}
-                  onChange={setMetadataSidecar}
-                  label="生成无损 JSON 伴随文件（<原文件名>.json，默认关闭）"
-                  testId="mcb-rec-json-checkbox"
-                />
-                {metadataSidecar ? (
-                  <p className="mcb-field-hint">
-                    在音频文件旁写入录音时间、时长、分类、联系人/号码与备注等白名单元数据，不包含任何加密字段，也不修改原始音频字节。
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="mcb-field">
-                <HyperGlassCheckbox
-                  checked={audioTagBackfillMp3}
-                  onChange={setAudioTagBackfillMp3}
-                  label="为缺少标签的 MP3 补写 ID3v2.3 标签（默认关闭）"
-                  testId="mcb-rec-id3-checkbox"
-                />
-                {audioTagBackfillMp3 ? (
-                  <p className="hg-modal-warn-box" style={{ margin: 0 }}>
-                    仅对不含 ID3v2 头部的有效 MP3 生效（自动跳过 M4A / AAC / AMR / WAV 等非 MP3 格式）。改写文件字节会导致本地 SHA-1 与云端不一致，后续去重与深度校验将使用账本记录的落盘 SHA-1（disk_sha1）。
-                  </p>
-                ) : null}
-              </div>
-            </>
-          ) : isNote || isContact || isSms ? (
-            <div className="mcb-field">
-              <HyperGlassCheckbox
-                checked={realtimeEnabled}
-                onChange={setRealtimeEnabled}
-                label={`开启实时事件触发（云端${taskTypeLabel(taskType)}变化后约 60 秒自动同步，默认关闭）`}
-                testId={`mcb-${taskType}-realtime-checkbox`}
-              />
-              {realtimeEnabled ? (
-                <p className="mcb-field-hint">
-                  与云相册/云盘共用单账号小米推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
-                  {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
-                </p>
-              ) : null}
-            </div>
-          ) : isCalllog ? null : isDrive ? (
-            <div className="mcb-field">
-              <HyperGlassCheckbox
-                checked={realtimeEnabled}
-                onChange={setRealtimeEnabled}
-                label="开启实时事件触发（云端云盘变化后约 60 秒自动同步，默认关闭）"
-                testId="mcb-drive-realtime-checkbox"
-              />
-              {realtimeEnabled ? (
-                <p className="mcb-field-hint">
-                  与云相册共用单账号小米推送长连接（MiPush，监听 micloud.cloud.disk.sync），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
-                  {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
-                </p>
-              ) : null}
-            </div>
-          ) : (
-            <>
-              <div className="mcb-field">
-                <HyperGlassCheckbox
-                  checked={realtimeEnabled}
-                  onChange={setRealtimeEnabled}
-                  label="开启实时事件触发（云端相册变化后约 60 秒自动同步，默认关闭）"
-                  testId="mcb-realtime-checkbox"
-                />
-                {realtimeEnabled ? (
-                  <p className="mcb-field-hint">
-                    基于小米云原生推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
-                    {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="mcb-field">
-                <HyperGlassCheckbox
-                  checked={xmpSidecar}
-                  onChange={setXmpSidecar}
-                  label="生成无损 XMP 伴随文件（<原文件名>.xmp，默认关闭）"
-                  testId="mcb-xmp-checkbox"
-                />
-                {xmpSidecar ? (
-                  <p className="mcb-field-hint">
-                    与原始媒体文件并排写入拍摄时间、相册名及可用相机/地理信息，不修改原文件字节（保持 SHA-1 不变）。对已有任务仅作用于后续新同步及校验补拉的文件。
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="mcb-field">
-                <HyperGlassCheckbox
-                  checked={exifBackfillJpeg}
-                  onChange={setExifBackfillJpeg}
-                  label="为缺少拍摄时间的 JPEG 补写 EXIF DateTimeOriginal（默认关闭）"
-                  testId="mcb-exif-checkbox"
-                />
-                {exifBackfillJpeg ? (
-                  <p className="hg-modal-warn-box" style={{ margin: 0 }}>
-                    仅对缺少 DateTimeOriginal 的 JPEG 生效（不修改视频/HEIC/RAW）。改写文件字节会导致本地文件 SHA-1 与云端不一致，后续去重将仅依赖本地同步账本。
-                  </p>
-                ) : null}
-              </div>
-            </>
-          )}
+          <TaskOptionsGroup
+            fieldId={fieldId}
+            taskType={taskType}
+            taskTypeLabel={taskTypeLabel}
+            isRecorder={isRecorder}
+            isNote={isNote}
+            isContact={isContact}
+            isSms={isSms}
+            isCalllog={isCalllog}
+            isDrive={isDrive}
+            enabled={enabled}
+            setEnabled={setEnabled}
+            metadataSidecar={metadataSidecar}
+            setMetadataSidecar={setMetadataSidecar}
+            audioTagBackfillMp3={audioTagBackfillMp3}
+            setAudioTagBackfillMp3={setAudioTagBackfillMp3}
+            realtimeEnabled={realtimeEnabled}
+            setRealtimeEnabled={setRealtimeEnabled}
+            xmpSidecar={xmpSidecar}
+            setXmpSidecar={setXmpSidecar}
+            exifBackfillJpeg={exifBackfillJpeg}
+            setExifBackfillJpeg={setExifBackfillJpeg}
+          />
         </div>
       </HyperGlassModal>
 

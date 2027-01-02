@@ -9,6 +9,7 @@ import {
   isProxyOpenMode,
   type WebAppCardItem,
 } from '../lib/webApps';
+import { AnimatedPopover } from './AnimatedPopover';
 import { ConfirmActionModal, useConfirmAction } from './ConfirmActionModal';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { SrOnly } from './SrOnly';
@@ -218,14 +219,14 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
               )}
             </button>
 
-            {menuOpen && (
-              <div
-                className="hg-card-menu-popover"
-                role="menu"
-                id={menuTriggerId + "-menu"}
-                onKeyDown={menuKeys.onMenuKeyDown}
-                aria-label={`${card.name} 操作菜单`}
-              >
+            <AnimatedPopover
+              isOpen={menuOpen}
+              className="hg-card-menu-popover"
+              role="menu"
+              id={menuTriggerId + '-menu'}
+              onKeyDown={menuKeys.onMenuKeyDown}
+              ariaLabel={`${card.name} 操作菜单`}
+            >
                 <button
                   type="button"
                   role="menuitem"
@@ -269,8 +270,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
                   <HyperGlassIcon name="trash-uninstall" size={15} />
                   <span>删除卡片</span>
                 </button>
-              </div>
-            )}
+            </AnimatedPopover>
           </div>
         </div>
       </div>

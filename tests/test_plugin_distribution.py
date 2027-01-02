@@ -5,6 +5,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -115,7 +117,10 @@ class MarketInstallTest(unittest.TestCase):
         pending = self.api(base + "/request", proof)[1]["developerMode"]
         self.assertEqual(pending["state"], "PENDING")
         code = pending["pendingCode"]
-        self.assertIn(f"hub.developer_mode approve --code {code}", pending["sshApproveCommand"])
+        self.assertEqual(
+            pending["sshApproveCommand"],
+            f"python3 /data/plugin/plugin-hub/current/hub/developer_mode.py approve --code {code}",
+        )
         self.assertEqual(self.api(base + "/approve", {"code": code})[0], 404)
         for uid, supplied_code, expected in ((1000, code, 1), (0, "WRONGCODE", 1), (0, code, 0)):
             terminal = DeveloperModeStore(self.installer.security_state_dir, euid_getter=lambda: uid)
@@ -139,8 +144,11 @@ class MarketInstallTest(unittest.TestCase):
     def test_developer_mode_cli_parity(self):
         state_dir = self.installer.security_state_dir
         status = DeveloperModeStore(state_dir).get_status()
-        self.assertEqual(status["sshRequestCommand"], "cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode request")
-        self.assertEqual(status["sshRevokeCommand"], "cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode revoke")
+        self.assertEqual(status["sshRequestCommand"], "python3 /data/plugin/plugin-hub/current/hub/developer_mode.py request")
+        self.assertEqual(status["sshRevokeCommand"], "python3 /data/plugin/plugin-hub/current/hub/developer_mode.py revoke")
+        dev_script = Path(__import__("hub.developer_mode", fromlist=["__file__"]).__file__).resolve()
+        direct = subprocess.run([sys.executable, str(dev_script), "--state-dir", str(state_dir), "status"], cwd=tempfile.gettempdir(), capture_output=True, text=True, check=False)
+        self.assertEqual((direct.returncode, json.loads(direct.stdout)["developerMode"]["state"]), (0, "DISABLED"))
 
         def get_umask():
             cur = os.umask(0o022)
@@ -180,24 +188,14 @@ class MarketInstallTest(unittest.TestCase):
 
             # approve validates --ttl-hours and supports bounded expiry
             for bad_ttl in ("0", "-1", "99999"):
-                rc, _, err, _ = run_cli(
-                    ["approve", "--code", code, "--ttl-hours", bad_ttl, "--state-dir", str(state_dir)],
-                    uid=0,
-                )
+                rc, _, err, _ = run_cli(["approve", "--code", code, "--ttl-hours", bad_ttl, "--state-dir", str(state_dir)], uid=0)
                 self.assertEqual((rc, json.loads(err)["errorCode"]), (1, "INVALID_TTL_HOURS"))
-
-            rc, out, _, log_mock = run_cli(
-                ["--state-dir", str(state_dir), "approve", "--code", code, "--ttl-hours", "2"],
-                uid=0,
-            )
+            rc, out, _, log_mock = run_cli(["--state-dir", str(state_dir), "approve", "--code", code, "--ttl-hours", "2"], uid=0)
             self.assertEqual(rc, 0)
             enabled = json.loads(out)["developerMode"]
-            self.assertEqual(enabled["state"], "ENABLED")
-            self.assertEqual(enabled["enabledVia"], "ssh_approve")
+            self.assertEqual((enabled["state"], enabled["enabledVia"]), ("ENABLED", "ssh_approve"))
             self.assertIsInstance(enabled["expiresAtMs"], int)
-            self.assertAlmostEqual(
-                (enabled["expiresAtMs"] - enabled["enabledAtMs"]) / 3600000.0, 2.0, delta=0.01
-            )
+            self.assertAlmostEqual((enabled["expiresAtMs"] - enabled["enabledAtMs"]) / 3600000.0, 2.0, delta=0.01)
             self.assertEqual(log_mock.call_args.kwargs["action"], "approve")
             self.assertEqual(log_mock.call_args.kwargs["source"], "cli")
             self.assertTrue(log_mock.call_args.kwargs["persist"])

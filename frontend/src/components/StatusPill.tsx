@@ -6,6 +6,7 @@ import {
   reduceStatusPillTooltipState,
 } from '../lib/statusPillState';
 import { useDesktopPopover } from './useDesktopPopover';
+import { usePopoverPresence } from './AnimatedPopover';
 
 const TOOLTIP_LEAVE_DELAY_MS = 150;
 
@@ -55,8 +56,10 @@ export const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
   children,
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const { rendered, closing, handleAnimationEnd } = usePopoverPresence(open, popoverRef);
   const { portalTarget, inModalBackdrop, flipUpward, popoverStyle } = useDesktopPopover({
     open,
+    present: rendered,
     layerId,
     containerRef,
     triggerRef,
@@ -69,7 +72,7 @@ export const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
     onOffscreenDismiss,
   });
 
-  if (!open) {
+  if (!rendered) {
     return null;
   }
 
@@ -79,6 +82,7 @@ export const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
     portalTarget ? 'is-portaled' : '',
     inModalBackdrop ? 'in-modal-backdrop' : '',
     flipUpward ? 'is-flipped-up' : '',
+    closing ? 'is-closing' : '',
     className,
   ]
     .filter(Boolean)
@@ -87,16 +91,19 @@ export const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
   const node = (
     <div
       ref={popoverRef}
-      id={id}
-      role={role}
-      aria-label={role === 'region' ? ariaLabel : undefined}
+      id={closing ? undefined : id}
+      role={closing ? 'presentation' : role}
+      aria-label={closing ? undefined : role === 'region' ? ariaLabel : undefined}
+      aria-hidden={closing ? 'true' : undefined}
+      inert={closing || undefined}
       className={popupClasses}
       style={portalTarget ? popoverStyle : undefined}
       data-testid={testId}
-      onPointerEnter={onPointerEnter}
-      onPointerLeave={onPointerLeave}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
+      onPointerEnter={closing ? undefined : onPointerEnter}
+      onPointerLeave={closing ? undefined : onPointerLeave}
+      onMouseEnter={closing ? undefined : onMouseEnter}
+      onMouseLeave={closing ? undefined : onMouseLeave}
+      onAnimationEnd={handleAnimationEnd}
     >
       {children}
     </div>

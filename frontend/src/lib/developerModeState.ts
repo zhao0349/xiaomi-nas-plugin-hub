@@ -1,7 +1,7 @@
 export type DeveloperModeState = 'DISABLED' | 'PENDING' | 'ENABLED';
 
 export const DEVELOPER_MODE_CLI_BASE =
-  'cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode';
+  'python3 /data/plugin/plugin-hub/current/hub/developer_mode.py';
 
 export interface DeveloperModeStatus {
   state: DeveloperModeState;
