@@ -680,4 +680,3 @@ class SyncNotesMixin:
                 )
 
         return format_run_summary(stats, done_verb="更新")
-

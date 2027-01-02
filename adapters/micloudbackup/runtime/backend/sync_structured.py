@@ -863,4 +863,3 @@ class SyncStructuredMixin:
         if stats["failed"]:
             return "partial", f"通话记录主归档已确认，{stats['failed']} 项导出未更新。"
         return "succeeded", f"通话记录备份完成：共归档 {len(merged)} 条记录（更新 {stats['downloaded']}，跳过 {stats['skipped']}）"
-

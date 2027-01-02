@@ -762,4 +762,3 @@ class TaskPathGuard:
                 cleanup_stale_staging_dirs(host_dir)
             except (SecurityBoundaryError, OSError):
                 continue
-

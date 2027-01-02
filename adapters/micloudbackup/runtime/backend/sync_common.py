@@ -719,4 +719,3 @@ class SyncCommonMixin:
         else:
             logical = f"{str(task['targetDir']).rstrip('/')}/{rel.lstrip('/')}"
         return self._service.sandbox.normalize_logical_and_host_path(logical)
-
