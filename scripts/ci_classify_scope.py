@@ -88,6 +88,7 @@ FRONTEND_FILES = frozenset(
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "tests/helpers/frontend_gate_runner.py",
+        "tests/test_adapter_frontend_tooling.py",
         "tests/test_frontend_build_gate.py",
         "tsconfig.json",
         "vite.config.mts",
@@ -115,7 +116,7 @@ def needs_ui_smoke(path: str) -> bool:
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui", "assets"))
+    return _matches_adapter_subdir(path, ("ui", "assets", "frontend"))
 
 
 def needs_frontend(path: str) -> bool:
@@ -125,7 +126,7 @@ def needs_frontend(path: str) -> bool:
         return True
     if path.startswith(FRONTEND_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui",))
+    return _matches_adapter_subdir(path, ("ui", "frontend"))
 
 
 def classify_validation_scope(
