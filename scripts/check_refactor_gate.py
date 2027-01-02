@@ -20,6 +20,16 @@ DEFAULT_TEST_MAX_LINES = 800
 DEFAULT_DOC_MAX_LINES = 500
 DEFAULT_MAX_BYTES = 65536  # 64 KiB
 
+GATE_TRIGGER_PATHS = frozenset({
+    "scripts/check_refactor_gate.py",
+    EXCEPTIONS_REL_PATH,
+    "tests/test_refactor_gate.py",
+    ".github/workflows/ci.yml",
+})
+GATE_ONLY_ALLOWED_PATHS = GATE_TRIGGER_PATHS | frozenset({
+    "docs/VALIDATION.md",
+})
+
 # Verified generated outputs declared in vite.config.mts, lockfiles, and vendored upstream sources.
 EXACT_EXCLUDED_PATHS = frozenset({
     "hub/web/assets/hub-store.js",
@@ -279,6 +289,23 @@ def _check_self_serving_exceptions(
                 f"'{path}' in the same change that modifies it. Exceptions must be merged separately by a maintainer."
             )
     return errors
+
+
+def _check_gate_pr_isolation(all_changed_paths: set[str]) -> list[str]:
+    touched_gate = sorted(all_changed_paths & GATE_TRIGGER_PATHS)
+    if not touched_gate:
+        return []
+    non_gate = sorted(all_changed_paths - GATE_ONLY_ALLOWED_PATHS)
+    if not non_gate:
+        return []
+    sample = ", ".join(non_gate[:5])
+    if len(non_gate) > 5:
+        sample += ", ..."
+    return [
+        f"Gate-only PR isolation failed: gate files ({', '.join(touched_gate)}) cannot be modified "
+        f"in the same change as non-gate files ({sample}). "
+        "Submit gate policy, test, or CI updates in a dedicated gate-only PR."
+    ]
 
 
 def _check_file_sizes(
@@ -594,7 +621,11 @@ def evaluate_refs(
         policy_base_exceptions if policy_base_exceptions is not None else base_exceptions
     )
 
+    deleted_paths = set(base_tree) - set(cand_tree)
+    all_changed_paths = changed_paths | deleted_paths
+
     errors: list[str] = []
+    errors.extend(_check_gate_pr_isolation(all_changed_paths))
     errors.extend(base_exc_errors)
     errors.extend(cand_exc_errors)
     errors.extend(_check_self_serving_exceptions(base_exceptions, cand_exceptions, changed_paths))
