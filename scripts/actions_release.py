@@ -139,7 +139,8 @@ def _sdk_version(source: Path) -> str:
     return version
 
 
-def release_info(target: str, commit: str, *, source: Path = ROOT) -> tuple[str, list[str], str, str]:
+def release_info(target: str, commit: str, *, source: Path | None = None) -> tuple[str, list[str], str, str]:
+    source = ROOT if source is None else source
     source_url = f"https://github.com/{REPOSITORY}/blob/{commit}"
     if target == "hub":
         version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
@@ -173,7 +174,13 @@ def release_info(target: str, commit: str, *, source: Path = ROOT) -> tuple[str,
         raise ValueError(f"Unsupported immutable release target: {target!r}")
     notes_file = source / "docs" / "releases" / (tag + ".md")
     if notes_file.is_file():
-        notes = notes + "\n\n" + notes_file.read_text(encoding="utf-8").strip()
+        notes_body = notes_file.read_text(encoding="utf-8").strip()
+        if target == SDK_TARGET and not notes_body:
+            raise ValueError(f"Release notes file is empty: docs/releases/{tag}.md")
+        if notes_body:
+            notes = notes + "\n\n" + notes_body
+    elif target == SDK_TARGET:
+        raise ValueError(f"Missing required release notes file: docs/releases/{tag}.md")
     if target != COMPANION_TARGET:
         notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"
     return tag, names, title, notes

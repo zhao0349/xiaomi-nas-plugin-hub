@@ -347,8 +347,10 @@ class ReleaseCommandTest(unittest.TestCase):
             (source / "docs/releases").mkdir(parents=True)
             docker_version = json.loads((source / "adapters/dockerctl/spec.json").read_text(encoding="utf-8"))["version"]
             hub_version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
+            sdk_version = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
             (source / f"docs/releases/plugin-dockerctl-v{docker_version}.md").write_text("- 改进 Compose 提示\n", encoding="utf-8")
             (source / f"docs/releases/v{hub_version}.md").write_text("- Hub 精简发版\n", encoding="utf-8")
+            (source / f"docs/releases/sdk-v{sdk_version}.md").write_text("- SDK 更新说明\n", encoding="utf-8")
 
             private = work / "signing.pem"
             public = source / ".github/release-signing.pub"
@@ -783,6 +785,9 @@ class ReleaseCommandTest(unittest.TestCase):
             for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
                 (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO_ROOT / name, source / name)
+            sdk_version = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            (source / "docs/releases").mkdir(parents=True, exist_ok=True)
+            (source / f"docs/releases/sdk-v{sdk_version}.md").write_text("- SDK 草稿恢复说明\n", encoding="utf-8")
             private = work / "signing.pem"
             public = source / ".github/release-signing.pub"
             ensure_signing_key(private, public, create=True)
@@ -1125,6 +1130,53 @@ class ReleaseCommandTest(unittest.TestCase):
             self.assertEqual(sdk_names, ["xmhub-plugin-1.6.0.pyz", "xmhub-plugin-1.6.0.pyz.sig"])
             self.assertIn("### SDK 更新\n\n- 独立发版", sdk_notes)
 
+    def test_sdk_release_rejects_missing_or_empty_release_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "src"
+            (source / "hub").mkdir(parents=True)
+            (source / "hub/VERSION").write_text("1.6.1\n", encoding="ascii")
+            (source / "plugin_sdk").mkdir()
+            (source / "plugin_sdk/VERSION").write_text("1.6.5\n", encoding="ascii")
+            (source / "plugin_sdk/MIN_HUB_VERSION").write_text("1.3.2\n", encoding="ascii")
+
+            # Hub and Windows companion release notes remain optional.
+            hub_tag, _, _, _ = actions_release.release_info("hub", "abc1234", source=source)
+            self.assertEqual(hub_tag, "v1.6.1")
+            comp_tag, _, _, _ = actions_release.release_info("windows-companion", "abc1234", source=source)
+            self.assertEqual(comp_tag, f"companion-v{actions_release.COMPANION_VERSION}")
+
+            # Missing SDK release notes must fail fast in release_info, assemble, and publish.
+            with self.assertRaisesRegex(ValueError, r"Missing required release notes file: docs/releases/sdk-v1\.6\.5\.md"):
+                actions_release.release_info("plugin-sdk", "abc1234", source=source)
+
+            private = work / "signing.pem"
+            public = source / ".github/release-signing.pub"
+            ensure_signing_key(private, public, create=True)
+            stage = work / "stage-missing-notes"
+            ns = argparse.Namespace(
+                target="plugin-sdk", output=stage, signing_key=private,
+                rehearsal=True, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+            )
+            with (patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                  self.assertRaisesRegex(ValueError, r"Missing required release notes file: docs/releases/sdk-v1\.6\.5\.md")):
+                actions_release.assemble(ns, "abc1234", Path(s_tmp))
+
+            with (patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  tempfile.TemporaryDirectory(dir=work) as p_tmp,
+                  self.assertRaisesRegex(ValueError, r"Missing required release notes file: docs/releases/sdk-v1\.6\.5\.md")):
+                actions_release.publish("plugin-sdk", "abc1234", stage, Path(p_tmp))
+
+            # Empty / whitespace-only SDK release notes must also fail fast.
+            notes_path = source / "docs/releases/sdk-v1.6.5.md"
+            notes_path.parent.mkdir(parents=True, exist_ok=True)
+            notes_path.write_text("  \n\t\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"Release notes file is empty: docs/releases/sdk-v1\.6\.5\.md"):
+                actions_release.release_info("plugin-sdk", "abc1234", source=source)
+
     def test_sdk_assemble_uses_build_release_and_blocks_forbidden_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -1136,6 +1188,9 @@ class ReleaseCommandTest(unittest.TestCase):
             for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
                 (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO_ROOT / name, source / name)
+            sdk_version = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            (source / "docs/releases").mkdir(parents=True, exist_ok=True)
+            (source / f"docs/releases/sdk-v{sdk_version}.md").write_text("- SDK 构建检查说明\n", encoding="utf-8")
             private = work / "signing.pem"
             public = source / ".github/release-signing.pub"
             ensure_signing_key(private, public, create=True)

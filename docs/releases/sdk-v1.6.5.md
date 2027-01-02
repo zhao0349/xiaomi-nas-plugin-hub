@@ -7,4 +7,5 @@
 ### 预览与签名
 
 - `dev` 预览的 `GET /healthz` 支持检查更新推迟原因及最近一次用户活动。预览和受管服务都向后端报告 `wsgi.multithread=True`。停止服务时，先通知后端停止任务，等在途请求结束后再执行清理钩子。
+- 静态资源分发复用 `hub/http_delivery.py` 的缓存与 Gzip 压缩策略，大文件自动绕过内存缓存，并增强路径边界与响应头校验。
 - 签名命令支持 Git for Windows 的 UCRT64 路径和 macOS Homebrew OpenSSL 3。Linux 与 macOS 的备用路径还会检查可执行文件的属主和写权限。
