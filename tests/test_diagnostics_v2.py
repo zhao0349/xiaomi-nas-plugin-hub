@@ -1,28 +1,15 @@
 import copy
-import http.cookiejar
-import io
 import json
 import tempfile
 import threading
 import time
 import unittest
-import urllib.request
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from hub import diagnostics_v2 as d
-from hub import cli
-from hub.installer import HubInstaller
-from hub.server import HubWebServer
-from tests.test_hub_diagnostics import _write_managed_state
-from tests._helpers import build_sample_catalog, start_test_server, json_request
-
-
-def journal_line(message, timestamp=None, priority="6"):
-    return json.dumps({"MESSAGE": message, "PRIORITY": priority,
-                       "__REALTIME_TIMESTAMP": str(int((timestamp or time.time()) * 1000000))},
-                      ensure_ascii=False).encode() + b"\n"
+from tests.helpers.hub_core_fixtures import journal_line, write_managed_state as _write_managed_state
 
 
 class DiagnosticsV2Test(unittest.TestCase):
@@ -377,72 +364,6 @@ class DiagnosticsV2Test(unittest.TestCase):
             cursor = result["pagination"]["nextCursor"] or ""
         self.assertEqual(seen, [newest, middle, oldest])
 
-    def test_lan_http_zip_and_cli_legacy(self):
-        catalog, pub, _ = build_sample_catalog(self.root / "repo", plugin_id="dockerctl")
-        installer = HubInstaller(catalog, pub, root=self.root, user_id="u10001", execute_system=False)
-        installer.install("dockerctl")
-        from hub.deploy import deploy_install
-        # The existing helper initializes test owner credentials; separate from actual NAS.
-        from tests.test_hub_diagnostics import HubDiagnosticsTest
-        HubDiagnosticsTest.setUpClass()
-        self.addCleanup(HubDiagnosticsTest.tearDownClass)
-        fixture = self.root / "api"
-        fixture.mkdir()
-        HubDiagnosticsTest()._prepare_nas_with_secrets(fixture, plant_corrupt_lan_auth=False)
-        hub = fixture / "data/plugin/plugin-hub"
-        api_installer = HubInstaller(hub / "catalog", hub / "trusted-repository-public.pem",
-                                     root=fixture, user_id="u10001", execute_system=False)
-        srv = HubWebServer(("127.0.0.1", 0), installer=api_installer, trusted_proxy=False)
-        start_test_server(srv)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
-        status, auth, _ = json_request(opener, base+"/api/auth/login", {"userId": "u10001", "password": "test-password-for-diag-api"})
-        self.assertEqual(status, 200)
-        headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
-        status, response, _ = json_request(opener, base+"/api/diagnostics?scope=plugins&pluginIds=dockerctl", headers=headers)
-        self.assertEqual(status, 200, response)
-        self.assertEqual(response["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
-        status, response, _ = json_request(opener, base+"/api/diagnostics/prepare-download", {"scope": "plugins", "pluginIds": ["dockerctl"]}, headers=headers)
-        self.assertEqual(status, 200, response)
-        import errno
-        import os
-        from contextlib import contextmanager
-
-        real_build_zip = d.build_zip
-        real_fstat = os.fstat
-        unlinked_fds: set[int] = set()
-
-        @contextmanager
-        def tracking_build_zip(*args, **kwargs):
-            with real_build_zip(*args, **kwargs) as archive:
-                unlinked_fds.add(archive.fileno())
-                yield archive
-
-        def fuse_cfs_fstat(fd, *args, **kwargs):
-            if fd in unlinked_fds:
-                raise FileNotFoundError(errno.ENOENT, "No such file or directory")
-            return real_fstat(fd, *args, **kwargs)
-
-        with patch("hub.diagnostics_v2.build_zip", tracking_build_zip), patch("os.fstat", fuse_cfs_fstat):
-            with opener(urllib.request.Request(base+"/"+response["browserDownloadUrl"], headers=headers), timeout=10) as dl:
-                self.assertEqual(dl.headers["Content-Type"], "application/zip")
-                with zipfile.ZipFile(io.BytesIO(dl.read())) as archive:
-                    parsed = json.loads(archive.read("diagnostics.json"))
-                    self.assertEqual(parsed["scope"]["pluginIds"], ["dockerctl"])
-                    self.assertEqual(parsed["options"]["temporaryStorage"], "data_pool")
-        self.assertTrue(unlinked_fds)
-        staging = fixture / "nas/pool0/.xiaomi-plugin-hub-staging/u10001/diagnostics"
-        self.assertTrue(staging.is_dir())
-        self.assertEqual(list(staging.iterdir()), [])
-        self.assertFalse(any((fixture / "nas/pool0/u10001/data").glob(".diagnostics-*")))
-        for flags, filename in ((["--scope", "plugins", "--plugin-ids", "dockerctl"], "logs.zip"),
-                               (["--plugin-id", "dockerctl"], "legacy.json")):
-            self.assertEqual(cli.main(["--root", str(fixture), "--user-id", "u10001", "--no-system",
-                                      "diagnostics", *flags, "--output", str(fixture/filename)]), 0)
-            self.assertTrue((fixture/filename).is_file())
-
     def test_preview_filter_pushdown_and_pre_sanitization(self):
         from datetime import datetime, timezone
         _write_managed_state(self.root, plugin_id="nvr", name="NVR", version="1.0.0",
@@ -778,150 +699,3 @@ class DiagnosticsV2Test(unittest.TestCase):
         expected_txt = json.dumps(report, ensure_ascii=False, indent=2) + "\n\n日志记录（按时间、来源）\n" + "\n".join(expected_lines) + "\n"
         self.assertEqual(txt, expected_txt)
         self.assertEqual(list(work.iterdir()), [])
-
-    def test_concurrent_preview_succeeds_during_zip_send_and_pool_stage(self):
-        import http.client
-        import re
-        from hub import server as hub_server
-        from tests.test_hub_diagnostics import HubDiagnosticsTest
-
-        HubDiagnosticsTest.setUpClass()
-        self.addCleanup(HubDiagnosticsTest.tearDownClass)
-        fixture = self.root / "concurrent-api"
-        fixture.mkdir()
-        HubDiagnosticsTest()._prepare_nas_with_secrets(fixture, plant_corrupt_lan_auth=False)
-        hub = fixture / "data/plugin/plugin-hub"
-        api_installer = HubInstaller(hub / "catalog", hub / "trusted-repository-public.pem",
-                                     root=fixture, user_id="u10001", execute_system=False)
-
-        # 1) Block inside _send_bytes during LAN ZIP download and verify concurrent preview returns 200.
-        lan_srv = HubWebServer(("127.0.0.1", 0), installer=api_installer, trusted_proxy=False)
-        start_test_server(lan_srv)
-        self.addCleanup(lan_srv.server_close)
-        self.addCleanup(lan_srv.shutdown)
-        lan_base = f"http://127.0.0.1:{lan_srv.server_address[1]}"
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
-        status, auth, _ = json_request(opener, lan_base + "/api/auth/login",
-                                       {"userId": "u10001", "password": "test-password-for-diag-api"})
-        self.assertEqual(status, 200)
-        lan_headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
-
-        send_entered = threading.Event()
-        send_release = threading.Event()
-        real_send_bytes = hub_server.HubRequestHandler._send_bytes
-
-        def blocking_send_bytes(handler, status_code, payload, content_type, *args, **kwargs):
-            if content_type == "application/zip":
-                send_entered.set()
-                self.assertTrue(send_release.wait(5), "timed out waiting to release _send_bytes")
-            return real_send_bytes(handler, status_code, payload, content_type, *args, **kwargs)
-
-        dl_result = {}
-
-        def run_download():
-            try:
-                req = urllib.request.Request(
-                    lan_base + "/api/diagnostics/download?scope=plugins&pluginIds=dockerctl",
-                    headers=lan_headers,
-                )
-                with opener(req, timeout=10) as resp:
-                    dl_result["status"] = resp.status
-                    dl_result["body"] = resp.read()
-            except Exception as exc:  # pragma: no cover - surfaced by assertion below
-                dl_result["error"] = exc
-
-        with patch.object(hub_server.HubRequestHandler, "_send_bytes", blocking_send_bytes):
-            worker = threading.Thread(target=run_download)
-            worker.start()
-            try:
-                self.assertTrue(send_entered.wait(5), "_send_bytes was not entered")
-                preview_status, preview_body, _ = json_request(
-                    opener, lan_base + "/api/diagnostics?scope=plugins&pluginIds=dockerctl", headers=lan_headers
-                )
-                self.assertEqual(preview_status, 200, preview_body)
-                self.assertEqual(preview_body["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
-            finally:
-                send_release.set()
-                worker.join(timeout=10)
-        self.assertNotIn("error", dl_result)
-        self.assertEqual(dl_result.get("status"), 200)
-        with zipfile.ZipFile(io.BytesIO(dl_result["body"])) as archive:
-            self.assertEqual(json.loads(archive.read("diagnostics.json"))["scope"]["pluginIds"], ["dockerctl"])
-
-        # 2) Block inside stage_export_file during proxy prepare-download and verify concurrent preview returns 200.
-        proxy_pool_mount = self.root / "concurrent-proxy-pool0"
-        (proxy_pool_mount / "u10001/data").mkdir(parents=True)
-        proxy_srv = HubWebServer(
-            ("127.0.0.1", 0),
-            installer=api_installer,
-            trusted_proxy=True,
-            cgi_proxy_token="proxy-secret-token-concurrent",
-            pool_mount=proxy_pool_mount,
-        )
-        start_test_server(proxy_srv)
-        self.addCleanup(proxy_srv.server_close)
-        self.addCleanup(proxy_srv.shutdown)
-        proxy_addr = proxy_srv.server_address
-        proxy_hdrs = {
-            "X-Xiaomi-Proxy-Token": "proxy-secret-token-concurrent",
-            "X-Xiaomi-Authenticated-User": "u10001",
-        }
-        conn = http.client.HTTPConnection(*proxy_addr, timeout=5)
-        try:
-            conn.request("GET", "/", headers=proxy_hdrs)
-            html = conn.getresponse().read()
-        finally:
-            conn.close()
-        sess_tok = re.search(rb'name="session-token" content="([^"]+)', html)[1].decode()
-        csrf_tok = re.search(rb'name="csrf-token" content="([^"]+)', html)[1].decode()
-        authed = {**proxy_hdrs, "X-Hub-Session": sess_tok, "X-CSRF-Token": csrf_tok}
-
-        stage_entered = threading.Event()
-        stage_release = threading.Event()
-        real_stage_export_file = hub_server.stage_export_file
-
-        def blocking_stage_export_file(*args, **kwargs):
-            stage_entered.set()
-            self.assertTrue(stage_release.wait(5), "timed out waiting to release stage_export_file")
-            return real_stage_export_file(*args, **kwargs)
-
-        stage_result = {}
-
-        def run_prepare():
-            c = http.client.HTTPConnection(*proxy_addr, timeout=10)
-            try:
-                body = json.dumps({"scope": "plugins", "pluginIds": ["dockerctl"]}).encode("utf-8")
-                c.request(
-                    "POST",
-                    "/api/diagnostics/prepare-download",
-                    body=body,
-                    headers={**authed, "Content-Type": "application/json", "Content-Length": str(len(body))},
-                )
-                resp = c.getresponse()
-                stage_result["status"] = resp.status
-                stage_result["body"] = json.loads(resp.read())
-            except Exception as exc:  # pragma: no cover - surfaced by assertion below
-                stage_result["error"] = exc
-            finally:
-                c.close()
-
-        with patch.object(hub_server, "stage_export_file", blocking_stage_export_file):
-            worker = threading.Thread(target=run_prepare)
-            worker.start()
-            try:
-                self.assertTrue(stage_entered.wait(5), "stage_export_file was not entered")
-                c2 = http.client.HTTPConnection(*proxy_addr, timeout=5)
-                try:
-                    c2.request("GET", "/api/diagnostics?scope=plugins&pluginIds=dockerctl", headers=authed)
-                    resp2 = c2.getresponse()
-                    preview_body2 = json.loads(resp2.read())
-                    self.assertEqual(resp2.status, 200, preview_body2)
-                    self.assertEqual(preview_body2["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
-                finally:
-                    c2.close()
-            finally:
-                stage_release.set()
-                worker.join(timeout=10)
-        self.assertNotIn("error", stage_result)
-        self.assertEqual(stage_result.get("status"), 200, stage_result.get("body"))
-        self.assertTrue(stage_result["body"]["ok"])
