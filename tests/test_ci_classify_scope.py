@@ -119,6 +119,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/devicemanager/runtime/server.py",
             "adapters/devicemanager/assets/devicemanager.png",
             "adapters/nvr/assets/nvr.png",
+            "scripts/ui_smoke_session.py",
             "scripts/ui_smoke_walkthrough.py",
             "tests/webapp_shell_copy.html",
         )
