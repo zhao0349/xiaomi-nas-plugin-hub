@@ -3,7 +3,7 @@ import test from 'node:test';
 import { formatAutoUpdateTimestamp } from './autoUpdateState';
 import { formatDurationHms } from './nvrState';
 import { formatInstalledTime } from './pluginCardState';
-import { formatCloudSyncBytes, formatCloudSyncHistoryTimestamp } from './pluginWorkbenches';
+import { formatCloudSyncBytes, formatCloudSyncHistoryTimestamp } from '../workbenches/cloudsync/presentationModel';
 import { formatClockDuration, formatUnixTimestamp } from './timeFormat';
 import {
   formatCompactTimestamp as formatMiCloudCompactTimestamp,

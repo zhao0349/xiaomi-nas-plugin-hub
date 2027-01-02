@@ -30,10 +30,7 @@ import {
   type CloudSyncDirection,
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
-  type CloudSyncHistoryStatus,
   type CloudSyncTaskHistoryResponse,
-  formatCloudSyncHistoryTimestamp,
-  normalizeCloudSyncTaskHistoryPayload,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
@@ -42,8 +39,6 @@ import {
   closeCloudLogoutModal,
   createInitialCloudSyncState,
   executeCloudLogoutRecoveryAction,
-  formatCloudSyncBytes,
-  formatCloudSyncTaskRuleSummary,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
@@ -57,6 +52,14 @@ import {
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
+import {
+  CLOUD_SYNC_HISTORY_DIRECTION_LABEL,
+  CLOUD_SYNC_HISTORY_STATUS_META,
+  formatCloudSyncBytes,
+  formatCloudSyncHistoryTimestamp,
+  formatCloudSyncTaskRuleSummary,
+  normalizeCloudSyncTaskHistoryPayload,
+} from './cloudsync/presentationModel';
 import { buildQrSvgPath, encodeQrMatrix } from '../lib/qrSvg';
 import {
   scheduleFocusFirstInvalidField,
@@ -118,19 +121,6 @@ interface LiveCloudTaskActionPayload {
   sessionEpoch?: number;
   error?: string;
 }
-
-const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
-  transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
-  skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
-  conflicted: { label: '冲突副本', pillClass: 'hg-pill-warn' },
-  failed: { label: '失败', pillClass: 'hg-pill-danger' },
-};
-
-const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
-  upload: '上传',
-  download: '下载',
-  bidirectional: '双向',
-};
 
 function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
   return (
@@ -2358,11 +2348,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               data-testid="cloudsync-history-list"
             >
               {historyEntries.map((entry) => {
-                const statusMeta = HISTORY_STATUS_META[entry.status] ?? {
+                const statusMeta = CLOUD_SYNC_HISTORY_STATUS_META[entry.status] ?? {
                   label: entry.status,
                   pillClass: 'hg-pill-system',
                 };
-                const dirLabel = HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
+                const dirLabel = CLOUD_SYNC_HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
                 return (
                   <div
                     key={entry.id}
