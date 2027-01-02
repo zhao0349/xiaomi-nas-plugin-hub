@@ -28,12 +28,24 @@
 
 ### Python 模块归属与打包边界
 
-为了在不改变现有公开 SDK（`plugin_sdk/`）和发行包结构的前提下收敛跨层依赖，仓库内的 Python 模块按单一所有权划分为四层：
+Hub 负责安装、认证、网关、诊断与生命周期管理。依赖门禁只允许插件及已登记业务族新增对三个 Hub 模块的引用，即日志工具 `hub/log_utils.py`、HTTP 资源交付工具 `hub/http_delivery.py` 和通知上报客户端 `hub/notification_reporter.py`。`http_delivery.py` 仍按原路径随 SDK 打包。其他历史依赖按组件和目标模块逐条保留，不能据此扩大使用范围。
 
-- **宿主与已登记共享模块（`hub/`）**：`hub/` 承载宿主安装、认证、网关、诊断和生命周期职责。目前明确允许第一方插件及其业务族复用的窄公共模块为 `hub/log_utils.py`、`hub/http_delivery.py`、`hub/notification_reporter.py` 与 `hub/download_labels.py`（其中 `http_delivery.py` 维持原路径随 SDK 打包）。`hub/security.py`、`hub/operations.py`、`hub/root_approval.py`、`hub/download_bridge.py` 与 `hub/nvr_transport.py` 仍保持现有实现与边界，待专项复核后再决定窄接口拆分方式。
-- **公共运行时原语（`shared/plugin_runtime/`）**：仅承载宿主与插件共用的窄原语，静态依赖限定在自身和 Python 标准库内，禁止反向引用 `hub/`、`plugin_sdk/`、`adapters/` 或 `shared/plugin_families/`。
-- **业务族源码共享（`shared/plugin_families/<family>/`）**：仅服务已登记的三组业务族成员——`cloudsync`（`115sync`、`aliyundrivesync`）、`downloader`（`qbittorrent`、`motrix`）和 `xiaomi_account`（`micloudbackup`、`songloft`）。打包时由 `scripts/build_catalog.py` 显式随成员插件打入 `_vendor/`，因此运行期各插件依然完全自包含、彼此无依赖；`scripts/build_bootstrap.py` 会排除 `hub/services/` 和 `shared/plugin_families/`，确保业务族代码不会进入 Hub 引导包。
-- **插件后端唯一包名（`xmhub_<id>`）**：迁入 `adapters/<plugin>/runtime/` 的后端代码统一使用唯一、合法的 Python 包名 `xmhub_<id>`（插件 ID 中的连字符替换为下划线，例如 `115sync` 对应 `xmhub_115sync`），测试文件必须放在 `spec.runtime` 映射目录之外。发布校验 `scripts/verify_release.py` 会对所有包含入口文件的插件包（包括后续不再携带 `_vendor/` 的自包含包）执行 `python -I` 隔离导入冒烟检查。
+下表列出六个未登记的跨层模块及其现有职责。公共接口范围和实现归属均待维护者确认，现有调用、部署和安全边界保持不变。
+
+| 模块 | 宿主职责 | 插件侧用途与依赖 |
+| --- | --- | --- |
+| `download_labels.py` | 安装器识别受管下载容器，决定清理前是否需要拦截 | Motrix 和 qBittorrent 写入并核对容器归属及提供方标签，Docker 控制台读取受管标签以限制升级。仅这三个插件的清单引用该模块 |
+| `operations.py` | 协调 Hub 长任务及冲突处理 | Docker 控制台与两款下载器复用进度解析、任务视图、命令执行与状态恢复。命令执行和依赖 `security.py` 的快照读写须单独评审 |
+| `root_approval.py` | 管理开发者模式的带外审批 | Docker 控制台复用审批存储和有效期，审批记录依赖 `security.py` 的受保护文件读写 |
+| `download_bridge.py` | 网关声明导出能力并控制交付 | NVR 通过受控暂存接口导出文件，路径、命名和清理受原有约束 |
+| `nvr_transport.py` | 转发媒体并管理访问撤销 | NVR 参与转发、读取撤销纪元并规范化 FLV 流。媒体处理与宿主授权职责分开评审 |
+| `security.py` | 管理会话、撤销和请求校验 | 11 款插件按需使用路径、文件读写或请求处理等能力。请求处理依赖 Hub 的 HTTP 和日志工具，不能整包移入公共运行时 |
+
+打包时遵循以下边界，保持公开 SDK 和发行包结构不变。
+
+- **公共运行时原语（`shared/plugin_runtime/`）** 仅用于宿主与插件确需共用的窄接口，静态依赖限于自身和 Python 标准库。当前 `scripts/build_bootstrap.py` 的归档清单、`hub/native_entry.py` 的安装清单和 `hub/installer.py` 的恢复清单均未包含该目录。宿主首次引用前，须由维护者确认安装、升级、恢复和回退时如何同步部署并验证可导入性。
+- **业务族源码共享（`shared/plugin_families/<family>/`）** 仅服务已登记的三组业务族成员——`cloudsync`（`115sync`、`aliyundrivesync`）、`downloader`（`qbittorrent`、`motrix`）和 `xiaomi_account`（`micloudbackup`、`songloft`）。打包时由 `scripts/build_catalog.py` 显式随成员插件打入 `_vendor/`，因此运行期各插件依然完全自包含、彼此无依赖；`scripts/build_bootstrap.py` 会排除 `hub/services/` 和 `shared/plugin_families/`，确保业务族代码不会进入 Hub 引导包。
+- **插件后端唯一包名（`xmhub_<id>`）** 迁入 `adapters/<plugin>/runtime/` 的后端代码统一使用唯一、合法的 Python 包名 `xmhub_<id>`（插件 ID 中的连字符替换为下划线，例如 `115sync` 对应 `xmhub_115sync`），测试文件必须放在 `spec.runtime` 映射目录之外。发布校验 `scripts/verify_release.py` 会对所有包含入口文件的插件包（包括后续不再携带 `_vendor/` 的自包含包）执行 `python -I` 隔离导入冒烟检查。
 
 ## 4. 状态协调与重启恢复机制
 

@@ -489,7 +489,7 @@ class R1ElevenPluginsIsolationAndCompatibilityTest(unittest.TestCase):
                     res_re = installer.install_artifact(up_bundle, up_sig, package_id=pid, channel="manual")
                     self.assertEqual(res_re["version"], next_ver)
 
-                    # 5. Rollback compatibility: undeclared older package rejected normally, allowed with explicit override.
+                    # 5. Synthetic downgrade checks the installer policy only. Released payloads need a separate read-back test.
                     old_bundle, old_sig = _build_adapter_variant(
                         pid, "0.0.1", work / "variants", self._signing_key, strip_data_version=True
                     )
