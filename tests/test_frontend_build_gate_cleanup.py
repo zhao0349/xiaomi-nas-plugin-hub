@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import scripts.chromium_cdp as chromium_cdp_mod
+from tests.helpers import FakeHTTPResponse
 import tests.test_frontend_build_gate as build_gate_mod
 
 
@@ -37,20 +38,9 @@ class _FakeProc:
         return outcome
 
 
-class _FakeResp:
-    def __enter__(self) -> _FakeResp:
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        return b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
-
-
 class _FakeOpener:
-    def open(self, _url: str, timeout: float | None = None) -> _FakeResp:
-        return _FakeResp()
+    def open(self, _url: str, timeout: float | None = None) -> FakeHTTPResponse:
+        return FakeHTTPResponse()
 
 
 class _RecordingTempDir:
