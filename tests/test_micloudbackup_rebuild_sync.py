@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.security import DataPoolSandbox
 
-from tests import test_micloudbackup_backend as fixture
+from tests import _micloud_fixtures as fixture
 
 backend = fixture.BACKEND_DIR
 with patch.object(sys, "path", [str(backend), *sys.path]):

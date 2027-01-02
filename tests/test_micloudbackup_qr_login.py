@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests import test_micloudbackup_backend as fixture
+from tests import _micloud_fixtures as fixture
 
 
 auth = fixture.auth

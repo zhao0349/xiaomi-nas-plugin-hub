@@ -11,9 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 if __package__:
-    from . import test_micloudbackup_backend as fixture
+    from . import _micloud_fixtures as fixture
 else:
-    import test_micloudbackup_backend as fixture
+    import _micloud_fixtures as fixture
 
 ledger = fixture.ledger
 service = fixture.service

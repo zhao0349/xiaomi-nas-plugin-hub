@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 from urllib.parse import urlencode
 
-from tests.test_micloudbackup_backend import _isolated_micloud_fixture, mcb_app, service
+from tests._micloud_fixtures import _isolated_micloud_fixture, mcb_app, service
 
 
 class RecorderCloud:

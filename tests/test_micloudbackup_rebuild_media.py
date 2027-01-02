@@ -10,7 +10,7 @@ import urllib.parse
 from itertools import product
 from unittest import mock
 
-from tests import test_micloudbackup_backend as fixture
+from tests import _micloud_fixtures as fixture
 from tests.test_micloudbackup_rebuild_lifecycle import RebuildWsgiMixin
 from tests.test_micloudbackup_rebuild_sync import seed_resolved_rebuild
 

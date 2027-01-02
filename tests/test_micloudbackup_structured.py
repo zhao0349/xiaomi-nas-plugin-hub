@@ -11,9 +11,9 @@ from urllib.parse import parse_qs, urlsplit
 from unittest import mock
 
 if __package__:
-    from . import test_micloudbackup_backend as fixture
+    from . import _micloud_fixtures as fixture
 else:  # unittest discover -s tests
-    import test_micloudbackup_backend as fixture
+    import _micloud_fixtures as fixture
 
 import notes
 
