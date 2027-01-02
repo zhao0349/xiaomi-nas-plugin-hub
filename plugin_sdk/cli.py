@@ -15,12 +15,27 @@ from hub.signing import (MAX_BUNDLE_BYTES, SignatureError, ensure_signing_key, p
 from scripts.prepare_catalog_branch import entry_from_asset
 
 
+_REQUIRED_EXTENSION_KEYS = ("author", "source", "license", "minHubVersion", "architecture")
+_REQUIRED_MANIFEST_KEYS = ("id", "name", "version", "summary", "category", "pluginId", "port")
+_OPTIONAL_DATA_KEYS = ("dataVersion", "minDataVersion")
+_OPTIONAL_UPDATE_KEYS = ("autoUpdate", "suppressUpdate")
+
+REQUIRED_PLUGIN_JSON_KEYS = frozenset((*_REQUIRED_MANIFEST_KEYS, *_REQUIRED_EXTENSION_KEYS))
+OPTIONAL_PLUGIN_JSON_KEYS = frozenset((*_OPTIONAL_DATA_KEYS, *_OPTIONAL_UPDATE_KEYS))
+ALLOWED_PLUGIN_JSON_KEYS = REQUIRED_PLUGIN_JSON_KEYS | OPTIONAL_PLUGIN_JSON_KEYS
+
+
 def project_manifest(project):
     meta = json.loads((project / "plugin.json").read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("plugin.json must be a JSON object")
+    unexpected = sorted(set(meta) - ALLOWED_PLUGIN_JSON_KEYS)
+    if unexpected:
+        raise ValueError(f"Unsupported plugin.json keys: {', '.join(unexpected)}")
     pid = meta["id"]
-    author_info = {key: meta[key] for key in ("author", "source", "license", "minHubVersion", "architecture")}
+    author_info = {key: meta[key] for key in _REQUIRED_EXTENSION_KEYS}
     icon = f"{pid}.icon"
-    manifest = {key: meta[key] for key in ("id", "name", "version", "summary", "category", "pluginId", "port")}
+    manifest = {key: meta[key] for key in _REQUIRED_MANIFEST_KEYS}
     manifest.update({
         "schemaVersion": 1, "entry": {"type": "unix-http"}, "extension": author_info,
         "paths": {"releaseRoot": f"/data/plugin/{pid}", "uiKey": pid, "iconName": icon},
@@ -30,10 +45,10 @@ def project_manifest(project):
                                   "permission": ["admin"], "dev_type": [1, 2, 3, 4], "sortid": meta["pluginId"]},
                      "info": {"publisher": meta["author"], "desc": meta["summary"], "ext": {"admin": True}}},
     })
-    for key in ("dataVersion", "minDataVersion"):
+    for key in _OPTIONAL_DATA_KEYS:
         if key in meta:
             manifest[key] = meta[key]
-    for key in ("autoUpdate", "suppressUpdate"):
+    for key in _OPTIONAL_UPDATE_KEYS:
         if key in meta:
             if type(meta[key]) is not bool:
                 raise ValueError(f"Invalid plugin.json {key}")

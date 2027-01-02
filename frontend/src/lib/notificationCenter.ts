@@ -159,6 +159,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
   if (!label || !href || href.length > 512) {
     return null;
   }
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in notification hrefs
   if (/[\x00-\x1f\x7f\\<>"]/.test(href) || !href.startsWith('/') || href.startsWith('//')) {
     return null;
   }
@@ -180,6 +181,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
     typeof obj.download === 'string' && obj.download.trim()
       ? obj.download.trim().slice(0, 128)
       : undefined;
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in download filenames
   if (download && (/[\\/]/.test(download) || /[\x00-\x1f\x7f<>"]/.test(download))) {
     return null;
   }

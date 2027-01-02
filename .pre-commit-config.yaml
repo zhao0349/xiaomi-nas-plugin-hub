@@ -25,3 +25,11 @@ repos:
     hooks:
       - id: shellcheck
         args: [--shell=sh, --severity=warning]
+
+  - repo: local
+    hooks:
+      - id: frontend-eslint
+        name: Frontend ESLint
+        entry: npx eslint --max-warnings=0
+        language: system
+        files: ^(frontend/src/.*\.tsx?|demo/src/.*\.tsx?|demo/tests/.*\.ts|vite\.config\.mts|frontend/scripts/.*\.mjs|demo/scripts/.*\.mjs)$
