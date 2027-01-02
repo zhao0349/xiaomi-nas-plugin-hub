@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Synthetic coverage for installed-build Chrome readiness and cleanup."""
 
+import errno
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -202,6 +204,57 @@ class ChromeStartupTest(unittest.TestCase):
         exited = _FakeProc(code=7, wait_outcomes=[7])
         e2e._stop_chrome(exited)
         self.assertEqual(exited.events, [("wait", 8)])
+
+    def test_late_profile_write_retries_only_cleanup_after_chrome_is_reaped(self):
+        child = _FakeProc()
+        rmdir = os.rmdir
+        removals = 0
+
+        def late_write(path, **kwargs):
+            nonlocal removals
+            if Path(path).name == "Default":
+                self.assertEqual(child.events, ["terminate", ("wait", 8)])
+                removals += 1
+                if removals == 1:
+                    # Recreate the race between directory enumeration and rmdir.
+                    (default / "late-write").touch()
+            return rmdir(path, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(e2e.subprocess, "Popen", return_value=child) as popen,
+            mock.patch.object(e2e, "_wait_chrome_tab", return_value=_PAGE),
+            mock.patch("os.rmdir", side_effect=late_write),
+            mock.patch.object(e2e.time, "sleep") as sleep,
+        ):
+            with e2e._ready_chrome(Path(tmp), lambda p: ["fake", str(p)]) as page:
+                self.assertEqual(page, _PAGE)
+                profile, = Path(tmp).glob("chrome-*")
+                default = profile / "Default"
+                default.mkdir()
+            self.assertFalse(profile.exists())
+            self.assertEqual(removals, 2)
+            sleep.assert_called_once()
+            popen.assert_called_once()
+
+    def test_profile_cleanup_error_stops_startup_retry(self):
+        for code, attempts in ((errno.EACCES, 1), (errno.ENOTEMPTY, 4)):
+            error = OSError(code, "profile cleanup failed")
+            with (
+                self.subTest(code=code),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(e2e.subprocess, "Popen", return_value=_FakeProc()) as popen,
+                mock.patch.object(e2e, "_wait_chrome_tab", side_effect=e2e._ChromeStartupError("not ready")),
+                mock.patch("shutil.rmtree", side_effect=[error] * attempts) as remove,
+                mock.patch.object(e2e.time, "sleep") as sleep,
+            ):
+                with self.assertRaises(OSError) as caught:
+                    with e2e._ready_chrome(Path(tmp), lambda p: ["fake", str(p)]):
+                        self.fail("startup must not yield")
+                self.assertIs(caught.exception, error)
+                self.assertEqual(remove.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+                popen.assert_called_once()
 
     def test_teardown_failure_does_not_start_a_second_attempt(self):
         child = _FakeProc(wait_outcomes=[
