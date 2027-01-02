@@ -461,6 +461,7 @@ export function TaskModal({
       setPrivateFolderName('私密相册');
       setPrivateHideDot(true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing form reset effect deps; defer semantic review to dedicated follow-up.
   }, [isOpen, editingTask, defaultDataRoot]);
 
   useEffect(() => {

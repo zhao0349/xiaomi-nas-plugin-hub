@@ -412,10 +412,16 @@ class AccountLedger:
             (task_id, str(album_id), str(sync_tag), int(time.time())),
         )
 
-    def reset_task_cursors(self, task_id: str) -> None:
-        with self._lock:
+    def reset_task_cursors(
+        self,
+        task_id: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if before_commit is not None:
+                before_commit()
 
     def reset_album_cursors(self, task_id: str, album_ids: Iterable[str]) -> int:
         ids = sorted({str(a or "").strip() for a in album_ids if str(a or "").strip()})
@@ -451,10 +457,6 @@ class AccountLedger:
             ).fetchone()
             val = str(row["sync_tag"]) if row else ""
             return "" if val in ("", "0") else val
-
-    def mark_drive_local_reconcile(self, task_id: str) -> str:
-        with self._lock, self._conn:
-            return self._mark_drive_local_reconcile_locked(task_id)
 
     def consume_drive_local_reconcile(self, task_id: str, token: str) -> None:
         if not token:
@@ -1051,11 +1053,6 @@ class AccountLedger:
                 out["items"] = []
         return out
 
-    def delete_verify_report(self, task_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
-            self._conn.commit()
-
     def _drive_node_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": str(r["node_id"]),
@@ -1332,6 +1329,37 @@ class AccountLedger:
             if before_commit is not None:
                 before_commit()
 
+    def reset_task_album_state(
+        self,
+        task_id: str,
+        album_id: str,
+        *,
+        reset_all_cursors: bool = False,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        aid = str(album_id)
+        with self._lock, self._conn:
+            if reset_all_cursors:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ?",
+                    (task_id,),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                    (task_id, aid),
+                )
+            self._conn.execute(
+                "DELETE FROM synced_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            if before_commit is not None:
+                before_commit()
+
     def get_sms_thread_cache_meta(self, task_id: str) -> dict[str, tuple[str, bool, bool]]:
         """Return `{thread_id: (fingerprint, published, has_messages)}` without loading blobs."""
         with self._lock:
@@ -1567,12 +1595,6 @@ class AccountLedger:
                 "SELECT parent_id, node_id, base_key, segment FROM rebuild_source_drive_segments "
                 "WHERE source_key = ? ORDER BY parent_id, node_id, base_key", (scope.source_key,),
             )]
-
-    def discard_rebuild_evidence(self, scope: RebuildLedgerScope) -> None:
-        """Explicitly forget a matching retired snapshot; no user files are touched."""
-        with self._lock, self._conn:
-            if self._source_matches_locked(scope):
-                self._discard_rebuild_source_locked(scope.source_key)
 
     @staticmethod
     def _choice_path_key(path: str) -> str:
