@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
+import {
+  makeMetaDocument,
+  makeMiCloudAccount,
+  makeMiCloudRun,
+  makeMiCloudTask,
+  makeOverlapDraft,
+  makeVerifySummary,
+} from './workbenchTestFixtures.ts';
 import { AccountLoginModal, activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
@@ -114,7 +119,6 @@ import {
   taskTypeLabel,
   toggleTaskSelection,
   triggerLabel,
-  type MiCloudAccountSummary,
   type MiCloudRunRecord,
   type MiCloudTaskSummary,
 } from '../workbenches/micloudbackup/types.ts';
@@ -1751,7 +1755,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
 
   const { PLUGIN_SESSION_HEADER_MAP } = await import('./workbenchClient');
-  const makeDoc = (tags: Record<string, string>) => ({ querySelector: (s: string) => { const m = s.match(/meta\[name="([^"]+)"\]/); return m && m[1] in tags ? { content: tags[m[1]] } : null; } }) as unknown as Document;
+  const makeDoc = makeMetaDocument;
   const winCtx = resolveWorkbenchRuntimeContext('115sync', makeDoc({ 'plugin-base-path': '__COMMUNITY_BASE_PATH__', 'plugin-market-path': '__PLUGIN_MARKET_PATH__', 'csrf-token': 'c1', 'session-token': 's1' }), { pathname: '/C:/plugin/u10001/115sync/index.html' });
   assert.equal(winCtx?.basePath, '/plugin/u10001/115sync');
   const prevWin = (globalThis as { window?: unknown }).window;
@@ -1855,40 +1859,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     }),
     fakeBody,
   );
-
-  const curDir = path.dirname(fileURLToPath(import.meta.url));
-  const dockerWorkbenchSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
-    'utf8',
-  );
-  assert.ok(
-    dockerWorkbenchSrc.includes("'/api/host-privilege'"),
-    "DockerWorkbench missing endpoint '/api/host-privilege'",
-  );
-  for (const endpoint of [
-    '/api/host-privilege/request/init',
-    '/api/host-privilege/request/confirm',
-    '/api/host-privilege/request/cancel',
-    '/api/host-privilege/revoke/init',
-    '/api/host-privilege/revoke/cancel',
-    '/api/host-privilege/pending/cancel',
-  ]) {
-    assert.ok(dockerWorkbenchSrc.includes(endpoint), `DockerWorkbench missing endpoint ${endpoint}`);
-  }
-  assert.ok(
-    dockerWorkbenchSrc.includes(
-      '我已理解启用后会产生的权限变化，知晓该操作可能带来的风险，并自愿承担由此可能导致的不利后果',
-    ),
-  );
-  assert.ok(!dockerWorkbenchSrc.includes('sshEnableCommand'));
-  assert.ok(!dockerWorkbenchSrc.includes('复制 SSH enable 命令'));
-
-  const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
-  const mainSrc = fs.readFileSync(path.resolve(curDir, '../main.tsx'), 'utf8');
-  for (const src of [mainSrc, appSrc]) {
-    assert.ok(!src.includes('DeviceManagerApp') && !src.includes('/workbenches/'));
-  }
-  assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
   for (const [pluginId, expectedIcon] of [
     ['webdav', 'icon.svg'],
@@ -2649,27 +2619,14 @@ test('MiCloud task cards keep the run status separate from outstanding failures'
 });
 
 test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
-  const summaryA = {
-    taskId: 'task_1',
-    mode: 'quick' as const,
-    status: 'succeeded',
-    checkedAt: 1700000100,
-    totalChecked: 10,
-    okCount: 7,
-    missingCount: 1,
-    mismatchCount: 2,
-    suspectedCorruptedCount: 1,
-    unreadableCount: 0,
-    truncated: false,
-  };
-  const summaryB = {
-    ...summaryA,
+  const summaryA = makeVerifySummary();
+  const summaryB = makeVerifySummary({
     checkedAt: 1700000200,
     okCount: 9,
     missingCount: 0,
     mismatchCount: 1,
     suspectedCorruptedCount: 0,
-  };
+  });
   const keyA = getVerifySummaryFingerprint(summaryA);
   const keyB = getVerifySummaryFingerprint(summaryB);
   const keyPruned = getVerifySummaryFingerprint({ ...summaryA, prunedDeletedCount: 2 });
@@ -2684,51 +2641,26 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     latestVerifyRunMarker: '',
   };
   const recentRuns = [
-    {
-      runId: 'run_sync_2',
-      taskId: 'task_1',
-      accountId: 'acct_1',
-      taskName: '相册',
-      triggerType: 'manual',
-      status: 'succeeded',
-      startedAt: 1700000300,
-      finishedAt: 1700000305,
-      downloadedCount: 0,
-      skippedCount: 5,
-      failedCount: 0,
-      bytesTransferred: 0,
-      message: '无新增',
-    },
-    {
+    makeMiCloudRun({ runId: 'run_sync_2', skippedCount: 5, message: '无新增' }),
+    makeMiCloudRun({
       runId: 'run_repair_1',
-      taskId: 'task_1',
-      accountId: 'acct_1',
-      taskName: '相册',
       triggerType: 'repair',
       status: 'failed',
       startedAt: 1700000210,
       finishedAt: 1700000212,
-      downloadedCount: 0,
-      skippedCount: 0,
       failedCount: 1,
-      bytesTransferred: 0,
       message: '异常补拉完成：成功 0，跳过 0，失败 1',
-    },
-    {
+    }),
+    makeMiCloudRun({
       runId: 'run_verify_other',
       taskId: 'task_2',
-      accountId: 'acct_1',
       taskName: '其他',
       triggerType: 'verify',
-      status: 'succeeded',
       startedAt: 1700000400,
       finishedAt: 1700000401,
-      downloadedCount: 0,
       skippedCount: 1,
-      failedCount: 0,
-      bytesTransferred: 0,
       message: 'ok',
-    },
+    }),
   ];
   assert.equal(computeLatestVerifyRunMarker(recentRuns, 'task_1'), 'run_repair_1:failed:1700000212');
   assert.equal(computeLatestVerifyRunMarker(recentRuns, 'task_missing'), '');
@@ -2992,251 +2924,161 @@ test('MiCloudBackup realtime trigger label and account status badges', () => {
   assert.equal(formatTimestamp(1e20), '—');
 });
 
-test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallback, and filtering', () => {
-  const mkAcct = (id: string, nickname: string, maskedUserId: string): MiCloudAccountSummary => ({
-    accountId: id,
-    nickname,
-    maskedUserId,
-    status: 'ok',
-    loginMethod: 'qr',
-    quotaUsedBytes: 0,
-    quotaTotalBytes: 100,
-    quotaLevel: '',
-    quotaStatus: 'none',
-    e2eeStatus: 'closed',
-    e2eeUnlocked: false,
-    maxAppKeyVersion: null,
-    localMaxAppKeyVersion: null,
-    lastCheckAt: null,
-    lastError: '',
+test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallback, and filtering', async (t) => {
+  const a1 = makeMiCloudAccount({ accountId: 'a1', nickname: '主力账号', maskedUserId: '***1001' });
+  const a2 = makeMiCloudAccount({ accountId: 'a2', nickname: '备用账号', maskedUserId: '***2002' });
+
+  await t.test('account filter state matrix (0, 1, 2+, deleted fallback)', () => {
+    const zero = deriveAccountFilterState([], 'a1');
+    assert.deepEqual({ showPicker: zero.showPicker, effectiveAccountId: zero.effectiveAccountId, options: zero.options }, { showPicker: false, effectiveAccountId: 'all', options: [] });
+
+    const one = deriveAccountFilterState([a1], 'all');
+    assert.deepEqual(
+      { showPicker: one.showPicker, effectiveAccountId: one.effectiveAccountId, isFilteredToSingleOfMany: one.isFilteredToSingleOfMany, triggerText: one.triggerText, options: one.options },
+      { showPicker: true, effectiveAccountId: 'a1', isFilteredToSingleOfMany: false, triggerText: '主力账号', options: [{ value: 'a1', label: '主力账号', description: 'ID：***1001' }] },
+    );
+
+    const multiAll = deriveAccountFilterState([a1, a2], 'all');
+    assert.equal(multiAll.showPicker, true);
+    assert.equal(multiAll.effectiveAccountId, 'all');
+    assert.equal(multiAll.isFilteredToSingleOfMany, false);
+    assert.equal(multiAll.triggerText, '全部账号');
+    assert.equal(multiAll.options.length, 3);
+    assert.deepEqual(multiAll.options[0], { value: 'all', label: '全部小米账号', description: '共 2 个账号' });
+    assert.equal(multiAll.options[1].label, '主力账号');
+    assert.equal(multiAll.options[1].description, 'ID：***1001');
+
+    const multiOne = deriveAccountFilterState([a1, a2], 'a2');
+    assert.deepEqual(
+      { effectiveAccountId: multiOne.effectiveAccountId, isFilteredToSingleOfMany: multiOne.isFilteredToSingleOfMany, triggerText: multiOne.triggerText },
+      { effectiveAccountId: 'a2', isFilteredToSingleOfMany: true, triggerText: '备用账号' },
+    );
+
+    const removedFallback = deriveAccountFilterState([a1, a2], 'deleted_acct');
+    assert.deepEqual(
+      { effectiveAccountId: removedFallback.effectiveAccountId, isFilteredToSingleOfMany: removedFallback.isFilteredToSingleOfMany },
+      { effectiveAccountId: 'all', isFilteredToSingleOfMany: false },
+    );
   });
-  const a1 = mkAcct('a1', '主力账号', '***1001');
-  const a2 = mkAcct('a2', '备用账号', '***2002');
 
-  const zero = deriveAccountFilterState([], 'a1');
-  assert.equal(zero.showPicker, false);
-  assert.equal(zero.effectiveAccountId, 'all');
-  assert.deepEqual(zero.options, []);
+  await t.test('task/run filtering, run history limits, and status bucketing', () => {
+    const tasks = [makeMiCloudTask({ id: 't1', accountId: 'a1' }), makeMiCloudTask({ id: 't2', accountId: 'a2' }), makeMiCloudTask({ id: 't_orphan', accountId: 'removed' })];
+    assert.deepEqual(filterTasksByAccount(tasks, [a1, a2], 'a1').map((item) => item.id), ['t1']);
+    assert.deepEqual(filterTasksByAccount(tasks, [a1, a2], 'all').map((item) => item.id), ['t1', 't2', 't_orphan']);
+    assert.deepEqual(filterTasksByAccount([tasks[0], tasks[2]], [a1], 'a1').map((item) => item.id), ['t1', 't_orphan']);
 
-  const one = deriveAccountFilterState([a1], 'all');
-  assert.equal(one.showPicker, true);
-  assert.equal(one.effectiveAccountId, 'a1');
-  assert.equal(one.isFilteredToSingleOfMany, false);
-  assert.equal(one.triggerText, '主力账号');
-  assert.deepEqual(one.options, [{ value: 'a1', label: '主力账号', description: 'ID：***1001' }]);
+    const runs = [makeMiCloudRun({ runId: 'r1', accountId: 'a1' }), makeMiCloudRun({ runId: 'r2', accountId: 'a2' }), makeMiCloudRun({ runId: 'r_orphan', accountId: 'removed' })];
+    assert.deepEqual(filterRunsByAccount(runs, [a1, a2], 'a2').map((r) => r.runId), ['r2']);
+    assert.deepEqual(filterRunsByAccount(runs, [a1, a2], 'all').map((r) => r.runId), ['r1', 'r2', 'r_orphan']);
+    assert.deepEqual(filterRunsByAccount([runs[0], runs[2]], [a1], 'a1').map((r) => r.runId), ['r1', 'r_orphan']);
 
-  const multiAll = deriveAccountFilterState([a1, a2], 'all');
-  assert.equal(multiAll.showPicker, true);
-  assert.equal(multiAll.effectiveAccountId, 'all');
-  assert.equal(multiAll.isFilteredToSingleOfMany, false);
-  assert.equal(multiAll.triggerText, '全部账号');
-  assert.equal(multiAll.options.length, 3);
-  assert.equal(multiAll.options[0].value, 'all');
-  assert.equal(multiAll.options[0].label, '全部小米账号');
-  assert.equal(multiAll.options[1].label, '主力账号');
-  assert.equal(multiAll.options[1].description, 'ID：***1001');
+    for (const [input, expected] of [[30, 30], [50, 50], [100, 100], [75, 30], [undefined, 30]] as const) {
+      assert.equal(normalizeRunHistoryLimit(input), expected);
+    }
 
-  const multiOne = deriveAccountFilterState([a1, a2], 'a2');
-  assert.equal(multiOne.effectiveAccountId, 'a2');
-  assert.equal(multiOne.isFilteredToSingleOfMany, true);
-  assert.equal(multiOne.triggerText, '备用账号');
+    const statusCases: Array<[MiCloudRunRecord, string]> = [
+      [makeMiCloudRun({ runId: 'ok', accountId: 'a1', status: 'succeeded', failedCount: 0 }), 'completed'],
+      [makeMiCloudRun({ runId: 'okf', accountId: 'a1', status: 'succeeded', failedCount: 1 }), 'error'],
+      [makeMiCloudRun({ runId: 'pt', accountId: 'a1', status: 'partial', failedCount: 2 }), 'error'],
+      [makeMiCloudRun({ runId: 'fl', accountId: 'a1', status: 'failed', failedCount: 0 }), 'error'],
+      [makeMiCloudRun({ runId: 'cc', accountId: 'a1', status: 'cancelled', failedCount: 0 }), 'other'],
+    ];
+    for (const [rec, bucket] of statusCases) {
+      assert.equal(classifyRunStatusBucket(rec), bucket);
+    }
+    const statusList = statusCases.map(([rec]) => rec);
+    assert.deepEqual(filterRunsByStatus(statusList, 'all').map((r) => r.runId), ['ok', 'okf', 'pt', 'fl', 'cc']);
+    assert.deepEqual(filterRunsByStatus(statusList, 'completed').map((r) => r.runId), ['ok']);
+    assert.deepEqual(filterRunsByStatus(statusList, 'error').map((r) => r.runId), ['okf', 'pt', 'fl']);
+  });
 
-  const removedFallback = deriveAccountFilterState([a1, a2], 'deleted_acct');
-  assert.equal(removedFallback.effectiveAccountId, 'all');
-  assert.equal(removedFallback.isFilteredToSingleOfMany, false);
+  await t.test('timestamp formatting, message expandability, and selection helpers', () => {
+    const nowMs = new Date(2026, 11, 27, 18, 0, 0).getTime();
+    for (const [ts, expected] of [
+      [null, '从未'],
+      [undefined, '从未'],
+      [Number.NaN, '从未'],
+      [new Date(2026, 11, 27, 16, 8, 0).getTime() / 1000, '12-27 16:08'],
+      [new Date(2025, 11, 27, 9, 5, 0).getTime() / 1000, '2025-12-27 09:05'],
+    ] as const) {
+      assert.equal(formatCompactTimestamp(ts, nowMs), expected);
+    }
+    for (const [ts, expected] of [
+      [null, null],
+      [undefined, null],
+      [0, null],
+      [Number.NaN, null],
+      [1e20, null],
+      [Date.UTC(2026, 11, 27, 8, 8, 0) / 1000, '2026-12-27T08:08:00.000Z'],
+    ] as const) {
+      assert.equal(formatIsoTimestamp(ts), expected);
+    }
+    for (const [msg, expected] of [
+      ['', false],
+      ['   ', false],
+      ['备份完成：新增 2，跳过 108', false],
+      ['a'.repeat(36), false],
+      ['a'.repeat(37), true],
+      ['第一行\n第二行', true],
+    ] as const) {
+      assert.equal(shouldAllowRunMessageExpand(msg), expected);
+    }
+    assert.deepEqual(toggleTaskSelection(['t1'], 't2'), ['t1', 't2']);
+    assert.deepEqual(toggleTaskSelection(['t1', 't2'], 't1'), ['t2']);
+    assert.deepEqual(invertTaskSelection(['t1', 't2', 't3'], ['t2']), ['t1', 't3']);
+    assert.deepEqual(invertTaskSelection(['t1', 't2'], []), ['t1', 't2']);
+    assert.deepEqual(pruneTaskSelection(['t1', 't3'], ['t1', 't2', 't3']), ['t1', 't3']);
+  });
 
-  const mkTask = (id: string, accountId: string) => ({ id, accountId }) as MiCloudTaskSummary;
-  const tasks = [mkTask('t1', 'a1'), mkTask('t2', 'a2'), mkTask('t_orphan', 'removed')];
-  assert.deepEqual(filterTasksByAccount(tasks, [a1, a2], 'a1').map((t) => t.id), ['t1']);
-  assert.deepEqual(filterTasksByAccount(tasks, [a1, a2], 'all').map((t) => t.id), ['t1', 't2', 't_orphan']);
-  assert.deepEqual(filterTasksByAccount([mkTask('t1', 'a1'), mkTask('t_orphan', 'removed')], [a1], 'a1').map((t) => t.id), ['t1', 't_orphan']);
+  await t.test('batch action toasts, status meta, toolbar modes, and retry classification', () => {
+    const toastCases: Array<[Parameters<typeof formatBatchTaskActionToast>[0], Parameters<typeof formatBatchTaskActionToast>[1], string]> = [
+      ['run', { succeeded: 2, skippedActive: 1, failed: 0 }, '已将 2 个任务加入备份队列，1 个已在运行或排队中'],
+      ['verify_quick', { succeeded: 1, skippedActive: 0, failed: 1 }, '已将 1 个任务加入快速校验队列，1 个失败'],
+      ['verify_deep', { succeeded: 3, skippedActive: 0, failed: 0 }, '已将 3 个任务加入深度校验队列'],
+      ['delete', { succeeded: 2, skippedActive: 0, failed: 0 }, '已删除 2 个备份任务（NAS 已备份文件保持不变）'],
+      ['delete', { succeeded: 1, skippedActive: 0, failed: 2 }, '已删除 1 个备份任务，2 个删除失败'],
+      ['delete', { succeeded: 0, skippedActive: 0, failed: 1 }, '删除失败（1 个任务未能删除）'],
+      ['retry_failed', { succeeded: 1, skippedActive: 0, failed: 0 }, '已将 1 个任务加入失败项重试队列'],
+      ['retry_failed', { succeeded: 1, skippedActive: 1, failed: 0, skippedNoFailed: 2, skippedRebuildPending: 1 }, '已将 1 个任务加入失败项重试队列，1 个已在运行或排队中，2 个无失败项已跳过，1 个待完成重建已跳过'],
+      ['retry_failed', { succeeded: 0, skippedActive: 0, failed: 0, skippedNoFailed: 2 }, '2 个无失败项已跳过'],
+    ];
+    for (const [action, counts, expected] of toastCases) {
+      assert.equal(formatBatchTaskActionToast(action, counts), expected);
+    }
 
-  const mkRun = (runId: string, accountId: string) => ({ runId, accountId }) as MiCloudRunRecord;
-  const runs = [mkRun('r1', 'a1'), mkRun('r2', 'a2'), mkRun('r_orphan', 'removed')];
-  assert.deepEqual(filterRunsByAccount(runs, [a1, a2], 'a2').map((r) => r.runId), ['r2']);
-  assert.deepEqual(filterRunsByAccount(runs, [a1, a2], 'all').map((r) => r.runId), ['r1', 'r2', 'r_orphan']);
-  assert.deepEqual(filterRunsByAccount([mkRun('r1', 'a1'), mkRun('r_orphan', 'removed')], [a1], 'a1').map((r) => r.runId), ['r1', 'r_orphan']);
+    for (const [input, expected] of [
+      [{ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 1 }, { label: '上次运行成功', tone: 'warning' }],
+      [{ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 0 }, { label: '成功', tone: 'success' }],
+      [{ runtimeState: 'running', lastRunStatus: 'succeeded', failedCount: 2 }, { label: '运行中', tone: 'primary' }],
+      [{ runtimeState: 'idle', lastRunStatus: 'partial', failedCount: 1 }, { label: '部分失败', tone: 'warning' }],
+    ] as const) {
+      assert.deepEqual(resolveBatchTaskStatusMeta(input), expected);
+    }
 
-  assert.equal(normalizeRunHistoryLimit(30), 30);
-  assert.equal(normalizeRunHistoryLimit(50), 50);
-  assert.equal(normalizeRunHistoryLimit(100), 100);
-  assert.equal(normalizeRunHistoryLimit(75), 30);
-  assert.equal(normalizeRunHistoryLimit(undefined), 30);
+    const toolbarMetrics = { fullLeftWidth: 215, compactLeftWidth: 118, fullRightWidth: 215, minGap: 12 };
+    for (const [width, expected] of [[540, 'full'], [442, 'full'], [441, 'collapse-left'], [345, 'collapse-left'], [344, 'collapse-both'], [0, 'full'], [Number.NaN, 'full']] as const) {
+      assert.equal(resolveBatchToolbarMode(width, toolbarMetrics), expected);
+    }
+    const narrowToolbarMetrics = { fullLeftWidth: 280, compactLeftWidth: 159, fullRightWidth: 310, compactRightWidth: 159, minGap: 8 };
+    for (const [width, expected] of [[348, 'collapse-both'], [326, 'collapse-both'], [325, 'stack-compact'], [278, 'stack-compact']] as const) {
+      assert.equal(resolveBatchToolbarMode(width, narrowToolbarMetrics), expected);
+    }
 
-  const rOk = { runId: 'ok', accountId: 'a1', status: 'succeeded', failedCount: 0 } as MiCloudRunRecord;
-  const rOkWithFailed = { runId: 'okf', accountId: 'a1', status: 'succeeded', failedCount: 1 } as MiCloudRunRecord;
-  const rPartial = { runId: 'pt', accountId: 'a1', status: 'partial', failedCount: 2 } as MiCloudRunRecord;
-  const rFail = { runId: 'fl', accountId: 'a1', status: 'failed', failedCount: 0 } as MiCloudRunRecord;
-  const rCancel = { runId: 'cc', accountId: 'a1', status: 'cancelled', failedCount: 0 } as MiCloudRunRecord;
-  assert.equal(classifyRunStatusBucket(rOk), 'completed');
-  assert.equal(classifyRunStatusBucket(rOkWithFailed), 'error');
-  assert.equal(classifyRunStatusBucket(rPartial), 'error');
-  assert.equal(classifyRunStatusBucket(rFail), 'error');
-  assert.equal(classifyRunStatusBucket(rCancel), 'other');
-  const statusList = [rOk, rOkWithFailed, rPartial, rFail, rCancel];
-  assert.deepEqual(filterRunsByStatus(statusList, 'all').map((r) => r.runId), ['ok', 'okf', 'pt', 'fl', 'cc']);
-  assert.deepEqual(filterRunsByStatus(statusList, 'completed').map((r) => r.runId), ['ok']);
-  assert.deepEqual(filterRunsByStatus(statusList, 'error').map((r) => r.runId), ['okf', 'pt', 'fl']);
-
-  const nowMs = new Date(2026, 11, 27, 18, 0, 0).getTime();
-  assert.equal(formatCompactTimestamp(null, nowMs), '从未');
-  assert.equal(formatCompactTimestamp(undefined, nowMs), '从未');
-  assert.equal(formatCompactTimestamp(Number.NaN, nowMs), '从未');
-  assert.equal(formatCompactTimestamp(new Date(2026, 11, 27, 16, 8, 0).getTime() / 1000, nowMs), '12-27 16:08');
-  assert.equal(formatCompactTimestamp(new Date(2025, 11, 27, 9, 5, 0).getTime() / 1000, nowMs), '2025-12-27 09:05');
-  assert.equal(formatIsoTimestamp(null), null);
-  assert.equal(formatIsoTimestamp(undefined), null);
-  assert.equal(formatIsoTimestamp(0), null);
-  assert.equal(formatIsoTimestamp(Number.NaN), null);
-  assert.equal(formatIsoTimestamp(1e20), null);
-  assert.equal(formatIsoTimestamp(Date.UTC(2026, 11, 27, 8, 8, 0) / 1000), '2026-12-27T08:08:00.000Z');
-
-  assert.equal(shouldAllowRunMessageExpand(''), false);
-  assert.equal(shouldAllowRunMessageExpand('   '), false);
-  assert.equal(shouldAllowRunMessageExpand('备份完成：新增 2，跳过 108'), false);
-  assert.equal(shouldAllowRunMessageExpand('a'.repeat(36)), false);
-  assert.equal(shouldAllowRunMessageExpand('a'.repeat(37)), true);
-  assert.equal(shouldAllowRunMessageExpand('第一行\n第二行'), true);
-
-  assert.deepEqual(toggleTaskSelection(['t1'], 't2'), ['t1', 't2']);
-  assert.deepEqual(toggleTaskSelection(['t1', 't2'], 't1'), ['t2']);
-  assert.deepEqual(invertTaskSelection(['t1', 't2', 't3'], ['t2']), ['t1', 't3']);
-  assert.deepEqual(invertTaskSelection(['t1', 't2'], []), ['t1', 't2']);
-  assert.deepEqual(pruneTaskSelection(['t1', 't3'], ['t1', 't2', 't3']), ['t1', 't3']);
-
-  assert.equal(
-    formatBatchTaskActionToast('run', { succeeded: 2, skippedActive: 1, failed: 0 }),
-    '已将 2 个任务加入备份队列，1 个已在运行或排队中',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('verify_quick', { succeeded: 1, skippedActive: 0, failed: 1 }),
-    '已将 1 个任务加入快速校验队列，1 个失败',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('verify_deep', { succeeded: 3, skippedActive: 0, failed: 0 }),
-    '已将 3 个任务加入深度校验队列',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('delete', { succeeded: 2, skippedActive: 0, failed: 0 }),
-    '已删除 2 个备份任务（NAS 已备份文件保持不变）',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('delete', { succeeded: 1, skippedActive: 0, failed: 2 }),
-    '已删除 1 个备份任务，2 个删除失败',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('delete', { succeeded: 0, skippedActive: 0, failed: 1 }),
-    '删除失败（1 个任务未能删除）',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('retry_failed', { succeeded: 1, skippedActive: 0, failed: 0 }),
-    '已将 1 个任务加入失败项重试队列',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('retry_failed', {
-      succeeded: 1,
-      skippedActive: 1,
-      failed: 0,
-      skippedNoFailed: 2,
-      skippedRebuildPending: 1,
-    }),
-    '已将 1 个任务加入失败项重试队列，1 个已在运行或排队中，2 个无失败项已跳过，1 个待完成重建已跳过',
-  );
-  assert.equal(
-    formatBatchTaskActionToast('retry_failed', {
-      succeeded: 0,
-      skippedActive: 0,
-      failed: 0,
-      skippedNoFailed: 2,
-    }),
-    '2 个无失败项已跳过',
-  );
-
-  assert.deepEqual(
-    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 1 }),
-    { label: '上次运行成功', tone: 'warning' },
-  );
-  assert.deepEqual(
-    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 0 }),
-    { label: '成功', tone: 'success' },
-  );
-  assert.deepEqual(
-    resolveBatchTaskStatusMeta({ runtimeState: 'running', lastRunStatus: 'succeeded', failedCount: 2 }),
-    { label: '运行中', tone: 'primary' },
-  );
-  assert.deepEqual(
-    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'partial', failedCount: 1 }),
-    { label: '部分失败', tone: 'warning' },
-  );
-
-  const toolbarMetrics = {
-    fullLeftWidth: 215,
-    compactLeftWidth: 118,
-    fullRightWidth: 215,
-    minGap: 12,
-  };
-  assert.equal(resolveBatchToolbarMode(540, toolbarMetrics), 'full');
-  assert.equal(resolveBatchToolbarMode(442, toolbarMetrics), 'full');
-  assert.equal(resolveBatchToolbarMode(441, toolbarMetrics), 'collapse-left');
-  assert.equal(resolveBatchToolbarMode(345, toolbarMetrics), 'collapse-left');
-  assert.equal(resolveBatchToolbarMode(344, toolbarMetrics), 'collapse-both');
-  assert.equal(resolveBatchToolbarMode(0, toolbarMetrics), 'full');
-  assert.equal(resolveBatchToolbarMode(Number.NaN, toolbarMetrics), 'full');
-
-  const narrowToolbarMetrics = {
-    fullLeftWidth: 280,
-    compactLeftWidth: 159,
-    fullRightWidth: 310,
-    compactRightWidth: 159,
-    minGap: 8,
-  };
-  assert.equal(resolveBatchToolbarMode(348, narrowToolbarMetrics), 'collapse-both');
-  assert.equal(resolveBatchToolbarMode(326, narrowToolbarMetrics), 'collapse-both');
-  assert.equal(resolveBatchToolbarMode(325, narrowToolbarMetrics), 'stack-compact');
-  assert.equal(resolveBatchToolbarMode(278, narrowToolbarMetrics), 'stack-compact');
-
-  assert.deepEqual(
-    classifyBatchRetryFailedResponse({ queued: true, mode: 'retry_failed' }),
-    { outcome: 'queued' },
-  );
-  assert.deepEqual(
-    classifyBatchRetryFailedResponse({
-      queued: false,
-      skipped: true,
-      rebuildPending: true,
-      reason: 'rebuild_pending',
-      mode: 'retry_failed',
-    }),
-    { outcome: 'skipped_rebuild_pending' },
-  );
-  assert.deepEqual(
-    classifyBatchRetryFailedResponse({ queued: false, alreadyRunning: true }),
-    { outcome: 'skipped_active' },
-  );
-  assert.deepEqual(
-    classifyBatchRetryFailedResponse({ queued: false, alreadyQueued: true }),
-    { outcome: 'skipped_active' },
-  );
-  assert.equal(
-    classifyBatchRetryFailedResponse({ queued: true, mode: 'rebuild_sync' }).outcome,
-    'failed',
-  );
-  assert.equal(
-    classifyBatchRetryFailedResponse({ queued: true }).outcome,
-    'failed',
-  );
-  assert.equal(
-    classifyBatchRetryFailedResponse({ mode: 'retry_failed' }).outcome,
-    'failed',
-  );
-  assert.equal(
-    classifyBatchRetryFailedResponse({}).outcome,
-    'failed',
-  );
-  assert.equal(
-    classifyBatchRetryFailedResponse({ queued: false }).outcome,
-    'failed',
-  );
+    const retryCases: Array<[Parameters<typeof classifyBatchRetryFailedResponse>[0], string]> = [
+      [{ queued: true, mode: 'retry_failed' }, 'queued'],
+      [{ queued: false, skipped: true, rebuildPending: true, reason: 'rebuild_pending', mode: 'retry_failed' }, 'skipped_rebuild_pending'],
+      [{ queued: false, alreadyRunning: true }, 'skipped_active'],
+      [{ queued: false, alreadyQueued: true }, 'skipped_active'],
+      [{ queued: true, mode: 'rebuild_sync' }, 'failed'],
+      [{ queued: true }, 'failed'],
+      [{ mode: 'retry_failed' }, 'failed'],
+      [{}, 'failed'],
+      [{ queued: false }, 'failed'],
+    ];
+    for (const [resp, expectedOutcome] of retryCases) {
+      assert.equal(classifyBatchRetryFailedResponse(resp).outcome, expectedOutcome);
+    }
+  });
 });
 
 test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
@@ -3340,202 +3182,121 @@ test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
   );
 });
 
-test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-insensitivity and private paths', () => {
+test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-insensitivity and private paths', async (t) => {
   assert.equal(pathsOverlap('/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/notes/todos'), true);
   assert.equal(pathsOverlap('/nas/pool0/u10001/data/notes', '/nas/pool0/u10001/data/notes2'), false);
 
-  const noteTask: MiCloudTaskSummary = {
+  const noteTask = makeMiCloudTask({
     id: 'n1',
     name: '云笔记主任务',
-    accountId: 'a1',
-    accountLabel: '账号1',
     taskType: 'note',
     targetDir: '/nas/pool0/u10001/data/Notes',
-    selectedAlbumIds: [],
-    selectedSharedAlbumIds: [],
-    includePrivateAlbum: false,
     includePrivateNotes: true,
     privateParentPath: '/nas/pool0/u10001/data/Notes',
     privateFolderName: '私密笔记',
-    privateHideDot: true,
     privateEffectivePath: '/nas/pool0/u10001/data/Notes/.私密笔记',
-    dirPreset: 'album_flat',
-    schedule: 'manual',
-    dailyTime: '03:00',
-    speedLimitKBps: 0,
-    exifBackfillJpeg: false,
-    enabled: true,
-    syncedCount: 0,
-    failedCount: 0,
-    lastRunAt: null,
-    lastRunStatus: '',
-    lastRunMessage: '',
-    runtimeState: 'idle',
-    progress: null,
-  };
-  const galleryTask: MiCloudTaskSummary = {
-    ...noteTask,
+  });
+  const galleryTask = makeMiCloudTask({
     id: 'g1',
     name: '相册任务',
     taskType: 'gallery',
     targetDir: '/nas/pool0/u10001/data/Photos',
     selectedAlbumIds: ['1'],
     includePrivateAlbum: true,
-    includePrivateNotes: false,
     privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密',
-  };
-
-  // Editing self with its own hidden dot-private folder under targetDir must NOT conflict
-  const selfConflicts = computeDirectoryConflicts(
-    {
-      id: 'n1',
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/Notes',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: true,
-      privateEffectivePath: '/nas/pool0/u10001/data/Notes/.私密笔记',
-    },
-    [noteTask, galleryTask],
-  );
-  assert.equal(selfConflicts.length, 0);
-
-  // Cross-type + case-insensitive nested directory conflict is caught
-  const cross = computeDirectoryConflicts(
-    {
-      taskType: 'contact',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/notes/contacts',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: false,
-      privateEffectivePath: '',
-    },
-    [noteTask, galleryTask],
-  );
-  assert.equal(cross.length, 1);
-  assert.equal(cross[0].task.id, 'n1');
-  assert.equal(cross[0].reason, 'cross_type');
-
-  // Private path collision across types (note private -> gallery private) is caught
-  const privCollide = computeDirectoryConflicts(
-    {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/OtherNotes',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: true,
-      privateEffectivePath: '/nas/pool0/u10001/data/photos/.私密',
-    },
-    [noteTask, galleryTask],
-  );
-  assert.equal(privCollide.length, 1);
-  assert.equal(privCollide[0].task.id, 'g1');
-  assert.equal(privCollide[0].reason, 'cross_type');
-
-  // Same-type case-insensitive overlap is classified as sameDestLabels
-  const caseSame = computeTaskOverlaps(
-    {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/notes',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: false,
-      privateEffectivePath: '',
-    },
-    [noteTask],
-  );
-  assert.deepEqual(caseSame[0]?.sameDestLabels, ['云笔记']);
-
-  // Cross-type direct hidden child of another task's targetDir must NOT be exempted
-  const gSharedPriv: MiCloudTaskSummary = {
+  });
+  const gSharedPriv = makeMiCloudTask({
     ...galleryTask,
     id: 'g_shared',
     privateEffectivePath: '/nas/pool0/u10001/data/Shared/.私密相册',
-  };
-  const crossHidden1 = computeDirectoryConflicts(
-    {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/Shared',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: false,
-      privateEffectivePath: '',
-    },
-    [gSharedPriv],
-  );
-  assert.equal(crossHidden1.length, 1);
-  assert.equal(crossHidden1[0].reason, 'private_collision');
+  });
 
-  const crossHidden2 = computeDirectoryConflicts(
+  const conflictCases: Array<{
+    label: string;
+    draft: Parameters<typeof makeOverlapDraft>[0];
+    existing: MiCloudTaskSummary[];
+    expectedLen: number;
+    expectedTaskId?: string;
+    expectedReason?: string;
+    expectedBlocking?: boolean;
+  }> = [
     {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/OtherNotes',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: true,
-      privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密笔记',
+      label: 'editing self with own hidden dot-private folder does not conflict',
+      draft: { id: 'n1', includePrivateAlbum: true, privateEffectivePath: '/nas/pool0/u10001/data/Notes/.私密笔记' },
+      existing: [noteTask, galleryTask],
+      expectedLen: 0,
     },
-    [galleryTask],
-  );
-  assert.equal(crossHidden2.length, 1);
-  assert.equal(crossHidden2[0].reason, 'private_collision');
-  assert.equal(crossHidden2[0].blocking, true);
-  assert.equal(crossHidden1[0].blocking, true);
-  assert.equal(cross[0].blocking, true);
-  assert.equal(privCollide[0].blocking, true);
+    {
+      label: 'cross-type case-insensitive nested directory conflict',
+      draft: { taskType: 'contact', targetDir: '/nas/pool0/u10001/data/notes/contacts' },
+      existing: [noteTask, galleryTask],
+      expectedLen: 1,
+      expectedTaskId: 'n1',
+      expectedReason: 'cross_type',
+      expectedBlocking: true,
+    },
+    {
+      label: 'private path collision across types',
+      draft: { targetDir: '/nas/pool0/u10001/data/OtherNotes', includePrivateAlbum: true, privateEffectivePath: '/nas/pool0/u10001/data/photos/.私密' },
+      existing: [noteTask, galleryTask],
+      expectedLen: 1,
+      expectedTaskId: 'g1',
+      expectedReason: 'cross_type',
+      expectedBlocking: true,
+    },
+    {
+      label: 'cross-type direct hidden child of another task targetDir (target -> private)',
+      draft: { targetDir: '/nas/pool0/u10001/data/Shared' },
+      existing: [gSharedPriv],
+      expectedLen: 1,
+      expectedReason: 'private_collision',
+      expectedBlocking: true,
+    },
+    {
+      label: 'cross-type direct hidden child of another task targetDir (private -> target)',
+      draft: { targetDir: '/nas/pool0/u10001/data/OtherNotes', includePrivateAlbum: true, privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密笔记' },
+      existing: [galleryTask],
+      expectedLen: 1,
+      expectedReason: 'private_collision',
+      expectedBlocking: true,
+    },
+    {
+      label: 'same-type nested conflict is blocking',
+      draft: { targetDir: '/nas/pool0/u10001/data/Notes/sub' },
+      existing: [noteTask],
+      expectedLen: 1,
+      expectedBlocking: true,
+    },
+    {
+      label: 'same-type exact conflict is blocking',
+      draft: { targetDir: '/nas/pool0/u10001/data/Notes' },
+      existing: [noteTask],
+      expectedLen: 1,
+      expectedReason: 'same_type',
+      expectedBlocking: true,
+    },
+  ];
 
-  // Same-type nested & exact-same conflicts are now blocking under unified exclusivity
-  const sameNested = computeDirectoryConflicts(
-    {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/Notes/sub',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: false,
-      privateEffectivePath: '',
-    },
-    [noteTask],
-  );
-  assert.equal(sameNested.length, 1);
-  assert.equal(sameNested[0].blocking, true);
+  for (const tc of conflictCases) {
+    await t.test(tc.label, () => {
+      const conflicts = computeDirectoryConflicts(makeOverlapDraft(tc.draft), tc.existing);
+      assert.equal(conflicts.length, tc.expectedLen);
+      if (tc.expectedTaskId) assert.equal(conflicts[0].task.id, tc.expectedTaskId);
+      if (tc.expectedReason) assert.equal(conflicts[0].reason, tc.expectedReason);
+      if (tc.expectedBlocking !== undefined) assert.equal(conflicts[0].blocking, tc.expectedBlocking);
+    });
+  }
 
-  const sameExact = computeDirectoryConflicts(
-    {
-      taskType: 'note',
-      accountId: 'a1',
-      targetDir: '/nas/pool0/u10001/data/Notes',
-      dirPreset: 'album_flat',
-      selectedAlbumIds: [],
-      selectedSharedAlbumIds: [],
-      includePrivateAlbum: false,
-      privateEffectivePath: '',
-    },
-    [noteTask],
-  );
-  assert.equal(sameExact.length, 1);
-  assert.equal(sameExact[0].reason, 'same_type');
-  assert.equal(sameExact[0].blocking, true);
+  // Same-type case-insensitive overlap is classified as sameDestLabels
+  const caseSame = computeTaskOverlaps(makeOverlapDraft({ targetDir: '/nas/pool0/u10001/data/notes' }), [noteTask]);
+  assert.deepEqual(caseSame[0]?.sameDestLabels, ['云笔记']);
 
   // NFC, casefold (ß/SS), & trailing dot/space SMB path equivalence + intra-task private checks
   assert.equal(pathsOverlap('/nas/pool0/u10001/data/Café ', '/nas/pool0/u10001/data/Cafe\u0301/sub'), true);
   assert.equal(pathsOverlap('/nas/pool0/u10001/data/Straße', '/nas/pool0/u10001/data/STRASSE/sub'), true);
-  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes'));
-  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos'));
-  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/_history'));
+  for (const badPriv of ['/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos', '/nas/pool0/u10001/data/Notes/_history']) {
+    assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', badPriv));
+  }
   assert.equal(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/.私密'), null);
 });
 

@@ -32,6 +32,7 @@ from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.operations import DockerPullProgressParser
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.services import dockerctl_service
+from tests.helpers.fakes import FakeHTTPConnection, FakeHTTPResponse
 from hub.services.docker_container_upgrade import (
     DockerEngineApiError,
     DockerEngineClient,
@@ -1325,59 +1326,37 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps({"ID": "ab" * 32, "Names": "miot_central,system-alias"}), ""
                 if len(argv) >= 5 and argv[1:4] == ["volume", "inspect", "--format"]:
                     vid = argv[-1]
-                    if vid in existing_volumes:
-                        return 0, json.dumps(existing_volumes[vid]) + "\n", ""
-                    return 1, "", f"no such volume: {vid}"
+                    return (0, json.dumps(existing_volumes[vid]) + "\n", "") if vid in existing_volumes else (1, "", f"no such volume: {vid}")
                 return 0, "", ""
 
-            st_dir = root / "dk-st"
-            cmp_dir = root / "dk-cmp"
+            st_dir, cmp_dir = root / "dk-st", root / "dk-cmp"
             out_of_sandbox_posix = "/opt/xmhub-nonexistent-host-bind"
             dk = self._make_backend(
-                state_dir=st_dir,
-                compose_dir=cmp_dir,
-                pool_mount=pool_mount,
-                owner_id="u10001",
-                cmd_runner=runner,
-                http_long_op_wait_sec=5.0,
-                host_privilege_euid_getter=lambda: 0,
+                state_dir=st_dir, compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001",
+                cmd_runner=runner, http_long_op_wait_sec=5.0, host_privilege_euid_getter=lambda: 0,
                 native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
             )
+            alpine_yml = lambda body, extra="": f"services:\n  app:\n    image: alpine:3.20\n{body}{extra}"
+            yml_list = lambda key, *items: f"    {key}:\n" + "".join(f"      - {item}\n" for item in items)
 
             priv_yaml = (
-                "name: host-app\n"
-                "services:\n"
-                "  portainer:\n"
-                "    image: portainer/portainer-ce:latest\n"
-                "    privileged: true\n"
-                "    network_mode: host\n"
-                "    hostname: nas-node\n"
-                "    shm_size: 256m\n"
-                "    cap_add:\n"
-                "      - NET_ADMIN\n"
-                "    security_opt:\n"
-                "      - seccomp=unconfined\n"
-                "    sysctls:\n"
-                "      net.ipv4.ip_forward: '1'\n"
-                "    devices:\n"
-                "      - /dev/dri:/dev/dri\n"
-                "    volumes_from:\n"
-                "      - helper-sidecar\n"
-                "    volumes:\n"
-                "      - /var/run/docker.sock:/var/run/docker.sock\n"
-                f"      - {out_of_sandbox_posix}:/host-custom:rw,rslave\n"
-                "      - /nas/pool0/u10001/data/Apps/portainer:/data\n"
-                "      - ext_shared:/ext\n"
-                "    networks:\n"
-                "      - lan_net\n"
-                "volumes:\n"
-                "  ext_shared:\n"
-                "    external: true\n"
-                "networks:\n"
-                "  lan_net:\n"
-                "    driver: macvlan\n"
-                "    driver_opts:\n"
-                "      parent: eth0\n"
+                "name: host-app\nservices:\n  portainer:\n    image: portainer/portainer-ce:latest\n"
+                "    privileged: true\n    network_mode: host\n    hostname: nas-node\n    shm_size: 256m\n"
+                + yml_list("cap_add", "NET_ADMIN")
+                + yml_list("security_opt", "seccomp=unconfined")
+                + "    sysctls:\n      net.ipv4.ip_forward: '1'\n"
+                + yml_list("devices", "/dev/dri:/dev/dri")
+                + yml_list("volumes_from", "helper-sidecar")
+                + yml_list(
+                    "volumes",
+                    "/var/run/docker.sock:/var/run/docker.sock",
+                    f"{out_of_sandbox_posix}:/host-custom:rw,rslave",
+                    "/nas/pool0/u10001/data/Apps/portainer:/data",
+                    "ext_shared:/ext",
+                )
+                + yml_list("networks", "lan_net")
+                + "volumes:\n  ext_shared:\n    external: true\n"
+                + "networks:\n  lan_net:\n    driver: macvlan\n    driver_opts:\n      parent: eth0\n"
             )
 
             with self.subTest("disabled_rejects_and_enabled_requires_confirm_without_side_effects"):
@@ -1387,7 +1366,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertFalse((cmp_dir / "host-app").exists())
 
                 _approve_host_privilege(dk.host_privilege)
-                # Normal Compose under ENABLED deploys with ZERO extra confirmation (including dot-prefixed bind mount like .config)
                 normal_yaml = "name: plain-ok\nservices:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /nas/pool0/u10001/data/plain/.config:/etc/nginx/conf.d:ro\n"
                 st_norm, norm_res = dk.start_compose_deploy_operation(stack_name="plain-ok", yaml_text=normal_yaml)
                 self.assertEqual((st_norm, norm_res["stackName"]), (200, "plain-ok"))
@@ -1397,21 +1375,14 @@ class DockerCtlBackendTest(unittest.TestCase):
                 ops_before = len(dk.list_operations())
                 with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_409:
                     dk.start_compose_deploy_operation(stack_name="host-app", yaml_text=priv_yaml)
-                cats = {f["category"] for f in ctx_409.exception.findings}
                 self.assertEqual(
-                    (ctx_409.exception.code, ctx_409.exception.status, cats),
-                    (
-                        "HOST_PRIVILEGE_CONFIRM_REQUIRED",
-                        409,
-                        {"privileged", "host_namespace", "host_devices", "kernel_capabilities_and_security", "host_bind_mounts", "external_resources"},
-                    ),
+                    (ctx_409.exception.code, ctx_409.exception.status, {f["category"] for f in ctx_409.exception.findings}),
+                    ("HOST_PRIVILEGE_CONFIRM_REQUIRED", 409, {"privileged", "host_namespace", "host_devices", "kernel_capabilities_and_security", "host_bind_mounts", "external_resources"}),
                 )
-                # First 409 must leave ZERO side effects
                 self.assertFalse((cmp_dir / "host-app").exists())
                 self.assertFalse((data_root / "Apps" / "portainer").exists())
                 self.assertEqual((len(dk.list_operations()), recorded_cmds), (ops_before, []))
 
-                # Confirm deploy via HTTP returns full 409 on unconfirmed and 200 on confirmHostPrivilege=True
                 ui_dir = root / "dk-ui"
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -1427,84 +1398,49 @@ class DockerCtlBackendTest(unittest.TestCase):
                     with mock.patch.object(dk.sandbox, "ensure_host_dir", wraps=dk.sandbox.ensure_host_dir) as spy_mkdir:
                         st200, body200 = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "host-app", "yaml": priv_yaml, "confirmHostPrivilege": True}, hdrs)
                     self.assertEqual((st200, body200["stackName"]), (200, "host-app"))
-                    ensured_dirs = [c.args[0] for c in spy_mkdir.call_args_list]
-                    self.assertEqual(ensured_dirs, ["/nas/pool0/u10001/data/Apps/portainer"])
+                    self.assertEqual([c.args[0] for c in spy_mkdir.call_args_list], ["/nas/pool0/u10001/data/Apps/portainer"])
                 finally:
                     srv.shutdown()
                     srv.server_close()
 
-                # Out-of-sandbox paths are NEVER auto-mkdir'd; data pool path WAS created; AST preserved privileged features & locked create_host_path=False
                 self.assertTrue((data_root / "Apps" / "portainer").is_dir())
                 deployed_doc = json.loads((cmp_dir / "host-app" / "compose.yaml").read_text(encoding="utf-8"))
                 self.assertTrue(deployed_doc["services"]["portainer"]["privileged"])
                 self.assertEqual(deployed_doc["services"]["portainer"]["network_mode"], "host")
                 self.assertEqual(deployed_doc["volumes"]["ext_shared"], {"external": True})
                 portainer_vols = deployed_doc["services"]["portainer"]["volumes"]
-                self.assertIn(
-                    {"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock", "bind": {"create_host_path": False}},
-                    portainer_vols,
-                )
-                self.assertIn(
-                    {"type": "bind", "source": out_of_sandbox_posix, "target": "/host-custom", "read_only": False, "bind": {"propagation": "rslave", "create_host_path": False}},
-                    portainer_vols,
-                )
+                self.assertIn({"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock", "bind": {"create_host_path": False}}, portainer_vols)
+                self.assertIn({"type": "bind", "source": out_of_sandbox_posix, "target": "/host-custom", "read_only": False, "bind": {"propagation": "rslave", "create_host_path": False}}, portainer_vols)
 
-                # Short/long bind syntax preserves selinux & consistency while locking create_host_path=False and rejecting nocopy/create_host_path=True
                 bind_opt_findings: list[dict[str, Any]] = []
                 rewritten_bind = json.loads(
                     dockerctl_service.audit_and_rewrite_compose_yaml(
-                        "services:\n"
-                        "  app:\n"
-                        "    image: alpine:3.20\n"
-                        "    volumes:\n"
-                        f"      - {out_of_sandbox_posix}/short:/short:ro,z,delegated\n"
-                        "      - type: bind\n"
-                        f"        source: {out_of_sandbox_posix}/long\n"
-                        "        target: /long\n"
-                        "        consistency: cached\n"
-                        "        bind:\n"
-                        "          selinux: Z\n"
-                        "          propagation: private\n",
-                        dk.sandbox,
-                        stack_name="bind-opts",
-                        create_host_dirs=False,
-                        allow_host_privilege=True,
+                        alpine_yml(
+                            "    volumes:\n"
+                            f"      - {out_of_sandbox_posix}/short:/short:ro,z,delegated\n"
+                            f"      - type: bind\n        source: {out_of_sandbox_posix}/long\n        target: /long\n"
+                            "        consistency: cached\n        bind:\n          selinux: Z\n          propagation: private\n"
+                        ),
+                        dk.sandbox, stack_name="bind-opts", create_host_dirs=False, allow_host_privilege=True,
                         out_host_privilege_findings=bind_opt_findings,
                     )
                 )
                 self.assertEqual(
                     rewritten_bind["services"]["app"]["volumes"],
                     [
-                        {
-                            "type": "bind",
-                            "source": f"{out_of_sandbox_posix}/short",
-                            "target": "/short",
-                            "read_only": True,
-                            "consistency": "delegated",
-                            "bind": {"selinux": "z", "create_host_path": False},
-                        },
-                        {
-                            "type": "bind",
-                            "source": f"{out_of_sandbox_posix}/long",
-                            "target": "/long",
-                            "consistency": "cached",
-                            "bind": {"propagation": "private", "selinux": "Z", "create_host_path": False},
-                        },
+                        {"type": "bind", "source": f"{out_of_sandbox_posix}/short", "target": "/short", "read_only": True, "consistency": "delegated", "bind": {"selinux": "z", "create_host_path": False}},
+                        {"type": "bind", "source": f"{out_of_sandbox_posix}/long", "target": "/long", "consistency": "cached", "bind": {"propagation": "private", "selinux": "Z", "create_host_path": False}},
                     ],
                 )
-                for bad_bind_yml in (
-                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - {out_of_sandbox_posix}:/bad:nocopy\n",
-                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          create_host_path: true\n",
-                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          selinux: invalid\n",
-                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        consistency: invalid\n",
+                for label, bad_body in (
+                    ("nocopy", f"    volumes:\n      - {out_of_sandbox_posix}:/bad:nocopy\n"),
+                    ("create_host_path_true", f"    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          create_host_path: true\n"),
+                    ("selinux_invalid", f"    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          selinux: invalid\n"),
+                    ("consistency_invalid", f"    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        consistency: invalid\n"),
                 ):
-                    with self.assertRaises(SecurityBoundaryError) as ctx_bad_bind:
+                    with self.subTest(bad_bind=label), self.assertRaises(SecurityBoundaryError) as ctx_bad_bind:
                         dockerctl_service.audit_and_rewrite_compose_yaml(
-                            bad_bind_yml,
-                            dk.sandbox,
-                            stack_name="bad-bind",
-                            create_host_dirs=False,
-                            allow_host_privilege=True,
+                            alpine_yml(bad_body), dk.sandbox, stack_name="bad-bind", create_host_dirs=False, allow_host_privilege=True,
                         )
                     self.assertEqual(ctx_bad_bind.exception.code, "INVALID_VOLUME_SPEC")
 
@@ -1517,25 +1453,25 @@ class DockerCtlBackendTest(unittest.TestCase):
                     has_sym = False
 
                 red_cases: list[tuple[str, str]] = [
-                    ("INVALID_COMPOSE_YAML", "services:\n  app:\n    image: alpine:3.20\n    privileged: typo\n"),
-                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    pid: container:system-alias\n"),
-                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    volumes_from:\n      - container:abababababab:ro\n"),
-                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    container_name: miot_central\n"),
-                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    network_mode: container:miot_central\n"),
-                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    volumes_from:\n      - container:miot_central:ro\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /data/docker:/host-docker:ro\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - //data/docker/containers:/c\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/bak:/bak\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/10001/bak/sub:/bak\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/../bak:/bak\n"),
-                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - vbak:/d\nvolumes:\n  vbak:\n    driver_opts:\n      type: none\n      o: bind\n      device: /nas/pool0/u10001/bak\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine:3.20\n    environment:\n      - '${HOST_SECRET}'\n"),
-                    ("UNSUPPORTED_COMPOSE_FIELD", "services:\n  app:\n    image: alpine:3.20\n    build: .\n"),
+                    ("INVALID_COMPOSE_YAML", alpine_yml("    privileged: typo\n")),
+                    ("PROTECTED_CONTAINER", alpine_yml("    pid: container:system-alias\n")),
+                    ("PROTECTED_CONTAINER", alpine_yml(yml_list("volumes_from", "container:abababababab:ro"))),
+                    ("PROTECTED_CONTAINER", alpine_yml("    container_name: miot_central\n")),
+                    ("PROTECTED_CONTAINER", alpine_yml("    network_mode: container:miot_central\n")),
+                    ("PROTECTED_CONTAINER", alpine_yml(yml_list("volumes_from", "container:miot_central:ro"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/data/docker:/host-docker:ro"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "//data/docker/containers:/c"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/nas/pool0/u10001/bak:/bak"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/nas/pool0/10001/bak/sub:/bak"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/nas/pool0/u10001/data/../bak:/bak"))),
+                    ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "vbak:/d"), "volumes:\n  vbak:\n    driver_opts:\n      type: none\n      o: bind\n      device: /nas/pool0/u10001/bak\n")),
+                    ("COMPOSE_INTERPOLATION_DENIED", alpine_yml(yml_list("environment", "'${HOST_SECRET}'"))),
+                    ("UNSUPPORTED_COMPOSE_FIELD", alpine_yml("    build: .\n")),
                 ]
                 if has_sym:
                     red_cases.extend([
-                        ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/sym-docker:/d\n"),
-                        ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/sym-bak:/b\n"),
+                        ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/nas/pool0/u10001/data/sym-docker:/d"))),
+                        ("PROTECTED_HOST_PATH_DENIED", alpine_yml(yml_list("volumes", "/nas/pool0/u10001/data/sym-bak:/b"))),
                     ])
                 for exp_code, bad_yml in red_cases:
                     with self.assertRaises(SecurityBoundaryError, msg=bad_yml) as ctx_red:
@@ -1543,14 +1479,9 @@ class DockerCtlBackendTest(unittest.TestCase):
                     self.assertEqual(ctx_red.exception.code, exp_code)
 
             with self.subTest("enabled_preserves_plain_volume_ownership_and_parent_dir_warnings"):
-                findings: list[dict[str, Any]] = []
-                pending_dirs: list[str] = []
+                findings, pending_dirs = [], []
                 path = "/nas/pool0/u10001/data/preexisting"
-                mounts = [
-                    f"{path}:/a:Z",
-                    {"type": "bind", "source": path + "-manual", "target": "/b",
-                     "bind": {"propagation": "rshared", "create_host_path": False}},
-                ]
+                mounts = [f"{path}:/a:Z", {"type": "bind", "source": path + "-manual", "target": "/b", "bind": {"propagation": "rshared", "create_host_path": False}}]
                 audit_and_rewrite_compose_yaml(
                     json.dumps({"services": {"app": {"image": "alpine", "volumes": mounts}}}),
                     dk.sandbox, allow_host_privilege=True, create_host_dirs=False,
@@ -1558,56 +1489,22 @@ class DockerCtlBackendTest(unittest.TestCase):
                 )
                 self.assertEqual(pending_dirs, [path])
                 self.assertEqual(findings[0]["items"], [f"app: {path} -> /a:Z", f"app: {path}-manual -> /b:rshared"])
-                existing_volumes["xmhub_plain-vol_appdata"] = {
-                    "Labels": {"io.xiaomi.pluginhub.managed": "true", "io.xiaomi.pluginhub.stack": "other-stack", "io.xiaomi.pluginhub.owner": "u10001"},
-                    "Options": {},
-                }
-                plain_vol_yaml = (
-                    "name: plain-vol\n"
-                    "services:\n"
-                    "  app:\n"
-                    "    image: alpine:3.20\n"
-                    "    volumes:\n"
-                    "      - appdata:/data\n"
-                    "volumes:\n"
-                    "  appdata:\n"
-                )
-                with self.assertRaises(SecurityBoundaryError) as ctx_unowned_en:
-                    dk.deploy_compose_stack(stack_name="plain-vol", yaml_text=plain_vol_yaml)
-                self.assertEqual(ctx_unowned_en.exception.code, "UNOWNED_DOCKER_VOLUME")
 
-                volume = existing_volumes["xmhub_plain-vol_appdata"]
-                volume["Labels"]["io.xiaomi.pluginhub.stack"] = "plain-vol"
-                volume["Driver"] = "other-driver"
-                with self.assertRaises(SecurityBoundaryError) as ctx_driver:
-                    dk.deploy_compose_stack(stack_name="plain-vol", yaml_text=plain_vol_yaml)
-                self.assertEqual(ctx_driver.exception.code, "SYSTEM_MOUNT_DENIED")
+                plain_vol_yaml = "name: plain-vol\n" + alpine_yml(yml_list("volumes", "appdata:/data"), "volumes:\n  appdata:\n")
+                ext_bak_yaml = "name: ext-bak\n" + alpine_yml(yml_list("volumes", "ext_bak_vol:/ext"), "volumes:\n  ext_bak_vol:\n    external: true\n")
+                vol_cases = [
+                    ("unowned", "xmhub_plain-vol_appdata", {"Labels": {"io.xiaomi.pluginhub.managed": "true", "io.xiaomi.pluginhub.stack": "other-stack", "io.xiaomi.pluginhub.owner": "u10001"}, "Options": {}}, "plain-vol", plain_vol_yaml, False, "UNOWNED_DOCKER_VOLUME"),
+                    ("other_driver", "xmhub_plain-vol_appdata", {"Labels": {"io.xiaomi.pluginhub.managed": "true", "io.xiaomi.pluginhub.stack": "plain-vol", "io.xiaomi.pluginhub.owner": "u10001"}, "Driver": "other-driver", "Options": {}}, "plain-vol", plain_vol_yaml, False, "SYSTEM_MOUNT_DENIED"),
+                    ("ext_bak", "ext_bak_vol", {"Labels": {}, "Options": {"device": "/nas/pool0/u10001/bak"}}, "ext-bak", ext_bak_yaml, True, "PROTECTED_HOST_PATH_DENIED"),
+                ]
+                for label, vid, vspec, sname, yml, confirm, exp_code in vol_cases:
+                    with self.subTest(volume_case=label):
+                        existing_volumes[vid] = vspec
+                        with self.assertRaises(SecurityBoundaryError) as ctx_v:
+                            dk.deploy_compose_stack(stack_name=sname, yaml_text=yml, confirm_host_privilege=confirm)
+                        self.assertEqual(ctx_v.exception.code, exp_code)
 
-                existing_volumes["ext_bak_vol"] = {"Labels": {}, "Options": {"device": "/nas/pool0/u10001/bak"}}
-                ext_bak_yaml = (
-                    "name: ext-bak\n"
-                    "services:\n"
-                    "  app:\n"
-                    "    image: alpine:3.20\n"
-                    "    volumes:\n"
-                    "      - ext_bak_vol:/ext\n"
-                    "volumes:\n"
-                    "  ext_bak_vol:\n"
-                    "    external: true\n"
-                )
-                with self.assertRaises(SecurityBoundaryError) as ctx_ext_bak:
-                    dk.deploy_compose_stack(stack_name="ext-bak", yaml_text=ext_bak_yaml, confirm_host_privilege=True)
-                self.assertEqual(ctx_ext_bak.exception.code, "PROTECTED_HOST_PATH_DENIED")
-
-                parent_yaml = (
-                    "name: parent-warn\n"
-                    "services:\n"
-                    "  app:\n"
-                    "    image: alpine:3.20\n"
-                    "    volumes:\n"
-                    "      - /data:/host-data:ro\n"
-                    "      - /nas/pool0/u10001:/host-owner:ro\n"
-                )
+                parent_yaml = "name: parent-warn\n" + alpine_yml(yml_list("volumes", "/data:/host-data:ro", "/nas/pool0/u10001:/host-owner:ro"))
                 with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_parent:
                     dk.deploy_compose_stack(stack_name="parent-warn", yaml_text=parent_yaml)
                 hb_finding = next(f for f in ctx_parent.exception.findings if f["category"] == "host_bind_mounts")
@@ -1617,8 +1514,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertIn("包含受保护路径 /nas/pool0/*/bak", joined_hb)
 
             with self.subTest("ordinary_looking_plan_rechecks_live_volume_ownership_after_revoke"):
-                enabled = [True]
-                orig_probe = dk._probe_compose_engine
+                enabled, orig_probe = [True], dk._probe_compose_engine
                 def revoke_after_probe():
                     result = orig_probe()
                     enabled[0] = False
@@ -1630,19 +1526,15 @@ class DockerCtlBackendTest(unittest.TestCase):
                      mock.patch.object(dk, "_probe_compose_engine", side_effect=revoke_after_probe), \
                      mock.patch.object(dk, "_verify_compose_volume_ownership", side_effect=check_volume):
                     with self.assertRaises(SecurityBoundaryError) as lost:
-                        dk.deploy_compose_stack(stack_name="ordinary", yaml_text="services:\n  app:\n    image: alpine:3.20")
+                        dk.deploy_compose_stack(stack_name="ordinary", yaml_text=alpine_yml(""))
                     self.assertEqual(lost.exception.code, "UNOWNED_DOCKER_VOLUME")
 
             with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
-                queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"
                 recorded_cmds.clear()
-                # Hold stack lock while queuing async operation, revoke BEFORE worker enters lock
                 with dk._get_stack_lock("queued-priv"):
                     st_q, q_acc = dk.start_compose_deploy_operation(
-                        stack_name="queued-priv",
-                        yaml_text=queued_yaml,
-                        confirm_host_privilege=True,
-                        wait_timeout_sec=0.0,
+                        stack_name="queued-priv", yaml_text="name: queued-priv\n" + alpine_yml("    privileged: true\n"),
+                        confirm_host_privilege=True, wait_timeout_sec=0.0,
                     )
                     self.assertEqual((st_q, q_acc["operationStatus"]), (202, "running"))
                     dk.host_privilege.revoke_cli()
@@ -1901,34 +1793,15 @@ class DockerCtlBackendTest(unittest.TestCase):
             cmp_dir = root / "dk-compose"
 
             with self.subTest("compose_download_progress_determinate_and_indeterminate"):
-                class _FakeResp:
-                    def __init__(self, chunks: list[bytes], cl: str | None) -> None:
-                        self.status = 200
-                        self._chunks = list(chunks)
-                        self._cl = cl
-                    def getheader(self, name: str) -> str | None:
-                        return self._cl if name.lower() == "content-length" else None
-                    def read(self, _n: int = -1) -> bytes:
-                        return self._chunks.pop(0) if self._chunks else b""
-                    def close(self) -> None:
-                        pass
-
-                current_resp: list[Any] = [_FakeResp([b"abcde", b"fghij"], "10")]
-
-                class _FakeHttpsConn:
-                    def __init__(self, *_a: Any, **_k: Any) -> None:
-                        pass
-                    def request(self, *_a: Any, **_k: Any) -> None:
-                        pass
-                    def getresponse(self) -> Any:
-                        return current_resp[0]
-                    def close(self) -> None:
-                        pass
-
+                current_resp: list[Any] = [FakeHTTPResponse(chunks=[b"abcde", b"fghij"], content_length="10")]
                 ticks_det: list[tuple[int, int | None]] = []
                 ticks_indet: list[tuple[int, int | None]] = []
                 with (
-                    mock.patch.object(dockerctl_service.http.client, "HTTPSConnection", _FakeHttpsConn),
+                    mock.patch.object(
+                        dockerctl_service.http.client,
+                        "HTTPSConnection",
+                        FakeHTTPConnection.with_response_factory(lambda: current_resp[0]),
+                    ),
                     mock.patch.object(dockerctl_service.ssl, "create_default_context", return_value=object()),
                     mock.patch.object(
                         dockerctl_service,
@@ -1941,7 +1814,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         root / "tmp-det",
                         progress_cb=lambda done, tot: ticks_det.append((done, tot)),
                     )
-                    current_resp[0] = _FakeResp([b"hello world"], None)
+                    current_resp[0] = FakeHTTPResponse(chunks=[b"hello world"], content_length=None)
                     _, n_i, _ = dockerctl_service.download_compose_binary_to_file(
                         "https://93.184.216.34/bin",
                         root / "tmp-indet",

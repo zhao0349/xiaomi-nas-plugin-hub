@@ -2469,106 +2469,50 @@ class CloudSyncBackendTest(unittest.TestCase):
                         conflict_policy="conflict_copy",
                     )
 
+                    def _run_round() -> None:
+                        backend.mutate_task(task_id=task["id"], action="run_now")
+                        with backend._lock:
+                            seq_n = int(next(t for t in backend._state["accounts"][acct_id]["tasks"] if t["id"] == task["id"])["runSeq"])
+                        backend._execute_transfer_job(worker_epoch=backend.current_epoch(), account_id=acct_id, task_id=task["id"], run_seq=seq_n)
+
                     # Round 1: initial bidirectional sync + filter enforcement
-                    backend.mutate_task(task_id=task["id"], action="run_now")
-                    with backend._lock:
-                        seq1 = int(
-                            next(
-                                t
-                                for t in backend._state["accounts"][acct_id]["tasks"]
-                                if t["id"] == task["id"]
-                            )["runSeq"]
-                        )
-                    backend._execute_transfer_job(
-                        worker_epoch=backend.current_epoch(),
-                        account_id=acct_id,
-                        task_id=task["id"],
-                        run_seq=seq1,
-                    )
-                    self.assertEqual(cloud_files["local_only.txt"]["content"], b"local-v1")
-                    self.assertEqual((nas_dir / "remote_only.txt").read_bytes(), b"remote-v1")
-                    # Excluded files were NOT transferred
-                    self.assertNotIn("skip.tmp", cloud_files)
-                    self.assertNotIn("big.dat", cloud_files)
+                    _run_round()
+                    self.assertEqual((cloud_files["local_only.txt"]["content"], (nas_dir / "remote_only.txt").read_bytes()), (b"local-v1", b"remote-v1"))
+                    for excluded in ("skip.tmp", "big.dat"):
+                        self.assertNotIn(excluded, cloud_files)
                     self.assertFalse((nas_dir / "secret.bak").exists())
 
-                    hist1 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
-                    statuses1 = {(e["path"], e["status"]) for e in hist1["entries"]}
-                    self.assertIn(("skip.tmp", "skipped"), statuses1)
-                    self.assertIn(("big.dat", "skipped"), statuses1)
-                    self.assertIn(("secret.bak", "skipped"), statuses1)
-                    self.assertIn(("local_only.txt", "transferred"), statuses1)
-                    self.assertIn(("remote_only.txt", "transferred"), statuses1)
+                    statuses1 = {(e["path"], e["status"]) for e in backend.get_task_history(task_id=task["id"], page=1, page_size=50)["entries"]}
+                    for exp_entry in (("skip.tmp", "skipped"), ("big.dat", "skipped"), ("secret.bak", "skipped"), ("local_only.txt", "transferred"), ("remote_only.txt", "transferred")):
+                        self.assertIn(exp_entry, statuses1)
 
-                    # Round 2: delete keep_remote.txt locally (must NOT auto-delete remote),
-                    # and create two-sided conflict on shared.txt (local newer, remote older)
+                    # Round 2: local deletion must NOT auto-delete remote; two-sided conflict keeps newer local & writes conflict copy
                     (nas_dir / "keep_remote.txt").unlink()
                     (nas_dir / "shared.txt").write_bytes(b"shared-LOCAL-newer")
                     os.utime(nas_dir / "shared.txt", (now_ts + 120, now_ts + 120))
                     _put_cloud("shared.txt", b"shared-REMOTE-older", now_ts + 30)
-
-                    backend.mutate_task(task_id=task["id"], action="run_now")
-                    with backend._lock:
-                        seq2 = int(
-                            next(
-                                t
-                                for t in backend._state["accounts"][acct_id]["tasks"]
-                                if t["id"] == task["id"]
-                            )["runSeq"]
-                        )
-                    backend._execute_transfer_job(
-                        worker_epoch=backend.current_epoch(),
-                        account_id=acct_id,
-                        task_id=task["id"],
-                        run_seq=seq2,
-                    )
-                    # Deletion was NOT auto-propagated to cloud
+                    _run_round()
                     self.assertIn("keep_remote.txt", cloud_files)
-                    # Canonical shared.txt has newer local content on both sides
-                    self.assertEqual((nas_dir / "shared.txt").read_bytes(), b"shared-LOCAL-newer")
-                    self.assertEqual(cloud_files["shared.txt"]["content"], b"shared-LOCAL-newer")
-                    # Conflict copy for remote side exists on both NAS and cloud
+                    self.assertEqual(((nas_dir / "shared.txt").read_bytes(), cloud_files["shared.txt"]["content"]), (b"shared-LOCAL-newer", b"shared-LOCAL-newer"))
                     conflict_locals = list(nas_dir.glob("shared.conflict-*-remote.txt"))
                     self.assertEqual(len(conflict_locals), 1)
-                    self.assertEqual(conflict_locals[0].read_bytes(), b"shared-REMOTE-older")
-                    self.assertIn(conflict_locals[0].name, cloud_files)
-                    self.assertEqual(cloud_files[conflict_locals[0].name]["content"], b"shared-REMOTE-older")
-
-                    # Conflicted event recorded in history
+                    self.assertEqual((conflict_locals[0].read_bytes(), cloud_files[conflict_locals[0].name]["content"]), (b"shared-REMOTE-older", b"shared-REMOTE-older"))
                     hist2 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
-                    self.assertTrue(
-                        any(e["path"] == "shared.txt" and e["status"] == "conflicted" for e in hist2["entries"])
-                    )
+                    self.assertTrue(any(e["path"] == "shared.txt" and e["status"] == "conflicted" for e in hist2["entries"]))
 
-                    # History rotation cap & pagination
+                    # History rotation cap, pagination, and delete cleanup
                     for idx in range(260):
-                        backend._append_task_history(
-                            acct_id,
-                            task["id"],
-                            path=f"batch/file-{idx}.bin",
-                            direction="bidirectional",
-                            status="transferred",
-                            bytes_count=100,
-                            reason="ok " + ("x" * 120),
-                        )
-                    p1 = backend.get_task_history(task_id=task["id"], page=1, page_size=10)
-                    p2 = backend.get_task_history(task_id=task["id"], page=2, page_size=10)
-                    h_path = backend._task_history_path(acct_id, task["id"])
+                        backend._append_task_history(acct_id, task["id"], path=f"batch/file-{idx}.bin", direction="bidirectional", status="transferred", bytes_count=100, reason="ok " + ("x" * 120))
+                    p1, p2 = backend.get_task_history(task_id=task["id"], page=1, page_size=10), backend.get_task_history(task_id=task["id"], page=2, page_size=10)
+                    h_path, b_path = backend._task_history_path(acct_id, task["id"]), backend._task_baseline_path(acct_id, task["id"])
                     self.assertLessEqual(h_path.stat().st_size, cs_mod.MAX_BACKEND_STATE_JSON_BYTES)
-                    self.assertEqual(len(p1["entries"]), 10)
-                    self.assertEqual(len(p2["entries"]), 10)
+                    self.assertEqual((len(p1["entries"]), len(p2["entries"]), p1["hasMore"]), (10, 10, True))
                     self.assertNotEqual(p1["entries"][0]["id"], p2["entries"][0]["id"])
                     self.assertGreater(p1["total"], 10)
                     self.assertGreaterEqual(p1["totalPages"], 2)
-                    self.assertTrue(p1["hasMore"])
-
-                    # Delete task cleans up history and baseline files
-                    b_path = backend._task_baseline_path(acct_id, task["id"])
-                    self.assertTrue(h_path.exists())
-                    self.assertTrue(b_path.exists())
+                    self.assertTrue(h_path.exists() and b_path.exists())
                     backend.mutate_task(task_id=task["id"], action="delete")
-                    self.assertFalse(h_path.exists())
-                    self.assertFalse(b_path.exists())
+                    self.assertFalse(h_path.exists() or b_path.exists())
                 finally:
                     backend.close()
                     srv.shutdown()

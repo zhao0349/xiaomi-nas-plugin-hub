@@ -1174,231 +1174,114 @@ class PcBackupBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             clock_now = [1_700_000_000.0]
-            backend = PcBackupBackend(
-                state_dir=root / "state",
-                pool_mount=pool_mount,
-                owner_id="u10001",
-                wall_clock=lambda: clock_now[0],
-            )
+            backend = PcBackupBackend(state_dir=root / "state", pool_mount=pool_mount, owner_id="u10001", wall_clock=lambda: clock_now[0])
             srv = PcBackupHTTPServer(
-                ("127.0.0.1", 0),
-                backend=backend,
-                ui_dir=ui_dir,
-                user_id="u10001",
-                trusted_proxy=True,
-                lan_tls_cert_sha256="a" * 64,
-                lan_tls_port=18443,
+                ("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001",
+                trusted_proxy=True, lan_tls_cert_sha256="a" * 64, lan_tls_port=18443,
             )
             start_test_server(srv)
             try:
                 base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1])
-                pair = _http_post_json(
-                    f"{base}/api/companion/pairings",
-                    {"nasUrl": "https://127.0.0.1:18443", "label": "Ver-WS"},
-                    post_h,
-                )[1]
+
+                def _get_json(ep: str, hdrs: dict[str, str] = get_h) -> dict[str, Any]:
+                    with _NO_PROXY_OPEN(urllib.request.Request(f"{base}{ep}", headers=hdrs), timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                def _get_bytes(ep: str, hdrs: dict[str, str] = get_h) -> tuple[bytes, Any]:
+                    with _NO_PROXY_OPEN(urllib.request.Request(f"{base}{ep}", headers=hdrs), timeout=5) as resp:
+                        return resp.read(), resp.headers
+
+                pair = _http_post_json(f"{base}/api/companion/pairings", {"nasUrl": "https://127.0.0.1:18443", "label": "Ver-WS"}, post_h)[1]
                 b64 = pair["pairingBundle"].split(":", 1)[1]
-                b64 += "=" * (-len(b64) % 4)
-                bundle = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
-                ex = _http_post_json(
-                    f"{base}/api/companion/exchange",
-                    {
-                        "pairCode": bundle["pairCode"],
-                        "deviceName": "Ver-WS",
-                        "clientVersion": "0.2.0",
-                        "protocolVersion": 1,
-                        "authorizedSources": [
-                            {"sourceId": "src-v", "displayName": "Docs", "displayPath": r"D:\Docs", "available": True}
-                        ],
-                    },
-                    {},
-                )[1]
+                bundle = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+                ex = _http_post_json(f"{base}/api/companion/exchange", {
+                    "pairCode": bundle["pairCode"], "deviceName": "Ver-WS", "clientVersion": "0.2.0", "protocolVersion": 1,
+                    "authorizedSources": [{"sourceId": "src-v", "displayName": "Docs", "displayPath": r"D:\Docs", "available": True}],
+                }, {})[1]
                 comp_h = {"Authorization": f"Bearer {ex['deviceToken']}"}
 
-                # Create job with count=2 retention policy
-                st_job, job_res = _http_post_json(
-                    f"{base}/api/jobs",
-                    {
-                        "deviceId": ex["deviceId"],
-                        "sourceId": "src-v",
-                        "nasTargetPath": "/nas/pool0/u10001/data/VersionedDocs",
-                        "schedule": "6h",
-                        "retentionPolicy": {"mode": "count", "maxVersions": 2},
-                    },
-                    post_h,
-                )
+                st_job, job_res = _http_post_json(f"{base}/api/jobs", {
+                    "deviceId": ex["deviceId"], "sourceId": "src-v", "nasTargetPath": "/nas/pool0/u10001/data/VersionedDocs",
+                    "schedule": "6h", "retentionPolicy": {"mode": "count", "maxVersions": 2},
+                }, post_h)
                 self.assertEqual((st_job, job_res["ok"]), (200, True))
                 jid = job_res["job"]["id"]
-                self.assertEqual(job_res["job"]["retentionPolicy"]["mode"], "count")
-                self.assertEqual(job_res["job"]["retentionPolicy"]["maxVersions"], 2)
-                self.assertEqual(job_res["job"]["versionArchiveCount"], 0)
+                self.assertEqual((job_res["job"]["retentionPolicy"]["mode"], job_res["job"]["retentionPolicy"]["maxVersions"], job_res["job"]["versionArchiveCount"]), ("count", 2, 0))
 
                 def _sync(files_map: dict[str, bytes]) -> dict[str, Any]:
-                    manifest = [
-                        {"relPath": rp, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-                        for rp, data in files_map.items()
-                    ]
+                    manifest = [{"relPath": rp, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for rp, data in files_map.items()]
                     _, plan = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": manifest}, comp_h)
                     sid = plan["sessionId"]
                     for rp in plan["uploadPaths"]:
-                        data = files_map[rp]
-                        _http_post_json(
-                            f"{base}/api/jobs/chunk",
-                            {
-                                "jobId": jid,
-                                "sessionId": sid,
-                                "relPath": rp,
-                                "offset": 0,
-                                "dataBase64": base64.b64encode(data).decode("ascii"),
-                            },
-                            comp_h,
-                        )
+                        _http_post_json(f"{base}/api/jobs/chunk", {
+                            "jobId": jid, "sessionId": sid, "relPath": rp, "offset": 0,
+                            "dataBase64": base64.b64encode(files_map[rp]).decode("ascii"),
+                        }, comp_h)
                     st_c, cm = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": sid}, comp_h)
                     self.assertEqual((st_c, cm["ok"]), (200, True))
                     return cm
 
-                # Gen 1: initial upload of notes/spec.txt and drafts/temp.txt
-                _sync({"notes/spec.txt": b"spec-v1", "drafts/temp.txt": b"temp-v1"})
-                # Gen 2: modify spec.txt -> spec-v1 archived
-                clock_now[0] += 3600
-                _sync({"notes/spec.txt": b"spec-v2", "drafts/temp.txt": b"temp-v1"})
-                # Gen 3: modify spec.txt -> spec-v2 archived; delete drafts/temp.txt -> temp-v1 archived
-                clock_now[0] += 3600
-                _sync({"notes/spec.txt": b"spec-v3"})
-                # Gen 4: modify spec.txt -> spec-v3 archived; count=2 prunes spec-v1!
-                clock_now[0] += 3600
-                cm4 = _sync({"notes/spec.txt": b"spec-v4"})
+                # 4 generations: count=2 retains spec-v3, spec-v2, and deleted temp-v1 (pruning spec-v1)
+                for idx, snap in enumerate((
+                    {"notes/spec.txt": b"spec-v1", "drafts/temp.txt": b"temp-v1"},
+                    {"notes/spec.txt": b"spec-v2", "drafts/temp.txt": b"temp-v1"},
+                    {"notes/spec.txt": b"spec-v3"},
+                    {"notes/spec.txt": b"spec-v4"},
+                )):
+                    if idx:
+                        clock_now[0] += 3600
+                    cm4 = _sync(snap)
 
                 dest = pool_mount / "u10001" / "data" / "VersionedDocs"
                 self.assertEqual((dest / "notes/spec.txt").read_bytes(), b"spec-v4")
                 self.assertFalse((dest / "drafts/temp.txt").exists())
-                # Hidden archive dir must contain only retained blobs (2 for spec.txt + 1 for deleted temp.txt = 3)
                 self.assertEqual(cm4["job"]["versionArchiveCount"], 3)
                 self.assertEqual(cm4["job"]["versionArchiveBytes"], len(b"spec-v3") + len(b"spec-v2") + len(b"temp-v1"))
-                ver_blobs = list((dest / ".xiaomi-pcbackup-versions").rglob("*.ver"))
-                self.assertEqual(len(ver_blobs), 3)
+                self.assertEqual(len(list((dest / ".xiaomi-pcbackup-versions").rglob("*.ver"))), 3)
 
-                # Browse root -> hidden dirs excluded
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/browse?jobId={jid}", headers=get_h), timeout=5
-                ) as resp:
-                    browse_root = json.loads(resp.read().decode("utf-8"))
-                self.assertNotIn(".xiaomi-pcbackup-versions", [e["name"] for e in browse_root["entries"]])
-                self.assertNotIn(".xiaomi-pcbackup-staging", [e["name"] for e in browse_root["entries"]])
-                self.assertIn("notes", [e["name"] for e in browse_root["entries"]])
+                # Browse root & drafts (active vs includeDeleted=1)
+                root_names = [e["name"] for e in _get_json(f"/api/jobs/browse?jobId={jid}")["entries"]]
+                self.assertNotIn(".xiaomi-pcbackup-versions", root_names)
+                self.assertNotIn(".xiaomi-pcbackup-staging", root_names)
+                self.assertIn("notes", root_names)
+                self.assertEqual(_get_json(f"/api/jobs/browse?jobId={jid}&path=drafts")["entries"], [])
+                self.assertEqual(
+                    [(e["name"], e["deleted"], e["versionCount"]) for e in _get_json(f"/api/jobs/browse?jobId={jid}&path=drafts&includeDeleted=1")["entries"]],
+                    [("temp.txt", True, 1)],
+                )
 
-                # Browse drafts/ without includeDeleted -> deleted temp.txt is hidden
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/browse?jobId={jid}&path=drafts", headers=get_h), timeout=5
-                ) as resp:
-                    browse_drafts_active = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(browse_drafts_active["entries"], [])
+                # Versions & download (current + historical)
+                vers_spec = _get_json(f"/api/jobs/versions?jobId={jid}&relPath=notes/spec.txt")
+                self.assertEqual((vers_spec["current"]["size"], len(vers_spec["versions"])), (len(b"spec-v4"), 2))
+                v3_id, v2_id = vers_spec["versions"][0]["versionId"], vers_spec["versions"][1]["versionId"]
+                cur_bytes, cur_hdrs = _get_bytes(f"/api/jobs/download?jobId={jid}&relPath=notes/spec.txt")
+                self.assertEqual((cur_bytes, cur_hdrs["X-Content-Type-Options"]), (b"spec-v4", "nosniff"))
+                self.assertIn("attachment", cur_hdrs["Content-Disposition"])
+                self.assertEqual(_get_bytes(f"/api/jobs/download?jobId={jid}&relPath=notes/spec.txt&versionId={v2_id}")[0], b"spec-v2")
 
-                # Browse drafts/ with includeDeleted=1 -> deleted temp.txt appears with deleted=True
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/browse?jobId={jid}&path=drafts&includeDeleted=1", headers=get_h),
-                    timeout=5,
-                ) as resp:
-                    browse_drafts_del = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual([(e["name"], e["deleted"], e["versionCount"]) for e in browse_drafts_del["entries"]], [("temp.txt", True, 1)])
-
-                # List versions for notes/spec.txt -> latest 2 archived (v3, v2), v1 pruned
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/versions?jobId={jid}&relPath=notes/spec.txt", headers=get_h),
-                    timeout=5,
-                ) as resp:
-                    vers_spec = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(vers_spec["current"]["size"], len(b"spec-v4"))
-                self.assertEqual(len(vers_spec["versions"]), 2)
-                v3_id = vers_spec["versions"][0]["versionId"]
-                v2_id = vers_spec["versions"][1]["versionId"]
-
-                # Download current file and historical version
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/download?jobId={jid}&relPath=notes/spec.txt", headers=get_h),
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.read(), b"spec-v4")
-                    self.assertIn("attachment", resp.headers["Content-Disposition"])
-                    self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(
-                        f"{base}/api/jobs/download?jobId={jid}&relPath=notes/spec.txt&versionId={v2_id}",
-                        headers=get_h,
-                    ),
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.read(), b"spec-v2")
-
-                # Restore v2 to custom NAS folder
+                # Restore to custom dir, original path, and deleted file
                 custom_dir = pool_mount / "u10001" / "data" / "RestoredOut"
                 custom_dir.mkdir(parents=True, exist_ok=True)
-                st_rc, rc_doc = _http_post_json(
-                    f"{base}/api/jobs/restore",
-                    {
-                        "jobId": jid,
-                        "relPath": "notes/spec.txt",
-                        "versionId": v2_id,
-                        "targetMode": "custom",
-                        "targetDir": "/nas/pool0/u10001/data/RestoredOut",
-                    },
-                    post_h,
-                )
-                self.assertEqual((st_rc, rc_doc["ok"]), (200, True))
-                self.assertEqual((custom_dir / "spec.txt").read_bytes(), b"spec-v2")
-                self.assertEqual((dest / "notes/spec.txt").read_bytes(), b"spec-v4")
+                self.assertEqual(_http_post_json(f"{base}/api/jobs/restore", {
+                    "jobId": jid, "relPath": "notes/spec.txt", "versionId": v2_id,
+                    "targetMode": "custom", "targetDir": "/nas/pool0/u10001/data/RestoredOut",
+                }, post_h)[0], 200)
+                self.assertEqual(((custom_dir / "spec.txt").read_bytes(), (dest / "notes/spec.txt").read_bytes()), (b"spec-v2", b"spec-v4"))
 
-                # Restore v3 to original path -> active file becomes v3, previous v4 archived as pre_restore
-                st_ro, ro_doc = _http_post_json(
-                    f"{base}/api/jobs/restore",
-                    {"jobId": jid, "relPath": "notes/spec.txt", "versionId": v3_id, "targetMode": "original"},
-                    post_h,
-                )
-                self.assertEqual((st_ro, ro_doc["ok"]), (200, True))
+                self.assertEqual(_http_post_json(f"{base}/api/jobs/restore", {"jobId": jid, "relPath": "notes/spec.txt", "versionId": v3_id, "targetMode": "original"}, post_h)[0], 200)
                 self.assertEqual((dest / "notes/spec.txt").read_bytes(), b"spec-v3")
 
-                # Restore deleted drafts/temp.txt to original path
-                with _NO_PROXY_OPEN(
-                    urllib.request.Request(f"{base}/api/jobs/versions?jobId={jid}&relPath=drafts/temp.txt", headers=get_h),
-                    timeout=5,
-                ) as resp:
-                    vers_del = json.loads(resp.read().decode("utf-8"))
-                self.assertFalse(vers_del["current"]["exists"])
-                self.assertEqual(vers_del["versions"][0]["reason"], "deleted")
-                st_rd, rd_doc = _http_post_json(
-                    f"{base}/api/jobs/restore",
-                    {
-                        "jobId": jid,
-                        "relPath": "drafts/temp.txt",
-                        "versionId": vers_del["versions"][0]["versionId"],
-                        "targetMode": "original",
-                    },
-                    post_h,
-                )
-                self.assertEqual((st_rd, rd_doc["ok"]), (200, True))
+                vers_del = _get_json(f"/api/jobs/versions?jobId={jid}&relPath=drafts/temp.txt")
+                self.assertEqual((vers_del["current"]["exists"], vers_del["versions"][0]["reason"]), (False, "deleted"))
+                self.assertEqual(_http_post_json(f"{base}/api/jobs/restore", {"jobId": jid, "relPath": "drafts/temp.txt", "versionId": vers_del["versions"][0]["versionId"], "targetMode": "original"}, post_h)[0], 200)
                 self.assertEqual((dest / "drafts/temp.txt").read_bytes(), b"temp-v1")
 
-                # Update retention to days=1 and advance clock by 2 days -> prunes all old archived versions
+                # Retention days=1 prunes old archives while preserving active mirror; invalid retention returns 400
                 clock_now[0] += 86400 * 2
-                st_ret, ret_doc = _http_post_json(
-                    f"{base}/api/jobs/retention",
-                    {"jobId": jid, "retentionPolicy": {"mode": "days", "retentionDays": 1}},
-                    post_h,
-                )
-                self.assertEqual((st_ret, ret_doc["ok"]), (200, True))
-                self.assertEqual(ret_doc["job"]["retentionPolicy"]["mode"], "days")
-                self.assertEqual(ret_doc["job"]["versionArchiveCount"], 0)
-                self.assertEqual(ret_doc["job"]["versionArchiveBytes"], 0)
-                # Active mirror remains intact after pruning
-                self.assertEqual((dest / "notes/spec.txt").read_bytes(), b"spec-v3")
-                self.assertEqual((dest / "drafts/temp.txt").read_bytes(), b"temp-v1")
-
-                # Invalid retention policy rejected with 400
-                st_bad_ret, bad_ret = _http_post_json(
-                    f"{base}/api/jobs/retention",
-                    {"jobId": jid, "retentionPolicy": {"mode": "count", "maxVersions": 0}},
-                    post_h,
-                )
+                st_ret, ret_doc = _http_post_json(f"{base}/api/jobs/retention", {"jobId": jid, "retentionPolicy": {"mode": "days", "retentionDays": 1}}, post_h)
+                self.assertEqual((st_ret, ret_doc["ok"], ret_doc["job"]["retentionPolicy"]["mode"], ret_doc["job"]["versionArchiveCount"], ret_doc["job"]["versionArchiveBytes"]), (200, True, "days", 0, 0))
+                self.assertEqual(((dest / "notes/spec.txt").read_bytes(), (dest / "drafts/temp.txt").read_bytes()), (b"spec-v3", b"temp-v1"))
+                st_bad_ret, bad_ret = _http_post_json(f"{base}/api/jobs/retention", {"jobId": jid, "retentionPolicy": {"mode": "count", "maxVersions": 0}}, post_h)
                 self.assertEqual((st_bad_ret, bad_ret["errorCode"]), (400, "INVALID_RETENTION_POLICY"))
 
                 # Security guardrail: companion bearer token MUST get 403 on all new admin routes
@@ -1409,44 +1292,32 @@ class PcBackupBackendTest(unittest.TestCase):
                     ("POST", "/api/jobs/retention", {"jobId": jid, "retentionPolicy": {"mode": "off"}}),
                     ("POST", "/api/jobs/restore", {"jobId": jid, "relPath": "notes/spec.txt", "targetMode": "original"}),
                 ):
-                    if method == "POST":
-                        st_f, doc_f = _http_post_json(f"{base}{ep}", payload or {}, comp_h)
-                        self.assertEqual((st_f, doc_f["errorCode"]), (403, "COMPANION_ROUTE_FORBIDDEN"))
-                    else:
-                        req_f = urllib.request.Request(f"{base}{ep}", headers=comp_h)
-                        with self.assertRaises(urllib.error.HTTPError) as ctx_f:
-                            _NO_PROXY_OPEN(req_f, timeout=5)
-                        try:
-                            self.assertEqual(ctx_f.exception.code, 403)
-                            self.assertEqual(json.loads(ctx_f.exception.read().decode("utf-8"))["errorCode"], "COMPANION_ROUTE_FORBIDDEN")
-                        finally:
-                            ctx_f.exception.close()
+                    with self.subTest(companion_forbidden=ep):
+                        if method == "POST":
+                            st_f, doc_f = _http_post_json(f"{base}{ep}", payload or {}, comp_h)
+                            self.assertEqual((st_f, doc_f["errorCode"]), (403, "COMPANION_ROUTE_FORBIDDEN"))
+                        else:
+                            with self.assertRaises(urllib.error.HTTPError) as ctx_f:
+                                _NO_PROXY_OPEN(urllib.request.Request(f"{base}{ep}", headers=comp_h), timeout=5)
+                            try:
+                                self.assertEqual((ctx_f.exception.code, json.loads(ctx_f.exception.read().decode("utf-8"))["errorCode"]), (403, "COMPANION_ROUTE_FORBIDDEN"))
+                            finally:
+                                ctx_f.exception.close()
 
-                # Path traversal & reserved dir rejection on browse/download
+                # Path traversal, reserved dir, and symlink rejection on browse/download
+                secret = root / "outside-secret.txt"
+                secret.write_text("top-secret", encoding="utf-8")
+                os.symlink(secret, dest / "leak.txt")
                 for bad_ep in (
                     f"/api/jobs/browse?jobId={jid}&path=../other",
                     f"/api/jobs/browse?jobId={jid}&path=.xiaomi-pcbackup-versions",
                     f"/api/jobs/download?jobId={jid}&relPath=.xiaomi-pcbackup-versions/x.ver",
+                    f"/api/jobs/download?jobId={jid}&relPath=leak.txt",
                 ):
-                    req_b = urllib.request.Request(f"{base}{bad_ep}", headers=get_h)
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_b:
-                        _NO_PROXY_OPEN(req_b, timeout=5)
-                    try:
-                        self.assertIn(ctx_b.exception.code, (400, 403))
-                    finally:
-                        ctx_b.exception.close()
-
-                # Symlink rejection on download
-                secret = root / "outside-secret.txt"
-                secret.write_text("top-secret", encoding="utf-8")
-                os.symlink(secret, dest / "leak.txt")
-                req_sym = urllib.request.Request(f"{base}/api/jobs/download?jobId={jid}&relPath=leak.txt", headers=get_h)
-                with self.assertRaises(urllib.error.HTTPError) as ctx_sym:
-                    _NO_PROXY_OPEN(req_sym, timeout=5)
-                try:
-                    self.assertIn(ctx_sym.exception.code, (400, 403))
-                finally:
-                    ctx_sym.exception.close()
+                    with self.subTest(bad_ep=bad_ep), self.assertRaises(urllib.error.HTTPError) as ctx_b:
+                        _NO_PROXY_OPEN(urllib.request.Request(f"{base}{bad_ep}", headers=get_h), timeout=5)
+                    self.assertIn(ctx_b.exception.code, (400, 403))
+                    ctx_b.exception.close()
             finally:
                 srv.shutdown()
                 srv.server_close()

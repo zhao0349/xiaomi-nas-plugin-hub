@@ -20,39 +20,14 @@ from typing import Any
 from hub.notification_reporter import HubNotificationReporter
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
+from tests.helpers.fakes import FakeBackend, FakeReporter, FakeServer, StubDownloadDriver
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
-class _StubDownloadDriver:
-    def __init__(self) -> None:
-        self._seq = 0
-        self._by_gid: dict[str, tuple[Path, str]] = {}
-
-    def add_uri(self, _uri: str, host_save_dir: Path, task_name: str) -> str:
-        self._seq += 1
-        gid = f"err-test-gid-{self._seq}"
-        self._by_gid[gid] = (host_save_dir, task_name)
-        return gid
-
-    def apply_action(self, _gid: str, _action: str) -> None:
-        return None
-
-    def apply_speed_limits(self, _dl: int, _ul: int) -> None:
-        return None
-
-    def query_task_completion(self, gid: str) -> dict[str, Any]:
-        save_dir, name = self._by_gid[gid]
-        return {
-            "status": "downloading",
-            "downloadedBytes": 128_000_000,
-            "totalBytes": 512_000_000,
-            "downloadSpeed": 12_000_000,
-            "uploadSpeed": 1_000_000,
-            "engineCompleted": False,
-            "files": [{"path": str(save_dir / name), "size": 128_000_000}],
-        }
+def _StubDownloadDriver() -> StubDownloadDriver:
+    return StubDownloadDriver(gid_prefix="err-test-gid")
 
 
 class _FaultProxyHandler(BaseHTTPRequestHandler):
@@ -243,47 +218,14 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
         return server
 
     def test_managed_server_cleanup_on_startup_and_close_failures(self) -> None:
-        class _FakeReporter:
-            def __init__(self, label: str, events: list[str]) -> None:
-                self.label = label
-                self.events = events
-
-            def close(self, timeout: float = 2.0) -> None:
-                self.events.append(f"{self.label}.reporter_close")
-
-        class _FakeBackend:
-            def __init__(self, label: str, events: list[str], *, fail_close: bool = False) -> None:
-                self.label = label
-                self.events = events
-                self.fail_close = fail_close
-
-            def close(self) -> None:
-                self.events.append(f"{self.label}.backend_close")
-                if self.fail_close:
-                    raise RuntimeError(f"{self.label} backend close failure")
-
-        class _FakeServer:
-            def __init__(self, label: str, events: list[str], *, fail_shutdown: bool = False) -> None:
-                self.label = label
-                self.events = events
-                self.fail_shutdown = fail_shutdown
-
-            def shutdown(self) -> None:
-                self.events.append(f"{self.label}.shutdown")
-                if self.fail_shutdown:
-                    raise RuntimeError(f"{self.label} shutdown failure")
-
-            def server_close(self) -> None:
-                self.events.append(f"{self.label}.server_close")
-
         events_partial: list[str] = []
         with self.assertRaisesRegex(RuntimeError, "mx start failure"):
             with ExitStack() as stack:
                 self._start_managed_server(
                     stack,
-                    make_reporter=lambda: _FakeReporter("qb", events_partial),
-                    make_backend=lambda _rep: _FakeBackend("qb", events_partial),
-                    make_server=lambda _be: _FakeServer("qb", events_partial),
+                    make_reporter=lambda: FakeReporter("qb", events_partial),
+                    make_backend=lambda _rep: FakeBackend("qb", events_partial),
+                    make_server=lambda _be: FakeServer("qb", events_partial),
                     starter=lambda _srv: None,
                 )
 
@@ -292,9 +234,9 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
 
                 self._start_managed_server(
                     stack,
-                    make_reporter=lambda: _FakeReporter("mx", events_partial),
-                    make_backend=lambda _rep: _FakeBackend("mx", events_partial),
-                    make_server=lambda _be: _FakeServer("mx", events_partial),
+                    make_reporter=lambda: FakeReporter("mx", events_partial),
+                    make_backend=lambda _rep: FakeBackend("mx", events_partial),
+                    make_server=lambda _be: FakeServer("mx", events_partial),
                     starter=_fail_start,
                 )
         self.assertEqual(
@@ -315,16 +257,16 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
             with ExitStack() as stack:
                 self._start_managed_server(
                     stack,
-                    make_reporter=lambda: _FakeReporter("qb", events_close),
-                    make_backend=lambda _rep: _FakeBackend("qb", events_close),
-                    make_server=lambda _be: _FakeServer("qb", events_close),
+                    make_reporter=lambda: FakeReporter("qb", events_close),
+                    make_backend=lambda _rep: FakeBackend("qb", events_close),
+                    make_server=lambda _be: FakeServer("qb", events_close),
                     starter=lambda _srv: None,
                 )
                 self._start_managed_server(
                     stack,
-                    make_reporter=lambda: _FakeReporter("mx", events_close),
-                    make_backend=lambda _rep: _FakeBackend("mx", events_close, fail_close=True),
-                    make_server=lambda _be: _FakeServer("mx", events_close, fail_shutdown=True),
+                    make_reporter=lambda: FakeReporter("mx", events_close),
+                    make_backend=lambda _rep: FakeBackend("mx", events_close, fail_close=True),
+                    make_server=lambda _be: FakeServer("mx", events_close, fail_shutdown=True),
                     starter=lambda _srv: None,
                 )
         self.assertEqual(

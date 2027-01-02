@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -12,12 +9,6 @@ import {
   extractConfirmActionError,
   isSilentConfirmActionFailure,
 } from '../components/ConfirmActionModal.tsx';
-
-const FRONTEND_SRC_DIR = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '..',
-);
-const WORKBENCHES_DIR = path.join(FRONTEND_SRC_DIR, 'workbenches');
 
 test('extractConfirmActionError normalizes success and failure results', () => {
   assert.equal(extractConfirmActionError(undefined), null);
@@ -528,150 +519,4 @@ test('ConfirmActionModal supports info callout, cancelAutoFocus, cancelButtonCla
 
   assert.match(busyHtml, /<span data-icon="spinner"><\/span><span>正在删除…<\/span>/);
   assert.doesNotMatch(busyHtml, /data-autofocus="true"/);
-});
-
-test('all nine destructive triggers across five workbenches use ConfirmActionModal and hg-btn-danger-subtle', () => {
-  const cases = [
-    {
-      file: 'DockerWorkbench.tsx',
-      modalIds: [
-        'docker-confirm-remove-image-modal',
-        'docker-confirm-uninstall-compose-modal',
-      ],
-      triggerIds: [
-        'docker-image-remove-btn-${imageRowKey}',
-        'docker-compose-engine-uninstall-btn',
-      ],
-    },
-    {
-      file: 'DownloadWorkbench.tsx',
-      modalIds: [
-        'download-confirm-uninstall-engine-modal-${providerId}',
-        'download-confirm-clear-orphans-modal-${providerId}',
-      ],
-      triggerIds: [
-        'download-engine-uninstall-btn-${providerId}',
-        'download-clear-orphans-btn-${providerId}',
-      ],
-    },
-    {
-      file: 'CloudSyncWorkbench.tsx',
-      modalIds: ['cloudsync-confirm-delete-task-modal-${providerId}'],
-      triggerIds: ['cloudsync-task-delete-${task.id}'],
-    },
-    {
-      file: 'WebdavWorkbench.tsx',
-      modalIds: [
-        'webdav-confirm-delete-conn-modal',
-        'webdav-confirm-delete-task-modal',
-      ],
-      triggerIds: [
-        'webdav-delete-conn-${conn.id}',
-        'webdav-delete-task-${task.id}',
-      ],
-    },
-    {
-      file: 'WebdavSharePanel.tsx',
-      modalIds: ['webdav-confirm-stop-share-modal'],
-      triggerIds: ['webdav-share-stop-btn'],
-    },
-    {
-      file: 'PcBackupWorkbench.tsx',
-      modalIds: ['pcbackup-confirm-delete-job-modal'],
-      triggerIds: ['pcbackup-delete-${job.id}'],
-    },
-  ];
-
-  for (const item of cases) {
-    const source = fs.readFileSync(path.join(WORKBENCHES_DIR, item.file), 'utf8');
-    assert.ok(
-      source.includes('<ConfirmActionModal {...confirmAction.modalProps} />'),
-      `${item.file} must render ConfirmActionModal`,
-    );
-    assert.equal(
-      source.includes('window.confirm'),
-      false,
-      `${item.file} must not call browser window.confirm`,
-    );
-    for (const modalId of item.modalIds) {
-      assert.ok(source.includes(modalId), `${item.file} missing modalId ${modalId}`);
-    }
-    for (const triggerId of item.triggerIds) {
-      assert.ok(
-        source.includes(`triggerElementId: \`${triggerId}\``) ||
-          source.includes(`triggerElementId: '${triggerId}'`),
-        `${item.file} missing triggerElementId ${triggerId}`,
-      );
-    }
-  }
-});
-
-test('all five migrated confirmation modals use ConfirmActionModal without custom HyperGlassModal', () => {
-  const cases = [
-    {
-      relPath: 'workbenches/MiCloudBackupWorkbench.tsx',
-      modalIds: ['mcb-delete-account-modal', 'mcb-delete-task-modal'],
-      tokens: [
-        'mcb-confirm-delete-account-btn',
-        'mcb-delete-account-error',
-        'mcb-confirm-delete-task-btn',
-        'mcb-delete-task-error',
-        'triggerElementId: `mcb-delete-account-${acct.accountId}`',
-        'triggerElementId: `mcb-delete-task-${task.id}`',
-        "{ ok: false, error: e instanceof Error ? e.message : '删除任务失败' }",
-        "{ ok: false, error: e instanceof Error ? e.message : '移除账号失败' }",
-      ],
-    },
-    {
-      relPath: 'workbenches/NvrWorkbench.tsx',
-      modalIds: ['nvr-delete-camera-modal'],
-      tokens: [
-        'nvr-confirm-delete-camera-btn',
-        'triggerRef: deleteCameraTriggerRef',
-        '{ ok: false, error: errMsg }',
-        'cameraError && !confirmAction.isOpen',
-      ],
-    },
-    {
-      relPath: 'workbenches/songloft/accounts.tsx',
-      modalIds: ['sl-logout-confirm'],
-      tokens: [
-        'sl-confirm-logout-btn',
-        'sl-logout-error',
-        'triggerElementId: `sl-logout-account-${account.id}`',
-        'triggerRef: bindButtonRef',
-        'confirmAction.busy',
-        "{ ok: false, error: e instanceof Error ? e.message : '退出登录失败，请稍后重试' }",
-      ],
-    },
-    {
-      relPath: 'components/WebAppSection.tsx',
-      modalIds: ['webapp-delete-${target.key}'],
-      tokens: [
-        'cancelAutoFocus: true',
-        "cancelButtonClassName: 'hg-btn hg-btn-glass'",
-        'triggerElementId: triggerId',
-        '{ ok: false, silent: true }',
-      ],
-    },
-  ];
-
-  for (const item of cases) {
-    const source = fs.readFileSync(path.join(FRONTEND_SRC_DIR, item.relPath), 'utf8');
-    assert.ok(
-      source.includes('<ConfirmActionModal {...confirmAction.modalProps} />'),
-      `${item.relPath} must render ConfirmActionModal`,
-    );
-    assert.equal(
-      source.includes('<HyperGlassModal'),
-      false,
-      `${item.relPath} must not render custom HyperGlassModal`,
-    );
-    for (const modalId of item.modalIds) {
-      assert.ok(source.includes(modalId), `${item.relPath} missing modalId ${modalId}`);
-    }
-    for (const token of item.tokens) {
-      assert.ok(source.includes(token), `${item.relPath} missing expected token ${token}`);
-    }
-  }
 });

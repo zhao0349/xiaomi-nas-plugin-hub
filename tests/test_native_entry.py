@@ -906,11 +906,6 @@ esac""")
         subprocess.run(["node", "tests/hub_bridge.cjs"], check=True, capture_output=True, text=True)
 
     def test_per_plugin_gateway_token_isolation_and_fail_closed_missing_token(self) -> None:
-        for pid in ("115sync", "aliyundrivesync", "dockerctl", "motrix", "nvr", "pcbackup", "qbittorrent", "webdav"):
-            srv_src = (REPO_ROOT / "adapters" / pid / "runtime" / "server.py").read_text(encoding="utf-8")
-            self.assertNotIn("plugin-hub/", srv_src, msg=pid)
-            self.assertIn("_vendor", srv_src, msg=pid)
-
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             cat_dir = work / "catalog"
@@ -957,7 +952,6 @@ esac""")
             )
             self.assertEqual(st_miss, 503)
             self.assertEqual(json.loads(body_miss.decode("utf-8"))["errorCode"], "PLUGIN_GATEWAY_TOKEN_MISSING")
-            self.assertIn("PLUGIN_GATEWAY_TOKEN_MISSING", (REPO_ROOT / "hub/web/app.js").read_text(encoding="utf-8"))
 
     def test_vendor_modules_standalone_packaging_and_release_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

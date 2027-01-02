@@ -17,39 +17,14 @@ from typing import Any
 
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
+from tests.helpers.fakes import StubDownloadDriver
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
-class _StubDownloadDriver:
-    def __init__(self) -> None:
-        self._seq = 0
-        self._by_gid: dict[str, tuple[Path, str]] = {}
-
-    def add_uri(self, _uri: str, host_save_dir: Path, task_name: str) -> str:
-        self._seq += 1
-        gid = f"chan-test-gid-{self._seq}"
-        self._by_gid[gid] = (host_save_dir, task_name)
-        return gid
-
-    def apply_action(self, _gid: str, _action: str) -> None:
-        return None
-
-    def apply_speed_limits(self, _dl: int, _ul: int) -> None:
-        return None
-
-    def query_task_completion(self, gid: str) -> dict[str, Any]:
-        save_dir, name = self._by_gid[gid]
-        return {
-            "status": "downloading",
-            "downloadedBytes": 128_000_000,
-            "totalBytes": 512_000_000,
-            "downloadSpeed": 12_000_000,
-            "uploadSpeed": 1_000_000,
-            "engineCompleted": False,
-            "files": [{"path": str(save_dir / name), "size": 128_000_000}],
-        }
+def _StubDownloadDriver() -> StubDownloadDriver:
+    return StubDownloadDriver(gid_prefix="chan-test-gid")
 
 
 def _running_engine_payload(provider_id: str) -> dict[str, Any]:

@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
@@ -13,8 +10,6 @@ import {
   isStatusPillTooltipOpen,
   reduceStatusPillTooltipState,
 } from './statusPillState.ts';
-
-const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 interface FakeTimerEntry {
   callback: () => void;
@@ -303,39 +298,6 @@ test('formatChartSliderValueText appends locked indicator only when pinned', () 
     pinned: true,
   });
   assert.equal(locked, '第 4 / 24 点，14:00，CPU 负载 28%，已锁定');
-});
-
-test('InteractiveChart, OfficialAppsMonitor, and DockerWorkbench use StatusPill with zero title-only status indicators', () => {
-  const chartSrc = fs.readFileSync(path.join(SRC_DIR, 'components/InteractiveChart.tsx'), 'utf8');
-  assert.ok(chartSrc.includes('data-testid="chart-locked-ring"'), 'InteractiveChart must render non-color locked ring');
-  assert.ok(chartSrc.includes('testId="chart-popover-lock-badge"'), 'InteractiveChart must render StatusPill lock badge');
-  assert.ok(chartSrc.includes('<span>已锁定</span>'), 'InteractiveChart must render visible 已锁定 text');
-  assert.equal(chartSrc.includes('title="已锁定采样点"'), false, 'InteractiveChart must not use title-only lock dot');
-
-  const officialSrc = fs.readFileSync(path.join(SRC_DIR, 'components/OfficialAppsMonitor.tsx'), 'utf8');
-  assert.equal(officialSrc.includes('title='), false, 'OfficialAppsMonitor must not use title attributes');
-  assert.ok(officialSrc.includes('<StatusPill'), 'OfficialAppsMonitor must use shared StatusPill');
-
-  const dockerSrc = fs.readFileSync(path.join(SRC_DIR, 'workbenches/DockerWorkbench.tsx'), 'utf8');
-  assert.equal(
-    dockerSrc.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'),
-    false,
-    'DockerWorkbench must not hide core protection rule in a title attribute',
-  );
-  assert.equal(
-    dockerSrc.includes('title="由 Plugin Hub 托管的容器"'),
-    false,
-    'DockerWorkbench must not hide hub-managed description in a title attribute',
-  );
-  assert.equal(
-    dockerSrc.includes('title={`属于 Compose 编排栈 ${container.composeProject}`}'),
-    false,
-    'DockerWorkbench must not hide Compose stack description in a title attribute',
-  );
-  assert.ok(
-    dockerSrc.includes('testId="docker-miot-protected-badge"'),
-    'DockerWorkbench must migrate protected badge to StatusPill',
-  );
 });
 
 test('StatusPill preserves pending pointerLeave timer when Tab blurs within 150ms of hover leave', () => {

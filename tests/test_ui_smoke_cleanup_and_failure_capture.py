@@ -13,24 +13,7 @@ from unittest import mock
 
 from scripts import check_picker_interactions as picker_mod
 from scripts import ui_smoke_walkthrough as smoke_mod
-
-
-class _FakeServer:
-    def __init__(self, events: list[str]) -> None:
-        self.server_port = 43210
-        self._events = events
-        self._stopped = threading.Event()
-
-    def serve_forever(self) -> None:
-        self._events.append("server.serve_forever")
-        self._stopped.wait(timeout=2.0)
-
-    def shutdown(self) -> None:
-        self._events.append("server.shutdown")
-        self._stopped.set()
-
-    def server_close(self) -> None:
-        self._events.append("server.close")
+from tests.helpers.fakes import FakeCDP, FakeHTTPResponse, FakeServer
 
 
 class _FakeProc:
@@ -84,7 +67,7 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
 
     def test_run_standalone_still_cleans_up_server_when_proc_terminate_raises(self) -> None:
         events: list[str] = []
-        fake_srv = _FakeServer(events)
+        fake_srv = FakeServer(events)
         fake_proc = _FakeProc(events, terminate_exc=RuntimeError("terminate failed"))
 
         def fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
@@ -93,33 +76,15 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
             (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
             return fake_proc
 
-        class _FakeResp:
-            def __enter__(self) -> _FakeResp:
-                return self
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
-            def read(self) -> bytes:
-                return b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
-
-        class _FakeCDP:
-            def __init__(self, _ws_url: str) -> None:
-                self.console_errors: list[str] = []
-                self.page_errors: list[str] = []
-
-            def call(self, _method: str, _params: object = None) -> None:
-                return None
-
-            def close(self) -> None:
-                events.append("cdp.close")
-
+        devtools_resp = FakeHTTPResponse(
+            b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
+        )
         with (
             mock.patch.object(picker_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
             mock.patch.object(picker_mod, "ThreadingHTTPServer", return_value=fake_srv),
             mock.patch.object(picker_mod.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=_FakeResp()),
-            mock.patch.object(picker_mod, "CDPClient", _FakeCDP),
+            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=devtools_resp),
+            mock.patch.object(picker_mod, "CDPClient", lambda ws_url: FakeCDP(ws_url, events=events)),
             mock.patch.object(picker_mod, "check_picker_interactions", return_value=None),
         ):
             with self.assertRaisesRegex(RuntimeError, "terminate failed"):
@@ -135,7 +100,7 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
 
     def test_run_standalone_cleans_up_all_resources_when_check_fails(self) -> None:
         events: list[str] = []
-        fake_srv = _FakeServer(events)
+        fake_srv = FakeServer(events)
         fake_proc = _FakeProc(
             events,
             wait_outcomes=[subprocess.TimeoutExpired(cmd="chrome", timeout=5.0), 0],
@@ -147,33 +112,15 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
             (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
             return fake_proc
 
-        class _FakeResp:
-            def __enter__(self) -> _FakeResp:
-                return self
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
-            def read(self) -> bytes:
-                return b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
-
-        class _FakeCDP:
-            def __init__(self, _ws_url: str) -> None:
-                self.console_errors: list[str] = []
-                self.page_errors: list[str] = []
-
-            def call(self, _method: str, _params: object = None) -> None:
-                return None
-
-            def close(self) -> None:
-                events.append("cdp.close")
-
+        devtools_resp = FakeHTTPResponse(
+            b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
+        )
         with (
             mock.patch.object(picker_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
             mock.patch.object(picker_mod, "ThreadingHTTPServer", return_value=fake_srv),
             mock.patch.object(picker_mod.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=_FakeResp()),
-            mock.patch.object(picker_mod, "CDPClient", _FakeCDP),
+            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=devtools_resp),
+            mock.patch.object(picker_mod, "CDPClient", lambda ws_url: FakeCDP(ws_url, events=events)),
             mock.patch.object(picker_mod, "check_picker_interactions", side_effect=AssertionError("picker failed")),
         ):
             with self.assertRaisesRegex(AssertionError, "picker failed"):
@@ -407,15 +354,10 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
         summary["mobileDownloadWrapVerified"] = False
         calls: list[tuple[Path, bool]] = []
 
-        class _FakeCDP:
-            def screenshot(self, path: Path, *, full_page: bool = False) -> None:
-                calls.append((path, full_page))
-                path.write_bytes(b"\x89PNG\r\n\x1a\n")
-
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             diag = smoke_mod._capture_diagnostic_screenshot_if_needed(
-                _FakeCDP(),
+                FakeCDP(screenshot_calls=calls, write_png=True),
                 out_dir,
                 summary,
                 capture_screenshots=False,
@@ -430,14 +372,10 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
         summary = self._clean_summary()
         calls: list[tuple[Path, bool]] = []
 
-        class _FakeCDP:
-            def screenshot(self, path: Path, *, full_page: bool = False) -> None:
-                calls.append((path, full_page))
-
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             diag = smoke_mod._capture_diagnostic_screenshot_if_needed(
-                _FakeCDP(),
+                FakeCDP(screenshot_calls=calls),
                 out_dir,
                 summary,
                 capture_screenshots=False,
@@ -452,13 +390,9 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
         summary["captures"][0]["screenshot"] = "/tmp/01_pc_app_hub_light.png"
         calls: list[tuple[Path, bool]] = []
 
-        class _FakeCDP:
-            def screenshot(self, path: Path, *, full_page: bool = False) -> None:
-                calls.append((path, full_page))
-
         with tempfile.TemporaryDirectory() as tmp:
             diag = smoke_mod._capture_diagnostic_screenshot_if_needed(
-                _FakeCDP(),
+                FakeCDP(screenshot_calls=calls),
                 Path(tmp),
                 summary,
                 capture_screenshots=False,
@@ -471,13 +405,9 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
         summary["hubMoreMenuVerified"] = False
         calls: list[tuple[Path, bool]] = []
 
-        class _FakeCDP:
-            def screenshot(self, path: Path, *, full_page: bool = False) -> None:
-                calls.append((path, full_page))
-
         with tempfile.TemporaryDirectory() as tmp:
             diag = smoke_mod._capture_diagnostic_screenshot_if_needed(
-                _FakeCDP(),
+                FakeCDP(screenshot_calls=calls),
                 Path(tmp),
                 summary,
                 capture_screenshots=True,
