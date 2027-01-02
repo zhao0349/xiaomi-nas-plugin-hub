@@ -25,8 +25,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "adapters/nvr/runtime")]
 
 from scripts.chromium_cdp import CDPClient, find_chromium_binary, launch_chromium, serve_fixture_dir
 from scripts.ui_smoke_session import BrowserWalkthroughSession
@@ -41,10 +40,10 @@ from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
-from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
+from xmhub_nvr.service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 
 
 def _load_devicemanager_module() -> Any:

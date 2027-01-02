@@ -14,10 +14,11 @@ from unittest.mock import patch
 from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services.nvr_engine import ManagedNvrEngine
-from hub.services.nvr_media import NvrMedia
-from hub.services.nvr_missing_cleanup import MissingRecordingCleanup
-from hub.services.nvr_sqlite import make_sqlite_error
+import tests._nvr_fixtures  # noqa: F401
+from xmhub_nvr.engine import ManagedNvrEngine
+from xmhub_nvr.media import NvrMedia
+from xmhub_nvr.missing_cleanup import MissingRecordingCleanup
+from xmhub_nvr.sqlite import make_sqlite_error
 
 
 class MissingRecordingCleanupTests(unittest.TestCase):
@@ -124,7 +125,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
     def test_cleanup_failure_logs_sqlite_errorcode_and_name(self):
         err = make_sqlite_error(8, "SQLITE_READONLY", "attempt to write a readonly database")
         with patch.object(self.engine, "open_sqlite", side_effect=err), \
-                patch("hub.services.nvr_missing_cleanup._log") as mocked_log:
+                patch("xmhub_nvr.missing_cleanup._log") as mocked_log:
             status = self.run_scan(self.cleanup)
         self.assertEqual(status["job"]["status"], "failed")
         mocked_log.assert_called_once()
@@ -202,7 +203,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
             "main": {"available": True, "videoCodec": "h264", "error": None},
             "sub": {"available": False, "error": None},
         }
-        with patch("hub.services.nvr_engine._probe_pair", return_value=probe_ok):
+        with patch("xmhub_nvr.engine._probe_pair", return_value=probe_ok):
             cam = engine.save_camera(
                 {"name": "Front", "mainUrl": "rtsp://192.0.2.2/main", "audioEnabled": False}
             )["camera"]
@@ -265,7 +266,7 @@ class MissingRecordingCleanupTests(unittest.TestCase):
 
     def test_old_bridge_worker_exit_preserves_replacement_waiters(self):
         import threading
-        from hub.services.nvr_sqlite import NvrSqliteBridgePool
+        from xmhub_nvr.sqlite import NvrSqliteBridgePool
 
         class FakeProc:
             def __init__(self, stdout_r, stdin_w, stderr_r=None):

@@ -14,11 +14,11 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
-from ..notification_reporter import HubNotificationReporter
-from ..security import SecurityBoundaryError
+from hub.notification_reporter import HubNotificationReporter
+from hub.security import SecurityBoundaryError
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

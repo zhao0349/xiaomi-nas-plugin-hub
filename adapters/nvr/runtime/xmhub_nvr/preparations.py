@@ -9,8 +9,6 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import timedelta
-import ctypes
-import errno
 import hashlib
 import json
 import logging
@@ -26,13 +24,26 @@ import tempfile
 import threading
 import time
 
-from ..security import SecurityBoundaryError
-from .nvr_media_process import limited_command
-from .nvr_mp4 import inspect_mp4, media_identity
-from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, open_regular
+from hub.security import SecurityBoundaryError
+from .media_process import limited_command
+from .mp4 import inspect_mp4, media_identity
+from . import media_helpers
+from .media_helpers import (
+    VOD_NATIVE,
+    _date_range,
+    _friendly,
+    _iso,
+    _manifest_response,
+    _open_directory,
+    _publish,
+    _stream_file,
+    _utc,
+    open_regular,
+)
+from .renditions import MOV_INPUT_OPTIONS, VOD_LIMIT
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 
@@ -113,31 +124,6 @@ def _select_fragments(fragments, source_start, job_start, job_end, previous_end,
     return selected, unread
 
 
-def _friendly(value):
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(value)).strip(' .')[:80] or '摄像头'
-
-
-def _publish(directory_fd, source, target):
-    """Publish in the same anchored directory without overwriting any user file."""
-    if os.name == 'posix':
-        libc = ctypes.CDLL(None, use_errno=True)
-        rename = getattr(libc, 'renameat2', None)
-        if rename is not None:
-            result = rename(directory_fd, os.fsencode(source), directory_fd, os.fsencode(target), 1)
-            if result == 0:
-                return
-            error = ctypes.get_errno()
-            if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
-                raise OSError(error, os.strerror(error))
-        # A hard-link publication also has no-replace semantics. If this pool
-        # supports neither operation, fail explicitly instead of copying or
-        # silently overwriting an existing archive.
-        os.link(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
-        os.unlink(source, dir_fd=directory_fd)
-    else:
-        raise _error('NVR_EXPORT_UNAVAILABLE', '此运行环境不支持安全发布导出文件', 503)
-
-
 @dataclass
 class _Job:
     key: str
@@ -209,7 +195,6 @@ class Preparations:
             self.pending.put_nowait(job)
 
     def prepare(self, body, *, export=False):
-        from .nvr_media import _date_range, _iso, _utc
         self.media.require_history_engine(export=export)
         if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('cameraId', 'from', 'to')):
             raise _error('INVALID_REQUEST', '需要摄像头及带时区的起止时间', 400)
@@ -289,7 +274,6 @@ class Preparations:
             return self._response(ref, job)
 
     def _response(self, ref, job):
-        from .nvr_media import _iso
         result = {'jobId': ref, 'state': job.state,
                   'requestedRange': {'from': _iso(job.start), 'to': _iso(job.end)}}
         if job.state == 'ready':
@@ -377,7 +361,6 @@ class Preparations:
                 self.pending.task_done()
 
     def _build(self, job):
-        from .nvr_media import _utc, _iso, inspect_original, VOD_NATIVE
         media = self.media
         media.history.require_tracked(job.records)
         root = media.engine.recording_root()
@@ -407,7 +390,7 @@ class Preparations:
                         break
                     try:
                         path, info = media._path(rec, root)
-                        codec, _, _ = inspect_original(path, info)
+                        codec, _, _ = media_helpers.inspect_original(path, info)
                     except Exception as exc:
                         window.append((rec, None, None, None, None, None, None, None, None, None, exc, False))
                         input_exhausted = True
@@ -599,7 +582,6 @@ class Preparations:
             job.result['download'] = self._export(job, clips, root)
 
     def _export(self, job, clips, root):
-        from .nvr_media import _utc
         media, renditions = self.media, self.media.renditions
         rel = (root / 'NVR-Exports').relative_to(media.sandbox.data_root).as_posix()
         logical = f'{media.sandbox.default_logical_root}/{rel}'
@@ -690,7 +672,6 @@ class Preparations:
                 shutil.rmtree(work, ignore_errors=True)
 
     def serve(self, handler, ref, asset):
-        from .nvr_media import _manifest_response, _stream_file
         with self.lock:
             job = self._job(ref)
             if job.state != 'ready':

@@ -15,7 +15,8 @@ from unittest.mock import patch
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
-from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+import tests._nvr_fixtures  # noqa: F401
+from xmhub_nvr.service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from tests._helpers import start_test_server
 from tests.test_nvr_media import SAMPLE_MP4
 
@@ -143,7 +144,7 @@ class NvrGatewayTest(unittest.TestCase):
         # Directory-only clients preserve the newly configured fields.
         self.post("/api/storage/config", storage)
         # Offline source. Failure to find ffprobe still permits a saved camera.
-        with patch("hub.services.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
+        with patch("xmhub_nvr.rtsp.FFPROBE", str(self.db.parent / "missing-probe")):
             camera, _ = self.post("/api/cameras/save", {"name": "Fixture", "mainUrl": "rtsp://192.0.2.2/main",
                                                          "mainUsername": "fixture", "mainPassword": "probe-private"})
         cam = camera["camera"]["id"]
@@ -304,7 +305,7 @@ class NvrGatewayTest(unittest.TestCase):
         self.assertEqual((st_bad, body_bad["errorCode"]), (400, "INVALID_PNG"))
 
         # Oversized body (>8 MiB) rejected
-        with patch("hub.services.nvr_service.MAX_SNAPSHOT_PNG_BYTES", 64):
+        with patch("xmhub_nvr.service.MAX_SNAPSHOT_PNG_BYTES", 64):
             st_big, body_big = post_raw(
                 endpoint,
                 minimal_png + (b"\x00" * 64),
@@ -391,7 +392,7 @@ class NvrGatewayTest(unittest.TestCase):
         )
 
         # Save an existing camera at 192.168.31.120 and verify discover marks it alreadyAdded.
-        with patch("hub.services.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
+        with patch("xmhub_nvr.rtsp.FFPROBE", str(self.db.parent / "missing-probe")):
             saved, _ = self.post("/api/cameras/save", {"name": "门口", "mainUrl": "rtsp://192.168.31.120:554/main"})
         saved_id = saved["camera"]["id"]
 
@@ -419,7 +420,7 @@ class NvrGatewayTest(unittest.TestCase):
                 "source": "ws-discovery",
             },
         ]
-        with patch("hub.services.nvr_onvif.discover_ws_discovery", return_value=fake_devices):
+        with patch("xmhub_nvr.onvif.discover_ws_discovery", return_value=fake_devices):
             discovered, _ = self.post("/api/cameras/discover", {"mode": "lan"})
         self.assertEqual(len(discovered["devices"]), 2)
         by_ip = {d["ip"]: d for d in discovered["devices"]}
@@ -453,7 +454,7 @@ class NvrGatewayTest(unittest.TestCase):
             "subUrl": "rtsp://192.168.31.125:554/stream2",
             "profiles": [],
         }
-        with patch("hub.services.nvr_onvif.resolve_onvif_camera", return_value=fake_resolved):
+        with patch("xmhub_nvr.onvif.resolve_onvif_camera", return_value=fake_resolved):
             resolved, _ = self.post(
                 "/api/cameras/onvif-resolve",
                 {"xaddr": "http://192.168.31.125:8000/onvif/device_service", "username": "admin", "password": "secret"},

@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 from hub import log_utils, security
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services import nvr_engine
+import tests._nvr_fixtures  # noqa: F401
+from xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
 
 
 class NvrEngineTest(unittest.TestCase):
@@ -54,13 +55,13 @@ class NvrEngineTest(unittest.TestCase):
             raise FileNotFoundError(path)
         with patch.dict(os.environ, {}, clear=True), patch.object(Path, "read_text", read), \
                 patch.object(Path, "resolve", return_value=Path("/etc/localtime")):
-            self.assertEqual("Etc/GMT-8", nvr_engine._device_time_zone())
+            self.assertEqual("Etc/GMT-8", nvr_engine_config._device_time_zone())
         local = datetime(2026, 12, 1, tzinfo=timezone(timedelta(hours=8)))
         with patch.dict(os.environ, {}, clear=True), patch.object(Path, "read_text", side_effect=OSError), \
                 patch.object(Path, "resolve", return_value=Path("/etc/localtime")), \
-                patch.object(nvr_engine, "datetime") as clock:
+                patch.object(nvr_engine_config, "datetime") as clock:
             clock.now.return_value.astimezone.return_value = local
-            self.assertEqual("Etc/GMT-8", nvr_engine._device_time_zone())
+            self.assertEqual("Etc/GMT-8", nvr_engine_config._device_time_zone())
 
     def test_weekly_rules_are_persisted_and_applied_to_only_the_selected_camera(self):
         tracks = {"main": {"available": True, "videoCodec": "hevc"}, "sub": {"available": False}}
@@ -217,16 +218,16 @@ class NvrEngineTest(unittest.TestCase):
         for scheme, default_port in (("rtsp", 554), ("rtsps", 322)):
             saved = {"url": f"{scheme}://192.168.8.4/old", "username": "owner", "password": "secret"}
             for port, expected in ((default_port, "secret"), (8554, "")):
-                updated = nvr_engine._stream_fields(
+                updated = nvr_rtsp._stream_fields(
                     {"mainUrl": f"{scheme}://192.168.8.4:{port}/new", "keepMainPassword": True}, "main", saved)
                 self.assertEqual(updated["password"], expected)
-            self.assertEqual(nvr_engine._connect_url(saved, userinfo=False),
+            self.assertEqual(nvr_rtsp._connect_url(saved, userinfo=False),
                              f"{scheme}://192.168.8.4:{default_port}/old")
         for url in ("http://192.168.0.2/", "rtsp://127.6.7.8/video", "rtsp://[::ffff:127.0.0.1]/",
                     "rtsp://[::1]/", "rtsp://0.0.0.0/", "rtsp://169.254.10.3/", "rtsp://host\noption x y"):
             with self.subTest(url=url), self.assertRaises(SecurityBoundaryError):
                 self.engine.probe_camera({"mainUrl": url})
-        with patch.object(nvr_engine.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.12", 554))]):
+        with patch.object(nvr_rtsp.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.12", 554))]):
             with self.assertRaises(SecurityBoundaryError):
                 self.engine.probe_camera({"mainUrl": "rtsp://cam.example/main"})
 

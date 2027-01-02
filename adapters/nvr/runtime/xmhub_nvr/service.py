@@ -26,8 +26,8 @@ from hub.security import (
     ZeroTrustPluginRequestHandler, extract_cookie_value, load_native_access_and_proxy_token,
     read_private_json, sigterm_shutdown_context,
 )
-from .nvr_engine import ManagedNvrEngine
-from .nvr_media import NvrMedia
+from .engine import ManagedNvrEngine
+from .media import NvrMedia
 
 
 MEDIA_COOKIE = "xiaomi_nvr_media_session"

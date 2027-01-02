@@ -9,15 +9,15 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import stat
 import subprocess
 import tempfile
 import threading
 import time
 
-from ..security import SecurityBoundaryError
-from .nvr_media_process import limited_command
-from .nvr_mp4 import inspect_mp4, media_identity
+from hub.security import SecurityBoundaryError
+from .media_process import limited_command
+from .mp4 import inspect_mp4, media_identity
+from .media_helpers import _friendly, _open_directory, _publish, open_regular
 
 
 FFMPEG = "/usr/bin/ffmpeg" if os.name == "posix" else (shutil.which("ffmpeg") or "ffmpeg")
@@ -28,38 +28,6 @@ VOD_LIMIT = 128 * 1024 * 1024
 LIVE_IDLE = 30
 VOD_IDLE = 120
 _OWNED = re.compile(r"(?:vod|live|work)-[a-z0-9_-]+")
-
-
-def _open_directory(path):
-    """Anchor each component before opening the next on the production NAS."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(path.anchor, flags)
-    try:
-        for part in path.parts[1:]:
-            if part == "..":
-                raise OSError("invalid recording path")
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def open_regular(path):
-    if os.name == "posix":
-        parent = _open_directory(path.parent)
-        try:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        finally:
-            os.close(parent)
-    else:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise OSError("expected a regular media file")
-    return os.fdopen(fd, "rb")
 
 
 def _size(directory):
@@ -324,7 +292,6 @@ class Renditions:
                         raise SecurityBoundaryError("NVR_EXPORT_CONFLICT", "导出期间目标发生变化", 409)
                 # Source archive names already identify the camera/time; keep
                 # that meaning in derived files instead of exposing IDs.
-                from .nvr_preparations import _publish, _friendly
                 base = _friendly(source.stem) + '_AAC'
                 target = None
                 if directory_fd is not None:
