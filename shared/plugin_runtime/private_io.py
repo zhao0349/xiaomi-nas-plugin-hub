@@ -534,4 +534,3 @@ def load_native_access_and_proxy_token(
             proxy_token = tok
 
     return admin_users, proxy_token
-
