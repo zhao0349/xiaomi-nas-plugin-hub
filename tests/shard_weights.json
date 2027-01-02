@@ -1,4 +1,5 @@
 {
+  "test_adapter_frontend_checks": 0.02,
   "test_adapter_frontend_tooling": 13.83,
   "test_auto_updater": 9.2,
   "test_bootstrap_release": 5.35,
