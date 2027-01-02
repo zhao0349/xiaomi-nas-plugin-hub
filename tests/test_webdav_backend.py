@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from shared.plugin_runtime.security import (
+from hub.security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     atomic_write_private_json as real_atomic_write_json,
@@ -100,7 +100,7 @@ class WebdavBackendTest(unittest.TestCase):
 
     def test_non_object_share_config_does_not_abort_webdav(self):
         from hub.services.webdav_share import WebdavShare
-        from shared.plugin_runtime.security import DataPoolSandbox
+        from hub.security import DataPoolSandbox
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             sandbox = DataPoolSandbox(work/"pool", "u10001")

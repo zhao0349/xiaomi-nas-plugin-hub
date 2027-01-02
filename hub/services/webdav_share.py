@@ -19,13 +19,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from shared.plugin_runtime.security import (
+from ..security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_private_json,
     resolve_data_owner_identity,
 )
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

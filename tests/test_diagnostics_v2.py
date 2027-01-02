@@ -274,7 +274,7 @@ class DiagnosticsV2Test(unittest.TestCase):
         self.assertNotIn("previewTruncated", records[1])
 
     def test_export_uses_explicit_boundary_and_anonymous_files(self):
-        from shared.plugin_runtime.security import DataPoolSandbox
+        from hub.security import DataPoolSandbox
         pool = self.root / "pool"
         (pool / "u10001/data").mkdir(parents=True)
         sandbox = DataPoolSandbox(pool, "u10001", require_ready=True)

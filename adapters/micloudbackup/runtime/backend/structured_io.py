@@ -28,7 +28,7 @@ from gallery import (
     _file_sha1,
     _publish_verified_file,
 )
-from shared.plugin_runtime.security import (
+from hub.security import (
     FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE,
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -36,7 +36,7 @@ from shared.plugin_runtime.security import (
 )
 from paths import (
     RESERVED_HIDDEN_PREFIXES,
-    is_reserved_internal_dir_name,
+    RESERVED_INTERNAL_DIR_NAMES,
     _drive_device_name,
     _is_windows_reserved_name,
     _safe_local_datetime_from_ms,
@@ -314,26 +314,6 @@ def atomic_write_bytes_file(
     return host_path, len(data), hashlib.sha1(data).hexdigest()
 
 
-def atomic_write_text_file(
-    sandbox: DataPoolSandbox,
-    logical_path: str,
-    text: str,
-    *,
-    encoding: str = "utf-8",
-    cancel_event: threading.Event | None = None,
-    overwrite: bool = True,
-    mtime_ms: int = 0,
-) -> tuple[Path, int, str]:
-    return atomic_write_bytes_file(
-        sandbox,
-        logical_path,
-        text.encode(encoding),
-        cancel_event=cancel_event,
-        overwrite=overwrite,
-        mtime_ms=mtime_ms,
-    )
-
-
 def write_structured_for_repair(
     sandbox: DataPoolSandbox,
     target_logical: str,
@@ -584,7 +564,7 @@ def sanitize_structured_name(
     lower = cleaned.lower()
     reserved_lower = {r.lower() for r in reserved_names}
     if (
-        is_reserved_internal_dir_name(cleaned)
+        cleaned in RESERVED_INTERNAL_DIR_NAMES
         or lower in reserved_lower
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
     ):

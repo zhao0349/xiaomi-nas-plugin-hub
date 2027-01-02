@@ -12,11 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from shared.plugin_runtime import log_utils
+from . import log_utils
 from .installer import HubError
 from .native_entry import hub_log_dir, hub_log_settings_path
-from shared.plugin_runtime.root_approval import RootApprovalStore
-from shared.plugin_runtime.security import SecurityBoundaryError
+from .root_approval import RootApprovalStore
+from .security import SecurityBoundaryError
 
 
 def _dev_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:

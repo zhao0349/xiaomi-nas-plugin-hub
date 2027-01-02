@@ -43,7 +43,7 @@ from .webdav_cloud import (
 from .webdav_remote import WebdavRemote
 from .webdav_share import WebdavShare
 
-from shared.plugin_runtime.security import (
+from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -61,7 +61,7 @@ from shared.plugin_runtime.security import (
 )
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

@@ -30,14 +30,14 @@ from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
-from shared.plugin_runtime.log_utils import (HUB_CORE_LOG_FILENAMES,
+from .log_utils import (HUB_CORE_LOG_FILENAMES,
                         SECRET_FIELD_PATTERN, redact_secret_fields, redact_url_queries)
 from .manifest import (LEGACY_V16_MANIFEST_FALLBACKS, PLUGIN_ID_RE,
                        RESERVED_FIRST_PARTY_PROJECTION_KEYS, load_verified_catalog,
                        resolve_manifest_bridge, resolve_manifest_diagnostics,
                        resolve_manifest_logging, validate_github_mirrors, validate_manifest)
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
-from shared.plugin_runtime.security import SecurityBoundaryError, read_regular_file_bytes
+from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 from .version import HUB_VERSION
 
@@ -826,17 +826,7 @@ def _read_states_readonly(resolved_root: Path, user_id: str, plugin_id: str | No
     states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     if not _has_non_symlink_ancestors(state_dir, resolved_root) or not state_dir.is_dir():
         return states
-    if plugin_id is not None:
-        if not isinstance(plugin_id, str) or "\x00" in plugin_id or not PLUGIN_ID_RE.fullmatch(plugin_id):
-            return states
-        state_base = os.path.normpath(str(state_dir))
-        state_prefix = state_base if state_base.endswith(os.sep) else state_base + os.sep
-        state_norm = os.path.normpath(os.path.join(state_base, f"{plugin_id}.json"))
-        if not state_norm.startswith(state_prefix):
-            return states
-        files = [Path(state_norm)]
-    else:
-        files = sorted(state_dir.glob("*.json"))
+    files = [state_dir / f"{plugin_id}.json"] if plugin_id is not None else sorted(state_dir.glob("*.json"))
     for state_file in files:
         if state_file.is_symlink() or not state_file.is_file():
             continue

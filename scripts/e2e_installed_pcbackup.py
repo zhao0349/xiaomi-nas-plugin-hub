@@ -7,6 +7,7 @@ process supervision. The Linux CLI is a protocol client, not a Windows package.
 """
 
 import argparse
+import http.client
 import json
 import os
 import secrets
@@ -19,7 +20,10 @@ import urllib.request
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from chromium_cdp import CDPClient, find_chromium_binary
+if __package__:
+    from .chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
+else:
+    from chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 
 
 @contextmanager
@@ -44,6 +48,105 @@ def wait_for(check, description):
             return result
         time.sleep(0.1)
     raise AssertionError(f"Timed out waiting for {description}")
+
+
+class _ChromeStartupError(RuntimeError):
+    pass
+
+
+def _wait_chrome_tab(child, profile: Path, *, timeout: float = 45.0):
+    port_file = profile / "DevToolsActivePort"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    phase = "DevToolsActivePort"
+    while time.monotonic() < deadline:
+        code = child.poll()
+        if code is not None:
+            raise _ChromeStartupError(f"Chrome exited ({code}) before {phase}")
+        try:
+            port = int(port_file.read_text(encoding="utf-8").splitlines()[0])
+        except (OSError, ValueError, IndexError):
+            port = 0
+        if 1 <= port <= 65535:
+            phase = "DevTools page target"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with opener.open(
+                    f"http://127.0.0.1:{port}/json/list", timeout=min(2.0, remaining)
+                ) as response:
+                    targets = json.load(response)
+                if isinstance(targets, list):
+                    for tab in targets:
+                        if (
+                            isinstance(tab, dict)
+                            and tab.get("type") == "page"
+                            and isinstance(tab.get("webSocketDebuggerUrl"), str)
+                            and tab["webSocketDebuggerUrl"]
+                            and time.monotonic() < deadline
+                            and child.poll() is None
+                        ):
+                            return tab
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.1, remaining))
+    code = child.poll()
+    if code is not None:
+        raise _ChromeStartupError(f"Chrome exited ({code}) before {phase}")
+    raise _ChromeStartupError(f"Timed out waiting for Chrome {phase}")
+
+
+def _stop_chrome(child):
+    if child.poll() is None:
+        try:
+            child.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        child.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=8)
+
+
+_chrome_profile = chrome_profile_dir
+
+
+@contextmanager
+def _ready_chrome(work: Path, command_for):
+    failures = []
+    for attempt in range(2):
+        with (
+            _chrome_profile(work) as profile,
+            tempfile.TemporaryFile(mode="w+b", dir=work) as stderr,
+            ExitStack() as startup,
+        ):
+            child = subprocess.Popen(
+                command_for(profile), cwd=work,
+                stdout=subprocess.DEVNULL, stderr=stderr,
+            )
+            startup.callback(_stop_chrome, child)
+            try:
+                tab = _wait_chrome_tab(child, profile)
+            except _ChromeStartupError as exc:
+                failure = str(exc)
+            else:
+                yield tab
+                return
+            # Stop and reap before retrying or reading diagnostics from the shared fd.
+            startup.close()
+            stderr.seek(0, os.SEEK_END)
+            stderr.seek(max(0, stderr.tell() - 2048))
+            tail = stderr.read(2048).decode("utf-8", errors="replace").strip()
+            suffix = f"; startup stderr tail: {tail}" if tail else ""
+            failures.append(f"attempt {attempt + 1}: {failure}{suffix}")
+    raise RuntimeError("Chrome startup failed: " + " | ".join(failures))
 
 
 def run(root: Path, companion: Path, work: Path, install_password: str):
@@ -80,7 +183,6 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     origin = f"https://127.0.0.1:{port}"
-    profile = work / "chrome"
     gid = str(os.getgid())
     with ExitStack() as stack:
         pc_process = stack.enter_context(running([
@@ -108,18 +210,11 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
                 return False
         wait_for(ready, "installed PC Unix socket and Hub LAN listener")
 
-        stack.enter_context(running([
+        tab = stack.enter_context(_ready_chrome(work, lambda profile: [
             find_chromium_binary(), "--headless=new", "--remote-debugging-port=0",
             f"--user-data-dir={profile}", "--no-sandbox", "--no-first-run", "--no-proxy-server",
             "--disable-dev-shm-usage", "--disable-background-networking", "--ignore-certificate-errors", "about:blank",
-        ], work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        debug_port = profile / "DevToolsActivePort"
-        wait_for(lambda: debug_port.is_file() and debug_port.stat().st_size, "Chrome DevTools")
-        debugger = debug_port.read_text().splitlines()[0]
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-            f"http://127.0.0.1:{debugger}/json/list", timeout=5
-        ) as response:
-            tab = next(t for t in json.load(response) if t["type"] == "page")
+        ]))
         browser = stack.enter_context(closing(CDPClient(tab["webSocketDebuggerUrl"])))
         def expect(js):
             return wait_for(lambda: browser.eval_js(js), js)

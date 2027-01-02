@@ -18,10 +18,10 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json, read_private_json
+from ..security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json, read_private_json
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

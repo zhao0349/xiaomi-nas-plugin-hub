@@ -26,12 +26,12 @@ from types import MappingProxyType
 from typing import Any
 from collections.abc import Callable, Collection, Iterable, Mapping
 
-from shared.plugin_runtime import log_utils
+from . import log_utils
 from .installer import HubError
 from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
 from .native_entry import _norm_uid
 from .registry import atomic_write_json
-from shared.plugin_runtime.security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
+from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
 WEB_APP_ID_MIN = 12001
 WEB_APP_ID_MAX = 12999

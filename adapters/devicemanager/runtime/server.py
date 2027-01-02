@@ -50,23 +50,23 @@ _dm_candidates = [_dm_resolved.parent / "_vendor"]
 if len(_dm_resolved.parents) > 3:
     _dm_candidates.append(_dm_resolved.parents[3])
 for _dm_cand in _dm_candidates:
-    if (_dm_cand / "shared" / "plugin_runtime" / "security.py").is_file() or (_dm_cand / "hub" / "log_utils.py").is_file():
+    if (_dm_cand / "hub" / "security.py").is_file() or (_dm_cand / "hub" / "log_utils.py").is_file():
         if str(_dm_cand) not in sys.path:
             sys.path.insert(0, str(_dm_cand))
         break
 
 try:
-    from shared.plugin_runtime import log_utils as _dm_log_utils
+    from hub import log_utils as _dm_log_utils
 except ImportError:  # pragma: no cover - fallback when vendored log_utils is absent
     _dm_log_utils = None  # type: ignore[assignment]
 
 try:
-    from shared.plugin_runtime.notification_reporter import HubNotificationReporter as _HubNotificationReporter
+    from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
 except ImportError:  # pragma: no cover - fallback when vendored notification_reporter is absent
     _HubNotificationReporter = None  # type: ignore[assignment]
 
-from shared.plugin_runtime import http_delivery as _dm_http_delivery
-from shared.plugin_runtime.security import (
+from hub import http_delivery as _dm_http_delivery
+from hub.security import (
     NON_ADMIN_ROLES,
     SecurityBoundaryError,
     ZeroTrustPluginRequestHandler,

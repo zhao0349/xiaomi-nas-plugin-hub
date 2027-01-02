@@ -15,7 +15,7 @@ import time
 
 RUNTIME = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RUNTIME / "_vendor"))
-from shared.plugin_runtime.security import (atomic_write_private_bytes, atomic_write_private_json, ensure_private_dir,
+from hub.security import (atomic_write_private_bytes, atomic_write_private_json, ensure_private_dir,
                           read_private_json, read_regular_file_bytes, resolve_data_owner_identity)
 
 ENGINE_PORT = 18126

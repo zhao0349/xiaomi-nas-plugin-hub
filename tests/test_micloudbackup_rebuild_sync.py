@@ -12,7 +12,7 @@ from unittest import mock
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from shared.plugin_runtime.security import DataPoolSandbox
+from hub.security import DataPoolSandbox
 
 from tests import test_micloudbackup_backend as fixture
 

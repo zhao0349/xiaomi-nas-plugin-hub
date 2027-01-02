@@ -23,9 +23,9 @@ from typing import Any
 from unittest import mock
 
 import hub.services.download_service as dl_mod
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
-from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
+from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
 from hub.services.download_service import (
     MANAGED_CONTAINER_LABEL_KEY,
     MANAGED_PROVIDER_LABEL_KEY,
@@ -4079,7 +4079,7 @@ class DownloadBackendTest(unittest.TestCase):
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-            with mock.patch("shared.plugin_runtime.notification_reporter._send_http_post", return_value=(False, None)) as send_spy:
+            with mock.patch("hub.notification_reporter._send_http_post", return_value=(False, None)) as send_spy:
                 isolated = self._make_backend(
                     provider_id="qbittorrent",
                     state_dir=root / "iso-st",

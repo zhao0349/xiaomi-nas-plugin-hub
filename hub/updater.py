@@ -19,8 +19,7 @@ import urllib.request
 from pathlib import Path
 from collections.abc import Callable, Sequence
 
-from shared.plugin_runtime import log_utils
-from . import native_entry, stable_release
+from . import log_utils, native_entry, stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
 from .market_sources import load_verified_official_github_mirrors
 from .mirror_transport import (
@@ -41,7 +40,7 @@ from .mirror_transport import (
     race_verified_metadata,
     validate_github_mirrors,
 )
-from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
+from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, require_p256_public_key, sha256_digest, validate_rel_posix_path, verify_detached
 from .version import HUB_VERSION, parse_version
 

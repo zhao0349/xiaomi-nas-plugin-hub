@@ -4,7 +4,7 @@ import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
-import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../lib/pickerState';
 
 interface Remote {
   mode: 'off' | 'ddns' | 'frp';

@@ -18,9 +18,9 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
-from adapters.nvr.runtime.flv_normalizer import FlvStreamNormalizer
-from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
+from hub.notification_reporter import HubNotificationReporter
+from hub.nvr_transport import FlvStreamNormalizer
+from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_media import CHUNK, MAX_MANIFEST, PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
 from hub.services.nvr_mp4 import inspect_mp4
 from tests._helpers import start_test_server

@@ -17,7 +17,7 @@ from hub.deploy import deploy_install
 from hub.installer import HubError, HubInstaller
 from hub.market_sources import OFFICIAL, Source
 from hub.notifications import NotificationCenter
-from shared.plugin_runtime.operations import HubOperationCoordinator
+from hub.operations import HubOperationCoordinator
 from hub.server import HubWebServer
 from hub.update_center import UpdateCenter
 from hub.updater import HubUpdateError

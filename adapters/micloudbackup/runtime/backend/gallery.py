@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable, Iterator
 
-from shared.plugin_runtime.security import DataPoolSandbox
+from hub.security import DataPoolSandbox
 
 from auth import MiCloudClient, MiCloudError
 from hub.services.xiaomi_crypto import Aes256CtrStream, Rc4Stream

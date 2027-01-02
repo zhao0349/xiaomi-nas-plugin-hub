@@ -8,12 +8,12 @@ import secrets
 import sqlite3
 import threading
 
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
-from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_json, read_private_json
+from ..notification_reporter import HubNotificationReporter
+from ..security import SecurityBoundaryError, atomic_write_private_json, read_private_json
 from .nvr_history import RecordingHistory
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

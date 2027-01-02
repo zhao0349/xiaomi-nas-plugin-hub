@@ -12,9 +12,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
-from shared.plugin_runtime.security import DataPoolSandbox
-from shared.plugin_runtime.media_relay import revoke_native_media
+from hub.notification_reporter import HubNotificationReporter
+from hub.security import DataPoolSandbox
+from hub.nvr_transport import revoke_native_media
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from tests._helpers import start_test_server
 from tests.test_nvr_media import SAMPLE_MP4

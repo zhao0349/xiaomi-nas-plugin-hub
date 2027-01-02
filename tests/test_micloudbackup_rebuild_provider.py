@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from shared.plugin_runtime.security import DataPoolSandbox
+from hub.security import DataPoolSandbox
 
 if __package__:
     from . import test_micloudbackup_rebuild as proto

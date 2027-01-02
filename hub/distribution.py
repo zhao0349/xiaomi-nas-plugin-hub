@@ -33,7 +33,7 @@ from .mirror_transport import (
     is_official_mirror_url,
     race_verified_metadata,
 )
-from shared.plugin_runtime.security import SecurityBoundaryError, ensure_private_dir
+from .security import SecurityBoundaryError, ensure_private_dir
 from .signing import MAX_BUNDLE_BYTES, SignatureError, sha256_digest, validated_bundle_entries
 from .updater import _open_url
 

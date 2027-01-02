@@ -25,16 +25,7 @@ from hub.signing import SignatureError, ensure_signing_key, require_p256_public_
 ARCHIVE_NAME = "xmhub-bootstrap.tar.gz"
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
 PUBLIC_KEY_NAME = "repository-public.pem"
-BOOTSTRAP_PATHS = (
-    "LICENSE",
-    "COPYING.md",
-    "hub",
-    "shared/__init__.py",
-    "shared/plugin_runtime",
-    "scripts/deploy.sh",
-    "adapters/hub-store",
-    "adapters/hub-restore",
-)
+BOOTSTRAP_PATHS = ("LICENSE", "COPYING.md", "hub", "scripts/deploy.sh", "adapters/hub-store", "adapters/hub-restore")
 PIN_PATH = "hub/official-release-key.sha256"
 
 

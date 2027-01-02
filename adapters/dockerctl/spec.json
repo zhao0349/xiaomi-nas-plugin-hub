@@ -12,21 +12,16 @@
   "iconName": "dockerctl.icon",
   "runtime": {
     "runtime/server.py": "server.py",
-    "ui": "ui",
-    "runtime/host_privilege.py": "host_privilege.py"
+    "ui": "ui"
   },
   "vendorModules": [
-    "shared/plugin_runtime/log_utils.py",
-    "shared/plugin_runtime/download_labels.py",
-    "shared/plugin_runtime/http_delivery.py",
-    "shared/plugin_runtime/file_safety.py",
-    "shared/plugin_runtime/sandbox.py",
-    "shared/plugin_runtime/zero_trust_server.py",
-    "shared/plugin_runtime/zero_trust_handler.py",
-    "shared/plugin_runtime/security.py",
-    "shared/plugin_runtime/root_approval.py",
-    "shared/plugin_runtime/notification_reporter.py",
-    "shared/plugin_runtime/operations.py",
+    "hub/log_utils.py",
+    "hub/download_labels.py",
+    "hub/http_delivery.py",
+    "hub/security.py",
+    "hub/root_approval.py",
+    "hub/notification_reporter.py",
+    "hub/operations.py",
     "hub/services/docker_container_upgrade.py",
     "hub/services/dockerctl_service.py"
   ],

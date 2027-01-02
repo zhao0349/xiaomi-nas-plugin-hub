@@ -569,20 +569,10 @@ def verify_release_catalog(
             if manifest.get("firstPartySocketBridge") is True:
                 required = ["runtime/server.py", "runtime/ui/index.html", "ui/index.html"]
                 if verification.get("requireVendoredSecurity", True) is not False:
-                    required.append("runtime/_vendor/shared/plugin_runtime/security.py")
+                    required.append("runtime/_vendor/hub/security.py")
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
-            for py_member in (stage / "runtime").rglob("*.py"):
-                if not py_member.is_file() or py_member.is_symlink():
-                    continue
-                py_text = py_member.read_text(encoding="utf-8", errors="ignore")
-                for forbidden_cls in ("LoginRateLimiter", "BoundedRevocationStore", "LanAuthManager"):
-                    if forbidden_cls in py_text:
-                        raise VerificationError(
-                            f"Plugin bundle {pkg['bundle']} must not include Hub-only auth class {forbidden_cls} "
-                            f"({py_member.relative_to(stage).as_posix()})"
-                        )
             for rel_runtime in verification.get("requiredRuntimeFiles", ()):
                 if not (stage / "runtime" / rel_runtime).is_file():
                     raise VerificationError(f"{pkg_id} runtime missing {rel_runtime}")

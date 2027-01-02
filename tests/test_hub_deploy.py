@@ -21,8 +21,8 @@ if str(REPO_ROOT) not in sys.path:
 from hub import deploy as deploy_mod
 from hub import native_entry
 from hub.installer import HubError, HubInstaller
-from shared.plugin_runtime.log_utils import HUB_OWN_LOG_SERVICES, persistent_log_filename
-from hub.lan_auth import LanAuthManager
+from hub.log_utils import HUB_OWN_LOG_SERVICES, persistent_log_filename
+from hub.security import LanAuthManager
 from hub.signing import sha256_digest
 from tests._helpers import build_sample_catalog, snapshot_tree
 

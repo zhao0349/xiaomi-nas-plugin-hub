@@ -18,8 +18,8 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
-from shared.plugin_runtime.security import SecurityBoundaryError
+from hub.notification_reporter import HubNotificationReporter
+from hub.security import SecurityBoundaryError
 from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
 from hub.services.nvr_renditions import VOD_IDLE
 from tests._helpers import start_test_server

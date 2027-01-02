@@ -30,18 +30,16 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from hub import deploy as deploy_mod
-from shared.plugin_runtime import log_utils
+from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
 from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
-from hub.lan_auth import (
+from hub.notification_reporter import HubNotificationReporter
+from hub.security import (
     BoundedRevocationStore,
+    DataPoolSandbox,
     LanAuthManager,
     LoginRateLimiter,
-)
-from shared.plugin_runtime.security import (
-    DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
@@ -485,7 +483,7 @@ class HubServerTest(unittest.TestCase):
                     finally:
                         with lock:
                             active -= 1
-                with patch("hub.lan_auth.hashlib.pbkdf2_hmac", side_effect=_tracked):
+                with patch("hub.security.hashlib.pbkdf2_hmac", side_effect=_tracked):
                     ts = [threading.Thread(target=lambda: srv2.lan_auth.authenticate_login("  OwnerPass#2026!  "), daemon=True) for _ in range(6)]
                     for t in ts:
                         t.start()
@@ -515,7 +513,7 @@ class HubServerTest(unittest.TestCase):
             del record["recordSha256"]
             auth_f.write_text(json.dumps(record), encoding="utf-8")
             self.assertTrue(LanAuthManager(auth_f).authenticate_login("  OwnerPass#2026!  ")[0])
-            with patch("hub.lan_auth.read_regular_file_bytes", side_effect=PermissionError):
+            with patch("hub.security.read_regular_file_bytes", side_effect=PermissionError):
                 with self.assertRaises(SecurityBoundaryError) as denied:
                     LanAuthManager(auth_f)
                 self.assertEqual(denied.exception.code, "AUTH_CONFIG_UNAVAILABLE")
@@ -547,7 +545,7 @@ class HubServerTest(unittest.TestCase):
                         reset = {"newPassword": password, "confirmPassword": password}
                         self.assertEqual(call("/api/auth/password", reset, {"X-Hub-Session": setup["X-Hub-Session"]})[0], 403)
                         self.assertEqual(call("/api/auth/password", {**reset, "confirmPassword": "different"})[0], 400)
-                        with patch("hub.lan_auth.atomic_write_private_json", side_effect=OSError("ENOSPC")):
+                        with patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
                             self.assertEqual(call("/api/auth/password", reset)[0], 503)
                         self.assertEqual(call("/api/catalog")[0], 403)
                         status, access, _ = call("/api/auth/password", reset)
@@ -643,7 +641,7 @@ class HubServerTest(unittest.TestCase):
                     200,
                 )
 
-                with patch("hub.lan_auth.read_regular_file_bytes", side_effect=PermissionError):
+                with patch("hub.security.read_regular_file_bytes", side_effect=PermissionError):
                     st_err, doc_err, _ = json_request(
                         urllib.request.urlopen,
                         f"{base}/api/auth/security",
@@ -691,7 +689,7 @@ class HubServerTest(unittest.TestCase):
             for idx in range(4):
                 store.revoke(f"t-{idx}", 2_000_000_000 + idx)
             self.assertEqual(store.epoch, 1)
-            with patch("hub.lan_auth.atomic_write_private_json", side_effect=OSError("ENOSPC")):
+            with patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
                 with self.assertRaises(SecurityBoundaryError) as ctx_r:
                     store.revoke("t-fail", 2_000_000_100)
                 self.assertEqual((ctx_r.exception.code, ctx_r.exception.status), ("REVOCATION_PERSIST_FAILED", 503))
@@ -1515,7 +1513,7 @@ class HubServerTest(unittest.TestCase):
                 srv_rec.server_close()
 
     def test_http_response_splitting_and_static_path_guards(self) -> None:
-        from shared.plugin_runtime.media_relay import relay as relay_nvr_media
+        from hub.nvr_transport import relay as relay_nvr_media
 
         zt = ZeroTrustPluginRequestHandler.__new__(ZeroTrustPluginRequestHandler)
         zt.send_response = lambda *_a: None  # type: ignore[method-assign]

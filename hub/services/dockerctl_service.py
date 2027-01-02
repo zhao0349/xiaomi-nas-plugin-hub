@@ -49,8 +49,8 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable, Collection, Iterator, Mapping
 
-from shared.plugin_runtime.download_labels import MANAGED_CONTAINER_LABEL_KEY
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
+from ..notification_reporter import HubNotificationReporter
 from .docker_container_upgrade import (
     BACKUP_NAME_MARKER,
     NO_HEALTHCHECK_STABILITY_SEC,
@@ -65,7 +65,7 @@ from .docker_container_upgrade import (
     collect_container_upgrade_risk_findings,
     compute_healthcheck_timeout_sec,
 )
-from shared.plugin_runtime.operations import (
+from ..operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
     OperationConflictError,
@@ -75,14 +75,8 @@ from shared.plugin_runtime.operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-try:
-    from host_privilege import HOST_PRIVILEGE_PENDING_TTL_SEC, HostPrivilegeStore  # noqa: F401
-except ImportError:
-    from adapters.dockerctl.runtime.host_privilege import (  # noqa: F401
-        HOST_PRIVILEGE_PENDING_TTL_SEC,
-        HostPrivilegeStore,
-    )
-from shared.plugin_runtime.security import (
+from ..root_approval import PENDING_TTL_SEC, RootApprovalStore
+from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -98,9 +92,11 @@ from shared.plugin_runtime.security import (
 )
 
 try:
-    from shared.plugin_runtime import log_utils as _dk_log_utils
+    from .. import log_utils as _dk_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dk_log_utils = None  # type: ignore[assignment]
+
+HOST_PRIVILEGE_PENDING_TTL_SEC = PENDING_TTL_SEC
 
 
 def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
@@ -572,6 +568,25 @@ class HostPrivilegeConfirmationRequired(SecurityBoundaryError):
             "error": self.message,
             **self.to_details(),
         }
+
+
+class HostPrivilegeStore(RootApprovalStore):
+    name = "host-privilege"
+    label = "宿主级权限模式"
+    error_prefix = "HOST_PRIVILEGE"
+    status_key = "hostPrivilege"
+    cli_command = "python3 /data/plugin/dockerctl/current/server.py host-privilege"
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            **super().get_status(),
+            "sshRequestCommand": f"{self.cli_command} request",
+            "sshRevokeCommand": f"{self.cli_command} revoke",
+        }
+
+    def request_cli(self) -> dict[str, Any]:
+        self._require_root_for_cli()
+        return self._apply_transition("request")
 
 
 def _no_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

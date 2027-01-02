@@ -27,7 +27,7 @@ from hub.mirror_transport import (
     apply_github_mirror_prefix,
     cnb_release_asset_url,
 )
-from shared.plugin_runtime import log_utils
+from hub import log_utils
 from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
 from hub.updater import _asset_url
@@ -95,7 +95,7 @@ class MarketInstallTest(unittest.TestCase):
         self.headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
 
     def test_login_rejects_corrupt_revocation_state_and_busy_auth(self):
-        from shared.plugin_runtime.security import SecurityBoundaryError
+        from hub.security import SecurityBoundaryError
         with patch.object(self.server.revocation_store, "require_healthy", side_effect=SecurityBoundaryError("REVOCATION_STATE_CORRUPTED", "synthetic", 503)):
             self.assertEqual(self.api("auth/login", {"userId":"u10001","password":"distribution-test-password"})[0], 503)
         with patch.object(self.server.lan_auth, "authenticate_login", side_effect=SecurityBoundaryError("AUTH_BUSY", "synthetic", 429)):

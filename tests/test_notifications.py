@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from hub import notifications as notif_mod
 from hub.installer import HubInstaller
-from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import (
     DEFAULT_LEASE_MS,
     MAX_LEASE_MS,
@@ -27,7 +27,7 @@ from hub.notifications import (
     NotificationCenter,
     NotificationValidationError,
 )
-from shared.plugin_runtime.operations import HubOperationCoordinator
+from hub.operations import HubOperationCoordinator
 from hub.server import HubWebServer
 from tests._helpers import FakeClock, build_sample_catalog, json_request, start_test_server
 

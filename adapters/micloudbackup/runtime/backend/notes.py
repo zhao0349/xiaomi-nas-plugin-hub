@@ -36,7 +36,7 @@ from gallery import (
     _publish_verified_file,
     download_and_decrypt_kss_file,
 )
-from shared.plugin_runtime.security import DataPoolSandbox
+from hub.security import DataPoolSandbox
 from paths import sanitize_id_segment
 from structured_io import (
     iter_stream_chunks_checked,

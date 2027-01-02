@@ -22,18 +22,14 @@ import threading
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from shared.plugin_runtime import media_relay as nvr_transport
-try:
-    from flv_normalizer import FlvStreamNormalizer
-except ImportError:
-    from adapters.nvr.runtime.flv_normalizer import FlvStreamNormalizer
-from shared.plugin_runtime.security import SecurityBoundaryError
+from .. import nvr_transport
+from ..security import SecurityBoundaryError
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
 from .nvr_sqlite import open_local_sqlite
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 
@@ -933,7 +929,7 @@ class NvrMedia:
             return self._relay(
                 handler,
                 base + f".flv?quality={quality}",
-                body_filter=FlvStreamNormalizer(clear_audio_flag=True),
+                body_filter=nvr_transport.FlvStreamNormalizer(clear_audio_flag=True),
             )
         match = re.fullmatch(f"hls/({HLS_ASSET})", endpoint)
         if not match:

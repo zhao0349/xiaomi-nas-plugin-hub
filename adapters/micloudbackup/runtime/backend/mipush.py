@@ -29,7 +29,7 @@ from typing import Any
 from collections.abc import Callable, Iterable
 
 try:
-    from shared.plugin_runtime import log_utils as _mcb_log_utils
+    from hub import log_utils as _mcb_log_utils
 except ImportError:  # pragma: no cover - isolated tests
     _mcb_log_utils = None  # type: ignore[assignment]
 

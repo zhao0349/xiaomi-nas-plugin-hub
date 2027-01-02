@@ -15,7 +15,7 @@ from pathlib import Path
 
 from hub import diagnostics as diag_mod
 from hub import diagnostics_v2 as diag_v2
-from shared.plugin_runtime import log_utils
+from hub import log_utils
 from hub import native_entry
 from hub.installer import HubInstaller
 from hub.manifest import (
@@ -189,7 +189,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
         self.assertEqual(log_utils.persistent_log_filename("new-plugin"), "new-plugin.log")
         self.assertIsNone(log_utils.persistent_log_filename("../escape"))
         self.assertIsNone(log_utils.persistent_log_filename("BAD_ID"))
-        # Verify shared/plugin_runtime/log_utils.py can still be imported completely standalone (as vendored into plugins).
+        # Verify hub/log_utils.py can still be imported completely standalone (as vendored into plugins).
         proc = subprocess.run(
             [
                 sys.executable,
@@ -197,7 +197,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 "-c",
                 (
                     "import importlib.util, sys; "
-                    f"spec = importlib.util.spec_from_file_location('standalone_log_utils', {str(REPO_ROOT / 'shared/plugin_runtime/log_utils.py')!r}); "
+                    f"spec = importlib.util.spec_from_file_location('standalone_log_utils', {str(REPO_ROOT / 'hub/log_utils.py')!r}); "
                     "mod = importlib.util.module_from_spec(spec); "
                     "spec.loader.exec_module(mod); "
                     "assert mod.persistent_log_filename('demo') == 'demo.log'; "

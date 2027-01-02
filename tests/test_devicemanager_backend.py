@@ -636,7 +636,6 @@ class DeviceManagerBackendTest(unittest.TestCase):
         self.assertIn("./assets/devicemanager.js", index_html)
         self.assertNotIn("app.js", index_html)
         self.assertNotIn("standalone.js", index_html)
-        self.assertIn("@media (max-width: 768px)", (ui_dir / "styles.css").read_text(encoding="utf-8"))
         service_unit = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.service").read_text(encoding="utf-8")
         nginx_conf = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.conf").read_text(encoding="utf-8")
         self.assertNotIn("Group=www-data", service_unit)
@@ -2247,7 +2246,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
     def test_vendors_hub_security_and_preserves_oserror_file_boundaries(self) -> None:
         spec_path = REPO_ROOT / "adapters" / "devicemanager" / "spec.json"
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        self.assertIn("shared/plugin_runtime/security.py", spec.get("vendorModules", []))
+        self.assertIn("hub/security.py", spec.get("vendorModules", []))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

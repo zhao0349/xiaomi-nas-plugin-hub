@@ -11,11 +11,11 @@ import sqlite3
 import threading
 import time
 
-from shared.plugin_runtime.security import SecurityBoundaryError
+from ..security import SecurityBoundaryError
 from .nvr_media import MAX_COVERAGE_INTERVALS, _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
 
 try:
-    from shared.plugin_runtime import log_utils as _log_utils
+    from .. import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 
