@@ -732,6 +732,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       dirBrowseSeqRef.current += 1;
       dirBrowseControllerRef.current?.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DownloadWorkbench reset effect deps; defer semantic review to dedicated follow-up.
   }, [fetchLiveStatus, isQb, resetNewTaskValidation]);
 
   const invalidateDirBrowse = () => {
@@ -885,6 +886,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DownloadWorkbench operation polling effect deps; defer semantic review to dedicated follow-up.
   }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);

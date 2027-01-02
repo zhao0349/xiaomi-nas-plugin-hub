@@ -540,8 +540,10 @@ export function useModalKeyboardFocus({
           focusIfLost(
             resolveUsableFocusTarget(
               targetById,
+              // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live trigger/fallback refs at restore time so desktop/mobile remounts (e.g. TimePicker) restore focus to the newly mounted connected node instead of a detached DOM snapshot.
               triggerRef?.current,
               capturedPrevActive,
+              // eslint-disable-next-line react-hooks/exhaustive-deps -- Resolve the live fallback ref at restore time alongside triggerRef so remounted fallback nodes remain usable.
               fallbackFocusRef?.current,
             ),
           );

@@ -303,6 +303,7 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
     <TrackSearch tracks={tracks} disabled={interactionDisabled} />
     {(error || tracks.error) && <p className="hg-modal-danger-box" role="alert">{error || tracks.error}</p>}
     {songs?.length ? <ReorderList items={songs} editing={editing} disabled={interactionDisabled}
+      filtered={Boolean(tracks.query.trim())}
       isActive={track => isTrackRowActive(playback, list, track)}
       onMove={reorder} render={(track, index) => {
         const row = resolveTrackRowState({

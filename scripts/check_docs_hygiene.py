@@ -13,6 +13,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATION_REL = Path("docs/VALIDATION.md")
 HANDOFF_REL = Path("docs/HANDOFF.md")
+SDK_VERSION_REL = Path("plugin_sdk/VERSION")
+EXTENSION_DEV_REL = Path("docs/EXTENSION_DEVELOPMENT.md")
+DEPLOYMENT_REL = Path("docs/DEPLOYMENT.md")
+ALLOWED_HISTORICAL_SDK_VERSIONS = frozenset({"1.6.1"})
 COVERAGE_HEADING = "### RP05 实机覆盖与边界"
 MAX_INTRO_PROSE_LINES = 2
 
@@ -25,6 +29,15 @@ FORBIDDEN_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 BARE_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
+SDK_SEMVER_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}$")
+SDK_DOWNLOAD_CMD_RE = re.compile(r"\bdownload_plugin_sdk\.py\s+(\d+\.\d+\.\d+)\b")
+SDK_EXPECTED_OUTPUT_RE = re.compile(r"只输出\s*`(\d+\.\d+\.\d+)`")
+SDK_WORKFLOW_PIN_RE = re.compile(r"publish-extension\.yml@sdk-v(\d+\.\d+\.\d+)\b")
+SDK_WORKFLOW_INPUT_RE = re.compile(
+    r"(?:`sdk_version`\s*为\s*`|sdk_version\s*:\s*)['\"](\d+\.\d+\.\d+)['\"]"
+)
+SDK_TAG_FETCH_RE = re.compile(r"refs/tags/sdk-v(\d+\.\d+\.\d+)\b")
+SDK_TAG_REF_RE = re.compile(r"\bsdk-v(\d+\.\d+\.\d+)\b")
 SECTION_END_HEADING_RE = re.compile(r"^#{1,3}\s+")
 SUBHEADING_RE = re.compile(r"^#{4,6}\s+")
 ATX_HEADING_RE = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
@@ -305,6 +318,81 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
     return errors
 
 
+def _check_sdk_release_docs(repo_root: Path) -> list[str]:
+    version_path = repo_root / SDK_VERSION_REL
+    if not version_path.is_file():
+        return []
+
+    errors: list[str] = []
+    version = version_path.read_text(encoding="ascii").strip()
+    if not SDK_SEMVER_RE.fullmatch(version):
+        return [f"{SDK_VERSION_REL.as_posix()}: invalid SDK version '{version}'"]
+
+    notes_rel = Path("docs/releases") / f"sdk-v{version}.md"
+    notes_path = repo_root / notes_rel
+    if not notes_path.is_file():
+        errors.append(
+            f"{notes_rel.as_posix()}: missing release notes for plugin_sdk/VERSION {version}"
+        )
+    elif not notes_path.read_text(encoding="utf-8").strip():
+        errors.append(
+            f"{notes_rel.as_posix()}: release notes for plugin_sdk/VERSION {version} must not be empty"
+        )
+
+    for doc_rel in (EXTENSION_DEV_REL, DEPLOYMENT_REL):
+        doc_path = repo_root / doc_rel
+        if not doc_path.is_file():
+            continue
+        lines = doc_path.read_text(encoding="utf-8").splitlines()
+        rel_str = doc_rel.as_posix()
+        download_versions: list[tuple[int, str]] = []
+        for lineno, line in enumerate(lines, start=1):
+            for match in SDK_DOWNLOAD_CMD_RE.finditer(line):
+                ver = match.group(1)
+                download_versions.append((lineno, ver))
+                if ver != version and ver not in ALLOWED_HISTORICAL_SDK_VERSIONS:
+                    errors.append(
+                        f"{rel_str}:{lineno}: SDK download command pins '{ver}', expected '{version}'"
+                    )
+            for match in SDK_EXPECTED_OUTPUT_RE.finditer(line):
+                ver = match.group(1)
+                if ver != version:
+                    errors.append(
+                        f"{rel_str}:{lineno}: expected SDK version output '{ver}' does not match '{version}'"
+                    )
+            for match in SDK_WORKFLOW_PIN_RE.finditer(line):
+                ver = match.group(1)
+                if ver != version:
+                    errors.append(
+                        f"{rel_str}:{lineno}: reusable workflow pin 'sdk-v{ver}' does not match 'sdk-v{version}'"
+                    )
+            for match in SDK_WORKFLOW_INPUT_RE.finditer(line):
+                ver = match.group(1)
+                if ver != version:
+                    errors.append(
+                        f"{rel_str}:{lineno}: workflow sdk_version '{ver}' does not match '{version}'"
+                    )
+            for match in SDK_TAG_FETCH_RE.finditer(line):
+                ver = match.group(1)
+                if ver != version:
+                    errors.append(
+                        f"{rel_str}:{lineno}: SDK tag fetch 'refs/tags/sdk-v{ver}' does not match 'refs/tags/sdk-v{version}'"
+                    )
+            for match in SDK_TAG_REF_RE.finditer(line):
+                ver = match.group(1)
+                if ver != version and ver not in ALLOWED_HISTORICAL_SDK_VERSIONS:
+                    if not SDK_WORKFLOW_PIN_RE.search(line) and not SDK_TAG_FETCH_RE.search(line):
+                        errors.append(
+                            f"{rel_str}:{lineno}: SDK tag reference 'sdk-v{ver}' does not match 'sdk-v{version}'"
+                        )
+        if download_versions and not any(ver == version for _, ver in download_versions):
+            errors.append(
+                f"{rel_str}: missing current SDK download command for '{version}'"
+            )
+
+    return errors
+
+
 def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     for rel in (VALIDATION_REL, HANDOFF_REL):
@@ -317,6 +405,7 @@ def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
         if rel == VALIDATION_REL:
             errors.extend(_check_validation_coverage_section(lines))
     errors.extend(_check_markdown_links_and_anchors(repo_root))
+    errors.extend(_check_sdk_release_docs(repo_root))
     return errors
 
 
