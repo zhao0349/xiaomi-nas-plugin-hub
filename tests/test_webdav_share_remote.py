@@ -18,19 +18,19 @@ from hub.security import (
     SecurityBoundaryError,
     atomic_write_private_json as real_atomic_write_json,
 )
-from xmhub_webdav import WebdavBackend
+from adapters.webdav.runtime.xmhub_webdav import WebdavBackend
 
 
 class WebdavShareRemoteTest(unittest.TestCase):
     def test_invalid_rotated_token_is_rejected_before_save(self):
-        from xmhub_webdav.webdav_cloud import refreshed_account
+        from adapters.webdav.runtime.xmhub_webdav.webdav_cloud import refreshed_account
         with self.assertRaises(SecurityBoundaryError):
             refreshed_account("[remote]\ntoken = invalid-token")
         self.assertEqual(refreshed_account('[remote]\ntoken = {"access_token":"a","refresh_token":"b"}'),
                          {"token":'{"access_token":"a","refresh_token":"b"}'})
 
     def test_non_object_share_config_does_not_abort_webdav(self):
-        from xmhub_webdav.webdav_share import WebdavShare
+        from adapters.webdav.runtime.xmhub_webdav.webdav_share import WebdavShare
         from hub.security import DataPoolSandbox
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -42,30 +42,30 @@ class WebdavShareRemoteTest(unittest.TestCase):
             self.assertTrue(share.status()["error"])
 
     def test_remote_publish_start_failure_releases_retry_state(self):
-        from xmhub_webdav.webdav_remote import WebdavRemote
+        from adapters.webdav.runtime.xmhub_webdav.webdav_remote import WebdavRemote
         with tempfile.TemporaryDirectory() as tmp:
             remote = WebdavRemote(Path(tmp),"/unused",lambda:{"running":True,"port":5006})
             remote._cfg["mode"]="ddns"
-            with mock.patch("xmhub_webdav.webdav_remote.threading.Thread.start",side_effect=RuntimeError("unavailable")):
+            with mock.patch("adapters.webdav.runtime.xmhub_webdav.webdav_remote.threading.Thread.start",side_effect=RuntimeError("unavailable")):
                 remote.tick()
             self.assertFalse(remote._publishing)
             self.assertEqual(remote._status,"error")
             self.assertGreater(remote._retry_at,time.monotonic())
 
     def test_running_share_checks_leaf_renewal_when_host_changes(self):
-        from xmhub_webdav.webdav_share import WebdavShare
+        from adapters.webdav.runtime.xmhub_webdav.webdav_share import WebdavShare
         with tempfile.TemporaryDirectory() as tmp:
             share=WebdavShare(Path(tmp),DataPoolSandbox(Path(tmp)/"pool","u10001"),"/unused")
             share._config.update(enabled=True,certificateMode="selfSigned",
                                  localTLS={"host":"192.0.2.10","renewAfter":time.time()+3600})
             share._proc=mock.Mock()
             share._proc.poll.return_value=None
-            with mock.patch("xmhub_webdav.webdav_share._lan_host",return_value="192.0.2.11"), mock.patch.object(share,"restore") as renew:
+            with mock.patch("adapters.webdav.runtime.xmhub_webdav.webdav_share._lan_host",return_value="192.0.2.11"), mock.patch.object(share,"restore") as renew:
                 share.tick()
                 renew.assert_called_once()
 
     def test_running_share_rolls_back_when_new_port_fails(self):
-        from xmhub_webdav.webdav_share import WebdavShare
+        from adapters.webdav.runtime.xmhub_webdav.webdav_share import WebdavShare
         with tempfile.TemporaryDirectory() as tmp:
             work=Path(tmp)
             sandbox=DataPoolSandbox(work/"pool","u10001")
@@ -87,7 +87,7 @@ class WebdavShareRemoteTest(unittest.TestCase):
             self.assertIn("恢复原共享",status["error"])
 
     def test_share_rollback_keeps_old_config_when_old_directory_or_tls_is_unavailable(self):
-        from xmhub_webdav.webdav_share import WebdavShare
+        from adapters.webdav.runtime.xmhub_webdav.webdav_share import WebdavShare
         for failed_stage in ("directory", "tls"):
             with self.subTest(failed_stage=failed_stage), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
@@ -120,7 +120,7 @@ class WebdavShareRemoteTest(unittest.TestCase):
 
 
     def test_share_start_reports_exit_or_readiness_timeout_without_process_output(self) -> None:
-        from xmhub_webdav import webdav_share as ws
+        from adapters.webdav.runtime.xmhub_webdav import webdav_share as ws
 
         for rc, reason in ((7, "child_exit"), (None, "probe_timeout")):
             with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -147,13 +147,13 @@ class WebdavShareRemoteTest(unittest.TestCase):
                 self.assertEqual(proc.terminate.call_count, int(rc is None))
 
     def test_webdav_remote_verify_share_certificate_enforces_tls_v1_2(self) -> None:
-        from xmhub_webdav.webdav_remote import _verify_share_certificate
+        from adapters.webdav.runtime.xmhub_webdav.webdav_remote import _verify_share_certificate
 
         fake_ctx = mock.MagicMock()
         fake_ctx.verify_flags = 0
         with (
-            mock.patch("xmhub_webdav.webdav_remote.ssl.create_default_context", return_value=fake_ctx),
-            mock.patch("xmhub_webdav.webdav_remote.socket.create_connection") as create_conn,
+            mock.patch("adapters.webdav.runtime.xmhub_webdav.webdav_remote.ssl.create_default_context", return_value=fake_ctx),
+            mock.patch("adapters.webdav.runtime.xmhub_webdav.webdav_remote.socket.create_connection") as create_conn,
         ):
             sock_obj = mock.MagicMock()
             create_conn.return_value.__enter__.return_value = sock_obj

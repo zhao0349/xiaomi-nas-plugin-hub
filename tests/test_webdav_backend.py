@@ -24,7 +24,7 @@ from hub.security import (
     SecurityBoundaryError,
     atomic_write_private_json as real_atomic_write_json,
 )
-from xmhub_webdav import (
+from adapters.webdav.runtime.xmhub_webdav import (
     MAX_WEBDAV_SECRETS_JSON_BYTES,
     MAX_WEBDAV_STATE_JSON_BYTES,
     WebdavBackend,
@@ -33,7 +33,7 @@ from xmhub_webdav import (
     normalize_remote_dav_path,
     validate_remote_webdav_url,
 )
-from xmhub_webdav.rclone_runner import _webdav_origin_id
+from adapters.webdav.runtime.xmhub_webdav.rclone_runner import _webdav_origin_id
 from tests._helpers import start_test_server
 
 
@@ -85,7 +85,7 @@ def _patched_public_dns():
             else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
         )
 
-    with mock.patch("xmhub_webdav.rclone_runner.socket.getaddrinfo", side_effect=_fake_dns):
+    with mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.socket.getaddrinfo", side_effect=_fake_dns):
         yield
 
 
@@ -234,7 +234,7 @@ class WebdavBackendTest(unittest.TestCase):
                             with self.assertRaises(SecurityBoundaryError) as ctx_v6:
                                 fn(bad_v6)
                             self.assertEqual((ctx_v6.exception.code, ctx_v6.exception.status), ("INVALID_WEBDAV_URL", 400))
-                    with mock.patch("xmhub_webdav.rclone_runner.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
+                    with mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
                         with self.assertRaises(SecurityBoundaryError):
                             validate_remote_webdav_url("https://rebind.attacker.example/dav", resolve_dns=True)
                     for ok_lan in ("http://192.168.31.200:5005/dav", "http://[fd12:3456:789a::50]/dav"):
@@ -263,7 +263,7 @@ class WebdavBackendTest(unittest.TestCase):
                     return real_getaddrinfo(host, port, *args, **kwargs)
 
                 with self.subTest("settings_retired_remote_dirs_and_singleflight_rclone_sync"), \
-                        mock.patch("xmhub_webdav.rclone_runner.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
+                        mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
                     st_set, _, _ = _http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})
                     self.assertEqual(st_set, 404)
                     self.assertNotIn("settings", _http_req_json(f"{toks['base']}/api/status", get_h)[1])
@@ -315,7 +315,7 @@ class WebdavBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             real_popen = subprocess.Popen
-            with mock.patch("xmhub_webdav.rclone_runner.subprocess.Popen", side_effect=lambda cmd, **kw: real_popen([sys.executable, "-u", str(fake_rclone), *cmd[1:]], **kw)):
+            with mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.subprocess.Popen", side_effect=lambda cmd, **kw: real_popen([sys.executable, "-u", str(fake_rclone), *cmd[1:]], **kw)):
                 with mock.patch.dict("os.environ", {"FAKE_RCLONE_MODE": "progress"}):
                     self.assertEqual(_default_rclone_runner("rclone", ["copy", "--links=false", "src", "remote:dst"], dav_url="https://dav.example.com/f", username="u", password="", timeout_sec=0.18)[0], 0)
                 t0 = time.monotonic()
@@ -338,7 +338,7 @@ class WebdavBackendTest(unittest.TestCase):
                 def terminate(self) -> None: pass
                 def kill(self) -> None: pass
 
-            with mock.patch("xmhub_webdav.rclone_runner.subprocess.Popen", side_effect=_OkProc):
+            with mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.subprocess.Popen", side_effect=_OkProc):
                 self.assertEqual(_default_rclone_runner("/usr/bin/rclone", ["copy", "--links=false", "/src", "remote:/dst"], dav_url="https://dav.example.com/box", username="u", password="p")[0], 0)
             copy_cmds = [c for c in spawned if "copy" in c]
             self.assertEqual(len(copy_cmds), 1)
@@ -347,7 +347,7 @@ class WebdavBackendTest(unittest.TestCase):
 
             stop_ev, active_set, active_lock = threading.Event(), set(), threading.Lock()
             stop_ev.set()
-            with mock.patch("xmhub_webdav.rclone_runner.subprocess.Popen") as p_spy:
+            with mock.patch("adapters.webdav.runtime.xmhub_webdav.rclone_runner.subprocess.Popen") as p_spy:
                 rc130, _, err130 = _default_rclone_runner("rclone", ["copy", "s", "r:d"], dav_url="https://93.184.216.34/dav", username="", password="", timeout_sec=1.0, stop_event=stop_ev, active_procs=active_set, active_procs_lock=active_lock)
             self.assertEqual((rc130, p_spy.called, active_set), (130, False, set()))
             self.assertIn("aborted", err130)
@@ -428,7 +428,7 @@ class WebdavBackendTest(unittest.TestCase):
                     self.assertEqual((t1_done["status"], t1_done["nextRunAt"]), ("completed", 2900))
 
                     cur_t[0] = 5000.0
-                    with mock.patch("xmhub_webdav.task_executor.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
+                    with mock.patch("adapters.webdav.runtime.xmhub_webdav.task_executor.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
                         self.assertEqual(b_race.tick_scheduler(), [])
                     for tid in (t1["id"], t2["id"]):
                         item = next(t for t in b_race.get_status()["tasks"] if t["id"] == tid)
@@ -529,15 +529,15 @@ class WebdavBackendTest(unittest.TestCase):
                         raise OSError(errno.ENOSPC, "state full")
                     real_atomic_write_json(path, payload, mode=mode)
 
-                with mock.patch("xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_secrets):
+                with mock.patch("adapters.webdav.runtime.xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_secrets):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(name="P1Fail", url="https://93.184.216.34/dav", username="a", password="pw")
-                with mock.patch("xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_state):
+                with mock.patch("adapters.webdav.runtime.xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_state):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(name="P2Fail", url="https://93.184.216.34/dav", username="a", password="pw")
 
                 conn = wd.upsert_connection(name="Stable", url="https://93.184.216.34/dav", username="a", password="orig-pw")
-                with mock.patch("xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_state):
+                with mock.patch("adapters.webdav.runtime.xmhub_webdav.state_store.atomic_write_private_json", side_effect=fail_state):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(connection_id=conn["id"], name="Stable", url="https://93.184.216.34:8443/d2", username="a", password="new-pw")
             finally:

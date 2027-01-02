@@ -5,15 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
-import sys
 import time
 from typing import Any
 
 from scripts.chromium_cdp import CDPClient
 
-_WEBDAV_RUNTIME = Path(__file__).resolve().parents[1] / "adapters" / "webdav" / "runtime"
-if _WEBDAV_RUNTIME.is_dir() and str(_WEBDAV_RUNTIME) not in sys.path:
-    sys.path.insert(0, str(_WEBDAV_RUNTIME))
+
+_DEFAULT_WAIT = 12.0
 
 
 class BrowserWalkthroughSession:
@@ -41,7 +39,7 @@ class BrowserWalkthroughSession:
         self.cur_w = w
         self.cdp.set_device_metrics(w, h, dpr=dpr, mobile=mob, color_scheme=theme)
 
-    def wait_u(self, pred: str, sec: float = 12.0) -> bool:
+    def wait_u(self, pred: str, sec: float = _DEFAULT_WAIT) -> bool:
         return self.cdp.wait_until(
             pred,
             timeout=sec,
@@ -135,10 +133,14 @@ class BrowserWalkthroughSession:
 
     def choose_menu_item(self, trigger_id: str, item_id: str) -> None:
         self.check_menu_keys(trigger_id)
-        self.cdp.eval_js(f"document.getElementById({json.dumps(trigger_id)}).click()")
-        item = f"document.getElementById({json.dumps(item_id)})"
-        self.wait_u(f"Boolean({item}?.getClientRects().length)")
-        self.cdp.eval_js(f"{item}.click()")
+        deadline = time.monotonic() + _DEFAULT_WAIT
+        for target_id in (trigger_id, item_id):
+            self.wait_u(f"""(() => {{
+                const button = document.getElementById({json.dumps(target_id)});
+                if (!button?.getClientRects().length || button.disabled) return false;
+                button.click();
+                return true;
+            }})()""", deadline - time.monotonic())
 
     def picker_fills_viewport(self, test_id: str) -> bool:
         backdrop_sel = json.dumps(f'[data-testid="{test_id}-sheet-backdrop"]')
