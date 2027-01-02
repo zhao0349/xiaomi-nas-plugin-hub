@@ -5,10 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
 from scripts.chromium_cdp import CDPClient
+
+_WEBDAV_RUNTIME = Path(__file__).resolve().parents[1] / "adapters" / "webdav" / "runtime"
+if _WEBDAV_RUNTIME.is_dir() and str(_WEBDAV_RUNTIME) not in sys.path:
+    sys.path.insert(0, str(_WEBDAV_RUNTIME))
 
 
 class BrowserWalkthroughSession:

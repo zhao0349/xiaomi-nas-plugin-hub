@@ -59,12 +59,12 @@ from hub.server import (
     prepare_unix_socket_path,
     resolve_socket_gid,
 )
-from hub.services import cloudsync_service, dockerctl_service, download_service, webdav_service
+from hub.services import cloudsync_service, dockerctl_service, download_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from xmhub_webdav import WebdavBackend, WebdavHTTPServer, http_server as webdav_service
 from hub.version import HUB_VERSION
 from tests._helpers import (
     build_sample_catalog,

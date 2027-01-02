@@ -40,7 +40,7 @@ from hub.services.dockerctl_service import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from hub.services.nvr_service import NvrHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from hub.services.webdav_service import WebdavBackend
+from xmhub_webdav import WebdavBackend
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 from hub.version import HUB_VERSION, parse_version
 from plugin_sdk import runtime as sdk_runtime

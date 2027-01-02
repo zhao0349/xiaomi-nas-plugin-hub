@@ -19,13 +19,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..security import (
+from hub.security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_private_json,
     resolve_data_owner_identity,
 )
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

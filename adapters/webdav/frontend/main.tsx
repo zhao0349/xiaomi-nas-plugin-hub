@@ -1,5 +1,5 @@
-import { WebdavWorkbench } from '../workbenches/WebdavWorkbench';
-import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import { WebdavWorkbench } from './WebdavWorkbench';
+import { mountStandaloneWorkbench } from '../../../frontend/src/workbenches/WorkbenchShell';
 
 mountStandaloneWorkbench(
   {

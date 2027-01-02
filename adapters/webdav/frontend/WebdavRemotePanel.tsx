@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AdaptivePicker } from '../components/AdaptivePicker';
-import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
-import { useToast } from '../components/NotificationCenterProvider';
-import { copyTextToClipboard } from '../lib/clipboard';
-import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
-import type { AdaptivePickerOption } from '../lib/pickerState';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { HyperGlassNumberInput } from '../../../frontend/src/components/HyperGlassNumberInput';
+import { useToast } from '../../../frontend/src/components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../../../frontend/src/lib/clipboard';
+import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../../frontend/src/lib/workbenchClient';
+import type { AdaptivePickerOption } from '../../../frontend/src/lib/pickerState';
 
 interface Remote {
   mode: 'off' | 'ddns' | 'frp';

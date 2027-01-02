@@ -60,6 +60,7 @@ UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "adapters/webdav/runtime/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
 )
