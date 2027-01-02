@@ -53,6 +53,8 @@ for _dm_cand in _dm_candidates:
 
 import alerts
 import common
+import host_metrics
+import probes
 import smart_selftest
 import telemetry
 import ups
@@ -102,7 +104,7 @@ SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
 
-_REEXPORTED_MODULES = (alerts, common, datetime, mimetypes, shutil, smart_selftest, subprocess, telemetry, ThreadingHTTPServer, ups)
+_REEXPORTED_MODULES = (alerts, common, datetime, host_metrics, mimetypes, probes, shutil, smart_selftest, subprocess, telemetry, ThreadingHTTPServer, ups)
 
 
 def prepare_unix_socket_path(

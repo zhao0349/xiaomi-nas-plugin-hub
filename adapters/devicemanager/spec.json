@@ -13,6 +13,8 @@
   "runtime": {
     "runtime/server.py": "server.py",
     "runtime/common.py": "common.py",
+    "runtime/host_metrics.py": "host_metrics.py",
+    "runtime/probes.py": "probes.py",
     "runtime/ups.py": "ups.py",
     "runtime/smart_selftest.py": "smart_selftest.py",
     "runtime/alerts.py": "alerts.py",

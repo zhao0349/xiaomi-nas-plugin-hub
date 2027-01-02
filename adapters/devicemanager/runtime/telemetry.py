@@ -1,4 +1,4 @@
-"""Host telemetry parsers, history persistence, and DeviceMonitorBackend."""
+"""DeviceMonitorBackend: live snapshot sampling, TTL caches, history persistence, and subsystem orchestration."""
 
 from __future__ import annotations
 
@@ -19,403 +19,34 @@ from typing import Any
 
 from alerts import HardwareAlertManager
 from common import (
-    PHYSICAL_DISK_RE,
     _HubNotificationReporter,
-    _as_dict,
     _atomic_write_json,
     _default_boottime,
     _default_cmd_runner,
     _default_statvfs_reader,
-    _dm_log,
     _is_smart_standby as _is_smart_standby,
     _parse_smart_power_state as _parse_smart_power_state,
     _read_regular_file_bytes,
     _read_text,
     copy_snapshot as copy_snapshot,
 )
+from host_metrics import (
+    VIRTUAL_IFACE_PREFIXES as VIRTUAL_IFACE_PREFIXES,
+    _extract_ata_attr as _extract_ata_attr,
+    _read_fan_rpm as _read_fan_rpm,
+    compute_cpu_percent,
+    list_active_physical_interfaces,
+    list_physical_disks,
+    parse_cpu_jiffies,
+    parse_diskstats_counters,
+    parse_loadavg,
+    parse_meminfo,
+    parse_net_dev_counters,
+    read_sensors,
+)
+from probes import probe_docker_containers, probe_docker_stats, probe_drives
 from smart_selftest import SmartSelfTestManager, _supports_strict_ata_nocheck
 from ups import UpsMonitor, UpsMonitorPairing
-
-VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
-
-
-def parse_cpu_jiffies(proc_stat_text: str | None) -> tuple[int, int] | None:
-    if not proc_stat_text:
-        return None
-    for line in proc_stat_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0] == "cpu":
-            try:
-                nums = [int(x) for x in parts[1:9]]
-            except ValueError:
-                return None
-            while len(nums) < 8:
-                nums.append(0)
-            user, nice, system, idle, iowait, irq, softirq, steal = nums[:8]
-            idle_all = idle + iowait
-            total = user + nice + system + idle + iowait + irq + softirq + steal
-            return (total, idle_all) if total > 0 else None
-    return None
-
-
-def compute_cpu_percent(first: tuple[int, int] | None, second: tuple[int, int] | None) -> float | None:
-    if first is None or second is None:
-        return None
-    d_total = second[0] - first[0]
-    d_idle = second[1] - first[1]
-    if d_total <= 0 or d_idle < 0 or d_idle > d_total:
-        return None
-    return round(max(0.0, min(100.0, ((d_total - d_idle) / d_total) * 100.0)), 1)
-
-
-def parse_loadavg(text: str | None) -> dict[str, float | None]:
-    if not text:
-        return {"load1": None, "load5": None, "load15": None}
-    parts = text.split()
-    if len(parts) < 3:
-        return {"load1": None, "load5": None, "load15": None}
-    try:
-        vals = [float(parts[0]), float(parts[1]), float(parts[2])]
-        if not all(math.isfinite(v) and v >= 0.0 for v in vals):
-            return {"load1": None, "load5": None, "load15": None}
-        return {
-            "load1": round(vals[0], 2),
-            "load5": round(vals[1], 2),
-            "load15": round(vals[2], 2),
-        }
-    except ValueError:
-        return {"load1": None, "load5": None, "load15": None}
-
-
-def parse_meminfo(text: str | None) -> dict[str, Any]:
-    if not text:
-        return {
-            "available": False,
-            "percent": None,
-            "totalBytes": None,
-            "usedBytes": None,
-            "availBytes": None,
-            "availableBytes": None,
-            "cachedBytes": None,
-            "swapTotalBytes": None,
-            "swapUsedBytes": None,
-            "swapPercent": None,
-            "source": "unavailable",
-        }
-    values_kb: dict[str, int] = {}
-    for line in text.splitlines():
-        key, _, rest = line.partition(":")
-        tokens = rest.split()
-        if tokens:
-            try:
-                values_kb[key.strip()] = int(tokens[0])
-            except ValueError:
-                continue
-    total_kb = values_kb.get("MemTotal", 0)
-    if total_kb <= 0:
-        return {
-            "available": False,
-            "percent": None,
-            "totalBytes": None,
-            "usedBytes": None,
-            "availBytes": None,
-            "availableBytes": None,
-            "cachedBytes": None,
-            "swapTotalBytes": None,
-            "swapUsedBytes": None,
-            "swapPercent": None,
-            "source": "unavailable",
-        }
-    if "MemAvailable" in values_kb:
-        avail_kb = max(0, values_kb["MemAvailable"])
-    else:
-        avail_kb = max(
-            0,
-            values_kb.get("MemFree", 0) + values_kb.get("Buffers", 0) + values_kb.get("Cached", 0),
-        )
-    total_bytes = total_kb * 1024
-    avail_bytes = min(total_bytes, avail_kb * 1024)
-    used_bytes = max(0, total_bytes - avail_bytes)
-    percent = round((used_bytes / total_bytes) * 100.0, 1)
-    cached_bytes = max(0, values_kb.get("Cached", 0)) * 1024 if "Cached" in values_kb else None
-    swap_total_kb = max(0, values_kb.get("SwapTotal", 0))
-    swap_total_bytes = swap_total_kb * 1024
-    if "SwapTotal" in values_kb and swap_total_bytes > 0:
-        swap_free_kb = max(0, values_kb.get("SwapFree", 0))
-        swap_free_bytes = min(swap_total_bytes, swap_free_kb * 1024)
-        swap_used_bytes = max(0, swap_total_bytes - swap_free_bytes)
-        swap_percent: float | None = round((swap_used_bytes / swap_total_bytes) * 100.0, 1)
-    else:
-        swap_used_bytes = 0
-        swap_percent = None
-    return {
-        "available": True,
-        "percent": percent,
-        "totalBytes": total_bytes,
-        "usedBytes": used_bytes,
-        "availBytes": avail_bytes,
-        "availableBytes": avail_bytes,
-        "cachedBytes": cached_bytes,
-        "swapTotalBytes": swap_total_bytes,
-        "swapUsedBytes": swap_used_bytes,
-        "swapPercent": swap_percent,
-        "source": "proc_meminfo",
-    }
-
-
-def list_active_physical_interfaces(sys_root: Path) -> list[str]:
-    net_dir = sys_root / "class" / "net"
-    try:
-        if not net_dir.is_dir():
-            return []
-        entries = sorted(net_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
-    active: list[str] = []
-    for entry in entries:
-        name = entry.name
-        if any(name == prefix or name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES):
-            continue
-        try:
-            resolved_str = str(entry.resolve()).replace("\\", "/")
-            if "/virtual/" in resolved_str:
-                continue
-        except OSError:
-            pass
-        if _read_text(entry / "operstate") == "up":
-            active.append(name)
-    return active
-
-
-def parse_net_dev_counters(text: str | None, allowed_interfaces: list[str]) -> tuple[int, int] | None:
-    if not text:
-        return None
-    if not allowed_interfaces:
-        return (0, 0)
-    allowed = set(allowed_interfaces)
-    rx_total = 0
-    tx_total = 0
-    matched = set()
-    for line in text.splitlines():
-        if ":" not in line:
-            continue
-        iface, payload = line.split(":", 1)
-        iface = iface.strip()
-        if iface not in allowed:
-            continue
-        cols = payload.split()
-        if len(cols) < 9:
-            continue
-        try:
-            rx, tx = int(cols[0]), int(cols[8])
-            if rx < 0 or tx < 0 or iface in matched:
-                return None
-            rx_total += rx
-            tx_total += tx
-            matched.add(iface)
-        except ValueError:
-            continue
-    return (rx_total, tx_total) if matched == allowed else None
-
-
-def list_physical_disks(sys_root: Path) -> list[str]:
-    block_dir = sys_root / "block"
-    try:
-        if not block_dir.is_dir():
-            return []
-        return sorted(
-            entry.name
-            for entry in block_dir.iterdir()
-            if PHYSICAL_DISK_RE.fullmatch(entry.name)
-        )
-    except OSError:
-        return []
-
-
-def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tuple[int, int] | None:
-    if not text:
-        return None
-    if not allowed_disks:
-        return (0, 0)
-    allowed = set(allowed_disks)
-    read_bytes = 0
-    write_bytes = 0
-    matched = set()
-    for line in text.splitlines():
-        cols = line.split()
-        if len(cols) < 10:
-            continue
-        dev_name = cols[2]
-        if dev_name not in allowed or not PHYSICAL_DISK_RE.fullmatch(dev_name):
-            continue
-        try:
-            read, write = int(cols[5]), int(cols[9])
-            if read < 0 or write < 0 or dev_name in matched:
-                return None
-            read_bytes += read * 512
-            write_bytes += write * 512
-            matched.add(dev_name)
-        except ValueError:
-            continue
-    return (read_bytes, write_bytes) if matched == allowed else None
-
-
-def _read_fan_rpm(path: Path) -> int | None:
-    raw = _read_text(path)
-    if raw is None:
-        return None
-    try:
-        rpm = int(raw)
-    except ValueError:
-        return None
-    return rpm if rpm >= 0 else None
-
-
-def read_sensors(sys_root: Path) -> dict[str, Any]:
-    temperatures: list[dict[str, Any]] = []
-    fans: list[dict[str, Any]] = []
-    drive_index = 1
-
-    hwmon_base = sys_root / "class" / "hwmon"
-    try:
-        hw_dirs = sorted(hwmon_base.iterdir(), key=lambda p: p.name) if hwmon_base.is_dir() else []
-    except OSError:
-        hw_dirs = []
-    for hw_dir in hw_dirs:
-        try:
-            if not hw_dir.is_dir():
-                continue
-            entries = sorted(hw_dir.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        chip = _read_text(hw_dir / "name") or hw_dir.name
-        for item in entries:
-            fname = item.name
-            if fname.startswith("temp") and fname.endswith("_input"):
-                idx = fname[4:-6]
-                raw_text = _read_text(item)
-                if raw_text is None:
-                    continue
-                try:
-                    raw_val = int(raw_text)
-                except ValueError:
-                    continue
-                celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
-                label = _read_text(hw_dir / f"temp{idx}_label") or ""
-                if not label:
-                    if chip == "drivetemp":
-                        label = f"硬盘{drive_index}"
-                        drive_index += 1
-                    else:
-                        label = f"{chip}:temp{idx}"
-                temperatures.append(
-                    {
-                        "id": f"{hw_dir.name}:temp{idx}",
-                        "source": "hwmon",
-                        "chip": chip,
-                        "label": label,
-                        "celsius": round(celsius, 1),
-                    }
-                )
-            elif fname.startswith("fan") and fname.endswith("_input"):
-                idx = fname[3:-6]
-                rpm = _read_fan_rpm(item)
-                if rpm is None:
-                    continue
-                label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
-                fans.append(
-                    {
-                        "id": f"{hw_dir.name}:fan{idx}",
-                        "source": "hwmon",
-                        "chip": chip,
-                        "label": label,
-                        "rpm": rpm,
-                    }
-                )
-
-    if not fans:
-        rpm = _read_fan_rpm(sys_root / "module/mifan_rpm/parameters/p_rpm")
-        if rpm is not None:
-            fans.append({
-                "id": "mifan_rpm:p_rpm",
-                "source": "mifan_rpm",
-                "chip": "mifan_rpm",
-                "label": "机箱风扇",
-                "rpm": rpm,
-            })
-
-    thermal_base = sys_root / "class" / "thermal"
-    try:
-        tz_dirs = sorted(thermal_base.iterdir(), key=lambda p: p.name) if thermal_base.is_dir() else []
-    except OSError:
-        tz_dirs = []
-    for tz_dir in tz_dirs:
-        try:
-            if not tz_dir.name.startswith("thermal_zone") or not tz_dir.is_dir():
-                continue
-        except OSError:
-            continue
-        raw_text = _read_text(tz_dir / "temp")
-        if raw_text is None:
-            continue
-        try:
-            raw_val = int(raw_text)
-        except ValueError:
-            continue
-        celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
-        tz_type = _read_text(tz_dir / "type") or tz_dir.name
-        temperatures.append(
-            {
-                "id": tz_dir.name,
-                "source": "thermal",
-                "chip": tz_dir.name,
-                "label": tz_type,
-                "celsius": round(celsius, 1),
-            }
-        )
-
-    if temperatures:
-        hottest = max(temperatures, key=lambda item: float(item["celsius"]))
-        avg_celsius = round(sum(float(item["celsius"]) for item in temperatures) / len(temperatures), 1)
-        summary = {
-            "maxCelsius": hottest["celsius"],
-            "avgCelsius": avg_celsius,
-            "tempCount": len(temperatures),
-            "fanCount": len(fans),
-            "sensorLabel": hottest["label"],
-            "sensorSource": hottest["source"],
-            "chip": hottest["chip"],
-        }
-    else:
-        summary = {
-            "maxCelsius": None,
-            "avgCelsius": None,
-            "tempCount": 0,
-            "fanCount": len(fans),
-            "sensorLabel": None,
-            "sensorSource": None,
-            "chip": None,
-        }
-
-    return {
-        "available": bool(temperatures or fans),
-        "summary": summary,
-        "temperatures": temperatures,
-        "fans": fans,
-    }
-
-
-def _extract_ata_attr(smart_payload: dict[str, Any], attr_id: int) -> int | None:
-    table = _as_dict(smart_payload.get("ata_smart_attributes")).get("table")
-    if not isinstance(table, list):
-        return None
-    for entry in table:
-        if isinstance(entry, dict) and entry.get("id") == attr_id:
-            raw = _as_dict(entry.get("raw"))
-            val = raw.get("value")
-            if type(val) is int:
-                return val
-    return None
 
 
 class DeviceMonitorBackend:
@@ -946,160 +577,18 @@ class DeviceMonitorBackend:
                     ):
                         return self._bg_drive_cache
 
-            rc, out, _err = self.cmd_runner(
-                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN"],
-                5.0,
+            cacheable, payload = probe_drives(
+                cmd_runner=self.cmd_runner,
+                smartctl_bin=self.smartctl_bin,
+                drive_ttl_sec=self.drive_ttl_sec,
+                strict_nocheck=strict_nocheck,
+                supports_strict_ata_nocheck=self._supports_strict_ata_nocheck,
+                logger=self.logger,
             )
-            if rc != 0 or not out.strip():
-                _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="lsblk", rc=rc)
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
-
-            try:
-                parsed_lsblk = json.loads(out)
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
-            block_devices = parsed_lsblk.get("blockdevices") if isinstance(parsed_lsblk, dict) else None
-            if block_devices is None:
-                block_devices = []
-            if not isinstance(block_devices, list):
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
-
-            nocheck_arg = "standby,0,2" if strict_nocheck else "standby,0"
-            items: list[dict[str, Any]] = []
-            for blk in block_devices:
-                if not isinstance(blk, dict):
-                    continue
-                name = str(blk.get("name") or "")
-                if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
-                    continue
-                if strict_nocheck and not self._supports_strict_ata_nocheck(name, blk):
-                    # Non-ATA transports (e.g. NVMe/USB/unknown) have no smartctl STATUS2
-                    # non-waking guarantee; skip deep SMART read during unattended background sampling.
-                    smart: dict[str, Any] = {}
-                    power_state = "unknown"
-                    standby = False
-                    ignore_smart = True
-                else:
-                    s_rc, s_out, _s_err = self.cmd_runner(
-                        [self.smartctl_bin, "-n", nocheck_arg, "-H", "-A", "-i", "-j", f"/dev/{name}"],
-                        8.0,
-                    )
-                    try:
-                        smart = json.loads(s_out) if s_out.strip() else {}
-                    except (json.JSONDecodeError, ValueError, RecursionError):
-                        smart = {}
-                    if not isinstance(smart, dict):
-                        smart = {}
-
-                    power_state = _parse_smart_power_state(s_rc, smart)
-                    standby = power_state == "standby"
-                    ignore_smart = standby or (strict_nocheck and power_state != "active")
-                    if not standby and s_rc not in (0, 2) and not smart:
-                        _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
-                raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
-                if raw_cap is None:
-                    raw_cap = blk.get("size")
-                if isinstance(raw_cap, bool):
-                    cap_bytes: int | None = None
-                elif isinstance(raw_cap, int):
-                    cap_bytes = raw_cap if raw_cap >= 0 else None
-                elif isinstance(raw_cap, float):
-                    cap_bytes = int(raw_cap) if math.isfinite(raw_cap) and raw_cap >= 0 else None
-                elif isinstance(raw_cap, str) and raw_cap.isascii() and raw_cap.isdigit():
-                    cap_bytes = int(raw_cap)
-                else:
-                    cap_bytes = None
-
-                raw_temp = None if ignore_smart else _as_dict(smart.get("temperature")).get("current")
-                temp_c: float | None = (
-                    float(raw_temp)
-                    if isinstance(raw_temp, (int, float))
-                    and not isinstance(raw_temp, bool)
-                    and math.isfinite(float(raw_temp))
-                    else None
-                )
-                if temp_c is None and not ignore_smart:
-                    nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
-                    if (
-                        isinstance(nvme_temp, (int, float))
-                        and not isinstance(nvme_temp, bool)
-                        and math.isfinite(float(nvme_temp))
-                    ):
-                        temp_c = float(nvme_temp)
-
-                raw_passed = None if ignore_smart else _as_dict(smart.get("smart_status")).get("passed")
-                smart_passed = raw_passed if type(raw_passed) is bool else None
-                smart_avail = bool(not ignore_smart and (smart_passed is not None or temp_c is not None))
-
-                raw_rot = smart.get("rotation_rate")
-                rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
-
-                raw_poh = None if ignore_smart else _as_dict(smart.get("power_on_time")).get("hours")
-                if isinstance(raw_poh, bool):
-                    poh_hours: int | None = None
-                elif isinstance(raw_poh, int):
-                    poh_hours = raw_poh if raw_poh >= 0 else None
-                elif isinstance(raw_poh, float) and math.isfinite(raw_poh) and raw_poh >= 0:
-                    poh_hours = int(raw_poh)
-                else:
-                    poh_hours = None
-
-                effective_power_state = (
-                    "standby"
-                    if standby
-                    else (
-                        "active"
-                        if (power_state == "active" or (not strict_nocheck and smart_avail))
-                        else "unknown"
-                    )
-                )
-                items.append(
-                    {
-                        "device": f"/dev/{name}",
-                        "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
-                        "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
-                        "capacityBytes": cap_bytes,
-                        "rotationRate": rot_rate,
-                        "standby": standby,
-                        "powerState": effective_power_state,
-                        "smartAvailable": smart_avail,
-                        "smartPassed": smart_passed,
-                        "temperatureCelsius": temp_c,
-                        "powerOnHours": poh_hours,
-                        "reallocatedSectors": _extract_ata_attr(smart, 5) if not ignore_smart else None,
-                        "pendingSectors": _extract_ata_attr(smart, 197) if not ignore_smart else None,
-                        "offlineUncorrectable": _extract_ata_attr(smart, 198) if not ignore_smart else None,
-                        "crcErrors": _extract_ata_attr(smart, 199) if not ignore_smart else None,
-                    }
-                )
-
+            if not cacheable:
+                return payload
             finish_bt = self.clock()
-            cached_at_ms = int(self.wall_clock() * 1000)
-            payload = {
-                "available": True,
-                "cachedAtMs": cached_at_ms,
-                "ttlSec": self.drive_ttl_sec,
-                "standbyProtected": True,
-                "items": items,
-            }
+            payload["cachedAtMs"] = int(self.wall_clock() * 1000)
             with self._drive_lock:
                 if strict_nocheck:
                     self._bg_drive_cache = payload
@@ -1133,30 +622,7 @@ class DeviceMonitorBackend:
                         self._docker_stats_wall_ms,
                     )
 
-            rc, out, _err = self.cmd_runner(
-                [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
-                8.0,
-            )
-            stats_map: dict[str, dict[str, str]] = {}
-            if rc == 0 and out.strip():
-                for line in out.splitlines():
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    name = str(row.get("Name") or "").strip().lstrip("/")
-                    if not name:
-                        continue
-                    stats_map[name] = {
-                        "cpuPercent": str(row.get("CPUPerc") or ""),
-                        "memoryPercent": str(row.get("MemPerc") or ""),
-                        "memoryUsage": str(row.get("MemUsage") or ""),
-                        "networkIo": str(row.get("NetIO") or ""),
-                        "blockIo": str(row.get("BlockIO") or ""),
-                        "pids": str(row.get("PIDs") or ""),
-                    }
+            stats_map = probe_docker_stats(self.cmd_runner, self.docker_bin)
             finish_bt = self.clock()
             wall_ms = int(self.wall_clock() * 1000)
             with self._docker_lock:
@@ -1187,91 +653,16 @@ class DeviceMonitorBackend:
                     ):
                         return self._docker_payload_cache
 
-            rc, out, _err = self.cmd_runner(
-                [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
-                5.0,
+            cacheable, payload = probe_docker_containers(
+                cmd_runner=self.cmd_runner,
+                docker_bin=self.docker_bin,
+                stats_ttl_sec=self.docker_stats_ttl_sec,
+                wall_clock=self.wall_clock,
+                get_docker_stats=self._get_docker_stats,
+                logger=self.logger,
             )
-            if rc != 0:
-                _dm_log(self.logger, logging.WARNING, "docker_probe_failed", cmd="docker_ps", rc=rc)
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "statsTtlSec": self.docker_stats_ttl_sec,
-                    "serviceActive": False,
-                    "version": None,
-                    "error": "docker unavailable",
-                    "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
-                    "containers": [],
-                }
-
-            raw_containers: list[dict[str, Any]] = []
-            container_aliases: list[list[str]] = []
-            counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
-            for line in out.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                cnames = [
-                    part.strip().lstrip("/")
-                    for part in str(row.get("Names") or "").split(",")
-                    if part.strip().lstrip("/")
-                ]
-                name = cnames[0] if cnames else ""
-                state = str(row.get("State") or "").strip().lower()
-                counts["total"] += 1
-                if state == "running":
-                    counts["running"] += 1
-                elif state == "exited":
-                    counts["exited"] += 1
-                else:
-                    counts["other"] += 1
-                container_aliases.append(cnames)
-                raw_containers.append(
-                    {
-                        "id": str(row.get("ID") or ""),
-                        "name": name,
-                        "image": str(row.get("Image") or ""),
-                        "state": state,
-                        "status": str(row.get("Status") or ""),
-                        "ports": str(row.get("Ports") or ""),
-                        "runningFor": str(row.get("RunningFor") or ""),
-                        "system": any(n.lower() == "miot_central" for n in cnames),
-                        "stats": None,
-                    }
-                )
-
-            stats_map: dict[str, dict[str, str]] = {}
-            cached_ms: int | None = int(self.wall_clock() * 1000)
-            if counts["running"] > 0:
-                stats_map, cached_ms = self._get_docker_stats()
-                for container, cnames in zip(raw_containers, container_aliases):
-                    if container["state"] == "running":
-                        container["stats"] = next(
-                            (stats_map[n] for n in cnames if n in stats_map),
-                            None,
-                        )
-
-            ver_rc, ver_out, _ = self.cmd_runner(
-                [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
-                3.0,
-            )
-            version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
-
-            payload = {
-                "available": True,
-                "cachedAtMs": cached_ms,
-                "statsTtlSec": self.docker_stats_ttl_sec,
-                "serviceActive": True,
-                "version": version,
-                "error": None,
-                "counts": counts,
-                "containers": raw_containers,
-            }
+            if not cacheable:
+                return payload
             finish_bt = self.clock()
             with self._docker_lock:
                 self._docker_payload_cache = payload
