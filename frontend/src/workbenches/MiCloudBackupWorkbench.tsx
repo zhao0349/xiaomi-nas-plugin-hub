@@ -16,6 +16,7 @@ import {
   segmentedPanelId,
   segmentedTabId,
 } from '../components/SegmentedControl';
+import './micloudbackup/micloudbackup.css';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
@@ -73,7 +74,6 @@ import {
   type MiCloudTaskSummary,
   type MiCloudTaskType,
 } from './micloudbackup/types';
-import './micloudbackup/micloudbackup.css';
 
 type MainTab = 'tasks' | 'accounts' | 'runs';
 
