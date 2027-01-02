@@ -362,7 +362,7 @@ test('NotificationSyncController guards concurrent POST races, does incremental 
 
   // 2. Concurrent dismiss(A) failure & dismiss(B) success: incremental rollback preserves B dismissal
   let serverAfterBDismiss: NotificationItem[] = [itemA];
-  let failDismissA = true;
+  const failDismissA = true;
   const rollbackClient: NotificationSyncClient = {
     fetchList: async () => ({ ok: true, notifications: serverAfterBDismiss }),
     upsert: async () => ({ ok: true, notifications: serverAfterBDismiss }),
@@ -966,7 +966,7 @@ test('NotificationSyncController establishes baseline on first successful sync b
 
   let fetchOk = false;
   let serverList: NotificationItem[] = [histOk, histFail];
-  let dismissOk = false;
+  const dismissOk = false;
   const announcements: string[] = [];
 
   const client: NotificationSyncClient = {

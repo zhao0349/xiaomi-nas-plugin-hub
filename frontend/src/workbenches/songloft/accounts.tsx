@@ -160,6 +160,7 @@ export function SongloftAccounts({
     setPollError('');
     setProgress('小米账号已绑定。');
     onRefresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account binding callback deps; defer auth/account semantics to dedicated review.
   }, [closePopup, cred.completeFlow, onRefresh]);
   completeBindingRef.current = completeBinding;
 
@@ -168,6 +169,7 @@ export function SongloftAccounts({
     closePopup();
     cred.stopPushPolling();
     cred.cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account binding cleanup deps; defer auth/account semantics to dedicated review.
   }, [modalOpen, closePopup, cred.cancelRequests, cred.stopPushPolling, cred.cancelPasswordFlowRemote]);
 
   useEffect(() => () => {
@@ -179,6 +181,7 @@ export function SongloftAccounts({
     cred.cancelRequests();
     cred.stopPushPolling();
     cred.cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Unmount-only cleanup for active QR and password flows.
   }, []);
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string, nextQrStatus = 'error') => {
@@ -240,6 +243,7 @@ export function SongloftAccounts({
     };
     timer = window.setTimeout(poll, 1000);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Polling lifecycle is strictly keyed to the active login attempt.
   }, [login]);
 
   function startQrAttempt(mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null, force = false) {

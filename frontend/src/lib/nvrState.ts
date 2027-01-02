@@ -489,6 +489,7 @@ function cleanSafeRelativeMediaPath(rawPath: string): string {
   const trimmed = String(rawPath || '').trim();
   if (
     !trimmed ||
+    // eslint-disable-next-line no-control-regex -- reject ASCII control characters in media paths
     /[\x00-\x1f\x7f\\]/.test(trimmed) ||
     /^\/\//.test(trimmed) ||
     /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)

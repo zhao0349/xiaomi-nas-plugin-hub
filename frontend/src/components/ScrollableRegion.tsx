@@ -90,6 +90,7 @@ export const ScrollableRegion = React.forwardRef<HTMLElement, ScrollableRegionPr
     const localRef = useRef<HTMLElement | null>(null);
     const [overflowing, setOverflowing] = useState(false);
 
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Re-run imperative ref forwarding when `as` changes so the forwarded ref cleans up the old tag's DOM node and receives the newly mounted element.
     useImperativeHandle(forwardedRef, () => localRef.current as HTMLElement, [as]);
 
     useIsomorphicLayoutEffect(() => {
