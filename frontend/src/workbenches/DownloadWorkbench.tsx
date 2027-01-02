@@ -37,52 +37,61 @@ import {
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
+  EMPTY_NAS_DIRECTORIES,
+  formatBackendUnavailableMessage,
+} from '../lib/pluginWorkbenches';
+import {
   DOWNLOAD_FILTER_OPTIONS,
-  DOWNLOAD_SORT_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
+  type DownloadManagedEngineSnapshot,
+  type DownloadOrphanTaskItem,
+  type DownloadTaskFilter,
+  type DownloadTaskItem,
+  formatDownloadDeleteNotice,
+  formatDownloadLoadError,
+  formatDownloadOrphanClearNotice,
+  formatDownloadOrphanSummary,
+  hasActiveDownloadTasks,
+  inferDownloadTaskName,
+  isDownloadEngineHealthy,
+  normalizeDownloadEngineStatusPayload,
+  normalizeDownloadOrphanTasks,
+  resolveDownloadDeleteModalModel,
+  resolveDownloadEngineBarPresentation,
+  resolveDownloadSummaryError,
+  resolveDownloadTaskCardModel,
+  stepSpeedLimitValue,
+} from './download/model';
+import {
+  type DownloadSpeedStatusPayloadLike,
+  type DownloadSpeedStatusSnapshot,
+  createInitialDownloadSpeedStatus,
+  hourGridToScheduleWindows,
+  mergeDownloadSpeedStatusSnapshot,
+  scheduleWindowsToHourGrid,
+} from './download/speedScheduleModel';
+import {
+  DOWNLOAD_SORT_OPTIONS,
   DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE,
   DOWNLOAD_URI_SUBMIT_CHUNK_SIZE,
-  EMPTY_NAS_DIRECTORIES,
   MAX_DOWNLOAD_BATCH_ITEMS,
   type DownloadBatchCreatePayloadLike,
   type DownloadBulkActionChunkPayload,
-  type DownloadManagedEngineSnapshot,
-  type DownloadOrphanTaskItem,
-  type DownloadSpeedStatusPayloadLike,
-  type DownloadSpeedStatusSnapshot,
-  type DownloadTaskFilter,
-  type DownloadTaskItem,
   type DownloadTaskSortBy,
   type DownloadTaskSortDirection,
   type DownloadTorrentSubmissionItem,
   type UnconfirmedDownloadSubmitItem,
-  createInitialDownloadSpeedStatus,
   computeSettledDownloadUris,
   executeBatchDownloadSubmission,
   executeBulkDownloadActionBatches,
   filterAndSortDownloadTasks,
-  formatBackendUnavailableMessage,
-  formatDownloadDeleteNotice,
-  formatDownloadOrphanClearNotice,
-  formatDownloadOrphanSummary,
-  hasActiveDownloadTasks,
-  hourGridToScheduleWindows,
-  inferDownloadTaskName,
-  isDownloadEngineHealthy,
   isDownloadTransportUncertain,
-  mergeDownloadSpeedStatusSnapshot,
   mergeUnconfirmedDownloadItems,
-  normalizeDownloadEngineStatusPayload,
-  normalizeDownloadOrphanTasks,
   parseBatchDownloadUris,
   reconcileUnconfirmedDownloadItemsAfterRefresh,
   recordConfirmedTaskIdsOnUnconfirmedItems,
   removeSettledDownloadUrisFromInput,
-  resolveDownloadDeleteModalModel,
-  resolveDownloadTaskCardModel,
-  scheduleWindowsToHourGrid,
-  stepSpeedLimitValue,
-} from '../lib/pluginWorkbenches';
+} from './download/batchModel';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
@@ -148,121 +157,6 @@ interface LiveDownloadActionPayload {
     uploadLimitMib?: number;
   };
   error?: string;
-}
-
-export function resolveDownloadEngineHeaderText(
-  engineSnapshot: DownloadManagedEngineSnapshot | null,
-  engineError: string | null,
-): string {
-  const hasEngineError = Boolean(engineError?.trim());
-  if (!engineSnapshot) {
-    return hasEngineError
-      ? '受管下载引擎 · 探测失败'
-      : '受管下载引擎 · 正在探测本地容器与网络环境';
-  }
-  let statusSummary: string;
-  if (engineSnapshot.managedEngine.status === 'external_conflict') {
-    statusSummary = `检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`;
-  } else if (engineSnapshot.managedEngine.running) {
-    statusSummary = `运行中（${engineSnapshot.managedEngine.loopbackBind}）`;
-  } else if (engineSnapshot.managedEngine.exists) {
-    statusSummary = `已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
-  } else {
-    statusSummary = '尚未部署受管容器';
-  }
-  if (hasEngineError) {
-    return `受管下载引擎 · 本次探测失败；上次状态：${statusSummary}`;
-  }
-  return `受管下载引擎 · ${statusSummary}`;
-}
-
-export interface DownloadEngineBarPresentation {
-  badge: {
-    label: string;
-    tone: 'hg-pill-ok' | 'hg-pill-warn' | 'hg-pill-danger' | 'hg-pill-neutral';
-  };
-  title: string;
-  meta: string;
-}
-
-export function resolveDownloadEngineBarPresentation(
-  engineSnapshot: DownloadManagedEngineSnapshot | null,
-  engineError: string | null,
-  loadingStatus: boolean,
-): DownloadEngineBarPresentation {
-  const hasEngineError = Boolean(engineError?.trim());
-  if (!engineSnapshot) {
-    if (hasEngineError) {
-      return {
-        badge: { label: '探测失败', tone: 'hg-pill-danger' },
-        title: '受管下载引擎 · 状态探测失败',
-        meta: '',
-      };
-    }
-    return loadingStatus
-      ? {
-          badge: { label: '探测中', tone: 'hg-pill-neutral' },
-          title: '受管下载引擎',
-          meta: '正在探测本地容器与网络环境',
-        }
-      : {
-          badge: { label: '未探测', tone: 'hg-pill-neutral' },
-          title: '受管下载引擎',
-          meta: '尚未探测本地容器与网络环境',
-        };
-  }
-
-  const baseBadge: DownloadEngineBarPresentation['badge'] =
-    engineSnapshot.managedEngine.status === 'external_conflict'
-      ? { label: '命名冲突', tone: 'hg-pill-danger' }
-      : !engineSnapshot.diskSpace.sufficient
-        ? { label: '空间不足', tone: 'hg-pill-warn' }
-        : engineSnapshot.managedEngine.running
-          ? engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
-            ? { label: '待重新部署', tone: 'hg-pill-warn' }
-            : { label: '● 运行中', tone: 'hg-pill-ok' }
-          : engineSnapshot.managedEngine.exists
-            ? { label: '已停止', tone: 'hg-pill-warn' }
-            : { label: '未部署', tone: 'hg-pill-warn' };
-
-  const baseMeta =
-    engineSnapshot.managedEngine.status === 'external_conflict'
-      ? `外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-      : engineSnapshot.managedEngine.running
-        ? engineSnapshot.managedEngine.loopbackBind
-        : engineSnapshot.managedEngine.exists
-          ? engineSnapshot.managedEngine.containerName
-          : '尚未部署受管容器';
-
-  if (hasEngineError) {
-    const cleanLabel = baseBadge.label.replace(/^●\s*/, '');
-    return {
-      badge: {
-        label: `上次：${cleanLabel}`,
-        tone: baseBadge.tone === 'hg-pill-danger' ? 'hg-pill-danger' : 'hg-pill-warn',
-      },
-      title: '受管下载引擎 · 本次探测失败',
-      meta: baseMeta ? `上次状态：${baseMeta}` : '',
-    };
-  }
-
-  return {
-    badge: baseBadge,
-    title: '受管下载引擎',
-    meta: baseMeta,
-  };
-}
-
-export function resolveDownloadSummaryError(
-  loadError: string | null,
-  engineError: string | null,
-): string | null {
-  const taskErr = loadError?.trim() || null;
-  const engErr = engineError?.trim() || null;
-  if (taskErr && engErr) {
-    return taskErr === engErr ? taskErr : `${taskErr}；${engErr}`;
-  }
-  return taskErr ?? engErr;
 }
 
 export interface DownloadWorkbenchProps {
@@ -365,15 +259,6 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
       onAllSettled();
     }
   }
-}
-
-function formatDownloadLoadError(
-  prefix: string,
-  detail: string | null | undefined,
-  suffix: string,
-): string {
-  const cleaned = typeof detail === 'string' ? detail.trim().replace(/[。.]$/, '') : '';
-  return cleaned ? `${prefix}（${cleaned}），${suffix}` : `${prefix}，${suffix}`;
 }
 
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
@@ -732,6 +617,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       dirBrowseSeqRef.current += 1;
       dirBrowseControllerRef.current?.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DownloadWorkbench reset effect deps; defer semantic review to dedicated follow-up.
   }, [fetchLiveStatus, isQb, resetNewTaskValidation]);
 
   const invalidateDirBrowse = () => {
@@ -885,6 +771,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DownloadWorkbench operation polling effect deps; defer semantic review to dedicated follow-up.
   }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
