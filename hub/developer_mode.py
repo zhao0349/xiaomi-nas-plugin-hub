@@ -14,7 +14,7 @@ from typing import Any
 
 from . import log_utils
 from .installer import HubError
-from .native_paths import hub_log_dir, hub_log_settings_path
+from .native_entry import hub_log_dir, hub_log_settings_path
 from .root_approval import RootApprovalStore
 from .security import SecurityBoundaryError
 

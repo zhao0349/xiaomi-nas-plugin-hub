@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
-from . import http_delivery, log_utils
+from . import http_delivery, log_utils, native_entry
 from . import diagnostics_v2
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
@@ -62,9 +62,10 @@ from .signing import find_openssl
 from .update_center import UpdateCenter
 from .updater import HubUpdater
 from .version import HUB_VERSION
-from .native_entry import UnixConnection, _load_bridged_app_runtime, page_request
-from .native_paths import (
-    WEBAPP_PROXY_SOCKET, _norm_uid, hub_log_dir, hub_log_settings_path, plugin_socket_path,
+from .native_entry import (
+    UnixConnection,
+    WEBAPP_PROXY_SOCKET,
+    _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
 )
 from .nvr_transport import relay as relay_media_stream, revoke_native_media
 from .web_apps import (
@@ -486,8 +487,8 @@ class HubWebServer(ThreadingHTTPServer):
                         or log_utils.configure_service_logger(
                             "hub",
                             root=installer.root,
-                            default_log_dir=hub_log_dir(installer.root),
-                            settings_path=hub_log_settings_path(installer.root),
+                            default_log_dir=native_entry.hub_log_dir(installer.root),
+                            settings_path=native_entry.hub_log_settings_path(installer.root),
                         )
                     )
                 )
@@ -2523,7 +2524,7 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
     def _handle_log_settings(self, *, mutate: bool) -> None:
         if not self._require_auth(mutate=mutate):
             return
-        path = hub_log_settings_path(self.hub_server.installer.root)
+        path = native_entry.hub_log_settings_path(self.hub_server.installer.root)
         if mutate:
             try:
                 body = self._read_strict_json_dict(max_bytes=1024, allowed_keys=set(log_utils.LOG_SETTINGS_DEFAULTS),
@@ -3910,8 +3911,8 @@ def main(argv: list[str] | None = None) -> int:
     hub_logger = log_utils.configure_service_logger(
         "hub",
         root=args.root,
-        default_log_dir=hub_log_dir(args.root),
-        settings_path=hub_log_settings_path(args.root),
+        default_log_dir=native_entry.hub_log_dir(args.root),
+        settings_path=native_entry.hub_log_settings_path(args.root),
     )
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,

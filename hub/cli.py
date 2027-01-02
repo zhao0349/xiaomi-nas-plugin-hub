@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import log_utils, native_paths
+from . import log_utils, native_entry
 from . import diagnostics_v2
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
@@ -217,15 +217,15 @@ def main(argv: list[str] | None = None) -> int:
             cli_logger = log_utils.configure_service_logger(
                 "hub-restore",
                 root=args.root,
-                default_log_dir=native_paths.hub_log_dir(args.root),
-                settings_path=native_paths.hub_log_settings_path(args.root),
+                default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
         elif args.command in ("install", "uninstall", "clean-data"):
             cli_logger = log_utils.configure_service_logger(
                 "hub",
                 root=args.root,
-                default_log_dir=native_paths.hub_log_dir(args.root),
-                settings_path=native_paths.hub_log_settings_path(args.root),
+                default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
 
         installer = HubInstaller(

@@ -29,10 +29,11 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from hub import deploy as deploy_mod, log_utils
+from hub import deploy as deploy_mod
+from hub import log_utils
+from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import page_request
-from hub.native_paths import hub_log_settings_path, plugin_socket_path
+from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import (
     BoundedRevocationStore,
@@ -881,7 +882,7 @@ class HubServerTest(unittest.TestCase):
                     self.assertEqual(json_request(open_fn, f"{update_url}/check", {}, headers=hdrs)[0], 404)
                     self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers=hdrs)[0], 404)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
-                    with deploy_mod._deploy_lock(nas_root):
+                    with _deploy_lock(nas_root):
                         status, conflict, _ = json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)
                         self.assertEqual((status, conflict["errorCode"]), (409, "DEPLOY_LOCKED"))
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)[0], 200)

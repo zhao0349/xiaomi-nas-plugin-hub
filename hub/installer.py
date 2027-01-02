@@ -35,7 +35,7 @@ from .manifest import (
     resolve_manifest_logging,
     validate_manifest,
 )
-from .native_paths import (
+from .native_entry import (
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
     hub_log_dir,

@@ -33,7 +33,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from . import log_utils, native_entry, native_paths
+from . import log_utils, native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
 from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
 from .registry import RegistryError, atomic_write_json
@@ -103,15 +103,6 @@ class DeployError(RuntimeError):
         self.code = code
         self.exit_code = exit_code
         self.details = details or {}
-
-
-def _deploy_logger(root: Path) -> logging.Logger:
-    return log_utils.configure_service_logger(
-        "hub-deploy",
-        root=root,
-        default_log_dir=native_paths.hub_log_dir(root),
-        settings_path=native_paths.hub_log_settings_path(root),
-    )
 
 
 def _normalize_user_id(user_id: str) -> tuple[str, str]:
@@ -902,7 +893,12 @@ def _execute_hub_deploy(
     if dry_run:
         return result_base
 
-    deploy_logger = _deploy_logger(resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1267,7 +1263,12 @@ def deploy_repair(
         _repair_runtime(resolved_root)
         return result
 
-    deploy_logger = _deploy_logger(resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1397,7 +1398,12 @@ def deploy_uninstall(
         check_withdrawal(managed_ids)
         return result
 
-    deploy_logger = _deploy_logger(resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1870,7 +1876,12 @@ def main(argv: list[str] | None = None) -> int:
     except DeployError as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = _deploy_logger(args.root)
+                err_logger = log_utils.configure_service_logger(
+                    "hub-deploy",
+                    root=args.root,
+                    default_log_dir=native_entry.hub_log_dir(args.root),
+                    settings_path=native_entry.hub_log_settings_path(args.root),
+                )
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,
@@ -1892,7 +1903,12 @@ def main(argv: list[str] | None = None) -> int:
     except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = _deploy_logger(args.root)
+                err_logger = log_utils.configure_service_logger(
+                    "hub-deploy",
+                    root=args.root,
+                    default_log_dir=native_entry.hub_log_dir(args.root),
+                    settings_path=native_entry.hub_log_settings_path(args.root),
+                )
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,
