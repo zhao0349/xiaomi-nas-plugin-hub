@@ -87,6 +87,7 @@ FRONTEND_FILES = frozenset(
         "scripts/check_picker_interactions.py",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
+        "tests/test_adapter_frontend_tooling.py",
         "tests/test_frontend_build_gate.py",
         "tsconfig.json",
         "vite.config.mts",

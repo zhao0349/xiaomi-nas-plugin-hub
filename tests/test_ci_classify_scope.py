@@ -147,6 +147,7 @@ class CiClassifyScopeTest(unittest.TestCase):
 
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
+            "tests/test_adapter_frontend_tooling.py",
             "tests/test_frontend_build_gate.py",
             "scripts/check_picker_interactions.py",
             "eslint.config.mjs",

@@ -279,13 +279,13 @@ class FrontendBuildGateTest(unittest.TestCase):
         discovered = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         expected = sorted(
             path.relative_to(REPO_ROOT).as_posix()
-            for path in (REPO_ROOT / "frontend" / "src").rglob("*.test.ts")
+            for path in _iter_frontend_source_files("*.test.ts", REPO_ROOT)
         )
-        self.assertTrue(expected, "Expected at least one frontend/src/**/*.test.ts file")
+        self.assertTrue(expected, "Expected at least one frontend/src or adapters/*/frontend *.test.ts file")
         self.assertEqual(
             discovered,
             expected,
-            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src/**/*.test.ts file",
+            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src and adapters/*/frontend *.test.ts file",
         )
 
     def test_form_controls_use_shared_primitives(self) -> None:
