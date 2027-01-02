@@ -1231,10 +1231,12 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const mcbRetry = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/retry-failed', {
       method: 'POST',
-      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+      bodyText: JSON.stringify({ taskId: 'task_demo_1', retryFailedOnly: true }),
     })
-  ).json()) as { ok: boolean; queued: boolean };
+  ).json()) as { ok: boolean; queued: boolean; mode?: string };
   assert.equal(mcbRetry.ok, true);
+  assert.equal(mcbRetry.queued, true);
+  assert.equal(mcbRetry.mode, 'retry_failed');
   // New dirPreset, mediaFilter cursor reset, xmpSidecar, verify & repair flows
   const mcbSaveFiltered = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
@@ -2195,8 +2197,41 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
       method: 'POST',
       bodyText: JSON.stringify({ provider: 'onedrive', name: '家庭 OneDrive', credential: '{}' }),
     })
-  ).json()) as { ok: boolean; connection: { url: string } };
+  ).json()) as { ok: boolean; connection: { id: string; url: string } };
   assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
+
+  // Deleting a connection referenced by an active task must return 409 CONNECTION_IN_USE with 0 changes
+  const deleteInUseRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'conn-home' }),
+  });
+  assert.equal(deleteInUseRes.status, 409);
+  const deleteInUseBody = (await deleteInUseRes.json()) as {
+    ok: boolean;
+    errorCode?: string;
+    error?: string;
+  };
+  assert.equal(deleteInUseBody.ok, false);
+  assert.equal(deleteInUseBody.errorCode, 'CONNECTION_IN_USE');
+  assert.match(deleteInUseBody.error ?? '', /先删除关联任务/);
+
+  // Deleting an unreferenced connection succeeds and removes it
+  const deleteFreeRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: oneDriveConn.connection.id }),
+  });
+  assert.equal(deleteFreeRes.status, 200);
+  const wdConnsAfterDelete = (await (
+    await router.handleFetch('/demo/webdav/api/connections')
+  ).json()) as { ok: boolean; connections: Array<{ id: string }> };
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === 'conn-home'),
+    true,
+  );
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === oneDriveConn.connection.id),
+    false,
+  );
 
   const wdTasksGet = await router.handleFetch('/demo/webdav/api/tasks');
   assert.equal(wdTasksGet.status, 200);

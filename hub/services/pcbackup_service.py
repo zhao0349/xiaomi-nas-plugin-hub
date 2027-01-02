@@ -2402,14 +2402,6 @@ class PcBackupBackend:
         if not dirty:
             self._session_dirty_parts.pop(session_id, None)
 
-    def _fsync_dirty_session_parts_locked(self, session_id: str) -> None:
-        """Ensure all buffered `.part` bytes for `session_id` hit stable media BEFORE persisting checkpoint offsets."""
-        dirty = self._session_dirty_parts.get(session_id)
-        if not dirty:
-            return
-        synced = self._fsync_part_paths(list(dirty))
-        self._discard_dirty_parts_locked(session_id, synced)
-
     def _detach_session_mem_locked(
         self,
         session_id: str,
@@ -2503,16 +2495,6 @@ class PcBackupBackend:
                     self._persist_locked()
                 except (OSError, SecurityBoundaryError):
                     pass
-
-    def _remove_session_artifacts_locked(
-        self,
-        session_id: str,
-        *,
-        nas_target_path: str | None = None,
-    ) -> None:
-        target_logical = self._detach_session_mem_locked(session_id, nas_target_path=nas_target_path)
-        cleaned = self._purge_session_disk_artifacts(session_id, target_logical)
-        self._record_staging_cleanup_result_locked(session_id, target_logical, cleaned)
 
     @classmethod
     def _locate_matching_tombstone_file(

@@ -103,6 +103,7 @@ export function useMenuKeyboard(
       view.removeEventListener('resize', schedule);
       view.visualViewport?.removeEventListener('resize', schedule);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- focusEdge reads wrap.current directly; effect is intentionally keyed on open and wrap.
   }, [open, wrap]);
 
   useEffect(() => {
@@ -131,6 +132,7 @@ export function useMenuKeyboard(
       doc.removeEventListener('pointerdown', outside, true);
       doc.defaultView?.removeEventListener('keydown', escape, true);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- trigger reads wrap.current directly; effect is intentionally keyed on open, setOpen, wrap, and layerId.
   }, [open, setOpen, wrap, layerId]);
 
   const close = () => {

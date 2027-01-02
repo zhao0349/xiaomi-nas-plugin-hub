@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { FolderBrowserModal, type FolderCreateSubfolderResponse } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import {
   SegmentedControl,
@@ -97,9 +97,9 @@ export const NvrWorkbench: React.FC = () => {
   const refreshCleanup = missingCleanup.refresh;
 
   // Camera CRUD modals & actions
+  const confirmAction = useConfirmAction();
   const [cameraModalOpen, setCameraModalOpen] = useState<boolean>(false);
   const [editingCamera, setEditingCamera] = useState<NvrCameraItem | null>(null);
-  const [deletingCamera, setDeletingCamera] = useState<NvrCameraItem | null>(null);
   const [cameraBusy, setCameraBusy] = useState<{
     id: string;
     action: 'recording' | 'audio' | 'reprobe' | 'delete';
@@ -305,10 +305,7 @@ export const NvrWorkbench: React.FC = () => {
     }
   };
 
-  const handleConfirmDeleteCamera = async () => {
-    const cam = deletingCamera;
-    if (!cam) return;
-    setDeletingCamera(null);
+  const handleConfirmDeleteCamera = async (cam: NvrCameraItem) => {
     if (!runtimeCtx) return;
     setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'delete' });
@@ -320,8 +317,9 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok) {
-        setCameraError(res.error || '删除摄像机失败');
-        return;
+        const errMsg = res.error?.trim() || '删除摄像机失败';
+        setCameraError(errMsg);
+        return { ok: false, error: errMsg };
       }
       applyStateMutation((prev) => ({
         ...prev,
@@ -552,7 +550,7 @@ export const NvrWorkbench: React.FC = () => {
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
           </div>
-          {cameraError ? (
+          {cameraError && !confirmAction.isOpen ? (
             <div className="hg-nvr-banner is-error" role="alert">
               {cameraError}
             </div>
@@ -663,7 +661,21 @@ export const NvrWorkbench: React.FC = () => {
                           disabled={busy}
                           onClick={(e) => {
                             deleteCameraTriggerRef.current = e.currentTarget;
-                            setDeletingCamera(cam);
+                            confirmAction.requestConfirm({
+                              modalId: 'nvr-delete-camera-modal',
+                              title: '确认删除摄像机',
+                              message: (
+                                <>
+                                  确认移除摄像机「{cam.name}」？删除后将停止该路推流与继续录像；
+                                  <strong>NAS 磁盘上已保存的历史录像文件不会被删除</strong>。
+                                </>
+                              ),
+                              confirmLabel: '确认删除配置',
+                              busyLabel: '正在删除…',
+                              triggerRef: deleteCameraTriggerRef,
+                              confirmTestId: 'nvr-confirm-delete-camera-btn',
+                              onConfirm: () => handleConfirmDeleteCamera(cam),
+                            });
                           }}
                         >
                           删除
@@ -731,33 +743,7 @@ export const NvrWorkbench: React.FC = () => {
       />
 
       {/* Confirm Delete Camera Modal */}
-      <HyperGlassModal
-        isOpen={Boolean(deletingCamera)}
-        modalId="nvr-delete-camera-modal"
-        title="确认删除摄像机"
-        triggerRef={deleteCameraTriggerRef}
-        onClose={() => setDeletingCamera(null)}
-        footer={({ onRequestClose }) => (
-          <div className="hg-nvr-modal-footer-right">
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              onClick={() => void handleConfirmDeleteCamera()}
-              data-testid="nvr-confirm-delete-camera-btn"
-            >
-              确认删除配置
-            </button>
-          </div>
-        )}
-      >
-        <p className="hg-field-hint">
-          确认移除摄像机「{deletingCamera?.name}」？删除后将停止该路推流与继续录像；
-          <strong>NAS 磁盘上已保存的历史录像文件不会被删除</strong>。
-        </p>
-      </HyperGlassModal>
+      <ConfirmActionModal {...confirmAction.modalProps} />
 
       {/* Folder Browser Modal for NVR专用目录 */}
       {folderModalOpen ? (
