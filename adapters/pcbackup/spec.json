@@ -19,6 +19,7 @@
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/security.py",
+    "hub/service_cli.py",
     "hub/services/pcbackup_service.py"
   ],
   "ui": "ui",

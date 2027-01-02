@@ -85,10 +85,13 @@ from ..security import (
     atomic_write_private_json,
     ensure_private_dir,
     is_forbidden_ssrf_ip,
-    load_native_access_and_proxy_token,
     read_private_json,
-    sigterm_shutdown_context,
     unwrap_ip_addresses,
+)
+from ..service_cli import (
+    build_service_cli_parser,
+    parse_service_cli_args,
+    run_service_servers,
 )
 
 try:
@@ -8841,15 +8844,11 @@ def run_dockerctl_cli(
     if raw_argv and raw_argv[0] == "host-privilege":
         return _run_host_privilege_cli(raw_argv[1:], euid_getter=_euid_getter)
 
-    parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party Docker Console")
-    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-dockerctl/http.sock").strip())
-    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
-    parser.add_argument(
-        "--state-dir",
-        type=Path,
-        default=Path(os.environ.get("STATE_DIR", "").strip() or "/data/backup/plugins/dockerctl/state"),
+    parser = build_service_cli_parser(
+        description="Xiaomi NAS First-Party Docker Console",
+        default_unix_socket="/run/xiaomi-dockerctl/http.sock",
+        default_state_dir="/data/backup/plugins/dockerctl/state",
+        default_ui_dir="/data/plugin/dockerctl/current/ui",
     )
     parser.add_argument(
         "--compose-dir",
@@ -8861,143 +8860,23 @@ def run_dockerctl_cli(
         type=Path,
         default=Path(os.environ.get("COMPOSE_BIN_DIR", "").strip() or "/data/plugin/dockerctl/bin"),
     )
-    parser.add_argument(
-        "--ui-dir",
-        type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/dockerctl/current/ui"),
-    )
-    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
-    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument("--native-access-file", type=Path, default=None)
-    _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
-    parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
-    parser.add_argument("--dev", action="store_true")
-    args = parser.parse_args(argv)
-    if args.port is None:
-        raw_port = os.environ.get("PLUG_PORT", "").strip()
-        if raw_port:
-            try:
-                args.port = int(raw_port)
-            except ValueError:
-                parser.error(f"Invalid PLUG_PORT environment value: {raw_port!r}")
-        else:
-            args.port = 9302
-    if not (0 <= int(args.port) <= 65535):
-        parser.error(f"Port out of range (0..65535): {args.port}")
-    args.unix_socket = str(args.unix_socket or "").strip()
-    os.umask(0o077)
-
-    raw_uid = (args.user_id or "").strip() or "u10001"
-    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-    effective_na = (
-        args.native_access_file
-        if args.native_access_file is not None
-        else (Path(_raw_na) if _raw_na else None)
-    )
-    admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=effective_na,
-        proxy_token_file=args.proxy_token_file,
-        owner_uid=owner_uid,
-        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
-    )
+    ctx = parse_service_cli_args(parser, argv, default_port=9302, port_env="PLUG_PORT")
+    args = ctx.args
 
     backend = DockerCtlBackend(
         state_dir=args.state_dir,
         compose_dir=args.compose_dir,
         compose_bin_dir=args.compose_bin_dir,
         pool_mount=args.pool_mount,
-        owner_id=owner_uid,
+        owner_id=ctx.owner_uid,
         docker_bin=args.docker_bin,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
     )
-
-    try:
-        with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
-            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-                unix_srv: DockerCtlHTTPServer | None = None
-                health_srv: DockerCtlHTTPServer | None = None
-                health_thread: threading.Thread | None = None
-                health_started = False
-                try:
-                    unix_srv = DockerCtlHTTPServer(
-                        args.unix_socket,
-                        backend=backend,
-                        ui_dir=args.ui_dir,
-                        user_id=owner_uid,
-                        admin_users=admin_users,
-                        dev=False,
-                        trusted_proxy=True,
-                        proxy_token=None,
-                        cgi_proxy_token=proxy_token,
-                        socket_group=args.socket_group,
-                        require_account_header=bool(admin_users is not None),
-                    )
-                    health_srv = DockerCtlHTTPServer(
-                        (args.host, args.port),
-                        backend=backend,
-                        ui_dir=args.ui_dir,
-                        user_id=owner_uid,
-                        dev=False,
-                        trusted_proxy=False,
-                        health_only=True,
-                    )
-                    health_thread = threading.Thread(
-                        target=health_srv.serve_forever,
-                        name="dockerctl-health",
-                        daemon=True,
-                    )
-                    health_thread.start()
-                    health_started = True
-                    register_active_server(unix_srv)
-                    if not stop_requested.is_set() or dispatched_box[0]:
-                        try:
-                            unix_srv.serve_forever()
-                        except KeyboardInterrupt:
-                            pass
-                finally:
-                    register_active_server(None)
-                    try:
-                        if unix_srv is not None:
-                            unix_srv.server_close()
-                    finally:
-                        try:
-                            if health_started and health_srv is not None:
-                                health_srv.shutdown()
-                        finally:
-                            try:
-                                if health_started and health_thread is not None:
-                                    health_thread.join(timeout=2.0)
-                            finally:
-                                if health_srv is not None:
-                                    health_srv.server_close()
-                return 0
-
-            srv: DockerCtlHTTPServer | None = None
-            try:
-                srv = DockerCtlHTTPServer(
-                    (args.host, args.port),
-                    backend=backend,
-                    ui_dir=args.ui_dir,
-                    user_id=owner_uid,
-                    admin_users=admin_users,
-                    dev=args.dev,
-                    trusted_proxy=bool(args.dev),
-                    proxy_token=None,
-                    cgi_proxy_token=None,
-                )
-                register_active_server(srv)
-                if not stop_requested.is_set() or dispatched_box[0]:
-                    try:
-                        srv.serve_forever()
-                    except KeyboardInterrupt:
-                        pass
-            finally:
-                register_active_server(None)
-                if srv is not None:
-                    srv.server_close()
-            return 0
-    finally:
-        backend.close()
+    return run_service_servers(
+        ctx,
+        backend=backend,
+        server_cls=DockerCtlHTTPServer,
+        health_thread_name="dockerctl-health",
+    )
