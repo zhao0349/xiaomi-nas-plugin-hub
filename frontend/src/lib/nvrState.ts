@@ -1,7 +1,7 @@
 import { formatByteSize } from './byteFormat';
+import { formatClockDuration } from './timeFormat';
 import type { FrontendHostChannel } from './navigation';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
-import { formatClockDuration } from './timeFormat';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrEngineStatus = 'stopped' | 'starting' | 'running' | 'failed';
@@ -591,7 +591,7 @@ export function isG711AudioCodec(codec: string | null | undefined): boolean {
   );
 }
 
-function isHevcVideoCodec(codec: string | null | undefined): boolean {
+export function isHevcVideoCodec(codec: string | null | undefined): boolean {
   const norm = String(codec ?? '').trim().toLowerCase();
   return norm === 'hevc' || norm === 'h265' || norm === 'h.265';
 }
@@ -635,7 +635,7 @@ export function hasConfiguredSubStream(camera: NvrCameraItem): boolean {
   return true;
 }
 
-function isStreamAudioAvailable(
+export function isStreamAudioAvailable(
   camera: NvrCameraItem,
   quality: 'main' | 'sub',
 ): boolean {
@@ -652,7 +652,7 @@ function isStreamAudioAvailable(
   return Boolean(probe.audioCodec);
 }
 
-function resolveInitialLiveQuality(
+export function resolveInitialLiveQuality(
   camera: NvrCameraItem,
   hostChannel: FrontendHostChannel,
   viewportWidth: number,

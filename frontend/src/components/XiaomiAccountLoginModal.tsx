@@ -387,7 +387,7 @@ export function XiaomiAccountLoginModal({
   );
 }
 
-function XiaomiLoginStatusBadge({ label }: { label: string }) {
+export function XiaomiLoginStatusBadge({ label }: { label: string }) {
   return (
     <span className="xiaomi-login-status-pill" role="status">
       {label}

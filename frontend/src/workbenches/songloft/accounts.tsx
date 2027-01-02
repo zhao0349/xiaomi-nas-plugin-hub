@@ -21,7 +21,6 @@ import {
   type PopupWindowHandle,
   type XiaomiLoginTab,
 } from '../../components/XiaomiAccountLoginModal';
-import { buildQrSvgPath } from '../../lib/commonUtils';
 import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
 import { encodeQrMatrix } from '../../lib/qrSvg';
 import {
@@ -75,7 +74,7 @@ export function SongloftLoginCode({
       fallback={matrix ? (
         <svg className="xiaomi-login-qr-img" viewBox={`-4 -4 ${matrix.length + 8} ${matrix.length + 8}`}
           aria-label="小米账号登录二维码" role="img" shapeRendering="crispEdges">
-          <path fill="#111" d={buildQrSvgPath(matrix)} />
+          <path fill="#111" d={matrix.flatMap((row, y) => row.map((on, x) => on ? `M${x} ${y}h1v1h-1z` : '')).join('')} />
         </svg>
       ) : null}
       placeholder={view.placeholder}

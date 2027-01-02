@@ -85,7 +85,7 @@ const VALID_STATUSES = new Set<NotificationStatus>([
   'notice',
 ]);
 
-const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
+export const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
 export const NOTIFICATION_ACTIVE_POLL_MS = 1200;
 export const NOTIFICATION_IDLE_POLL_MS = 15000;
 export const NOTIFICATION_HEARTBEAT_INTERVAL_MS = 20000;

@@ -236,7 +236,7 @@ function MobileNumberPicker(props: NumberPickerProps) {
   );
 }
 
-function useNvrNumberPicker() {
+export function useNvrNumberPicker() {
   return useMobilePicker() ? MobileNumberPicker : DesktopNumberPicker;
 }
 

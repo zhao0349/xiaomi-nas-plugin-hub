@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { ConfirmActionModal } from '../../components/ConfirmActionModal';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { LibraryManager, type Playlists } from './LibraryManager';
 import { resolveSelectedPlaylist } from './libraryState';
 import { TransportControls, type OtherPlayback, type PlayMode } from './TransportControls';
@@ -152,26 +152,25 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, spea
       playback={playing} onToggle={() => { void control('toggle'); }}
       toggling={current.pending?.name === 'toggle'}
       starting={current.pending?.name === 'play' ? current.pending.body : undefined} />
-    <ConfirmActionModal
-      isOpen={Boolean(current.takeoverPrompt)}
-      modalId="sl-takeover-confirm"
-      title="切换播放方式"
-      message={
-        current.takeoverPrompt
-          ? `${otherModeSummary(current.takeoverPrompt.otherPlayback)}。继续操作将切换为${local ? ' DLNA 播放' : '小米云播放'}并退出原有播放队列。`
-          : undefined
-      }
-      cancelLabel="取消"
-      confirmLabel="切换并接管"
-      busyLabel="正在切换…"
-      confirmButtonClassName="hg-btn hg-btn-primary"
-      busy={busy}
-      error={current.takeoverError || null}
-      errorTestId="sl-takeover-error"
-      onClose={current.dismissTakeover}
-      onConfirm={() => {
-        void current.confirmTakeover();
-      }}
-    />
+    {current.takeoverPrompt && (() => {
+      const promptOther = current.takeoverPrompt.otherPlayback;
+      return <HyperGlassModal isOpen modalId="sl-takeover-confirm" title="切换播放方式"
+        closeDisabled={busy} onClose={current.dismissTakeover}
+        footer={<>
+          <button type="button" className="hg-btn" disabled={busy} onClick={current.dismissTakeover}>取消</button>
+          <button type="button" className="hg-btn hg-btn-primary" disabled={busy} onClick={() => { void current.confirmTakeover(); }}>
+            {busy ? '正在切换…' : '切换并接管'}
+          </button>
+        </>}>
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <p style={{ margin: 0 }}>{otherModeSummary(promptOther)}。继续操作将切换为{local ? ' DLNA 播放' : '小米云播放'}并退出原有播放队列。</p>
+          {current.takeoverError ? (
+            <div role="alert" className="hg-modal-danger-box" data-testid="sl-takeover-error">
+              {current.takeoverError}
+            </div>
+          ) : null}
+        </div>
+      </HyperGlassModal>;
+    })()}
   </>;
 }

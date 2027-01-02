@@ -17,9 +17,7 @@ import { ProgressBar } from '../components/ProgressBar';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { WorkbenchListState } from '../components/WorkbenchListState';
 import { useToast } from '../components/NotificationCenterProvider';
-import { formatByteSize } from '../lib/byteFormat';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { formatUnixTimestamp } from '../lib/timeFormat';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
@@ -57,7 +55,7 @@ import {
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 
-const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
+export const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
 
 export function hasActivePcBackupJobs(
   jobs: ReadonlyArray<{
@@ -99,18 +97,28 @@ const DEFAULT_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
   filename: null,
 };
 
-const PCBACKUP_BYTE_FORMAT_OPTIONS = {
-  units: ['B', 'KB', 'MB', 'GB', 'TB'] as const,
-  invalidFallback: '0 B',
-  negativeHandling: 'clamp' as const,
-  decimals: 2,
-};
+function formatUnixTime(ts: number): string {
+  if (!ts || !Number.isFinite(ts)) {
+    return '尚未连接';
+  }
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch {
+    return String(ts);
+  }
+}
 
-const PCBACKUP_TIME_FORMAT_OPTIONS = {
-  style: 'locale' as const,
-  invalidFallback: '尚未连接',
-  onErrorFallback: (ts: number) => String(ts),
-};
+function formatBytesHuman(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = safe;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+}
 
 function formatVersionReason(reason: string): string {
   if (reason === 'deleted') return '删除前保留';
@@ -218,6 +226,8 @@ export const PcBackupWorkbench: React.FC = () => {
   const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [nowSec, setNowSec] = useState<number>(() => performance.now() / 1000);
 
+  const [revokeTargetDevice, setRevokeTargetDevice] = useState<PcBackupDeviceItem | null>(null);
+  const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
@@ -592,49 +602,34 @@ export const PcBackupWorkbench: React.FC = () => {
     toast('请手动全选下方配对串文本框并复制（当前宿主环境未开放自动剪贴板写入）。');
   };
 
-  const requestRevokeDevice = (target: PcBackupDeviceItem) => {
-    const targetLabel = deviceDisplayLabels.get(target.deviceId) ?? target.deviceName;
-    confirmAction.requestConfirm({
-      modalId: 'pcbackup-revoke-device-modal',
-      title: '吊销 Windows 电脑同步授权',
-      subtitle: targetLabel,
-      dialogTestId: 'pcbackup-revoke-device-dialog',
-      cancelLabel: '取消',
-      confirmLabel: '确认吊销此设备',
-      busyLabel: '正在吊销…',
-      confirmButtonClassName: 'hg-btn hg-btn-danger',
-      confirmTestId: 'pcbackup-confirm-revoke-device-btn',
-      errorTestId: 'pcbackup-revoke-error',
-      warning: (
-        <>
-          吊销后，该 Windows 电脑持有的设备令牌与进行中的未提交会话将立即失效，后续同步请求将被 NAS 拒绝；
-          <strong>已经提交写入到 NAS 存储池的历史备份文件将完整保留，不会被删除。</strong>
-        </>
-      ),
-      onConfirm: async () => {
-        if (mutationBusy) {
-          return { ok: false, silent: true };
-        }
-        const ctx = resolveWorkbenchRuntimeContext('pcbackup');
-        if (!ctx) {
-          return { ok: false, error: '当前未连接到 PC 备份服务端接口' };
-        }
-        setMutationBusy(true);
-        try {
-          const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/companion/devices/revoke', {
-            deviceId: target.deviceId,
-          });
-          if (!res.ok) {
-            return { ok: false, error: res.error || '吊销设备授权失败' };
-          }
-          await fetchLiveStatus();
-          toast(`已吊销电脑「${targetLabel}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
-          return { ok: true };
-        } finally {
-          setMutationBusy(false);
-        }
-      },
-    });
+  const handleConfirmRevokeDevice = async () => {
+    if (!revokeTargetDevice || mutationBusy) {
+      return;
+    }
+    const target = revokeTargetDevice;
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      setRevokeModalError('当前未连接到 PC 备份服务端接口');
+      return;
+    }
+    setMutationBusy(true);
+    setRevokeModalError(null);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/companion/devices/revoke', {
+        deviceId: target.deviceId,
+      });
+      if (!res.ok) {
+        setRevokeModalError(res.error || '吊销设备授权失败');
+        return;
+      }
+      setRevokeModalError(null);
+      setRevokeTargetDevice(null);
+      const targetLabel = deviceDisplayLabels.get(target.deviceId) ?? target.deviceName;
+      await fetchLiveStatus();
+      toast(`已吊销电脑「${targetLabel}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleCreateJob = async () => {
@@ -1154,7 +1149,10 @@ export const PcBackupWorkbench: React.FC = () => {
                           type="button"
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           disabled={mutationBusy}
-                          onClick={() => requestRevokeDevice(dev)}
+                          onClick={() => {
+                            setRevokeModalError(null);
+                            setRevokeTargetDevice(dev);
+                          }}
                           data-testid={`pcbackup-revoke-device-${dev.deviceId}`}
                         >
                           吊销授权
@@ -1164,7 +1162,7 @@ export const PcBackupWorkbench: React.FC = () => {
                   </div>
 
                   <div className="hg-dm-drive-meta">
-                    <span>最近心跳：{formatUnixTimestamp(dev.lastSeenAt)}</span>
+                    <span>最近心跳：{formatUnixTime(dev.lastSeenAt)}</span>
                     <span>·</span>
                     <span>本机已授权目录：{sources.filter((s) => !s.revoked).length} 个</span>
                   </div>
@@ -1628,7 +1626,7 @@ export const PcBackupWorkbench: React.FC = () => {
                   </span>
                   <span>·</span>
                   <span data-testid={`pcbackup-job-archive-usage-${job.id}`}>
-                    历史归档：{job.versionArchiveBytesText || formatByteSize(job.versionArchiveBytes ?? 0, PCBACKUP_BYTE_FORMAT_OPTIONS)}（{job.versionArchiveCount ?? 0} 个版本）
+                    历史归档：{job.versionArchiveBytesText || formatBytesHuman(job.versionArchiveBytes ?? 0)}（{job.versionArchiveCount ?? 0} 个版本）
                   </span>
                   <span>·</span>
                   <span>已传输：{job.transferredBytesText}</span>
@@ -1864,6 +1862,58 @@ export const PcBackupWorkbench: React.FC = () => {
         </div>
       </HyperGlassModal>
 
+      {/* Device Revocation Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={Boolean(revokeTargetDevice)}
+        modalId="pcbackup-revoke-device-modal"
+        title="吊销 Windows 电脑同步授权"
+        subtitle={
+          revokeTargetDevice
+            ? (deviceDisplayLabels.get(revokeTargetDevice.deviceId) ?? revokeTargetDevice.deviceName)
+            : undefined
+        }
+        closeDisabled={mutationBusy}
+        dialogTestId="pcbackup-revoke-device-dialog"
+        onClose={() => {
+          if (!mutationBusy) {
+            setRevokeModalError(null);
+            setRevokeTargetDevice(null);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy}
+              onClick={() => void handleConfirmRevokeDevice()}
+              data-testid="pcbackup-confirm-revoke-device-btn"
+            >
+              {mutationBusy ? '正在吊销…' : '确认吊销此设备'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <div className="hg-modal-danger-box">
+            吊销后，该 Windows 电脑持有的设备令牌与进行中的未提交会话将立即失效，后续同步请求将被 NAS 拒绝；
+            <strong>已经提交写入到 NAS 存储池的历史备份文件将完整保留，不会被删除。</strong>
+          </div>
+          {revokeModalError ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="pcbackup-revoke-error"
+            >
+              {revokeModalError}
+            </div>
+          ) : null}
+        </div>
+      </HyperGlassModal>
+
       {/* Retention Policy Settings Modal */}
       <HyperGlassModal
         isOpen={Boolean(retentionEditJob)}
@@ -1974,7 +2024,7 @@ export const PcBackupWorkbench: React.FC = () => {
         title="浏览与恢复备份文件"
         subtitle={
           restoreJob
-            ? `${restoreJob.pcName} · ${restoreJob.nasTargetPath} · 历史归档 ${restoreJob.versionArchiveBytesText || formatByteSize(restoreJob.versionArchiveBytes ?? 0, PCBACKUP_BYTE_FORMAT_OPTIONS)}`
+            ? `${restoreJob.pcName} · ${restoreJob.nasTargetPath} · 历史归档 ${restoreJob.versionArchiveBytesText || formatBytesHuman(restoreJob.versionArchiveBytes ?? 0)}`
             : undefined
         }
         size="wide"
@@ -2156,7 +2206,7 @@ export const PcBackupWorkbench: React.FC = () => {
                                 className="hg-tabular-nums"
                                 style={{ fontSize: 12, color: 'var(--text-muted)' }}
                               >
-                                {formatByteSize(entry.size, PCBACKUP_BYTE_FORMAT_OPTIONS)}
+                                {formatBytesHuman(entry.size)}
                               </span>
                               {!entry.deleted ? (
                                 <button
@@ -2216,7 +2266,7 @@ export const PcBackupWorkbench: React.FC = () => {
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <span className="hg-dm-status-pill hg-pill-ok">当前最新镜像</span>
                             <span className="hg-tabular-nums" style={{ fontSize: 12.5 }}>
-                              {formatByteSize(versionsData.current.size, PCBACKUP_BYTE_FORMAT_OPTIONS)} · {formatUnixTimestamp(versionsData.current.mtime, PCBACKUP_TIME_FORMAT_OPTIONS)}
+                              {formatBytesHuman(versionsData.current.size)} · {formatUnixTime(versionsData.current.mtime)}
                             </span>
                           </div>
                           <div className="hg-wb-actions" style={{ gap: 6 }}>
@@ -2274,7 +2324,7 @@ export const PcBackupWorkbench: React.FC = () => {
                                 {formatVersionReason(ver.reason)}
                               </span>
                               <span className="hg-tabular-nums" style={{ fontSize: 12.5 }}>
-                                {formatByteSize(ver.size, PCBACKUP_BYTE_FORMAT_OPTIONS)} · {formatUnixTimestamp(ver.archivedAt, PCBACKUP_TIME_FORMAT_OPTIONS)}
+                                {formatBytesHuman(ver.size)} · {formatUnixTime(ver.archivedAt)}
                               </span>
                             </div>
                             <div className="hg-wb-actions" style={{ gap: 6 }}>

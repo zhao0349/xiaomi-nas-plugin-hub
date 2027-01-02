@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ConfirmActionModal } from '../../components/ConfirmActionModal';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
@@ -145,30 +145,46 @@ export function MissingCleanupModal({ isOpen, cleanup, onClose, onStarted }: {
 }) {
   const running = cleanup.job?.status === 'running';
   return (
-    <ConfirmActionModal
+    <HyperGlassModal
       isOpen={isOpen}
       nested
       modalId="nvr-missing-warning"
       dialogTestId="nvr-missing-warning"
       title="清理整个录像库的失效记录？"
       triggerElementId="nvr-missing-open"
-      message="将跨全部摄像机和日期，只核对记录所在目录中是否有对应文件名。清除后，即使把同名原片放回原处，这条记录也不会恢复。"
-      cancelLabel="取消"
-      confirmLabel="确认清理"
-      busyLabel="清理中…"
-      confirmButtonClassName="hg-btn hg-btn-danger"
-      confirmDisabled={running}
-      busy={cleanup.busy}
-      error={cleanup.error || null}
-      confirmTestId="nvr-missing-confirm"
+      closeDisabled={cleanup.busy}
       onClose={onClose}
-      onConfirm={() => {
-        void (async () => {
-          if (await cleanup.start()) {
-            onStarted();
-          }
-        })();
-      }}
-    />
+      footer={({ onRequestClose }) => (
+        <>
+          <button type="button" className="hg-btn" disabled={cleanup.busy} onClick={onRequestClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="hg-btn hg-btn-danger"
+            disabled={cleanup.busy || running}
+            data-testid="nvr-missing-confirm"
+            onClick={async () => {
+              if (await cleanup.start()) {
+                onStarted();
+              }
+            }}
+          >
+            {cleanup.busy ? '清理中…' : '确认清理'}
+          </button>
+        </>
+      )}
+    >
+      <div className="hg-workbench-stack" style={{ gap: 12 }}>
+        <p style={{ margin: 0 }}>
+          将跨全部摄像机和日期，只核对记录所在目录中是否有对应文件名。清除后，即使把同名原片放回原处，这条记录也不会恢复。
+        </p>
+        {cleanup.error ? (
+          <div role="alert" className="hg-modal-danger-box">
+            {cleanup.error}
+          </div>
+        ) : null}
+      </div>
+    </HyperGlassModal>
   );
 }

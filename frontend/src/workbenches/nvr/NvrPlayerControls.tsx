@@ -129,6 +129,10 @@ const SPEED_HOVER_CLICK_GUARD_MS = 350;
 
 export const NVR_PLAYBACK_RATES = [0.5, 1, 2, 4] as const;
 
+export function formatMediaClock(rawSeconds: number): string {
+  return formatClockDuration(rawSeconds);
+}
+
 export function NvrPlayIcon({ size = 30 }: { size?: number } = {}) {
   return <HyperGlassIcon name="play" size={size} className="nvr-stage-play-icon" />;
 }
@@ -620,7 +624,7 @@ export function NvrPlayerControlBar({
           aria-valuemin={0}
           aria-valuemax={Math.floor(safeDuration)}
           aria-valuenow={Math.floor(displayTime)}
-          aria-valuetext={`${formatClockDuration(displayTime)} / ${formatClockDuration(safeDuration)}`}
+          aria-valuetext={`${formatMediaClock(displayTime)} / ${formatMediaClock(safeDuration)}`}
           aria-disabled={safeDuration <= 0}
           onPointerDown={handleTrackPointerDown}
           onPointerMove={handleTrackPointerMove}
@@ -655,7 +659,7 @@ export function NvrPlayerControlBar({
 
           {scrubber ? (
             <span className="nvr-player-time hg-tabular-nums">
-              {formatClockDuration(displayTime)} / {formatClockDuration(safeDuration)}
+              {formatMediaClock(displayTime)} / {formatMediaClock(safeDuration)}
             </span>
           ) : (
             config.leftSlot ?? null

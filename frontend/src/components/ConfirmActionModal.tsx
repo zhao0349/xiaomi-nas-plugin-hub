@@ -16,16 +16,11 @@ export interface ConfirmActionRequest {
   message?: React.ReactNode;
   info?: React.ReactNode;
   warning?: React.ReactNode;
-  warningVariant?: 'danger' | 'warn';
   confirmLabel: React.ReactNode;
   busyLabel?: React.ReactNode;
   cancelLabel?: string;
   cancelAutoFocus?: boolean;
   cancelButtonClassName?: string;
-  confirmButtonClassName?: string;
-  confirmDisabled?: boolean;
-  nested?: boolean;
-  ariaLabel?: string;
   closeAriaLabel?: string;
   triggerElementId?: string;
   triggerRef?: React.RefObject<HTMLElement | null>;
@@ -46,16 +41,11 @@ export interface ConfirmActionModalProps {
   message?: React.ReactNode;
   info?: React.ReactNode;
   warning?: React.ReactNode;
-  warningVariant?: 'danger' | 'warn';
   confirmLabel: React.ReactNode;
   busyLabel?: React.ReactNode;
   cancelLabel?: string;
   cancelAutoFocus?: boolean;
   cancelButtonClassName?: string;
-  confirmButtonClassName?: string;
-  confirmDisabled?: boolean;
-  nested?: boolean;
-  ariaLabel?: string;
   busy?: boolean;
   error?: string | null;
   triggerElementId?: string;
@@ -187,16 +177,11 @@ export function useConfirmAction(): UseConfirmActionResult {
     message: pending?.message,
     info: pending?.info,
     warning: pending?.warning,
-    warningVariant: pending?.warningVariant,
     confirmLabel: pending?.confirmLabel ?? '确认',
     busyLabel: pending?.busyLabel ?? '处理中…',
     cancelLabel: pending?.cancelLabel ?? '取消',
     cancelAutoFocus: pending?.cancelAutoFocus,
     cancelButtonClassName: pending?.cancelButtonClassName,
-    confirmButtonClassName: pending?.confirmButtonClassName,
-    confirmDisabled: pending?.confirmDisabled,
-    nested: pending?.nested,
-    ariaLabel: pending?.ariaLabel,
     busy,
     error,
     triggerElementId: pending?.triggerElementId,
@@ -233,16 +218,11 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   message,
   info,
   warning,
-  warningVariant = 'danger',
   confirmLabel,
   busyLabel = '处理中…',
   cancelLabel = '取消',
   cancelAutoFocus = false,
   cancelButtonClassName = 'hg-btn',
-  confirmButtonClassName = 'hg-btn hg-btn-danger-solid',
-  confirmDisabled = false,
-  nested = false,
-  ariaLabel,
   busy = false,
   error = null,
   triggerElementId,
@@ -260,11 +240,9 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   return (
     <HyperGlassModal
       isOpen={isOpen}
-      nested={nested}
       modalId={modalId}
       title={title}
       subtitle={subtitle}
-      ariaLabel={ariaLabel}
       triggerElementId={triggerElementId}
       triggerRef={triggerRef}
       closeDisabled={busy}
@@ -287,8 +265,8 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
           </button>
           <button
             type="button"
-            className={confirmButtonClassName}
-            disabled={busy || confirmDisabled}
+            className="hg-btn hg-btn-danger-solid"
+            disabled={busy}
             onClick={onConfirm}
             data-testid={confirmTestId}
           >
@@ -305,10 +283,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
           </div>
         ) : null}
         {warning ? (
-          <div
-            className={warningVariant === 'warn' ? 'hg-modal-warn-box' : 'hg-modal-danger-box'}
-            style={{ marginTop: 0 }}
-          >
+          <div className="hg-modal-danger-box" style={{ marginTop: 0 }}>
             {warning}
           </div>
         ) : null}

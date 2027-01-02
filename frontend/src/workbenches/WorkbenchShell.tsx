@@ -213,7 +213,7 @@ type GlobalWithRegistry = {
   proxyWindow?: GlobalWithRegistry;
 };
 
-function registerGlobalWorkbenchMount(
+export function registerGlobalWorkbenchMount(
   pluginId: StandaloneWorkbenchPluginId,
   mountFn: PluginUiMountFn,
 ): void {
@@ -272,7 +272,7 @@ export function isStandaloneWorkbenchDocument(doc?: Document | null): boolean {
   );
 }
 
-function createInlineWorkbenchMount(
+export function createInlineWorkbenchMount(
   meta: StandaloneWorkbenchMeta,
   renderWorkbench: () => React.ReactNode,
 ): PluginUiMountFn {

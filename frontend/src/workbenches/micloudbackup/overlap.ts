@@ -8,7 +8,7 @@ import {
   type MiCloudTaskType,
 } from './types';
 
-const SYSTEM_ALBUM_LABELS: Record<string, string> = {
+export const SYSTEM_ALBUM_LABELS: Record<string, string> = {
   '1': '相机',
   '2': '屏幕截图',
   '1000': '私密相册',

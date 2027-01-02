@@ -136,7 +136,7 @@ function tryPlayVideo(video: HTMLVideoElement): void {
   }
 }
 
-function computeLiveEdgeLagSeconds(video: Pick<HTMLMediaElement, 'buffered' | 'currentTime'>): number | null {
+export function computeLiveEdgeLagSeconds(video: Pick<HTMLMediaElement, 'buffered' | 'currentTime'>): number | null {
   try {
     if (!video.buffered || video.buffered.length === 0) {
       return null;

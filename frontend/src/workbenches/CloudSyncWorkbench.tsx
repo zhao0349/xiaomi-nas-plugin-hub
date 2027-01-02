@@ -19,8 +19,6 @@ import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
-import { formatCloudSyncBytes } from '../lib/byteFormat';
-import { buildQrSvgPath } from '../lib/commonUtils';
 import {
   CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
@@ -44,6 +42,7 @@ import {
   EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
   formatBackendUnavailableMessage,
+  formatCloudSyncBytes,
   formatCloudSyncTaskRuleSummary,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
@@ -72,7 +71,7 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 
-const CLOUDSYNC_TASK_POLL_INTERVAL_MS = 2500;
+export const CLOUDSYNC_TASK_POLL_INTERVAL_MS = 2500;
 
 export function hasActiveCloudSyncTasks(
   tasks: ReadonlyArray<{ status?: string }>,
@@ -132,6 +131,19 @@ const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
   download: '下载',
   bidirectional: '双向',
 };
+
+function buildQrSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = [];
+  for (let row = 0; row < matrix.length; row += 1) {
+    const line = matrix[row];
+    for (let col = 0; col < line.length; col += 1) {
+      if (line[col]) {
+        parts.push(`M${col} ${row}h1v1h-1z`);
+      }
+    }
+  }
+  return parts.join('');
+}
 
 function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
   return (

@@ -322,7 +322,7 @@ export function resolveDeviceManagerBasePath(
   return '';
 }
 
-function resolveDeviceManagerMarketPath(
+export function resolveDeviceManagerMarketPath(
   contextMarketPath?: string,
   basePath?: string,
   shadowHost?: ShadowRoot | HTMLElement | null,
@@ -397,7 +397,7 @@ export function resolveMetaToken(
   return '';
 }
 
-function buildApiUrl(basePath: string, relPath: string, assetBase?: string): string {
+export function buildApiUrl(basePath: string, relPath: string, assetBase?: string): string {
   const cleanRel = relPath.replace(/^\/+/, '');
   const resolvedPath = !basePath
     ? `./${cleanRel}`
@@ -994,7 +994,7 @@ export function resolveDeviceManagerSummaryValue(
   return '运行状态正常';
 }
 
-const DeviceManagerWorkbench: React.FC<{
+export const DeviceManagerWorkbench: React.FC<{
   context?: DeviceManagerMountContext;
 }> = ({ context }) => {
   const { resolvedTheme } = useTheme();
