@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { computeScrollTargetTop, prefersReducedMotion, scrollElementToTop } from '../lib/pickerState';
 import {
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   buildHostPrivilegeChallengeTriplet,
@@ -15,6 +12,9 @@ import {
   normalizeDockerHostPrivilegeChallenge,
   type DockerHostPrivilegeChallenge,
 } from '../lib/pluginWorkbenches';
+import { useChallengeCountdown } from '../lib/useChallengeCountdown';
+import { usePendingApprovalCountdown } from '../lib/usePendingApprovalCountdown';
+import { useWarningBannerReveal } from '../lib/useWarningBannerReveal';
 import {
   extractApiErrorCode,
   formatDeveloperModeExpiry,
@@ -69,8 +69,6 @@ export function useInstallDeveloperMode(request: Request) {
 
   const bannerRef = useRef<HTMLDivElement | null>(null);
   const [revealSeq, setRevealSeq] = useState(0);
-  const lastHandledRevealSeqRef = useRef(0);
-  const [bannerHighlighted, setBannerHighlighted] = useState(false);
 
   const fetchSeqRef = useRef(0);
   const inFlightSeqsRef = useRef<Set<number>>(new Set());
@@ -241,158 +239,30 @@ export function useInstallDeveloperMode(request: Request) {
     return () => controller.abort();
   }, [refresh]);
 
-  // Local 1-second visual countdown anchored to snapshot receivedAtMs + pendingRemainingSec
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      status?.state !== 'PENDING' ||
-      !status.pendingCode ||
-      pendingDeadlineMs === null
-    ) {
-      return undefined;
-    }
-    const activeCode = status.pendingCode;
-    const deadlineMs = pendingDeadlineMs;
-    let timerId: number | null = null;
-    const syncCountdown = () => {
-      const nextSec = computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs);
-      setPendingRemainingSec((prev) => (prev === nextSec ? prev : nextSec));
-      if (nextSec <= 0) {
-        if (timerId !== null) {
-          window.clearInterval(timerId);
-          timerId = null;
-        }
-        if (expiredSyncCodeRef.current !== activeCode) {
-          expiredSyncCodeRef.current = activeCode;
-          void refresh({ reason: 'expiry' });
-        }
-      }
-    };
-    syncCountdown();
-    if (computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs) > 0) {
-      timerId = window.setInterval(syncCountdown, 1000);
-    }
-    return () => {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-      }
-    };
-  }, [pendingDeadlineMs, refresh, status?.pendingCode, status?.state]);
-
-  // Low-frequency silent calibration (30s, paused when hidden) + throttled focus/visibility sync
-  const isPendingCountingDown =
-    status?.state === 'PENDING' &&
-    Boolean(status.pendingCode) &&
-    pendingDeadlineMs !== null &&
-    pendingRemainingSec > 0;
-  useEffect(() => {
-    if (typeof window === 'undefined' || !isPendingCountingDown) {
-      return undefined;
-    }
-    const maybeCalibrate = (minElapsedMs: number) => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      if (inFlightSeqsRef.current.size > 0) {
-        return;
-      }
-      if (Date.now() - lastSyncAtRef.current < minElapsedMs) {
-        return;
-      }
+  usePendingApprovalCountdown({
+    isPending: status?.state === 'PENDING',
+    pendingCode: status?.pendingCode,
+    pendingDeadlineMs,
+    pendingRemainingSec,
+    setPendingRemainingSec,
+    expiredSyncCodeRef,
+    inFlightSeqsRef,
+    lastSyncAtRef,
+    onExpire: () => {
+      void refresh({ reason: 'expiry' });
+    },
+    onSilentCalibrate: () => {
       void refresh({ reason: 'silent' });
-    };
-    const intervalId = window.setInterval(
-      () => maybeCalibrate(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS - 1000),
-      HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-    );
-    const handleVisibilityOrFocus = () => {
-      maybeCalibrate(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS);
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    }
-    window.addEventListener('focus', handleVisibilityOrFocus);
-    return () => {
-      window.clearInterval(intervalId);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      }
-      window.removeEventListener('focus', handleVisibilityOrFocus);
-    };
-  }, [isPendingCountingDown, refresh]);
+    },
+  });
 
-  // Smooth scroll + focus({ preventScroll: true }) + 1.2s arrival highlight inside .hg-modal-body
-  useEffect(() => {
-    if (
-      revealSeq <= 0 ||
-      revealSeq === lastHandledRevealSeqRef.current ||
-      status?.state !== 'PENDING' ||
-      action !== null ||
-      typeof window === 'undefined'
-    ) {
-      return undefined;
-    }
-    let cancelled = false;
-    let highlightTimer: number | null = null;
-    let cleanupAnimListener: (() => void) | null = null;
-    const rafId = window.requestAnimationFrame(() => {
-      if (cancelled) {
-        return;
-      }
-      const bannerEl = bannerRef.current;
-      if (!bannerEl) {
-        return;
-      }
-      lastHandledRevealSeqRef.current = revealSeq;
-      try {
-        bannerEl.focus({ preventScroll: true });
-      } catch {
-        // Do not fall back to parameterless focus(), which may cause an abrupt jump.
-      }
-      const reducedMotion = prefersReducedMotion();
-      const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
-      const scrollContainer = bannerEl.closest<HTMLElement>('.hg-modal-body');
-      if (scrollContainer) {
-        const targetTop = computeScrollTargetTop({
-          elementTop: bannerEl.getBoundingClientRect().top,
-          containerTop: scrollContainer.getBoundingClientRect().top,
-          currentScrollTop: scrollContainer.scrollTop,
-          stickyHeaderHeight: 0,
-          gapPx: 12,
-        });
-        scrollElementToTop(scrollContainer, targetTop, behavior);
-      }
-      if (!reducedMotion) {
-        setBannerHighlighted(true);
-        const finishHighlight = () => {
-          if (highlightTimer !== null) {
-            window.clearTimeout(highlightTimer);
-            highlightTimer = null;
-          }
-          cleanupAnimListener?.();
-          cleanupAnimListener = null;
-          setBannerHighlighted(false);
-        };
-        const onAnimEnd = (event: AnimationEvent) => {
-          if (event.target === bannerEl && event.animationName === 'hg-warn-banner-arrive') {
-            finishHighlight();
-          }
-        };
-        bannerEl.addEventListener('animationend', onAnimEnd);
-        cleanupAnimListener = () => bannerEl.removeEventListener('animationend', onAnimEnd);
-        highlightTimer = window.setTimeout(finishHighlight, 1350);
-      }
-    });
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
-      cleanupAnimListener?.();
-      if (highlightTimer !== null) {
-        window.clearTimeout(highlightTimer);
-      }
-      setBannerHighlighted(false);
-    };
-  }, [action, revealSeq, status?.state]);
+  const { highlighted: bannerHighlighted } = useWarningBannerReveal({
+    bannerRef,
+    revealSeq,
+    enabled: status?.state === 'PENDING' && action === null,
+    scrollContainerSelector: '.hg-modal-body',
+    gapPx: 12,
+  });
 
   const delay = challenge
     ? Math.max(
@@ -402,16 +272,20 @@ export function useInstallDeveloperMode(request: Request) {
           : HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
       )
     : 0;
-  const remaining = challenge ? computeChallengeRemainingSec(now, receivedAt + delay * 1000) : 0;
-  const expired = Boolean(challenge && now >= receivedAt + challenge.ttlSec * 1000);
+  const countdownEndMs = challenge ? receivedAt + delay * 1000 : 0;
+  const expireAtMs = challenge ? receivedAt + challenge.ttlSec * 1000 : 0;
+  const remaining = challenge ? computeChallengeRemainingSec(now, countdownEndMs) : 0;
+  const expired = Boolean(challenge && now >= expireAtMs);
 
-  useEffect(() => {
-    if (!action || !challenge || invalidated || expired) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(timer);
-  }, [action, challenge, expired, invalidated]);
+  useChallengeCountdown({
+    active: Boolean(action && challenge && !invalidated && !expired),
+    countdownEndMs,
+    expireAtMs,
+    intervalMs: 250,
+    immediate: false,
+    resetKey: challenge,
+    onTick: ({ nowMs }) => setNow(nowMs),
+  });
 
   const open = async () => {
     const current = statusRef.current;

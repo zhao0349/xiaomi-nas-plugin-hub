@@ -2,18 +2,11 @@ import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../../../frontend/src/lib/clipboard';
 import {
-  computeScrollTargetTop,
-  prefersReducedMotion,
-} from '../../../frontend/src/lib/pickerState';
-import {
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   buildHostPrivilegeChallengeTriplet,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
-  computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
   isHostPrivilegeChallengeInvalidatedError,
@@ -22,6 +15,12 @@ import {
   normalizeDockerHostPrivilegePayload,
   type DockerHostPrivilegeStatus,
 } from '../../../frontend/src/lib/pluginWorkbenches';
+import {
+  applyChallengeCountdownTick,
+  useChallengeCountdown,
+} from '../../../frontend/src/lib/useChallengeCountdown';
+import { usePendingApprovalCountdown } from '../../../frontend/src/lib/usePendingApprovalCountdown';
+import { useWarningBannerReveal } from '../../../frontend/src/lib/useWarningBannerReveal';
 import {
   formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
@@ -112,12 +111,21 @@ export function useHostPrivilegeWorkflow({
 
   const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
   const hostPrivBannerRef = useRef<HTMLDivElement | null>(null);
-  const lastHandledRevealSeqRef = useRef(0);
   const [hostPrivRevealSeq, setHostPrivRevealSeq] = useState(0);
-  const [hostPrivBannerHighlighted, setHostPrivBannerHighlighted] = useState(false);
   const [hostPrivRequestModal, setHostPrivRequestModal] = useState<HostPrivRequestModalState>(() =>
     createClosedRequestModalState(),
   );
+  const { highlighted: hostPrivBannerHighlighted, reset: resetHostPrivBannerReveal } =
+    useWarningBannerReveal({
+      bannerRef: hostPrivBannerRef,
+      revealSeq: hostPrivRevealSeq,
+      enabled: hostPrivilege?.state === 'PENDING' && !hostPrivRequestModal.open,
+      scrollContainerSelector: '[data-hg-scroll-container="true"]',
+      gapPx: 14,
+      stickyHeaderSelector: '.hg-topbar',
+      fallbackToWindow: true,
+      windowStickyHeaderRootSelector: '.hg-app-shell',
+    });
   const [hostPrivRevokeModal, setHostPrivRevokeModal] = useState<HostPrivRevokeModalState>(() =>
     createClosedRevokeModalState(),
   );
@@ -228,105 +236,47 @@ export function useHostPrivilegeWorkflow({
   };
 
   // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      !hostPrivRequestModal.open ||
-      hostPrivRequestModal.loading ||
-      !hostPrivRequestModal.challenge ||
-      hostPrivRequestModal.invalidated ||
-      hostPrivRequestModal.expired
-    ) {
-      return undefined;
-    }
-    const { countdownEndMs, expireAtMs } = hostPrivRequestModal;
-    const syncTick = () => {
-      const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
-      const nextExpired = nowMs >= expireAtMs;
-      setHostPrivRequestModal((prev) => {
-        if (!prev.open || prev.invalidated || prev.expired) {
-          return prev;
-        }
-        if (nextExpired) {
-          return {
-            ...prev,
-            expired: true,
-            countdownRemainingSec: 0,
-            error:
-              prev.error ??
-              '本次申请确认已超过 300 秒有效期，请求已自动作废，请关闭弹窗后重新发起申请。',
-          };
-        }
-        if (prev.countdownRemainingSec === nextCountdown) {
-          return prev;
-        }
-        return { ...prev, countdownRemainingSec: nextCountdown };
-      });
-    };
-    syncTick();
-    const timerId = window.setInterval(syncTick, 200);
-    return () => window.clearInterval(timerId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege request modal countdown effect deps; defer auth/security semantics to dedicated review.
-  }, [
-    hostPrivRequestModal.open,
-    hostPrivRequestModal.loading,
-    hostPrivRequestModal.challenge,
-    hostPrivRequestModal.countdownEndMs,
-    hostPrivRequestModal.expireAtMs,
-    hostPrivRequestModal.invalidated,
-    hostPrivRequestModal.expired,
-  ]);
+  useChallengeCountdown({
+    active:
+      hostPrivRequestModal.open &&
+      !hostPrivRequestModal.loading &&
+      Boolean(hostPrivRequestModal.challenge) &&
+      !hostPrivRequestModal.invalidated &&
+      !hostPrivRequestModal.expired,
+    countdownEndMs: hostPrivRequestModal.countdownEndMs,
+    expireAtMs: hostPrivRequestModal.expireAtMs,
+    resetKey: hostPrivRequestModal.challenge,
+    onTick: (tick) => {
+      setHostPrivRequestModal((prev) =>
+        applyChallengeCountdownTick(
+          prev,
+          tick,
+          '本次申请确认已超过 300 秒有效期，请求已自动作废，请关闭弹窗后重新发起申请。',
+        ),
+      );
+    },
+  });
 
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      !hostPrivRevokeModal.open ||
-      hostPrivRevokeModal.loading ||
-      !hostPrivRevokeModal.challenge ||
-      hostPrivRevokeModal.invalidated ||
-      hostPrivRevokeModal.expired
-    ) {
-      return undefined;
-    }
-    const { countdownEndMs, expireAtMs } = hostPrivRevokeModal;
-    const syncTick = () => {
-      const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
-      const nextExpired = nowMs >= expireAtMs;
-      setHostPrivRevokeModal((prev) => {
-        if (!prev.open || prev.invalidated || prev.expired) {
-          return prev;
-        }
-        if (nextExpired) {
-          return {
-            ...prev,
-            expired: true,
-            countdownRemainingSec: 0,
-            error:
-              prev.error ??
-              '本次确认已超过 300 秒有效期，操作凭证已作废，请关闭弹窗后重新打开。',
-          };
-        }
-        if (prev.countdownRemainingSec === nextCountdown) {
-          return prev;
-        }
-        return { ...prev, countdownRemainingSec: nextCountdown };
-      });
-    };
-    syncTick();
-    const timerId = window.setInterval(syncTick, 200);
-    return () => window.clearInterval(timerId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege revoke modal countdown effect deps; defer auth/security semantics to dedicated review.
-  }, [
-    hostPrivRevokeModal.open,
-    hostPrivRevokeModal.loading,
-    hostPrivRevokeModal.challenge,
-    hostPrivRevokeModal.countdownEndMs,
-    hostPrivRevokeModal.expireAtMs,
-    hostPrivRevokeModal.invalidated,
-    hostPrivRevokeModal.expired,
-  ]);
+  useChallengeCountdown({
+    active:
+      hostPrivRevokeModal.open &&
+      !hostPrivRevokeModal.loading &&
+      Boolean(hostPrivRevokeModal.challenge) &&
+      !hostPrivRevokeModal.invalidated &&
+      !hostPrivRevokeModal.expired,
+    countdownEndMs: hostPrivRevokeModal.countdownEndMs,
+    expireAtMs: hostPrivRevokeModal.expireAtMs,
+    resetKey: hostPrivRevokeModal.challenge,
+    onTick: (tick) => {
+      setHostPrivRevokeModal((prev) =>
+        applyChallengeCountdownTick(
+          prev,
+          tick,
+          '本次确认已超过 300 秒有效期，操作凭证已作废，请关闭弹窗后重新打开。',
+        ),
+      );
+    },
+  });
 
   const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {
     if (isHostPrivilegeStateConflict(errorCode)) {
@@ -334,90 +284,22 @@ export function useHostPrivilegeWorkflow({
     }
   };
 
-  // Local 1-second visual countdown anchored to snapshot receivedAtMs + pendingRemainingSec (zero network ticks)
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      hostPrivilege?.state !== 'PENDING' ||
-      !hostPrivilege.pendingCode ||
-      hostPrivPendingDeadlineMs === null
-    ) {
-      return undefined;
-    }
-    const activeCode = hostPrivilege.pendingCode;
-    const deadlineMs = hostPrivPendingDeadlineMs;
-    let timerId: number | null = null;
-    const syncCountdown = () => {
-      const nextSec = computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs);
-      setHostPrivPendingRemainingSec((prev) => (prev === nextSec ? prev : nextSec));
-      if (nextSec <= 0) {
-        if (timerId !== null) {
-          window.clearInterval(timerId);
-          timerId = null;
-        }
-        if (hostPrivExpiredSyncCodeRef.current !== activeCode) {
-          hostPrivExpiredSyncCodeRef.current = activeCode;
-          void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'expiry' });
-        }
-      }
-    };
-    syncCountdown();
-    if (computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs) > 0) {
-      timerId = window.setInterval(syncCountdown, 1000);
-    }
-    return () => {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-      }
-    };
-  }, [
-    fetchHostPrivilegeStatus,
-    hostPrivPendingDeadlineMs,
-    hostPrivilege?.pendingCode,
-    hostPrivilege?.state,
-  ]);
-
-  // Low-frequency periodic calibration (30s, paused while hidden) + throttled focus sync
-  const isPendingCountingDown =
-    hostPrivilege?.state === 'PENDING' &&
-    Boolean(hostPrivilege.pendingCode) &&
-    hostPrivPendingDeadlineMs !== null &&
-    hostPrivPendingRemainingSec > 0;
-  useEffect(() => {
-    if (typeof window === 'undefined' || !isPendingCountingDown) {
-      return undefined;
-    }
-    const maybeCalibrate = (minElapsedMs: number) => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      if (hostPrivInFlightSeqsRef.current.size > 0) {
-        return;
-      }
-      if (Date.now() - hostPrivLastSyncAtRef.current < minElapsedMs) {
-        return;
-      }
+  usePendingApprovalCountdown({
+    isPending: hostPrivilege?.state === 'PENDING',
+    pendingCode: hostPrivilege?.pendingCode,
+    pendingDeadlineMs: hostPrivPendingDeadlineMs,
+    pendingRemainingSec: hostPrivPendingRemainingSec,
+    setPendingRemainingSec: setHostPrivPendingRemainingSec,
+    expiredSyncCodeRef: hostPrivExpiredSyncCodeRef,
+    inFlightSeqsRef: hostPrivInFlightSeqsRef,
+    lastSyncAtRef: hostPrivLastSyncAtRef,
+    onExpire: () => {
+      void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'expiry' });
+    },
+    onSilentCalibrate: () => {
       void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'silent' });
-    };
-    const intervalId = window.setInterval(
-      () => maybeCalibrate(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS - 1000),
-      HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-    );
-    const handleVisibilityOrFocus = () => {
-      maybeCalibrate(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS);
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    }
-    window.addEventListener('focus', handleVisibilityOrFocus);
-    return () => {
-      window.clearInterval(intervalId);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      }
-      window.removeEventListener('focus', handleVisibilityOrFocus);
-    };
-  }, [fetchHostPrivilegeStatus, isPendingCountingDown]);
+    },
+  });
 
   const handleOpenHostPrivilegeRequestModal = async () => {
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -649,115 +531,6 @@ export function useHostPrivilegeWorkflow({
     }
   };
 
-  useEffect(() => {
-    if (
-      hostPrivRevealSeq <= 0 ||
-      hostPrivRevealSeq === lastHandledRevealSeqRef.current ||
-      hostPrivilege?.state !== 'PENDING' ||
-      hostPrivRequestModal.open ||
-      typeof window === 'undefined'
-    ) {
-      return undefined;
-    }
-    let cancelled = false;
-    let highlightTimer: number | null = null;
-    let cleanupAnimListener: (() => void) | null = null;
-    const rafId = window.requestAnimationFrame(() => {
-      if (cancelled) {
-        return;
-      }
-      const bannerEl = hostPrivBannerRef.current;
-      if (!bannerEl) {
-        return;
-      }
-      lastHandledRevealSeqRef.current = hostPrivRevealSeq;
-      try {
-        bannerEl.focus({ preventScroll: true });
-      } catch {
-        // Do not fall back to parameterless focus(), which would force a native jump scroll.
-      }
-      const reducedMotion = prefersReducedMotion();
-      const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
-      const measureStickyTopbarHeight = (root: HTMLElement | null): number => {
-        const topbar = root?.querySelector<HTMLElement>('.hg-topbar');
-        if (!topbar) {
-          return 0;
-        }
-        const pos = window.getComputedStyle?.(topbar)?.position;
-        if (pos && pos !== 'sticky' && pos !== 'fixed') {
-          return 0;
-        }
-        return topbar.getBoundingClientRect().height;
-      };
-      const scrollContainer = bannerEl.closest<HTMLElement>('[data-hg-scroll-container="true"]');
-      if (scrollContainer) {
-        const containerTop = scrollContainer.getBoundingClientRect().top;
-        const targetTop = computeScrollTargetTop({
-          elementTop: bannerEl.getBoundingClientRect().top,
-          containerTop,
-          currentScrollTop: scrollContainer.scrollTop,
-          stickyHeaderHeight: measureStickyTopbarHeight(scrollContainer),
-          gapPx: 14,
-        });
-        if (typeof scrollContainer.scrollTo === 'function') {
-          try {
-            scrollContainer.scrollTo({ top: targetTop, behavior });
-          } catch {
-            scrollContainer.scrollTop = targetTop;
-          }
-        } else {
-          scrollContainer.scrollTop = targetTop;
-        }
-      } else {
-        const currentY =
-          window.scrollY ?? window.pageYOffset ?? document.documentElement?.scrollTop ?? 0;
-        const targetTop = computeScrollTargetTop({
-          elementTop: bannerEl.getBoundingClientRect().top,
-          containerTop: 0,
-          currentScrollTop: currentY,
-          stickyHeaderHeight: measureStickyTopbarHeight(
-            bannerEl.closest<HTMLElement>('.hg-app-shell'),
-          ),
-          gapPx: 14,
-        });
-        try {
-          window.scrollTo({ top: targetTop, behavior });
-        } catch {
-          window.scrollTo(0, targetTop);
-        }
-      }
-      if (!reducedMotion) {
-        setHostPrivBannerHighlighted(true);
-        const finishHighlight = () => {
-          if (highlightTimer !== null) {
-            window.clearTimeout(highlightTimer);
-            highlightTimer = null;
-          }
-          cleanupAnimListener?.();
-          cleanupAnimListener = null;
-          setHostPrivBannerHighlighted(false);
-        };
-        const onAnimEnd = (event: AnimationEvent) => {
-          if (event.target === bannerEl && event.animationName === 'hg-warn-banner-arrive') {
-            finishHighlight();
-          }
-        };
-        bannerEl.addEventListener('animationend', onAnimEnd);
-        cleanupAnimListener = () => bannerEl.removeEventListener('animationend', onAnimEnd);
-        highlightTimer = window.setTimeout(finishHighlight, 1350);
-      }
-    });
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
-      cleanupAnimListener?.();
-      if (highlightTimer !== null) {
-        window.clearTimeout(highlightTimer);
-      }
-      setHostPrivBannerHighlighted(false);
-    };
-  }, [hostPrivRevealSeq, hostPrivilege?.state, hostPrivRequestModal.open]);
-
   const handleOpenHostPrivilegeRevokeModal = async (triggerElementId?: string) => {
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
@@ -926,12 +699,11 @@ export function useHostPrivilegeWorkflow({
       hostPrivInFlightSeqsRef.current.clear();
       setHostPrivSyncUiMode('idle');
       setHostPrivPanelOpen(false);
-      lastHandledRevealSeqRef.current = 0;
+      resetHostPrivBannerReveal();
       setHostPrivRevealSeq(0);
-      setHostPrivBannerHighlighted(false);
       setHostPrivConfirm(null);
     },
-    [applyHostPrivilegeSnapshot],
+    [applyHostPrivilegeSnapshot, resetHostPrivBannerReveal],
   );
 
   return {
