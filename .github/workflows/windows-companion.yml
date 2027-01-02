@@ -160,7 +160,7 @@ jobs:
       - name: Run companion unit and live TLS E2E tests on Windows
         if: ${{ success() && !cancelled() }}
         run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py -v
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest discover -s tests/pcbackup -p "test_companion_*.py" -v
 
       - name: Check SDK OpenSSL fallback paths on Windows
         if: ${{ success() && !cancelled() }}

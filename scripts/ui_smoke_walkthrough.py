@@ -42,7 +42,7 @@ from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend,
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
@@ -1732,7 +1732,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
         dk_notifier = HubNotificationReporter("dockerctl", "Docker 控制台", tcp_address=notif_addr)
         notif_reporters.append(dk_notifier)
         dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0, notification_reporter=dk_notifier), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
-        pcb_b = PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
+        pcb_b = pcb.PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
         pairing_doc = pcb_b.create_pairing(nas_url="https://127.0.0.1:18443", cert_sha256="b" * 64, label="Smoke")
         import base64 as _b64
         pair_code = json.loads(_b64.urlsafe_b64decode(pairing_doc["pairingBundle"].split(":", 1)[1] + "===").decode())["pairCode"]
@@ -1742,7 +1742,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             authorized_sources=[{"sourceId": "src-studio", "displayName": "Workspace", "displayPath": r"D:\Workspace", "available": True, "revoked": False}],
         )
         pcb_b.create_job(device_id=exch_doc["deviceId"], source_id="src-studio", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
-        pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
+        pcb_srv = pcb.PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
         finish_webdav_copy = threading.Event()
 
         def walkthrough_rclone(_binary, args, **_kwargs):

@@ -39,7 +39,7 @@ from hub.services.cloudsync_service import CloudSyncBackend
 from hub.services.dockerctl_service import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from hub.services.nvr_service import NvrHTTPServer
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from hub.services.webdav_service import WebdavBackend
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 from hub.version import HUB_VERSION, parse_version
@@ -856,11 +856,11 @@ class PluginHealthzContractTests(unittest.TestCase):
             # PcBackup: heartbeat does not bump lastUserActivityAt; active transfer call sets deferUpdate.
             pool = root / "nas/pool0"
             (pool / "u10001/data").mkdir(parents=True)
-            pc_backend = PcBackupBackend(state_dir=root / "pcb-state", pool_mount=pool, owner_id="u10001")
+            pc_backend = pcb.PcBackupBackend(state_dir=root / "pcb-state", pool_mount=pool, owner_id="u10001")
             self.assertEqual(pc_backend.update_readiness(), (False, ""))
             pc_sock = root / "run/xiaomi-pcbackup/http.sock"
             pc_sock.parent.mkdir(parents=True)
-            pc_srv = PcBackupHTTPServer(
+            pc_srv = pcb.PcBackupHTTPServer(
                 pc_sock,
                 backend=pc_backend,
                 ui_dir=ui_dir,
