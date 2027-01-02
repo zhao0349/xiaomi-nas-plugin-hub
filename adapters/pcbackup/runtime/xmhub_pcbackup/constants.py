@@ -267,4 +267,3 @@ def _tracked_transfer_call(fn: Callable[..., Any]) -> Callable[..., Any]:
                     self._last_transfer_activity_by_job[job_id] = now_end
 
     return wrapper
-
