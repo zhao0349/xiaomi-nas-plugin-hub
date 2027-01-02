@@ -16,6 +16,11 @@ import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
 
+from tests.helpers.frontend_gate_runner import (
+    run_concurrent_frontend_checks,
+    run_picker_interactions as _run_picker_interactions,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STANDALONE_WORKBENCH_PLUGIN_IDS = (
     "songloft",
@@ -224,24 +229,19 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
-        # Run ESLint, unit tests, and the production build (which runs tsc --noEmit before bundling).
-        for task in ("lint", "test:unit", "build"):
-            subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
-
-        nvr_chunks_after = _collect_nvr_chunks()
-        self.assertEqual(
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
-            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        # Run ESLint, TypeScript typecheck, unit tests, and Vite bundling (+ freshness / opt-in picker) concurrently.
+        _, failure_message = run_concurrent_frontend_checks(
+            repo_root=REPO_ROOT,
+            npm_bin=npm_bin,
+            build_env=build_env,
+            collect_nvr_chunks=_collect_nvr_chunks,
+            nvr_chunks_before=nvr_chunks_before,
+            hashes_before=hashes_before,
+            sha256_fn=_sha256,
+            include_picker=_run_picker_interactions(),
         )
-
-        for path, digest_before in hashes_before.items():
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            self.assertEqual(
-                _sha256(path),
-                digest_before,
-                f"{rel} is out of sync with frontend/src; run 'npm run build'",
-            )
+        if failure_message:
+            self.fail(failure_message)
 
     def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
         if _skip_frontend_build_gate():
