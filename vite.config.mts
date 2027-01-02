@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { buildSync } from "esbuild";
+import { buildSync, transformSync } from "esbuild";
 import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -176,9 +176,10 @@ export default defineConfig({
         }
 
         // Add market-only styles after copying shared styles to each workbench.
-        for (const file of ["HubAboutDialog.css", "UpdateCenterDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
+        for (const file of ["HubStore.css", "HubAboutDialog.css", "UpdateCenterDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
-          fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
+          const minified = transformSync(css, { loader: "css", minify: true }).code;
+          fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified.replace(/\r\n/g, "\n"));
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
         versionDirectAssets(hubOutDir, ["theme-init.js", "navigation.js", "app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
@@ -197,7 +198,7 @@ export default defineConfig({
     outDir: path.resolve(__dirname, "hub/web"),
     emptyOutDir: false,
     cssCodeSplit: false,
-    cssMinify: false,
+    cssMinify: true,
     minify: "esbuild",
     rollupOptions: {
       input: path.resolve(__dirname, "frontend/src/main.tsx"),
