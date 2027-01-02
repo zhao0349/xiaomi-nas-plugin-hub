@@ -393,19 +393,31 @@ class CiClassifyScopeTest(unittest.TestCase):
             )
 
     def test_skip_frontend_build_gate_env_gates_only_node_tests(self) -> None:
-        from tests.test_frontend_build_gate import _skip_frontend_build_gate
+        from tests.test_frontend_build_gate import _run_picker_interactions, _skip_frontend_build_gate
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SKIP_FRONTEND_BUILD_GATE", None)
+            os.environ.pop("RUN_PICKER_INTERACTIONS", None)
             self.assertFalse(_skip_frontend_build_gate())
+            self.assertFalse(_run_picker_interactions())
 
         for val in ("1", "true", "TRUE", "yes"):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertTrue(_skip_frontend_build_gate())
+                self.assertTrue(_run_picker_interactions())
 
         for val in ("0", "false", ""):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertFalse(_skip_frontend_build_gate())
+                self.assertFalse(_run_picker_interactions())
 
     def test_ci_workflow_wires_shard1_static_frontend_checks_when_frontend_skipped(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -419,8 +431,19 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
-        # Picker checks run in verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
-        self.assertIn("python3 -X utf8 scripts/check_picker_interactions.py", ci_text)
+        # Picker checks run concurrently inside verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
+        verify_frontend_match = re.search(
+            r"^  verify-frontend:\n(.*?)(?=^  \S|\Z)",
+            ci_text,
+            flags=re.M | re.S,
+        )
+        self.assertIsNotNone(verify_frontend_match, "Could not locate verify-frontend job in ci.yml")
+        assert verify_frontend_match is not None
+        verify_frontend_block = verify_frontend_match.group(1)
+        self.assertIn('RUN_PICKER_INTERACTIONS: "1"', verify_frontend_block)
+        self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", verify_frontend_block)
+        gate_text = (REPO_ROOT / "tests" / "test_frontend_build_gate.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/check_picker_interactions.py", gate_text)
         self.assertIn("--capture-screenshots", ci_text)
         ui_smoke_match = re.search(
             r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",

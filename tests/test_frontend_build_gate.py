@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -75,6 +79,51 @@ def _skip_frontend_build_gate() -> bool:
         "true",
         "yes",
     }
+
+
+def _run_picker_interactions() -> bool:
+    return os.environ.get("RUN_PICKER_INTERACTIONS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+@dataclass(frozen=True)
+class _CheckResult:
+    label: str
+    returncode: int
+    duration_s: float
+    output: str
+
+
+def _run_buffered_command(label: str, cmd: list[str], *, env: dict[str, str]) -> _CheckResult:
+    started = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    duration_s = time.monotonic() - started
+    return _CheckResult(
+        label=label,
+        returncode=proc.returncode,
+        duration_s=duration_s,
+        output=proc.stdout or "",
+    )
+
+
+def _format_check_report(result: _CheckResult) -> str:
+    status = "PASS" if result.returncode == 0 else "FAIL"
+    header = f"=== [{status}] {result.label} (exit={result.returncode}, {result.duration_s:.2f}s) ==="
+    body = result.output.rstrip()
+    return f"{header}\n{body}" if body else header
 
 
 def _build_node_env() -> dict[str, str]:
@@ -148,24 +197,98 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
-        # Run ESLint, unit tests, and the production build (which runs tsc --noEmit before bundling).
-        for task in ("lint", "test:unit", "build"):
-            subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
+        include_picker = _run_picker_interactions()
 
-        nvr_chunks_after = _collect_nvr_chunks()
-        self.assertEqual(
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
-            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
-        )
-
-        for path, digest_before in hashes_before.items():
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            self.assertEqual(
-                _sha256(path),
-                digest_before,
-                f"{rel} is out of sync with frontend/src; run 'npm run build'",
+        def _run_build_and_post_checks() -> list[_CheckResult]:
+            chain_results: list[_CheckResult] = []
+            build_result = _run_buffered_command(
+                "npm run build:bundle",
+                [npm_bin, "run", "build:bundle"],
+                env=build_env,
             )
+            chain_results.append(build_result)
+            if build_result.returncode != 0:
+                return chain_results
+
+            freshness_started = time.monotonic()
+            freshness_errors: list[str] = []
+            nvr_chunks_after = _collect_nvr_chunks()
+            after_rel = [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after]
+            before_rel = [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before]
+            if after_rel != before_rel:
+                freshness_errors.append(
+                    "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; "
+                    f"run 'npm run build' (before={before_rel}, after={after_rel})"
+                )
+            for path, digest_before in hashes_before.items():
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                digest_after = _sha256(path)
+                if digest_after != digest_before:
+                    freshness_errors.append(
+                        f"{rel} is out of sync with frontend/src; run 'npm run build'"
+                    )
+            freshness_duration = time.monotonic() - freshness_started
+            chain_results.append(
+                _CheckResult(
+                    label="bundle freshness",
+                    returncode=1 if freshness_errors else 0,
+                    duration_s=freshness_duration,
+                    output="\n".join(freshness_errors)
+                    if freshness_errors
+                    else f"Verified {len(hashes_before)} tracked bundle files and {len(nvr_chunks_after)} NVR chunks.",
+                )
+            )
+
+            if include_picker:
+                chain_results.append(
+                    _run_buffered_command(
+                        "scripts/check_picker_interactions.py",
+                        [sys.executable, "-X", "utf8", "scripts/check_picker_interactions.py"],
+                        env=build_env,
+                    )
+                )
+            return chain_results
+
+        # Run ESLint, TypeScript typecheck, unit tests, and Vite bundling (+ freshness / picker) concurrently.
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            lint_future = executor.submit(
+                _run_buffered_command,
+                "npm run lint",
+                [npm_bin, "run", "lint"],
+                env=build_env,
+            )
+            typecheck_future = executor.submit(
+                _run_buffered_command,
+                "npm run typecheck",
+                [npm_bin, "run", "typecheck"],
+                env=build_env,
+            )
+            unit_future = executor.submit(
+                _run_buffered_command,
+                "npm run test:unit",
+                [npm_bin, "run", "test:unit"],
+                env=build_env,
+            )
+            build_chain_future = executor.submit(_run_build_and_post_checks)
+
+            results: list[_CheckResult] = [
+                lint_future.result(),
+                typecheck_future.result(),
+                unit_future.result(),
+                *build_chain_future.result(),
+            ]
+
+        for result in results:
+            print(_format_check_report(result), flush=True)
+
+        failures = [result for result in results if result.returncode != 0]
+        if failures:
+            summary = ", ".join(
+                f"{result.label} (exit={result.returncode}, {result.duration_s:.2f}s)"
+                for result in failures
+            )
+            details = "\n\n".join(_format_check_report(result) for result in failures)
+            self.fail(f"Frontend verification checks failed: {summary}\n\n{details}")
 
     def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
         if _skip_frontend_build_gate():
