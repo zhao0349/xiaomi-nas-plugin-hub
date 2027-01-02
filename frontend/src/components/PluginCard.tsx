@@ -10,7 +10,7 @@ import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { PluginInstallButton } from './PluginInstallButton';
 import { SrOnly } from './SrOnly';
 import type { OperationSnapshot } from '../lib/operationState';
-import type { ToastOptions, ToastTone } from '../lib/notificationCenter';
+import type { ToastOptions, ToastTone } from '../lib/toastController';
 
 export type PluginCardBusyAction =
   | 'install'

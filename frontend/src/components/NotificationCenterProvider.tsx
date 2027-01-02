@@ -11,23 +11,27 @@ import {
   NOTIFICATION_ACTIVE_POLL_MS,
   NOTIFICATION_HEARTBEAT_INTERVAL_MS,
   NOTIFICATION_IDLE_POLL_MS,
-  NotificationSyncController,
-  ToastAutoDismissController,
-  bindGlobalToastHandler,
-  createNotificationBroadcastChannel,
-  getToastAnnouncementPoliteness,
   isNotificationActive,
-  resolveToastDurationMs,
   summarizeNotifications,
-  type GlobalToastHost,
-  type LiveAnnouncementPoliteness,
   type NotificationItem,
   type NotificationPublishInput,
-  type NotificationPublishResult,
   type NotificationSummary,
+} from '../lib/notificationCenter';
+import {
+  NotificationSyncController,
+  createNotificationBroadcastChannel,
+  type NotificationPublishResult,
+} from '../lib/notificationSyncController';
+import {
+  ToastAutoDismissController,
+  bindGlobalToastHandler,
+  getToastAnnouncementPoliteness,
+  resolveToastDurationMs,
+  type GlobalToastHost,
+  type LiveAnnouncementPoliteness,
   type ToastOptions,
   type ToastTone,
-} from '../lib/notificationCenter';
+} from '../lib/toastController';
 import { NotificationClient, type NotificationHeaderBuilder } from '../lib/notificationClient';
 import { ToastBanner } from './ToastBanner';
 
