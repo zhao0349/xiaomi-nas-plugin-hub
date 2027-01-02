@@ -8,11 +8,6 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
-import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
-import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
-import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
-import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
-import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
 import {
   acceptLoginEnter,
   closeReservedXiaomiAuthPopup,
@@ -30,23 +25,6 @@ import {
   XiaomiLoginQrPanel,
   XiaomiLoginRedirectPanel,
 } from '../components/XiaomiAccountLoginModal.tsx';
-import { MobilePickerSheet } from '../components/MobilePickerSheet.tsx';
-import { TimePicker } from '../components/TimePicker.tsx';
-import {
-  WHEEL_ROW_HEIGHT,
-  WheelColumn,
-  WheelGroup,
-  resolveWheelIndexFromScrollTop,
-  resolveWheelRowDistance,
-} from '../components/WheelPicker.tsx';
-import {
-  formatTimeDisplay,
-  isValidTimePart,
-  normalizeTimeParts,
-  resolveTimeWheelInitialParts,
-  serializeTimeParts,
-  splitTimeParts,
-} from './timePickerState.ts';
 import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
 import {
   DockerWorkbench,
@@ -121,6 +99,7 @@ import {
 } from './xiaomiLoginFlow.ts';
 import {
   buildEndpointUrl,
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
@@ -135,38 +114,26 @@ import {
   filterSelectedContainerIds,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
-  cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
-  computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
-  findEnabledPickerIndex,
-  confirmMobilePickerDraft,
   createInitialCloudSyncState,
   createInitialWebdavTaskForm,
-  measureDesktopPopoverContainerCoords,
-  resolveDesktopPopoverFixedContainer,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
   DOCKER_RESTART_POLICY_OPTIONS,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   extractWebdavUrlOrigin,
-  formatBackendUnavailableMessage,
-  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
-  buildPcBackupDeviceDisplayLabels,
   getSelectableDevices,
   getSelectableSourcesForDevice,
   isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
-  isTopTransientModalLayer,
-  mergeDirectoryOptions,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
@@ -176,18 +143,12 @@ import {
   normalizeDockerVolumesPayload,
   openChangeAppIdFlow,
   openCloudLogoutModal,
-  openMobilePickerDraft,
   parseContainerUpgradeConfirmPayload,
   needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
-  PCBACKUP_RETENTION_MODE_OPTIONS,
-  pushTransientModalLayer,
-  removeTransientModalLayer,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
-  resolvePcBackupJobPresentation,
-  resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   resolveWebdavEditPasswordPolicy,
   setCloudLogoutWipeOption,
@@ -196,98 +157,15 @@ import {
   setWebdavDirectoryPath,
   sortDockerImages,
   startVerifyAppId,
-  stepNumberInputValue,
-  stepWheelIndex,
-  updateMobilePickerDraft,
-  validateCreateSubfolderInput,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
-  formatCloudSyncBytes,
-  formatCloudSyncTaskRuleSummary,
   normalizeCloudSyncExtensions,
   parseCloudSyncRuleList,
   type WebdavConnection,
 } from './pluginWorkbenches.ts';
-
-test('picker keyboard lookup skips disabled rows and reports no selectable row', () => {
-  const options = [{ disabled: true }, {}, { disabled: true }, {}, { disabled: true }];
-  assert.equal(findEnabledPickerIndex(options, 0, 1), 1); // Home
-  assert.equal(findEnabledPickerIndex(options, options.length - 1, -1), 3); // End
-  assert.equal(findEnabledPickerIndex(options, 2, 1), 3);
-  assert.equal(findEnabledPickerIndex(options, 2, -1), 1);
-  assert.equal(findEnabledPickerIndex(options, 4, 1), -1);
-  assert.equal(findEnabledPickerIndex(options, 0, -1), -1);
-  assert.equal(findEnabledPickerIndex([{ disabled: true }], 0, 1), -1);
-  assert.equal(findEnabledPickerIndex([], 0, 1), -1);
-});
-
-test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presentation', () => {
-  assert.equal(stepWheelIndex(5, 0, -1), 0);
-  assert.equal(stepWheelIndex(5, 2, 1), 3);
-
-  const draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
-  assert.equal(cancelMobilePickerDraft(draft).committedValue, '1h');
-  assert.equal(confirmMobilePickerDraft(draft).committedValue, '24h');
-
-  assert.equal(stepNumberInputValue('', 1, { min: 3, max: 90 }), '3');
-  assert.equal(stepNumberInputValue('abc', -1, { max: 10 }), '0');
-  assert.equal(stepNumberInputValue('90', 1, { min: 3, max: 90 }), '90');
-  assert.equal(stepNumberInputValue('3', -1, { min: 3, max: 90 }), '3');
-  assert.equal(stepNumberInputValue('120', -1, { min: 3, max: 90 }), '90');
-  assert.equal(stepNumberInputValue('0.1', 1, { step: 0.2 }), '0.3');
-  assert.equal(stepNumberInputValue('1.25', 1, { step: 1 }), '2.25');
-  assert.equal(stepNumberInputValue(`1.${'0'.repeat(120)}`, 1, { step: 1 }), '2');
-  assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
-  assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
-
-  const numberInputRef = React.createRef<HTMLInputElement>();
-  const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { ref: numberInputRef, value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
-  );
-  assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
-  assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
-  assert.ok(numberWithUnitHtml.includes('hg-number-field') && numberWithUnitHtml.includes('type="number"'));
-  assert.ok(numberWithUnitHtml.includes('hg-number-unit') && numberWithUnitHtml.includes('>秒<'));
-  assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
-
-  const numberNoStepperHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { ref: () => {}, value: '443', onChange: () => {}, stepper: false }),
-  );
-  assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
-
-  const textareaRef = React.createRef<HTMLTextAreaElement>();
-  const textareaEl = HyperGlassTextarea({ ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} });
-  assert.equal((textareaEl.props as { ref?: React.Ref<HTMLTextAreaElement> }).ref, textareaRef);
-  const codeTextareaHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassTextarea, { ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} }),
-  );
-  assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
-
-  const iconOnlyCheckboxHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassCheckbox, { checked: true, ariaLabel: '选择', onChange: () => {} }),
-  );
-  assert.ok(iconOnlyCheckboxHtml.includes('type="checkbox"') && iconOnlyCheckboxHtml.includes('aria-label="选择"'));
-  assert.ok(iconOnlyCheckboxHtml.includes('hg-check-box') && !iconOnlyCheckboxHtml.includes('hg-check-copy'));
-
-  const radioHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassRadio, { name: 'mode', value: 'keep', checked: true, label: '保留配置', onChange: () => {} }),
-  );
-  assert.ok(radioHtml.includes('type="radio"') && radioHtml.includes('hg-radio-box') && radioHtml.includes('hg-radio-dot'));
-  assert.ok(radioHtml.includes('hg-check-copy') && radioHtml.includes('保留配置'));
-
-  assert.equal(resolveTaskProgressPresentation(95, false, 'transferring').tone, 'primary');
-  const unconfirmed = resolveTaskProgressPresentation(100, false, 'completed');
-  assert.equal(unconfirmed.tone, 'primary');
-  assert.equal(unconfirmed.statusText, '已传输 100% · 正在确认');
-  assert.equal(unconfirmed.isIndeterminateConfirm, true);
-  assert.equal(resolveTaskProgressPresentation(100, true, 'completed').tone, 'success');
-});
-
-function assertNoDemoComparisonCopy(html: string, label: string) {
-  for (const term of ['真实设备模式', '演示', '伪造', '演练']) {
-    assert.ok(!html.includes(term), `${label} live HTML leaked demo-comparison term: ${term}`);
-  }
-}
+import { computeScrollTargetTop } from './pickerState.ts';
+import { resolveTaskProgressPresentation } from './taskProgressState.ts';
+import { assertNoDemoComparisonCopy } from './testAssertions.ts';
 
 const SAMPLE_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
   {
@@ -882,71 +760,7 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.deepEqual(getSelectableDevices(devs).map((d) => d.deviceId), ['pc-1']);
   assert.deepEqual(getSelectableSourcesForDevice(devs[0]).map((s) => s.sourceId), ['s-ok']);
 
-  const uniqueLabels = buildPcBackupDeviceDisplayLabels([
-    { deviceId: 'pc-a1b2c3d4e5f6', deviceName: 'Xiaomi-Book-Pro-16' },
-    { deviceId: 'pc-998877665544', deviceName: 'Render-Workstation' },
-  ]);
-  assert.equal(uniqueLabels.get('pc-a1b2c3d4e5f6'), 'Xiaomi-Book-Pro-16');
-  assert.equal(uniqueLabels.get('pc-998877665544'), 'Render-Workstation');
-
-  const duplicateLabels = buildPcBackupDeviceDisplayLabels([
-    { deviceId: 'pc-a1b2c3d4e5f6', deviceName: 'Xiaomi-Book-Pro-16' },
-    { deviceId: 'pc-998877665544', deviceName: 'Xiaomi-Book-Pro-16' },
-    { deviceId: 'pc-112233445566', deviceName: 'Render-Workstation' },
-  ]);
-  assert.equal(duplicateLabels.get('pc-a1b2c3d4e5f6'), 'Xiaomi-Book-Pro-16 (#e5f6)');
-  assert.equal(duplicateLabels.get('pc-998877665544'), 'Xiaomi-Book-Pro-16 (#5544)');
-  assert.equal(duplicateLabels.get('pc-112233445566'), 'Render-Workstation');
-
-  const collidingSuffixLabels = buildPcBackupDeviceDisplayLabels([
-    { deviceId: 'pc-office-01', deviceName: 'Work-PC' },
-    { deviceId: 'pc-home-01', deviceName: 'Work-PC' },
-  ]);
-  assert.equal(collidingSuffixLabels.get('pc-office-01'), 'Work-PC (#ice-01)');
-  assert.equal(collidingSuffixLabels.get('pc-home-01'), 'Work-PC (#ome-01)');
-  assert.notEqual(
-    collidingSuffixLabels.get('pc-office-01'),
-    collidingSuffixLabels.get('pc-home-01'),
-  );
-
-  const trimmedDuplicateLabels = buildPcBackupDeviceDisplayLabels([
-    { deviceId: 'pc-1', deviceName: 'Office-PC' },
-    { deviceId: 'pc-2', deviceName: ' Office-PC ' },
-  ]);
-  assert.equal(trimmedDuplicateLabels.get('pc-1'), 'Office-PC (#1)');
-  assert.equal(trimmedDuplicateLabels.get('pc-2'), 'Office-PC (#2)');
-
-  const baseJob = {
-    id: 'j1',
-    pcName: 'Office-PC',
-    sourcePath: 'D:\\Work',
-    nasTargetPath: '/nas/pool0/u10001/data/Work',
-    scheduleLabel: '每 6 小时增量同步',
-    addedFiles: 1,
-    modifiedFiles: 0,
-    unchangedFiles: 2,
-    transferredBytesText: '10 KB / 10 KB',
-    percent: 100,
-    serverConfirmedCompleted: false,
-    status: 'confirming' as const,
-    phase: 'confirming' as const,
-    lastSyncAt: 'confirming',
-  };
-  assert.equal(resolvePcBackupJobPresentation(baseJob).progress.tone, 'primary');
-  const partial = resolvePcBackupJobPresentation({ ...baseJob, phase: 'completed_with_warnings' });
-  assert.equal(partial.badgeTone, 'warning');
-  assert.equal(partial.progress.isIndeterminateConfirm, false);
-  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
-  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
-  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
-
   assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
-  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS.length, 3);
-  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS[0].value, 'off');
-  assert.equal(formatPcBackupRetentionLabel({ mode: 'off', maxVersions: 10, retentionDays: 30 }), '未开启历史版本');
-  assert.equal(formatPcBackupRetentionLabel({ mode: 'count', maxVersions: 8, retentionDays: 30 }), '保留最近 8 个历史版本');
-  assert.equal(formatPcBackupRetentionLabel({ mode: 'days', maxVersions: 10, retentionDays: 45 }), '保留 45 天内历史版本');
-  assert.equal(formatPcBackupRetentionLabel(undefined), '未开启历史版本');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
@@ -990,138 +804,8 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   );
 });
 
-test('FolderBrowserModal empty state, directory drilldown merge, cross-platform validation & case conflict guards', () => {
-  const dirs = ['/nas/pool0/u10001/data/Photos'];
-  assert.equal(validateCreateSubfolderInput('', 'New').valid, false);
-  for (const okName of ['My Photos', 'Config', 'NULL', 'COM10', 'v1.0', 'NUL 2', '中'.repeat(85)]) {
-    const okRes = validateCreateSubfolderInput(dirs[0], okName, ['Existing', 'Archive_2026']);
-    assert.equal(okRes.valid, true, okName);
-    assert.equal(okRes.nextPath, `/nas/pool0/u10001/data/Photos/${okName}`);
-    assert.equal(okRes.isLiveError, false);
-  }
-  for (const badLive of [
-    '../../etc',
-    'a/b',
-    'a\\b',
-    '.',
-    '..',
-    '.hidden',
-    ' Photos',
-    '   ',
-    'bad\x7fname',
-    'bad\u200bname',
-    'bad\u202ename',
-    '\ufeffbom',
-    'a<b',
-    'a>b',
-    'a:b',
-    'a"b',
-    'a|b',
-    'a?b',
-    'a*b',
-    'NUL.',
-    'nul.txt',
-    'CON .bak',
-    'a'.repeat(121),
-    '中'.repeat(86),
-  ]) {
-    const res = validateCreateSubfolderInput(dirs[0], badLive);
-    assert.equal(res.valid, false, badLive);
-    assert.equal(res.isLiveError, true, badLive);
-    assert.equal(res.code, 'INVALID_SUBFOLDER_NAME', badLive);
-  }
-  const internalRes = validateCreateSubfolderInput(dirs[0], '.xiaomi-plugin-hub-staging');
-  assert.equal(internalRes.valid, false);
-  assert.equal(internalRes.isLiveError, true);
-  assert.equal(internalRes.code, 'RESERVED_INTERNAL_DIR_DENIED');
-
-  for (const badSubmit of ['NUL', 'Con', 'PRN', 'AUX', 'COM0', 'COM1', 'LPT9', 'COM¹', 'LPT³', 'v1.', 'My ', '2026 ']) {
-    const res = validateCreateSubfolderInput(dirs[0], badSubmit);
-    assert.equal(res.valid, false, badSubmit);
-    assert.equal(res.isLiveError, false, badSubmit);
-    assert.equal(res.code, 'INVALID_SUBFOLDER_NAME', badSubmit);
-  }
-
-  const caseConflict = validateCreateSubfolderInput(dirs[0], 'existing', ['Existing', 'Archive_2026']);
-  assert.equal(caseConflict.valid, false);
-  assert.equal(caseConflict.isLiveError, false);
-  assert.equal(caseConflict.code, 'SUBFOLDER_CASE_CONFLICT');
-  assert.equal(validateCreateSubfolderInput(dirs[0], 'Existing', ['Existing', 'Archive_2026']).valid, true);
-
-  const merged = mergeDirectoryOptions(['/data/share', '/data/share/Backups'], ['/data/share/Backups'], { preservePaths: ['/data/share/Backups/z_new'] });
-  assert.equal(merged.includes('/data/share/Backups/z_new'), true);
-  const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', onCancel: () => undefined, onConfirm: () => undefined,
-  }));
-  assert.ok(folderHtml.includes('data-testid="folder-browser-empty-list"'));
-  assert.ok(folderHtml.includes('data-testid="folder-browser-empty-path"'));
-  assert.ok(!folderHtml.includes('data-testid="folder-browser-selected-path"'));
-  assert.ok(folderHtml.includes('data-testid="folder-browser-action-bar"'));
-  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-up-btn"/);
-  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-refresh-btn"/);
-  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-copy-btn"/);
-  assert.ok(folderHtml.includes('hg-folder-new-row'));
-  assert.ok(folderHtml.includes('hg-folder-btn-label'));
-  assertNoDemoComparisonCopy(folderHtml, 'FolderBrowserModal');
-
-  const emptyWithBrowseHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'empty-browse',
-    title: '选择',
-    storageLabel: 'NAS',
-    directories: [],
-    initialPath: '',
-    onBrowseDirectory: () => undefined,
-    onCancel: () => undefined,
-    onConfirm: () => undefined,
-  }));
-  const emptyWithBrowseRefreshBtn =
-    emptyWithBrowseHtml.match(/<button[^>]*data-testid="folder-browser-refresh-btn"[^>]*>/)?.[0] ?? '';
-  assert.doesNotMatch(emptyWithBrowseRefreshBtn, /\bdisabled=/);
-
-  const rootHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'root',
-    title: '选择',
-    storageLabel: 'NAS',
-    directories: ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos'],
-    initialPath: '/nas/pool0/u10001/data',
-    onBrowseDirectory: () => undefined,
-    onCancel: () => undefined,
-    onConfirm: () => undefined,
-  }));
-  assert.ok(!rootHtml.includes('data-testid="folder-browser-selected-path"'));
-  assert.ok(!rootHtml.includes('data-testid="folder-browser-empty-path"'));
-  const rootUpBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-up-btn"[^>]*>/)?.[0] ?? '';
-  const rootRefreshBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-refresh-btn"[^>]*>/)?.[0] ?? '';
-  const rootCopyBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-copy-btn"[^>]*>/)?.[0] ?? '';
-  assert.match(rootUpBtn, /\bdisabled=/);
-  assert.doesNotMatch(rootRefreshBtn, /\bdisabled=/);
-  assert.doesNotMatch(rootCopyBtn, /\bdisabled=/);
-
-  const childErrHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'child',
-    title: '选择',
-    storageLabel: 'NAS',
-    directories: ['/nas/pool0/u10001/data/Photos', '/nas/pool0/u10001/data/Photos/2026'],
-    initialPath: '/nas/pool0/u10001/data/Photos',
-    loadError: '读取失败',
-    onBrowseDirectory: () => undefined,
-    onCancel: () => undefined,
-    onConfirm: () => undefined,
-  }));
-  const childUpBtn = childErrHtml.match(/<button[^>]*data-testid="folder-browser-up-btn"[^>]*>/)?.[0] ?? '';
-  assert.doesNotMatch(childUpBtn, /\bdisabled=/);
-  assert.ok(childErrHtml.includes('hg-folder-load-error'));
-  assert.ok(childErrHtml.includes('data-testid="folder-browser-create-btn"'));
-});
-
 test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and independent plugin closures', async () => {
   assert.equal(formatBackendUnavailableMessage('拉取镜像').includes('无法执行'), true);
-
-  let stack = pushTransientModalLayer([], 'webdav-task-modal');
-  stack = pushTransientModalLayer(stack, 'webdav-nested');
-  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), false);
-  stack = removeTransientModalLayer(stack, 'webdav-nested');
-  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
 
   const { PLUGIN_SESSION_HEADER_MAP } = await import('./workbenchClient');
   const makeDoc = (tags: Record<string, string>) => ({ querySelector: (s: string) => { const m = s.match(/meta\[name="([^"]+)"\]/); return m && m[1] in tags ? { content: tags[m[1]] } : null; } }) as unknown as Document;
@@ -1511,171 +1195,6 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.ok(/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-miot_central')));
   assert.ok(/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-jellyfin-hw')));
   assert.ok(!/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-watchtower-once')));
-});
-
-test('Shared WheelPicker, MobilePickerSheet, and TimePicker state + SSR', () => {
-  assert.equal(WHEEL_ROW_HEIGHT, 40);
-  assert.equal(resolveWheelIndexFromScrollTop(-12, 10), 0);
-  assert.equal(resolveWheelIndexFromScrollTop(0, 10), 0);
-  assert.equal(resolveWheelIndexFromScrollTop(19, 10), 0);
-  assert.equal(resolveWheelIndexFromScrollTop(21, 10), 1);
-  assert.equal(resolveWheelIndexFromScrollTop(9999, 10), 9);
-  assert.equal(resolveWheelIndexFromScrollTop(80, 0), 0);
-  assert.equal(resolveWheelRowDistance(3, 3), 0);
-  assert.equal(resolveWheelRowDistance(2, 3), 1);
-  assert.equal(resolveWheelRowDistance(6, 3), 2);
-
-  assert.deepEqual(splitTimeParts('08:05', false), ['08', '05']);
-  assert.deepEqual(splitTimeParts('08:05:09', true), ['08', '05', '09']);
-  assert.equal(isValidTimePart('24', 0, { allowEndOfDay: true }), true);
-  assert.equal(isValidTimePart('24', 0, { allowEndOfDay: false }), false);
-  assert.equal(isValidTimePart('00', 1, { allowEndOfDay: true, hourText: '24' }), true);
-  assert.equal(isValidTimePart('15', 1, { allowEndOfDay: true, hourText: '24' }), false);
-  assert.deepEqual(normalizeTimeParts(['24', '45'], { allowEndOfDay: true }), ['24', '00']);
-  assert.equal(serializeTimeParts(['9', '5'], { showSeconds: false }), '09:05');
-  assert.equal(serializeTimeParts(['24', '0'], { allowEndOfDay: true }), '24:00');
-  assert.equal(serializeTimeParts(['24', '01'], { allowEndOfDay: true }), '');
-  assert.deepEqual(resolveTimeWheelInitialParts(['99', ''], { allowEndOfDay: true }), ['00', '00']);
-  assert.equal(formatTimeDisplay(['9', ''], false), '09:--');
-
-  const wheelHtml = renderToStaticMarkup(
-    React.createElement(WheelGroup, {
-      unitLabels: ['小时', '分钟'],
-      testId: 'test-wheel',
-      children: React.createElement(WheelColumn, {
-        options: [
-          { value: '00', label: '00' },
-          { value: '01', label: '01' },
-        ],
-        value: '01',
-        onChange: () => {},
-        ariaLabel: '小时',
-        tabularNums: true,
-        itemTestIdPrefix: 'hour-',
-      }),
-    }),
-  );
-  assert.ok(wheelHtml.includes('hg-wheel-viewport has-units'));
-  assert.ok(wheelHtml.includes('hg-wheel-stage') && wheelHtml.includes('hg-wheel-lens'));
-  assert.ok(wheelHtml.includes('hg-wheel-column hg-tabular-nums'));
-  assert.ok(wheelHtml.includes('data-testid="hour-01"') && wheelHtml.includes('hg-wheel-row-label'));
-
-  const closedSheetHtml = renderToStaticMarkup(
-    React.createElement(MobilePickerSheet, {
-      isOpen: false,
-      title: '测试选择',
-      portalOriginRef: { current: null },
-      onCancel: () => {},
-      onConfirm: () => {},
-      children: null,
-    }),
-  );
-  assert.equal(closedSheetHtml, '');
-
-  const openSheetHtml = renderToStaticMarkup(
-    React.createElement(MobilePickerSheet, {
-      isOpen: true,
-      title: '测试选择',
-      portalOriginRef: { current: null },
-      testId: 'demo-sheet',
-      onCancel: () => {},
-      onConfirm: () => {},
-      children: React.createElement('div', null, 'body'),
-    }),
-  );
-  assert.ok(openSheetHtml.includes('hg-picker-sheet-backdrop'));
-  assert.ok(openSheetHtml.includes('hg-picker-sheet-topbar'));
-  assert.ok(openSheetHtml.includes('>取消<') && openSheetHtml.includes('>确定<'));
-  assert.ok(!openSheetHtml.includes('hg-btn'));
-
-  const timePickerHtml = renderToStaticMarkup(
-    React.createElement(TimePicker, {
-      label: '结束时间',
-      value: '24:00',
-      allowEndOfDay: true,
-      testId: 'rule-end',
-      onChange: () => {},
-    }),
-  );
-  assert.ok(timePickerHtml.includes('data-testid="rule-end"'));
-  assert.ok(timePickerHtml.includes('value="24"') && timePickerHtml.includes('value="00"'));
-});
-
-test('computeDesktopPopoverLayout clamps edges, flips upward, handles modal backdrop scale, and flags offscreen triggers', () => {
-  // 1. Standard downward placement inside viewport
-  const downward = computeDesktopPopoverLayout(
-    { left: 100, top: 120, right: 280, bottom: 160, width: 180, height: 40 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-  );
-  assert.equal(downward.offscreen, false);
-  assert.equal(downward.flipUpward, false);
-  assert.equal(downward.left, 100);
-  assert.equal(downward.width, 240);
-  assert.equal(downward.top, 166);
-  assert.equal(downward.bottom, null);
-  assert.equal(downward.maxHeight, 290);
-
-  // 2. Right-aligned narrow trigger aligns to trigger right edge without exceeding bounds
-  const endAligned = computeDesktopPopoverLayout(
-    { left: 1120, top: 100, right: 1220, bottom: 138, width: 100, height: 38 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-  );
-  assert.equal(endAligned.left, 980);
-  assert.equal(endAligned.width, 240);
-
-  // 3. Near bottom of modal/viewport -> flips upward anchored relative to backdrop container
-  const modalFlipped = computeDesktopPopoverLayout(
-    { left: 400, top: 680, right: 660, bottom: 720, width: 260, height: 40 },
-    { left: 320, top: 180, right: 960, bottom: 740 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-    {
-      container: { left: 20, top: 20, right: 1260, bottom: 780, scaleX: 1, scaleY: 1 },
-    },
-  );
-  assert.equal(modalFlipped.offscreen, false);
-  assert.equal(modalFlipped.flipUpward, true);
-  assert.equal(modalFlipped.left, 380);
-  assert.equal(modalFlipped.width, 260);
-  assert.equal(modalFlipped.top, null);
-  assert.equal(modalFlipped.bottom, 106);
-  assert.equal(modalFlipped.maxHeight, 290);
-
-  // 4. Scrolled completely above modal body clip bounds -> offscreen auto-close
-  const scrolledOut = computeDesktopPopoverLayout(
-    { left: 400, top: 110, right: 660, bottom: 150, width: 260, height: 40 },
-    { left: 320, top: 180, right: 960, bottom: 740 },
-    { left: 0, top: 0, right: 1280, bottom: 800 },
-  );
-  assert.equal(scrolledOut.offscreen, true);
-
-  // 5. Fixed container resolution & padding-box coordinate measurement for desktop_micro_app
-  const fakeBackdrop = { getAttribute: () => null };
-  const fakeDesktopShell = { getAttribute: (name: string) => (name === 'data-host-channel' ? 'desktop_micro_app' : null) };
-  const fakeLanShell = { getAttribute: (name: string) => (name === 'data-host-channel' ? 'lan_browser' : null) };
-  assert.equal(resolveDesktopPopoverFixedContainer(fakeBackdrop, fakeDesktopShell), fakeBackdrop);
-  assert.equal(resolveDesktopPopoverFixedContainer(null, fakeDesktopShell), fakeDesktopShell);
-  assert.equal(resolveDesktopPopoverFixedContainer(null, fakeLanShell), null);
-  assert.equal(resolveDesktopPopoverFixedContainer(null, {} as DocumentFragment), null);
-
-  const measured = measureDesktopPopoverContainerCoords({
-    getBoundingClientRect: () => ({ left: 100, top: 50, right: 500, bottom: 350, width: 400, height: 300 }),
-    offsetWidth: 200,
-    offsetHeight: 150,
-    clientLeft: 2,
-    clientTop: 3,
-    clientWidth: 196,
-    clientHeight: 144,
-  });
-  assert.deepEqual(measured, {
-    left: 104,
-    top: 56,
-    right: 496,
-    bottom: 344,
-    scaleX: 2,
-    scaleY: 2,
-  });
 });
 
 test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, composing, and key repeat', async () => {
@@ -3636,239 +3155,6 @@ test('rebuild conflict choices submit only chosen items or a compact all-pending
     {taskId:'task',defaultAction:'keep_local',actions:[]});
 });
 
-test('labeled buttons use SrOnly context spans and count badges hide decorative text from AT', async () => {
-  const { SrOnly } = await import('../components/SrOnly');
-  const { CountBadge } = await import('../components/CountBadge');
-  const { PluginCard } = await import('../components/PluginCard');
-  const { WebAppSection } = await import('../components/WebAppSection');
-  const { OfficialAppsMonitor } = await import('../components/OfficialAppsMonitor');
-  const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
-
-  assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
-  assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
-  assert.equal(
-    renderToStaticMarkup(React.createElement(CountBadge, { text: '99+', tone: 'danger', testId: 'badge-test' })),
-    '<span class="hg-notif-badge is-danger hg-tabular-nums" aria-hidden="true" data-testid="badge-test">99+</span>',
-  );
-
-  const noop = () => undefined;
-  const noopAsync = async () => undefined;
-  const managedPkg = {
-    id: 'dockerctl',
-    name: 'Docker 控制台',
-    category: 'container',
-    description: 'desc',
-    version: '1.0.0',
-    installedVersion: '1.0.0',
-    status: 'installed',
-    managed: true,
-    entryUrl: '/api/plugins/dockerctl/',
-    projectedToOfficialMarket: false,
-  } as unknown as Parameters<typeof PluginCard>[0]['pkg'];
-  const cardHtml = renderToStaticMarkup(React.createElement(PluginCard, {
-    pkg: managedPkg,
-    iconUrl: './icon.png',
-    busyAction: null,
-    onCancelDownload: noopAsync,
-    onInstallOrUpdate: noop,
-    onRequestUninstall: noop,
-    onToggleProjection: noop,
-    onOpenPlugin: noop,
-    onOpenInfo: noop,
-    onShowSignature: noop,
-  }));
-  const openBtn = cardHtml.match(/<button[^>]*hg-btn-open-main[^>]*>.*?<\/button>/)?.[0] ?? '';
-  assert.doesNotMatch(openBtn, /\baria-label=/);
-  assert.ok(openBtn.includes('<span>打开插件</span><span class="hg-sr-only">：Docker 控制台</span>'));
-
-  const externalPkg = {
-    ...managedPkg,
-    id: 'extdemo',
-    name: '外部插件',
-    status: 'external',
-    managed: false,
-  } as unknown as Parameters<typeof PluginCard>[0]['pkg'];
-  const extHtml = renderToStaticMarkup(React.createElement(PluginCard, {
-    pkg: externalPkg,
-    iconUrl: './icon.png',
-    busyAction: null,
-    onCancelDownload: noopAsync,
-    onInstallOrUpdate: noop,
-    onRequestUninstall: noop,
-    onToggleProjection: noop,
-    onOpenPlugin: noop,
-    onOpenInfo: noop,
-    onShowSignature: noop,
-  }));
-  assert.doesNotMatch(extHtml, /aria-label="打开外部已安装插件/);
-  assert.doesNotMatch(extHtml, /aria-label="查看 外部插件 插件信息"/);
-  assert.ok(extHtml.includes('<span>打开插件</span><span class="hg-sr-only">：外部已安装插件 外部插件</span>'));
-  assert.ok(extHtml.includes('<span>插件信息</span><span class="hg-sr-only">：外部插件</span>'));
-
-  const prevWindow = (globalThis as { window?: unknown }).window;
-  (globalThis as { window?: unknown }).window = { location: { hostname: '192.0.2.10' } };
-  let webAppHtml = '';
-  try {
-    webAppHtml = renderToStaticMarkup(React.createElement(WebAppSection, {
-      apps: [{
-        key: 'jellyfin',
-        name: 'Jellyfin',
-        description: 'Media',
-        category: 'media',
-        openMode: 'lan_direct',
-        pinned: false,
-        target: { host: '127.0.0.1', port: 8096, scheme: 'http', entryPath: '/' },
-      } as unknown as Parameters<typeof WebAppSection>[0]['apps'][number]],
-      loading: false,
-      busyKey: null,
-      hostChannel: 'lan_browser',
-      hubUrl: (p: string) => p,
-      onAddCard: noop,
-      onEditCard: noop,
-      onTogglePin: noopAsync,
-      onDeleteCard: async () => true,
-    }));
-  } finally {
-    if (prevWindow === undefined) {
-      delete (globalThis as { window?: unknown }).window;
-    } else {
-      (globalThis as { window?: unknown }).window = prevWindow;
-    }
-  }
-  assert.doesNotMatch(webAppHtml, /aria-label="局域网直连打开/);
-  assert.ok(webAppHtml.includes('<span>局域网打开</span><span class="hg-sr-only">：Jellyfin</span>'));
-
-  const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'a11y-copy',
-    title: '选择目录',
-    storageLabel: 'NAS',
-    directories: ['/nas/pool0/u10001/data'],
-    initialPath: '/nas/pool0/u10001/data',
-    onCancel: noop,
-    onConfirm: noop,
-  }));
-  const copyBtn = folderHtml.match(/<button[^>]*data-testid="folder-browser-copy-btn"[^>]*>.*?<\/button>/)?.[0] ?? '';
-  assert.match(copyBtn, /\baria-label="复制路径（当前目录）"/);
-  assert.ok(copyBtn.includes('<span class="hg-folder-btn-label">复制路径</span>'));
-  assert.doesNotMatch(copyBtn, /hg-sr-only/);
-
-  const monitorHtml = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, {
-    apps: [
-      { id: 'xunlei', name: '迅雷下载', status: 'running' },
-      { id: 'baidunetdisk', name: '百度网盘', status: 'running' },
-    ],
-  }));
-  const triggerBtn = monitorHtml.match(/<button[^>]*data-testid="official-apps-normal-trigger"[^>]*>.*?<\/button>/)?.[0] ?? '';
-  assert.doesNotMatch(triggerBtn, /\baria-label=/);
-  assert.ok(triggerBtn.includes('<span data-testid="official-apps-normal-count">+2</span><span class="hg-sr-only"> 个正常运行中的应用，点击查看列表</span>'));
-
-  const timelineHtml = renderToStaticMarkup(React.createElement(NvrTimelineBar, {
-    timeMs: Date.parse('2026-04-21T10:00:00Z'),
-    selectedDate: '2026-04-21',
-    deviceToday: '2026-04-21',
-    recordedDays: ['2026-04-21'],
-    bounds: { firstStart: '2026-04-21T00:00:00Z', lastEnd: '2026-04-21T12:00:00Z' },
-    cacheKey: 'cam1',
-    loadCoverage: async () => [],
-    onSelectDate: noop,
-    onSeek: noop,
-    onLatest: noop,
-  }));
-  const dateBtn = timelineHtml.match(/<button[^>]*data-date="2026-04-21"[^>]*>.*?<\/button>/)?.[0] ?? '';
-  assert.doesNotMatch(dateBtn, /\baria-label=/);
-  assert.match(dateBtn, /<span>[^<]+<\/span><b>21<\/b><span class="hg-sr-only">（2026-04-21，有录像）<\/span>/);
-});
-
-test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanels with deterministic IDs', async () => {
-  const {
-    SegmentedControl,
-    SegmentedTabPanel,
-    segmentedPanelId,
-    segmentedTabId,
-  } = await import('../components/SegmentedControl');
-  const noop = () => {};
-
-  const radioHtml = renderToStaticMarkup(React.createElement(SegmentedControl, {
-    ariaLabel: '状态筛选',
-    value: 'all',
-    onChange: noop,
-    options: [
-      { id: 'all', label: '全部' },
-      { id: 'active', label: '进行中' },
-    ],
-  }));
-  assert.match(radioHtml, /role="radiogroup"/);
-  assert.match(radioHtml, /role="radio"[^>]*aria-checked="true"/);
-  assert.doesNotMatch(radioHtml, /role="tablist"|role="tab"|aria-controls=/);
-  assert.doesNotMatch(radioHtml, /is-equal|is-wrap-compact/);
-
-  const equalHtml = renderToStaticMarkup(React.createElement(SegmentedControl, {
-    ariaLabel: '云盘同步方向',
-    layout: 'equal',
-    wrapOnCompact: true,
-    value: 'upload',
-    onChange: noop,
-    options: [
-      { id: 'upload', label: 'NAS → 115 网盘 · 上传' },
-      { id: 'download', label: '115 网盘 → NAS · 下载' },
-    ],
-  }));
-  assert.match(equalHtml, /class="hg-segmented is-equal is-wrap-compact"/);
-  assert.match(equalHtml, /--hg-segmented-cols:2/);
-  assert.match(equalHtml, /role="radiogroup"/);
-  assert.match(equalHtml, /role="radio"[^>]*aria-checked="true"/);
-
-  const tabHtml = renderToStaticMarkup(React.createElement(React.Fragment, null,
-    React.createElement(SegmentedControl, {
-      role: 'tablist',
-      idPrefix: 'demo-view',
-      ariaLabel: '视图切换',
-      value: 'first',
-      onChange: noop,
-      options: [
-        { id: 'first', label: '视图一' },
-        { id: 'second', label: '视图二' },
-      ],
-    }),
-    React.createElement(SegmentedTabPanel, { idPrefix: 'demo-view', optionId: 'first' }, '内容一'),
-  ));
-  assert.match(tabHtml, /role="tablist"/);
-  assert.match(tabHtml, new RegExp(`id="${segmentedTabId('demo-view', 'first')}"[^>]*role="tab"[^>]*aria-selected="true"[^>]*aria-controls="${segmentedPanelId('demo-view', 'first')}"`));
-  assert.match(tabHtml, new RegExp(`id="${segmentedTabId('demo-view', 'second')}"[^>]*role="tab"[^>]*aria-selected="false"[^>]*aria-controls="${segmentedPanelId('demo-view', 'second')}"`));
-  assert.match(tabHtml, new RegExp(`role="tabpanel"[^>]*id="${segmentedPanelId('demo-view', 'first')}"[^>]*aria-labelledby="${segmentedTabId('demo-view', 'first')}"`));
-
-  const loginHtml = renderToStaticMarkup(React.createElement(XiaomiAccountLoginModal, {
-    isOpen: true, modalId: 'a11y-login', title: '登录',
-    error: '', errorSequence: 0, onClose: noop,
-    tabs: [{ id: 'qr', label: '扫码登录' }, { id: 'password', label: '账号密码' }],
-    tab: 'qr', onTabChange: noop,
-    actions: React.createElement('button', { type: 'button' }, '确认'),
-    children: React.createElement('div', null, '二维码区域'),
-  }));
-  assert.match(loginHtml, /role="tablist"/);
-  assert.match(loginHtml, /id="a11y-login-tab-qr"[^>]*role="tab"[^>]*aria-selected="true"[^>]*aria-controls="a11y-login-panel-qr"/);
-  assert.match(loginHtml, /id="a11y-login-tab-password"[^>]*role="tab"[^>]*aria-selected="false"[^>]*aria-controls="a11y-login-panel-password"/);
-  assert.match(loginHtml, /role="tabpanel"[^>]*id="a11y-login-panel-qr"[^>]*aria-labelledby="a11y-login-tab-qr"/);
-  assert.match(loginHtml, /role="tabpanel"[^>]*id="a11y-login-panel-password"[^>]*aria-labelledby="a11y-login-tab-password"[^>]*hidden=""/);
-});
-
-test('InteractiveChart exposes horizontal slider role on focusable container and hides decorative SVG', async () => {
-  const { InteractiveChart } = await import('../components/InteractiveChart');
-  const t0 = 1700000000000;
-  const html = renderToStaticMarkup(React.createElement(InteractiveChart, {
-    activeMetric: 'cpuPercent',
-    onMetricChange: () => {},
-    points: [
-      { at: t0, cpuPercent: 18.5, memoryPercent: 45, storagePercent: 61, maxTempCelsius: 40, networkBps: 1024, diskIoBps: 2048 },
-      { at: t0 + 60_000, cpuPercent: 34.0, memoryPercent: 46, storagePercent: 61, maxTempCelsius: 41, networkBps: 2048, diskIoBps: 4096 },
-    ],
-  }));
-  assert.match(html, /role="radiogroup"[^>]*aria-label="24 小时历史趋势指标切换"/);
-  assert.match(html, /role="slider"[^>]*tabindex="0"[^>]*aria-label="24 小时 CPU 使用率 趋势图，共 2 个采样点"[^>]*aria-orientation="horizontal"[^>]*aria-valuemin="1"[^>]*aria-valuemax="2"[^>]*aria-valuenow="2"[^>]*aria-valuetext="第 2 \/ 2 点/);
-  assert.match(html, /<svg id="historySvg"[^>]*aria-hidden="true"/);
-  assert.doesNotMatch(html, /role="img"/);
-});
-
 test('failedItemRecoveryGuidance covers all known backend error codes and fallback', async () => {
   const { failedItemRecoveryGuidance, formatFailedItemRecoveryHint } = await import(
     '../workbenches/micloudbackup/types'
@@ -4815,7 +4101,7 @@ test('shouldMarkVerifySessionSubmitted isolates late submit callback from a clos
   assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
 });
 
-test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
+test('CloudSync filter parsing helpers', () => {
   assert.deepEqual(
     parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),
     ['*.tmp', '.DS_Store', '@eaDir/**'],
@@ -4824,44 +4110,11 @@ test('CloudSync filter parsing, byte formatting, and task rule summary helpers',
     normalizeCloudSyncExtensions('tmp, .LOG, *.part, .tmp'),
     ['.tmp', '.log', '.part'],
   );
-  assert.equal(formatCloudSyncBytes(0), '0 B');
-  assert.equal(formatCloudSyncBytes(512), '512 B');
-  assert.equal(formatCloudSyncBytes(1536), '1.5 KB');
-  assert.equal(formatCloudSyncBytes(5 * 1024 * 1024), '5.0 MB');
-  assert.equal(formatCloudSyncBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
-
-  const chips = formatCloudSyncTaskRuleSummary({
-    id: 't1',
-    accountId: 'a1',
-    name: 'Bidirectional Photos',
-    direction: 'bidirectional',
-    nasPath: '/nas/pool0/u10001/data/Photos',
-    cloudPath: '/Photos',
-    schedule: '6h',
-    percent: 100,
-    serverConfirmedCompleted: true,
-    status: 'completed',
-    lastRunText: 'ok',
-    conflictPolicy: 'prefer_local',
-    filters: {
-      excludeGlobs: ['.DS_Store'],
-      excludeExtensions: ['.tmp', '.part'],
-      maxFileSizeBytes: 500 * 1024 * 1024,
-    },
-    uploadLimitKbps: 1024,
-    downloadLimitKbps: 2048,
-  });
-  assert.deepEqual(chips, [
-    '双向 · 本地优先',
-    '排除 3 项',
-    '单文件 ≤ 500.0 MB',
-    '限速 ↑1024 / ↓2048 KB/s',
-  ]);
 });
 
 test('CloudSync cross-layer history contract: real Python get_task_history() 21 entries -> frontend parser & timestamp formatter', async () => {
   const { execFileSync } = await import('node:child_process');
-  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('./pluginWorkbenches');
+  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('../workbenches/cloudsync/presentationModel');
   const pyScript = `
 import json, tempfile
 from pathlib import Path

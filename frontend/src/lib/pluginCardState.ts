@@ -1,4 +1,5 @@
 import { formatByteSize } from './byteFormat';
+import { formatUnixTimestamp } from './timeFormat';
 
 export type PluginLifecycleStatus =
   | 'not_installed'
@@ -772,14 +773,7 @@ export function formatStorageBytes(bytes: number | null | undefined): string {
 }
 
 export function formatInstalledTime(epochSec?: number | null): string {
-  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
-    return '未记录';
-  }
-  try {
-    return new Date(epochSec * 1000).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return '未记录';
-  }
+  return formatUnixTimestamp(epochSec, { invalidFallback: '未记录' });
 }
 
 const OFFICIAL_FIRST_PARTY_METADATA = {

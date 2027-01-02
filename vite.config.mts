@@ -62,12 +62,17 @@ function writeReactNotices(uiOutDir: string): void {
   fs.writeFileSync(path.join(uiOutDir, "assets", "react.LICENSE.txt"), notices.join("\n\n") + "\n");
 }
 
-function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string, workbenchCss = ""): void {
+function syncPluginStaticAssets(
+  hubOutDir: string,
+  uiOutDir: string,
+  pluginId: string,
+  sharedBaseCss: string,
+  workbenchCss = "",
+): void {
   writeReactNotices(uiOutDir);
-  const hubCss = path.join(hubOutDir, "styles.css");
   const pluginCss = path.join(uiOutDir, "styles.css");
-  if (fs.existsSync(hubCss)) {
-    fs.copyFileSync(hubCss, pluginCss);
+  if (sharedBaseCss) {
+    fs.writeFileSync(pluginCss, sharedBaseCss, "utf8");
     if (workbenchCss) fs.appendFileSync(pluginCss, "\n" + workbenchCss);
     stripTrailingWhitespace(pluginCss);
   }
@@ -109,6 +114,21 @@ export default defineConfig({
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js", "webapp-shell.css", "webapp-shell.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }
+
+        // Compile shared base HyperGlass styles (index.css + its @import layers)
+        // independently of Hub-only component CSS so each plugin bundles only the
+        // colocated primitive stylesheets its own component tree imports.
+        const sharedBaseResult = buildSync({
+          entryPoints: [path.resolve(__dirname, "frontend/src/index.css")],
+          bundle: true,
+          minify: true,
+          write: false,
+          loader: { ".css": "css" },
+        });
+        const sharedBaseCss = sharedBaseResult.outputFiles
+          .map((file) => file.text.replace(/\r\n/g, "\n"))
+          .join("\n")
+          .trimEnd();
 
         // Each workbench gets the shared HyperGlass styles and its own component CSS.
         const plugins = [
@@ -165,7 +185,7 @@ export default defineConfig({
             }
           }
 
-          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
+          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, sharedBaseCss, workbenchCss);
           const versionedAssets = [
             `assets/${pluginId}.js`,
             "styles.css",
@@ -176,7 +196,16 @@ export default defineConfig({
         }
 
         // Add market-only styles after copying shared styles to each workbench.
-        for (const file of ["HubStore.css", "HubAboutDialog.css", "UpdateCenterDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
+        for (const file of [
+          "HubStore.css",
+          "HubAboutDialog.css",
+          "UpdateCenterDialog.css",
+          "PluginInstall.css",
+          "MarketSources.css",
+          "DiagnosticsModal.css",
+          "WebAppCards.css",
+          "OfficialAppsMonitor.css",
+        ]) {
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
           const minified = transformSync(css, { loader: "css", minify: true }).code;
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified.replace(/\r\n/g, "\n"));

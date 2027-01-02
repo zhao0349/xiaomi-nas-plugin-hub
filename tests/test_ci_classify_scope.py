@@ -147,6 +147,7 @@ class CiClassifyScopeTest(unittest.TestCase):
 
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
+            "tests/test_adapter_frontend_tooling.py",
             "tests/test_frontend_build_gate.py",
             "scripts/check_picker_interactions.py",
             "eslint.config.mjs",
@@ -170,6 +171,58 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_frontend("docs/eslint.config.md"))
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
+
+    def test_adapter_frontend_paths_trigger_frontend_and_ui_smoke_without_new_skips(self) -> None:
+        both_paths = (
+            "adapters/dockerctl/frontend/DockerWorkbench.tsx",
+            "adapters/dockerctl/frontend/styles/docker.css",
+            "adapters/dockerctl/frontend/dockerState.test.ts",
+            "adapters/nvr/frontend/NvrWorkbench.test.tsx",
+            "adapters/115sync/frontend/index.ts",
+            "adapters/pcbackup/frontend/PcBackupWorkbench.tsx",
+        )
+        for path in both_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+
+        # Existing UI_SMOKE_EXCLUDED_DIRS rules stay intact for songloft and micloudbackup.
+        for path in (
+            "adapters/songloft/frontend/SongloftWorkbench.tsx",
+            "adapters/micloudbackup/frontend/MiCloudBackupWorkbench.tsx",
+        ):
+            with self.subTest(excluded_ui_smoke=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        # Windows scope keeps existing pcbackup coverage with no new skip logic.
+        self.assertTrue(needs_windows("adapters/pcbackup/frontend/PcBackupWorkbench.tsx"))
+        self.assertFalse(needs_windows("adapters/dockerctl/frontend/DockerWorkbench.tsx"))
+
+        # Non-adapter-frontend paths must not match.
+        for path in (
+            "adapters/nvr/runtime/frontend/helper.py",
+            "adapters/frontend/App.tsx",
+        ):
+            with self.subTest(non_matching=path):
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/457/merge",
+            docs_only=False,
+            paths=("adapters/dockerctl/frontend/DockerWorkbench.tsx",),
+        )
+        self.assertEqual(
+            scope,
+            {
+                "windows_needed": False,
+                "ui_smoke_needed": True,
+                "frontend_needed": True,
+                "force_full": False,
+            },
+        )
 
     def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
         should_trigger = (
@@ -394,19 +447,31 @@ class CiClassifyScopeTest(unittest.TestCase):
             )
 
     def test_skip_frontend_build_gate_env_gates_only_node_tests(self) -> None:
-        from tests.test_frontend_build_gate import _skip_frontend_build_gate
+        from tests.test_frontend_build_gate import _run_picker_interactions, _skip_frontend_build_gate
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SKIP_FRONTEND_BUILD_GATE", None)
+            os.environ.pop("RUN_PICKER_INTERACTIONS", None)
             self.assertFalse(_skip_frontend_build_gate())
+            self.assertFalse(_run_picker_interactions())
 
         for val in ("1", "true", "TRUE", "yes"):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertTrue(_skip_frontend_build_gate())
+                self.assertTrue(_run_picker_interactions())
 
         for val in ("0", "false", ""):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertFalse(_skip_frontend_build_gate())
+                self.assertFalse(_run_picker_interactions())
 
     def test_ci_workflow_wires_shard1_static_frontend_checks_when_frontend_skipped(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -420,8 +485,25 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
-        # Picker checks run in verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
-        self.assertIn("python3 -X utf8 scripts/check_picker_interactions.py", ci_text)
+        # Picker checks run in verify-frontend (either directly or concurrently via RUN_PICKER_INTERACTIONS=1);
+        # verify-ui-smoke has no Node/npm setup and gates screenshots.
+        verify_frontend_match = re.search(
+            r"^  verify-frontend:\n(.*?)(?=^  \S|\Z)",
+            ci_text,
+            flags=re.M | re.S,
+        )
+        self.assertIsNotNone(verify_frontend_match, "Could not locate verify-frontend job in ci.yml")
+        assert verify_frontend_match is not None
+        verify_frontend_block = verify_frontend_match.group(1)
+        self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", verify_frontend_block)
+        runner_text = (REPO_ROOT / "tests" / "helpers" / "frontend_gate_runner.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/check_picker_interactions.py", runner_text)
+        has_direct_picker = "python3 -X utf8 scripts/check_picker_interactions.py" in verify_frontend_block
+        has_concurrent_picker = 'RUN_PICKER_INTERACTIONS: "1"' in verify_frontend_block
+        self.assertTrue(
+            has_direct_picker or has_concurrent_picker,
+            "verify-frontend must invoke scripts/check_picker_interactions.py directly or via RUN_PICKER_INTERACTIONS: \"1\"",
+        )
         self.assertIn("--capture-screenshots", ci_text)
         ui_smoke_match = re.search(
             r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",

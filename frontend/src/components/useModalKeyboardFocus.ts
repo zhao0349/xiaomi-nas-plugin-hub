@@ -5,12 +5,10 @@ import {
   resolveModalFocusFallback,
   tabbableControls,
   trapModalTabKey,
-} from '../lib/modalStack';
-import {
   isTopTransientModalLayer,
   pushTransientModalLayer,
   removeTransientModalLayer,
-} from '../lib/pluginWorkbenches';
+} from '../lib/modalStack';
 
 let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;

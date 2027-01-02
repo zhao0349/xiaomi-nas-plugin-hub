@@ -42,6 +42,22 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
 
 完整 Linux 验证使用临时密钥构建并验签 SDK，签名前和验签后都扫描归档成员。Windows 作业额外运行 OpenSSL 查找路径兼容测试。正式发布后的标签、附件与示例插件切换顺序见[部署手册](DEPLOYMENT.md#sdk-与示例插件的发布顺序)。
 
+### 代码规模与依赖边界门禁
+
+`changes` 作业通过 `scripts/check_refactor_gate.py` 执行文件规模与静态依赖边界门禁；该步骤失败会阻断必需检查 `verify`。
+
+- **基线选择与基线脚本执行**：PR 检查将 GitHub 检出的合并结果 `HEAD` 与其第一父提交 `HEAD^1` 对比；分支推送对比推送前后提交（推送到 `refactor` 时附加 `--first-parent-chain` 沿第一父链逐提交检查）。CI 一律通过 `git show "$base:scripts/check_refactor_gate.py"` 从基线提交提取脚本到临时文件并传入 `--repo "$PWD"` 执行，例外清单 `scripts/refactor_gate_exceptions.json` 同样只从基线读取，候选对门禁规则或例外清单的修改在合入后才生效。
+- **门禁 PR 隔离与反自豁免**：凡修改 `scripts/check_refactor_gate.py`、`scripts/refactor_gate_exceptions.json`、`tests/test_refactor_gate.py` 或 `.github/workflows/ci.yml` 的变更，只允许同时包含上述门禁文件及 `docs/VALIDATION.md`，禁止与业务代码混提；同时拒绝在同一变更中为被修改文件新增或抬高例外限额。
+- **文件规模上限与存量只减不增**：手写文件统一受 `64 KiB`（65,536 字节）限制，物理行数默认上限分别为：手写源码/样式/配置/脚本 `1,000` 行、测试（`tests/`、`demo/tests/` 或 `test_*.py` / `*.test.*` / `*.spec.*`）`800` 行、Markdown 文档 `500` 行；已登记的 Vite 构建输出、依赖锁、上游原样源码及许可证文件不计入。
+  - 新增文件及默认上限内的存量文件改动后均须保持在默认上限内；存量超限文件降到默认上限以内后，永久按默认上限约束。
+  - 存量超限文件按行数和字节两个维度独立判断、互不抵消：已超限的维度只减不增（不启用单次增长额度），未超限维度仍严格执行默认上限。
+  - 超限文件改名或搬迁后，新路径一律按默认上限计算，不沿用旧路径预算。极少数合法例外须由维护者单独登记在 `scripts/refactor_gate_exceptions.json`（仅接受仓库相对精确路径与非空理由，禁止通配符）。
+- **静态依赖边界与只减不增**：生产 Python 的 AST 静态导入与 `adapters/*/spec.json` 的 `vendorModules` 按“来源组件 → 目标模块”合并。组件内拆分、换文件或改用另一种引用方式可沿用同一条边。候选的违规边集合必须是基线的子集，不能用删除旧边抵消新增边。报错保留具体来源路径。门禁不推断动态导入。
+  - Hub 核心（`hub/` 除 `hub/services/` 外）和 `plugin_sdk/` 分别计为组件，不能依赖遗留服务、具体插件或业务族。`hub/services/` 单独计为一个组件，禁止新增文件或引用插件、业务族。Hub 内仍按文件检查新增循环导入。
+  - 每个 `adapters/<id>/` 只能依赖自身、公开 SDK、公共运行时、所属业务族和精确登记的 Hub 共享模块（`log_utils.py`、`http_delivery.py`、`notification_reporter.py`）。对合法插件 ID，将连字符换成下划线并加上 `xmhub_` 前缀。门禁把这种包名的导入映射回对应的 `runtime/` 子包，例如 `xmhub_115sync`。
+  - `shared/plugin_runtime/` 仅可依赖自身和 Python 标准库。对仓内索引未解析的静态导入，按运行门禁的 Python 标准库顶层模块名检查，不加载待验代码。每个 `shared/plugin_families/<family>/` 仅能依赖本族、公共运行时和已登记的 Hub 共享模块。共享目录的公共包入口不得转引其他组件。
+  - 族外仅登记成员可导入或随包引入该族模块。`cloudsync` 包含 `115sync` 和 `aliyundrivesync`，`downloader` 包含 `qbittorrent` 和 `motrix`，`xiaomi_account` 包含 `micloudbackup` 和 `songloft`。未登记的共享路径不开放。
+
 ### 正式发行前的验证边界
 
 [安装包回归](../tests/test_bootstrap_release.py)使用临时密钥与示例签名目录，用于验证外层签名、归档篡改拦截、解包首装以及非本锚点签发目录的拒收。正式发版时，仍须对实际提供下载的附件按[用户验签步骤](DEPLOYMENT.md#正式安装包的分发与核对)再独立核验一遍。
