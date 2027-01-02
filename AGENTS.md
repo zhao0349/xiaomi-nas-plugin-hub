@@ -68,5 +68,6 @@
 ## 5. 环境与工具约定
 
 - 本地 Windows 开发环境默认优先使用 PowerShell 7（`pwsh`）执行命令与脚本。
+- 修改 `frontend/`、`demo/` 或前端构建脚本后，提交前须在仓根运行 `npm run lint`（执行 ESLint 9 与 React Hooks 规则检查，零告警门禁）以与 CI 和 `tests/test_frontend_build_gate.py` 保持一致。
 - Hub、插件和 Windows 伴侣各自需要升版时，默认只将 `x.y.z` 中的补丁版本号 `z` 加一。仅在机主明确要求时提高主版本号 `x` 或次版本号 `y`。
 - 涉及真实设备变更、版本发布或破坏性清理时，严格控制在机主已明确授权的范围内；超出授权必须先确认，已授权操作不重复打断确认。

@@ -112,7 +112,7 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
       '115-acct-studio': [],
     },
   };
-  let sLog = openCloudLogoutModal(populatedBase);
+  const sLog = openCloudLogoutModal(populatedBase);
   assert.equal(getCloudLogoutModalPresentation(sLog).primaryButtonLabel, '退出账号');
   const lv2 = getCloudLogoutModalPresentation(setCloudLogoutWipeOption(sLog, true));
   assert.equal(lv2.primaryButtonLabel, '清理并退出');

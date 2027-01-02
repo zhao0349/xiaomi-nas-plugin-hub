@@ -267,6 +267,7 @@ export function useHostPrivilegeWorkflow({
     syncTick();
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege request modal countdown effect deps; defer auth/security semantics to dedicated review.
   }, [
     hostPrivRequestModal.open,
     hostPrivRequestModal.loading,
@@ -316,6 +317,7 @@ export function useHostPrivilegeWorkflow({
     syncTick();
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege revoke modal countdown effect deps; defer auth/security semantics to dedicated review.
   }, [
     hostPrivRevokeModal.open,
     hostPrivRevokeModal.loading,

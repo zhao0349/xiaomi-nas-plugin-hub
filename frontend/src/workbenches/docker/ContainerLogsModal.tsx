@@ -233,6 +233,7 @@ export function useContainerLogsModal({
         logControllerRef.current = null;
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log loading.
   }, [logContainer?.id, logTail, logRefreshNonce]);
 
   useEffect(() => {
@@ -338,6 +339,7 @@ export function useContainerLogsModal({
       logFollowControllerRef.current?.abort();
       logFollowControllerRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log follow polling.
   }, [logContainer?.id, logFollow, logTail, logRefreshNonce, setStatusNotice]);
 
   const displayedLogsLines = useMemo(
