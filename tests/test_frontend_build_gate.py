@@ -372,6 +372,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             self.assertIn(marker, bundle_css["devicemanager"], f"Missing UPS countdown class {marker!r} in devicemanager styles.css")
         for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             self.assertIn(".plugin-workbench-mount", bundle_css[pid], f"Missing .plugin-workbench-mount in {pid} styles.css")
+            self.assertIn(".m5c-workbench-mount", bundle_css[pid], f"Missing .m5c-workbench-mount in {pid} styles.css")
 
         # Shared error/empty state panel styles (.hg-state-panel) are rendered by shared
         # WorkbenchErrorState.tsx (variant="panel") and must exist in hub AND all 11 standalone plugins.
@@ -765,6 +766,24 @@ class FrontendBuildGateTest(unittest.TestCase):
                     res = cdp.eval_js(read_styles_js)
                     for surface in ("doc", "shadow"):
                         self.assertEqual((res[surface]["backgroundColor"], res[surface]["backdropFilter"]), (res[surface]["glass1Fallback"], "none"), (theme, mode, surface, res[surface]))
+
+    def test_ignore_css_loader_node22_minor_fallback(self) -> None:
+        loader_path = REPO_ROOT / "frontend" / "scripts" / "ignore-css-loader.mjs"
+        src = loader_path.read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"import\s*\{[^}]*\bregisterHooks\b[^}]*\}\s*from\s*['\"]node:module['\"]")
+        script = (
+            "import * as m from 'node:module'; import assert from 'node:assert/strict';"
+            "import { installIgnoreCssLoader } from './frontend/scripts/ignore-css-loader.mjs';"
+            "let regUrl = null; const req1 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req1, registerHooks: undefined, register: (u) => { regUrl = u; } }), 'register');"
+            "assert.equal(typeof req1.extensions['.css'], 'function'); assert.ok(regUrl?.startsWith('data:text/javascript;base64,'));"
+            "const req2 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req2, registerHooks: undefined, register: undefined }), 'requireExtensions');"
+            "m.register(regUrl); const css = await import('./frontend/src/components/ToastBanner.css');"
+            "assert.deepEqual(css.default, {});"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":
