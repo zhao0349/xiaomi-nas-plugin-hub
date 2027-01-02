@@ -1,16 +1,15 @@
+import { buildHostPrivilegeChallengeTriplet, type DockerHostPrivilegeStatus } from '../../../frontend/src/lib/hostPrivilege';
 import {
-  buildHostPrivilegeChallengeTriplet,
   isProtectedDockerContainer,
   sortDockerImages,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
   type DockerContainerItem,
-  type DockerHostPrivilegeStatus,
   type DockerImageItem,
   type DockerImageSortOrder,
   type DockerNetworkItem,
   type DockerVolumeItem,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/workbenches/docker/model';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 export class DockerMock implements DemoEndpointHandler {

@@ -13,7 +13,7 @@ import {
   MAX_SUBFOLDER_NAME_CHARS,
   MAX_SUBFOLDER_NAME_UTF8_BYTES,
   validateCreateSubfolderInput,
-} from '../../lib/pluginWorkbenches';
+} from '../../lib/folderValidation';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import { RebuildModal } from './RebuildModal';
 import {

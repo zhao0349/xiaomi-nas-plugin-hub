@@ -67,19 +67,7 @@ import {
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
-  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
-  buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
-  buildHostPrivilegeChallengeTriplet,
-  canSubmitHostPrivilegeRequest,
-  canSubmitHostPrivilegeRevoke,
-  computeChallengeRemainingSec,
-  computeHostPrivilegePendingDeadlineMs,
-  computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
   type DockerContainerItem,
   type DockerImageItem,
   type DockerImageSortOrder,
@@ -87,41 +75,60 @@ import {
   type DockerRestartPolicy,
   type DockerVolumeItem,
   filterSelectedContainerIds,
-  formatBackendUnavailableMessage,
-  formatComposeStackUpdatedAt,
-  isDockerComposeEngineHealthy,
-  isHostPrivilegeChallengeInvalidatedError,
-  isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
   normalizeDockerComposeStackDetail,
-  normalizeDockerHostPrivilegeChallenge,
-  normalizeDockerHostPrivilegePayload,
+  normalizeDockerContainersList,
+  normalizeDockerImagesList,
   normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
   normalizeDockerPendingContainerUpgrades,
   normalizeDockerVolumesPayload,
   parseContainerUpgradeConfirmPayload,
-  parseHostPrivilegeConfirmPayload,
-  prefersReducedMotion,
-  resolveDockerComposeEnginePresentation,
+  resolveDockerContainerRemoveEligibility,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
-  shouldConfirmComposeStackNameSwitch,
+  resolveDockerTabRefreshScope,
   sortDockerImages,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
-  type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
   type DockerContainerUpgradeConfirmPayload,
+  type DockerPendingContainerUpgradeItem,
+  type DockerUnconfirmedComposeDeploymentItem,
+} from './docker/model';
+import {
+  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
+  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
+  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  buildHostPrivilegeChallengeTriplet,
+  canSubmitHostPrivilegeRequest,
+  canSubmitHostPrivilegeRevoke,
+  computeChallengeRemainingSec,
+  computeHostPrivilegePendingDeadlineMs,
+  computeHostPrivilegePendingRemainingSec,
+  isHostPrivilegeChallengeInvalidatedError,
+  isHostPrivilegeStateConflict,
+  normalizeDockerHostPrivilegeChallenge,
+  normalizeDockerHostPrivilegePayload,
+  parseHostPrivilegeConfirmPayload,
+  type DockerComposeDigestTrustSource,
   type DockerHostPrivilegeChallenge,
   needsNewComposeDigestConfirmation,
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
-  type DockerPendingContainerUpgradeItem,
-  type DockerUnconfirmedComposeDeploymentItem,
+} from '../lib/hostPrivilege';
+import {
+  buildDockerComposeStackRows,
+  formatComposeStackUpdatedAt,
+  isDockerComposeEngineHealthy,
+  resolveDockerComposeEnginePresentation,
+  shouldConfirmComposeStackNameSwitch,
 } from '../lib/pluginWorkbenches';
+import { computeScrollTargetTop, prefersReducedMotion } from '../lib/pickerState';
+import { formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
 
 const RECOVERY_STATE_LABELS: Record<string, string> = {
   running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
@@ -527,56 +534,6 @@ export function formatDockerLogFilename(
     pad2(validDate.getUTCSeconds()),
   ].join('');
   return `${safeName}-${stamp}.log`;
-}
-
-export type DockerTabRefreshScope = 'overview' | 'images' | 'topology';
-
-export function resolveDockerTabRefreshScope(
-  activeTab: 'containers' | 'images' | 'compose' | 'volumes',
-  liveSnapshotLoaded: boolean,
-): DockerTabRefreshScope {
-  if (!liveSnapshotLoaded) {
-    return 'overview';
-  }
-  if (activeTab === 'images') {
-    return 'images';
-  }
-  if (activeTab === 'volumes') {
-    return 'topology';
-  }
-  return 'overview';
-}
-
-export function resolveDockerContainerRemoveEligibility(
-  container: Pick<DockerContainerItem, 'name' | 'state' | 'protectedSystem' | 'managedByHub'>,
-): { allowed: boolean; reason: string } {
-  if (container.protectedSystem || isProtectedDockerContainer(container.name)) {
-    return {
-      allowed: false,
-      reason: '系统核心容器 miot_central 受保护，禁止删除',
-    };
-  }
-  if (container.state !== 'exited') {
-    return {
-      allowed: false,
-      reason: '容器正在运行，请先停止后再删除',
-    };
-  }
-  return { allowed: true, reason: '' };
-}
-
-export function normalizeDockerContainersList(raw: unknown): DockerContainerItem[] | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-  return normalizeDockerOverviewPayload({ containers: raw })?.containers ?? null;
-}
-
-export function normalizeDockerImagesList(raw: unknown): DockerImageItem[] | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-  return normalizeDockerOverviewPayload({ containers: [], images: raw })?.images ?? null;
 }
 
 export interface DockerLiveSnapshotSeed {

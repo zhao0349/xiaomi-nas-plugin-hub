@@ -34,15 +34,12 @@ import {
   buildDefaultLanHttpsNasUrl,
   buildPcBackupDeviceDisplayLabels,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
-  EMPTY_NAS_DIRECTORIES,
   formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getSelectableDevices,
   getSelectableSourcesForDevice,
-  mergeDirectoryOptions,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   PCBACKUP_RETENTION_MODE_OPTIONS,
-  type AdaptivePickerOption,
   type PcBackupBrowseEntry,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
@@ -50,39 +47,14 @@ import {
   type PcBackupJobItem,
   type PcBackupRetentionMode,
   type PcBackupRetentionPolicy,
+  hasActivePcBackupJobs,
+  PCBACKUP_JOB_POLL_INTERVAL_MS,
   resolvePcBackupJobPresentation,
-  WEBDAV_SCHEDULE_OPTIONS,
-  type WebdavSchedule,
-} from '../lib/pluginWorkbenches';
-
-export const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
-
-export function hasActivePcBackupJobs(
-  jobs: ReadonlyArray<{
-    status?: string;
-    phase?: string;
-    pendingCommand?: { status?: string } | null;
-  }>,
-): boolean {
-  return jobs.some((job) => {
-    if (job.status === 'transferring' || job.status === 'confirming') {
-      return true;
-    }
-    if (
-      job.phase === 'scanning' ||
-      job.phase === 'hashing' ||
-      job.phase === 'planning' ||
-      job.phase === 'transferring' ||
-      job.phase === 'retrying' ||
-      job.phase === 'resuming' ||
-      job.phase === 'confirming'
-    ) {
-      return true;
-    }
-    const cmdStatus = job.pendingCommand?.status;
-    return cmdStatus === 'dispatched' || cmdStatus === 'acknowledged' || cmdStatus === 'running';
-  });
-}
+} from './pcbackup/model';
+import { EMPTY_NAS_DIRECTORIES } from '../lib/workbenchRegistry';
+import { mergeDirectoryOptions } from '../lib/folderValidation';
+import type { AdaptivePickerOption } from '../lib/pickerState';
+import { WEBDAV_SCHEDULE_OPTIONS, type WebdavSchedule } from './webdav/model';
 
 const DEFAULT_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
   available: false,

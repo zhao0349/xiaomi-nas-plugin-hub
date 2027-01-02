@@ -1,5 +1,5 @@
 import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
-import { validateCreateSubfolderInput } from '../../../frontend/src/lib/pluginWorkbenches';
+import { validateCreateSubfolderInput } from '../../../frontend/src/lib/folderValidation';
 
 export interface DemoRequestContext {
   method: string;

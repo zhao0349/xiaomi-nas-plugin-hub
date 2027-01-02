@@ -16,10 +16,7 @@ import {
   isDeveloperModeStateConflict,
   normalizeDeveloperModePayload,
 } from './developerModeState';
-import {
-  computeHostPrivilegePendingDeadlineMs,
-  computeHostPrivilegePendingRemainingSec,
-} from './pluginWorkbenches';
+import { computeHostPrivilegePendingDeadlineMs, computeHostPrivilegePendingRemainingSec } from './hostPrivilege';
 
 test('normalizeDeveloperModePayload handles invalid inputs and all three states', () => {
   assert.equal(normalizeDeveloperModePayload(null), null);

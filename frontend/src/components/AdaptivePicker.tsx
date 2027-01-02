@@ -8,7 +8,7 @@ import {
   findEnabledPickerIndex,
   openMobilePickerDraft,
   updateMobilePickerDraft,
-} from '../lib/pluginWorkbenches';
+} from '../lib/pickerState';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import {
   MobilePickerSheet,

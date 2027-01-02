@@ -6,7 +6,7 @@ import {
   type PcBackupFileVersionItem,
   type PcBackupJobItem,
   type PcBackupRetentionPolicy,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/workbenches/pcbackup/model';
 import {
   errorResponse,
   jsonResponse,

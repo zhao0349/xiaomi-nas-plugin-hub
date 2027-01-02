@@ -36,10 +36,7 @@ import {
   normalizeOperationList,
   type OperationSnapshot,
 } from '../lib/operationState';
-import {
-  EMPTY_NAS_DIRECTORIES,
-  formatBackendUnavailableMessage,
-} from '../lib/pluginWorkbenches';
+import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
 import {
   DOWNLOAD_FILTER_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,

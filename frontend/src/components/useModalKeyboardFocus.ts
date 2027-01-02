@@ -2,15 +2,13 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import { isElementDisabledOrHidden } from '../lib/focusable';
 import {
   isFocusLost,
+  isTopTransientModalLayer,
+  pushTransientModalLayer,
+  removeTransientModalLayer,
   resolveModalFocusFallback,
   tabbableControls,
   trapModalTabKey,
 } from '../lib/modalStack';
-import {
-  isTopTransientModalLayer,
-  pushTransientModalLayer,
-  removeTransientModalLayer,
-} from '../lib/pluginWorkbenches';
 
 let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;

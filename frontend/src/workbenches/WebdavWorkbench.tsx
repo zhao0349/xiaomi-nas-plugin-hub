@@ -31,14 +31,12 @@ import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
+import type { AdaptivePickerOption } from '../lib/pickerState';
 import {
-  type AdaptivePickerOption,
   canSaveWebdavTask,
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
-  EMPTY_NAS_DIRECTORIES,
-  formatBackendUnavailableMessage,
-  mergeDirectoryOptions,
+  formatWebdavConnectionMeta,
   resolveWebdavEditPasswordPolicy,
   setWebdavConnection,
   setWebdavDirection,
@@ -48,7 +46,9 @@ import {
   type WebdavProvider,
   type WebdavTaskFormState,
   WEBDAV_SCHEDULE_OPTIONS,
-} from '../lib/pluginWorkbenches';
+} from './webdav/model';
+import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
+import { mergeDirectoryOptions } from '../lib/folderValidation';
 
 interface SavedWebdavTask {
   id: string;
@@ -97,16 +97,6 @@ function readConnection(connection: RawBackendWebdavConnection): WebdavConnectio
 
 function sameDirectoryEndpoint(left: WebdavConnection | null, right: WebdavConnection | null) {
   return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
-}
-
-export function formatWebdavConnectionMeta(conn: Pick<WebdavConnection, 'url' | 'username'>): {
-  url: string;
-  username: string;
-  showSeparator: boolean;
-} {
-  const url = conn.url.trim();
-  const username = conn.username.trim();
-  return { url, username, showSeparator: Boolean(url && username) };
 }
 
 export const WebdavWorkbench: React.FC = () => {

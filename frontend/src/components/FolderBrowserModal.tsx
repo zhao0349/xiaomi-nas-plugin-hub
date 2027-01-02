@@ -7,10 +7,8 @@ import {
   normalizeDirectoryPath,
   parseDirectoryBreadcrumbs,
 } from '../lib/folderBrowserState';
-import {
-  formatBackendUnavailableMessage,
-  validateCreateSubfolderInput,
-} from '../lib/pluginWorkbenches';
+import { formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
+import { validateCreateSubfolderInput } from '../lib/folderValidation';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
 

@@ -18,11 +18,8 @@ import {
   updateComposeDraftStackName,
   updateComposeDraftYaml,
 } from './composeDraftState';
-import {
-  buildDockerComposeStackRows,
-  shouldConfirmComposeStackNameSwitch,
-  type DockerComposeStackDetail,
-} from './pluginWorkbenches';
+import { buildDockerComposeStackRows, shouldConfirmComposeStackNameSwitch } from './pluginWorkbenches';
+import type { DockerComposeStackDetail } from '../workbenches/docker/model';
 
 const SYNTHETIC_STACK_A_DETAIL: DockerComposeStackDetail = {
   stack: {

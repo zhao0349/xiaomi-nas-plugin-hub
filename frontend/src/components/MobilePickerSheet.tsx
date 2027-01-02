@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
-import { prefersReducedMotion } from '../lib/pluginWorkbenches';
+import { prefersReducedMotion } from '../lib/pickerState';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 export interface PortalOriginLike {

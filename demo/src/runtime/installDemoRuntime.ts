@@ -1,4 +1,4 @@
-import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../../frontend/src/lib/pluginWorkbenches';
+import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../../frontend/src/lib/workbenchRegistry';
 import { triggerBrowserBlobDownload } from '../../../frontend/src/lib/nasDownload';
 import {
   PLUGIN_SESSION_HEADER_MAP,

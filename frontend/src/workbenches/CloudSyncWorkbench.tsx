@@ -39,25 +39,25 @@ import {
   type CloudSyncViewPhase,
   closeCloudLogoutModal,
   createInitialCloudSyncState,
-  EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
-  formatBackendUnavailableMessage,
   formatCloudSyncBytes,
   formatCloudSyncTaskRuleSummary,
+  CLOUDSYNC_TASK_POLL_INTERVAL_MS,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  hasActiveCloudSyncTasks,
   normalizeCloudSyncExtensions,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   parseCloudSyncRuleList,
-  resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
-  WEBDAV_SCHEDULE_OPTIONS,
-  type WebdavSchedule,
-} from '../lib/pluginWorkbenches';
+} from './cloudsync/model';
+import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
+import { resolveTaskProgressPresentation } from '../lib/taskProgressState';
+import { WEBDAV_SCHEDULE_OPTIONS, type WebdavSchedule } from './webdav/model';
 import { encodeQrMatrix } from '../lib/qrSvg';
 import {
   scheduleFocusFirstInvalidField,
@@ -70,19 +70,6 @@ import {
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
-
-export const CLOUDSYNC_TASK_POLL_INTERVAL_MS = 2500;
-
-export function hasActiveCloudSyncTasks(
-  tasks: ReadonlyArray<{ status?: string }>,
-): boolean {
-  return tasks.some(
-    (task) =>
-      task.status === 'queued' ||
-      task.status === 'transferring' ||
-      task.status === 'confirming',
-  );
-}
 
 interface LiveCloudSyncStatusPayload {
   ok?: boolean;

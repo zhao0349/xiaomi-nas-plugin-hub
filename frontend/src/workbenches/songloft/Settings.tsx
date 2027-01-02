@@ -5,7 +5,7 @@ import {
 } from '../../components/FolderBrowserModal';
 import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
 import { useToast } from '../../components/NotificationCenterProvider';
-import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
+import { mergeDirectoryOptions } from '../../lib/folderValidation';
 import { buildFieldAriaProps } from '../../lib/useFormValidation';
 import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';

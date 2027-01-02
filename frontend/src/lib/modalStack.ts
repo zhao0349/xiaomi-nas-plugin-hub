@@ -199,3 +199,29 @@ export function resolveModalFocusFallback(
   }
   return controls[0];
 }
+
+// ============================================================================
+// 8. Transient Modal / Sheet Layer Stack Pure Helpers (Point 6 Escape & Focus)
+// ============================================================================
+
+export function pushTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): string[] {
+  const filtered = stack.filter((id) => id !== layerId);
+  return [...filtered, layerId];
+}
+
+export function removeTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): string[] {
+  return stack.filter((id) => id !== layerId);
+}
+
+export function isTopTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === layerId;
+}
