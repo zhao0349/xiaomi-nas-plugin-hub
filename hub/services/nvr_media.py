@@ -458,13 +458,6 @@ class NvrMedia:
             notification_reporter=notification_reporter,
         )
 
-    def _register_playlist_connection(self, conn):
-        with self._playlist_pool_lock:
-            if self._closed.is_set():
-                conn.close()
-                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
-            self._active_playlist_connections.add(conn)
-
     def _enter_playlist_batch(self):
         with self._playlist_pool_lock:
             if self._closed.is_set():

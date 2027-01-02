@@ -32,7 +32,6 @@ except ImportError:  # pragma: no cover - optional when operations.py is isolate
     log_utils = None  # type: ignore[assignment]
 
 ACTIVE_OP_STATUSES = frozenset({"queued", "running"})
-TERMINAL_OP_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
 
 _SIZE_UNIT_MULT = {
     "B": 1.0,

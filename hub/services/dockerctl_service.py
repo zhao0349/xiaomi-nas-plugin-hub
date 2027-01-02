@@ -447,26 +447,10 @@ HOST_PRIVILEGE_BOUNDARY_WARNING = (
     "不宣称对等效 root 容器提供绝对隔离；撤销宿主级授权后仅阻止后续高权限操作与非官方 Compose 引擎执行，"
     "不会自动停止或销毁已运行容器。"
 )
-COMPOSE_DIGEST_TRUST_SOURCES = (
-    "official_trusted",
-    "host_privileged_user_sha256",
-    "host_privileged_recorded_sha256",
-)
 _PROTECTED_BACKUP_LOGICAL_RE = re.compile(r"^/nas/pool0/[^/]+/bak(?:/.*)?$")
 HOST_AFFECTING_BIND_MODES = frozenset({"shared", "rshared", "slave", "rslave", "z", "Z"})
 
 ALLOWED_COMPOSE_TOP_KEYS = {"name", "version", "services", "volumes", "networks"}
-DENIED_SERVICE_SECURITY_KEYS = {
-    "privileged",
-    "network_mode",
-    "pid",
-    "ipc",
-    "uts",
-    "userns_mode",
-    "cap_add",
-    "devices",
-    "security_opt",
-}
 ALLOWED_COMPOSE_SERVICE_KEYS = {
     "image",
     "container_name",
@@ -1035,11 +1019,6 @@ def _parse_strict_yaml_bool(val: Any, *, field_name: str) -> bool:
 def _unescape_compose_dollars(value: str) -> str:
     """Unescape Docker Compose literal `$$` sequences to match runtime Compose resolution."""
     return value.replace("$$", "$")
-
-
-def _escape_compose_dollars(value: str) -> str:
-    """Escape literal `$` as `$$` when emitting host paths into Docker Compose YAML/JSON."""
-    return value.replace("$", "$$")
 
 
 def _audit_service_tmpfs_entry(raw_entry: Any, *, svc_name: str) -> str:

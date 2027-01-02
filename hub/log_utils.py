@@ -39,7 +39,6 @@ except ImportError:  # Native Windows developer tests use the in-process lock.
 
 MIB = 1024 * 1024
 PERSISTENT_MAX_BYTES = MIB
-PERSISTENT_BACKUP_COUNT = 1
 PERSISTENT_BUFFER_BYTES = 64 * 1024
 PERSISTENT_FLUSH_SECONDS = 60.0
 LOG_SETTINGS_CHECK_SECONDS = 5.0
@@ -59,10 +58,8 @@ HUB_CORE_LOG_FILENAMES: dict[str, str] = {
     "hub-update": "hub-update.log",
     "hub-deploy": "hub-deploy.log",
 }
-SERVICE_LOG_FILENAMES: dict[str, str] = dict(HUB_CORE_LOG_FILENAMES)
 
 HUB_OWN_LOG_SERVICES: tuple[str, ...] = ("hub", "hub-update", "hub-deploy")
-ALLOWED_PERSISTENT_LOG_FILENAMES: frozenset[str] = frozenset(HUB_CORE_LOG_FILENAMES.values())
 
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _PERSISTENT_LOG_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\.log$")

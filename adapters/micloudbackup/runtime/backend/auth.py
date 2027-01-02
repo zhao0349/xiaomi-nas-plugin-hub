@@ -48,12 +48,6 @@ _PC_SILENT_LOGIN_CALLBACK_QUERY = (
     "callback=https%3A%2F%2Fi.mi.com%2Fsts%3Fsign%3DFFBBANTmX8sZr7uMrJWjMRfR0TU%253D"
     "%26followup%3Dhttps%253A%252F%252Fi.mi.com%252FsilentLogin"
 )
-PC_SILENT_LOGIN_URL = (
-    "https://account.xiaomi.com/pass/serviceLogin"
-    "?callback=https%3A%2F%2Fi.mi.com%2Fsts%3Fsign%3DFFBBANTmX8sZr7uMrJWjMRfR0TU%253D"
-    "%26followup%3Dhttps%253A%252F%252Fi.mi.com%252FsilentLogin"
-    "&sid=i.mi.com&_bal=true&checkSafePhone=false&_snsNone=true&_showQr=false&_locale=zh_CN"
-)
 RENEW_COOLDOWN_SEC = 60.0
 
 

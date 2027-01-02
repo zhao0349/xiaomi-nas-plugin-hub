@@ -1256,51 +1256,6 @@ class TransferIoGuard:
             v1_out["completedFiles"] = merged_v1
         return v1_out
 
-    def save_transfer_ledger(
-        self,
-        payload: dict[str, Any],
-        *,
-        upload_state_factory: Callable[[str], Path] | None = None,
-    ) -> bool:
-        raw_completed = payload.get("completedFiles") if isinstance(payload.get("completedFiles"), dict) else {}
-        buckets: list[dict[str, dict[str, Any]]] = [{} for _ in range(TRANSFER_LEDGER_SHARD_COUNT)]
-        for k, v in raw_completed.items():
-            if isinstance(k, str) and isinstance(v, dict):
-                buckets[_ledger_shard_index(k)][k] = dict(v)
-        active_shards = [idx for idx in range(TRANSFER_LEDGER_SHARD_COUNT) if buckets[idx]]
-        header_doc: dict[str, Any] = {
-            "version": 2,
-            "direction": str(payload.get("direction") or ""),
-            "shards": active_shards,
-        }
-        if "partialFiles" in payload:
-            header_doc["partialFiles"] = payload["partialFiles"]
-
-        # Pre-validate all shard & header payloads against `self.max_state_bytes` before writing any file
-        for idx in active_shards:
-            _encode_bounded_private_json({"completedFiles": buckets[idx]}, max_bytes=self.max_state_bytes)
-        _encode_bounded_private_json(header_doc, max_bytes=self.max_state_bytes)
-
-        for idx in active_shards:
-            if not self.save_upload_state(
-                _ledger_shard_key(idx),
-                {"completedFiles": buckets[idx]},
-                upload_state_factory=upload_state_factory,
-            ):
-                return False
-        if not self.save_upload_state(
-            "__transfer_ledger__",
-            header_doc,
-            upload_state_factory=upload_state_factory,
-        ):
-            return False
-        active_set = set(active_shards)
-        for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
-            if idx not in active_set:
-                self.clear_upload_state(_ledger_shard_key(idx), upload_state_factory=upload_state_factory)
-        self.clear_upload_state(TRANSFER_LEDGER_JOURNAL_KEY, upload_state_factory=upload_state_factory)
-        return True
-
     def clear_transfer_ledger(
         self,
         *,
@@ -8214,52 +8169,6 @@ class CloudSyncBackend:
                 self._wake_event.set()
                 self._job_cond.notify_all()
             return {"ok": True, "task": self._public_task_view(task)}
-
-    def create_tracked_partial_artifact(
-        self,
-        *,
-        task_id: str,
-        filename: str,
-        content: bytes,
-        in_nas_dir: bool = False,
-    ) -> Path:
-        """Record an account-owned incomplete chunk/temp artifact for resumable transfer & clean wipe."""
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:56]
-        if not safe_name:
-            raise ValueError("Invalid partial artifact filename")
-        name_digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
-        with self._lifecycle_lock, self._lock:
-            active_id = self._state.get("activeAccountId")
-            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
-                raise SecurityBoundaryError("ACCOUNT_NOT_CONNECTED", "当前无活跃账号")
-            acct = self._state["accounts"][active_id]
-            task = next((t for t in acct.get("tasks", []) if t["id"] == task_id), None)
-            if task is None:
-                raise SecurityBoundaryError("TASK_NOT_FOUND", "找不到属于当前账号的同步任务", int(HTTPStatus.NOT_FOUND))
-
-            acct_slug = self._account_storage_slug(active_id)
-            if in_nas_dir:
-                _, host_nas = self.sandbox.ensure_host_dir(task["nasPath"])
-                part_path = host_nas / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_name}.{name_digest}.part"
-            else:
-                # Stage non-inline partial payloads on external `/nas/pool0` staging, NEVER `/data` eMMC!
-                partials_dir = self.sandbox.ensure_pool_staging_dir(f"{self.provider_id}/{acct_slug}/partials")
-                part_path = partials_dir / f"{task_id}-{safe_name}-{name_digest}.part"
-
-            self.sandbox.assert_pool_space_available(len(content))
-            atomic_write_private_bytes(part_path, content, mode=0o600)
-            recorded = str(part_path)
-            prev_partials = list(task.get("partialArtifacts") or [])
-            partials = list(prev_partials)
-            if recorded not in partials:
-                partials.append(recorded)
-            task["partialArtifacts"] = partials
-            try:
-                self._persist_locked()
-            except Exception:
-                task["partialArtifacts"] = prev_partials
-                raise
-            return part_path
 
     def update_worker_progress(
         self,

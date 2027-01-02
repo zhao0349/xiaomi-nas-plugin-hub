@@ -437,9 +437,6 @@ class PcBackupBackend:
     def staging_root(self) -> Path:
         return self.sandbox.pool_staging_dir("pcbackup")
 
-    def _pool_staging_root(self) -> Path:
-        return self.sandbox.ensure_pool_staging_dir("pcbackup", mode=0o700)
-
     @staticmethod
     def _verify_existing_target_staging_root(host_target_root: Path) -> Path | None:
         staging_root = host_target_root / PCBACKUP_STAGING_DIRNAME

@@ -203,11 +203,12 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(task["sourceUri"], source_uri)
                     self.assertEqual((task["downloadedBytes"], task["totalBytes"], task["downloadedSizeText"]), (0, 0, "0 B"))
 
-                    p50 = backend.report_engine_progress(task_id=tid, percent=50, size_text="12 B", expected_bytes=12)
+                    gid, comp = next(iter(backend.driver.tasks_by_gid)), backend.driver.completion_by_gid
+                    comp[gid] = {"engineCompleted": False, "status": "downloading", "totalBytes": 12, "downloadedBytes": 6}
+                    p50 = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
                     self.assertEqual((p50["downloadedBytes"], p50["totalBytes"], p50["downloadedSizeText"]), (6, 12, "6 B"))
                     self.assertNotIn("%", p50["etaText"])
-
-                    p100 = backend.report_engine_progress(task_id=tid, percent=100, size_text="12 B", expected_bytes=12)
+                    del comp[gid]; p100 = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
                     self.assertEqual((p100["status"], p100["serverConfirmedCompleted"]), ("confirming", False))
                     self.assertEqual((p100["downloadedBytes"], p100["totalBytes"], p100["downloadedSizeText"]), (12, 12, "12 B"))
                     self.assertEqual(_http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})[0], 409)
@@ -215,17 +216,14 @@ class DownloadBackendTest(unittest.TestCase):
                     media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
                     payload_file, neighbor_file = media_host / "Ubuntu-24.04-arm64.iso", media_host / "KeepMyFamilyMovie.mkv"
                     with mock.patch.object(dl_mod, "_dl_log") as log:
-                        gid = next(iter(backend.driver.tasks_by_gid))
-                        backend.driver.completion_by_gid[gid] = {"engineCompleted": True, "totalBytes": 12, "files": []}
+                        comp[gid] = {"engineCompleted": True, "totalBytes": 12, "files": []}
                         for _ in range(2):
                             view = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
                             self.assertIn("引擎清单无效", view["etaText"])
                             self.assertFalse(view["serverConfirmedCompleted"])
-                        del backend.driver.completion_by_gid[gid]
-                        view = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
+                        del comp[gid]; view = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
                         self.assertIn("尚未找到可校验的文件", view["etaText"])
-                        self.assertEqual([c.kwargs["error_code"] for c in log.call_args_list],
-                                         ["ENGINE_MANIFEST_INVALID", "PAYLOAD_NOT_ON_DISK"])
+                        self.assertEqual([c.kwargs["error_code"] for c in log.call_args_list], ["ENGINE_MANIFEST_INVALID", "PAYLOAD_NOT_ON_DISK"])
                         self.assertTrue(all(c.kwargs.get("task_id") == tid for c in log.call_args_list))
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
                     # The engine finished before the service's next verification poll.

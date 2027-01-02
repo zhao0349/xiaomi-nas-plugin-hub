@@ -551,14 +551,6 @@ class AutoUpdater:
         self._dirty_profile = False
         self._last_profile_persist_mono = float(self.monotonic_clock())
 
-    def get_config(self) -> dict[str, bool]:
-        with self._lock:
-            return {
-                "autoUpdateHub": bool(self._config["autoUpdateHub"]),
-                "autoUpdatePlugins": bool(self._config["autoUpdatePlugins"]),
-                "includeThirdPartySources": bool(self._config["includeThirdPartySources"]),
-            }
-
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         allowed = {"autoUpdateHub", "autoUpdatePlugins", "includeThirdPartySources"}
         if not isinstance(updates, dict) or not set(updates.keys()) <= allowed or not updates:
@@ -1034,10 +1026,6 @@ class AutoUpdater:
                 self._persist_state_locked()
             return True, False
         return True, False
-
-    def _eligible_plugin_candidates(self, *, include_third_party: bool, now: float) -> tuple[list[dict[str, Any]], bool]:
-        candidates, changed, _ = self._scan_plugin_candidates(include_third_party=include_third_party, now=now)
-        return candidates, changed
 
     def _scan_plugin_candidates(self, *, include_third_party: bool, now: float) -> tuple[list[dict[str, Any]], bool, bool]:
         catalog_incomplete = False

@@ -30,7 +30,6 @@ def _log(level: int, event: str, *, persist: bool = False, **fields: object) -> 
 
 
 BYTES_PER_GIB = 1024 * 1024 * 1024
-BYTES_PER_GB = BYTES_PER_GIB
 _CLOSED_TRACKED = "format IN ('h264','h265') AND ended_at IS NOT NULL"
 
 

@@ -395,7 +395,7 @@ class UpdateCenterTest(unittest.TestCase):
             self.assertEqual(hub_updater.check_calls, 0)
 
             uc.set_ignore("plugin:nvr", "version", "1.3.0")
-            cands, _ = au._eligible_plugin_candidates(include_third_party=True, now=time.time())
+            cands, _, _ = au._scan_plugin_candidates(include_third_party=True, now=time.time())
             self.assertFalse(any(c["id"] == "nvr" for c in cands))
             uc.stop()
 

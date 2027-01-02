@@ -397,7 +397,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                     row = book.get_synced_item(tid, "a")
                     book.record_rebuild_conflict(tid, "a", row["albumId"], False, primary.name,
                                                  row["relPath"], "REBUILD_CONFLICT", "", "{}", row["sha1"])
-                    book.resolve_rebuild_conflict(tid, "a", "keep_local")
+                    book.resolve_rebuild_conflicts(tid, [{"item_id": "a", "action": "keep_local"}])
                     primary.write_bytes(b"my photo")
                     # A primary intentionally retained by the user is also
                     # just one failed item when its managed companion fails.

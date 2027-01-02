@@ -719,11 +719,6 @@ def _parse_smart_power_state(rc: int, smart_payload: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
-    _ = stdout
-    return _parse_smart_power_state(rc, smart_payload) == "standby"
-
-
 def _unquote_uci_value(raw: str) -> str:
     value = raw.strip()
     if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
@@ -3016,23 +3011,6 @@ class DeviceMonitorBackend:
                 self.notifier.close(timeout=1.5)
             except Exception:
                 pass
-
-    def get_cached_drives(self) -> dict[str, Any] | None:
-        now_bt = self.clock()
-        with self._drive_lock:
-            if (
-                self._drive_cache is not None
-                and self._drive_cache_clock is not None
-                and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
-            ):
-                return copy_snapshot(self._drive_cache)
-            if (
-                self._bg_drive_cache is not None
-                and self._bg_drive_cache_clock is not None
-                and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
-            ):
-                return copy_snapshot(self._bg_drive_cache)
-            return None
 
     def run_diagnostics_tick(self) -> None:
         """Poll active SMART self-tests, evaluate schedules, and run alert rules with strict non-waking drive cache."""

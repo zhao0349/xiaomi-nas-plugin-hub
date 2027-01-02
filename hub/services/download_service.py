@@ -5479,55 +5479,6 @@ class DownloadBackend:
             "results": results,
         }
 
-    def report_engine_progress(
-        self,
-        *,
-        task_id: str,
-        percent: int,
-        size_text: str | None = None,
-        expected_bytes: int | None = None,
-        download_speed_text: str = "0 B/s",
-        upload_speed_text: str = "0 B/s",
-    ) -> dict[str, Any]:
-        with self._lock:
-            task = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
-            if task is None:
-                raise SecurityBoundaryError("TASK_NOT_FOUND", "下载任务不存在", int(HTTPStatus.NOT_FOUND))
-            prev_task = copy.deepcopy(task)
-            clamped = max(0, min(100, int(percent)))
-            task["percent"] = clamped
-            if size_text is not None:
-                task["sizeText"] = size_text
-            if expected_bytes is not None:
-                task["expectedBytes"] = max(0, int(expected_bytes))
-                task["totalBytes"] = max(0, int(expected_bytes))
-            eff_total = max(0, _safe_int(task.get("totalBytes"), _safe_int(task.get("expectedBytes"), 0)))
-            if eff_total > 0:
-                dl_bytes = eff_total if clamped >= 100 else int(round((clamped / 100.0) * eff_total))
-                task["downloadedBytes"] = dl_bytes
-                task["downloadedSizeText"] = _format_bytes_compact(dl_bytes)
-            task["downloadSpeedText"] = download_speed_text
-            task["uploadSpeedText"] = upload_speed_text
-            if clamped >= 100:
-                # Type B contract: 100% downloaded enters `confirming` until disk payload is verified!
-                task["serverConfirmedCompleted"] = False
-                task["status"] = "confirming"
-                task["category"] = "downloading"
-                task["etaText"] = "分片接收完成 · 正在执行落盘完整性校验"
-            else:
-                task["serverConfirmedCompleted"] = False
-                task["status"] = "transferring"
-                task["category"] = "downloading"
-                task["etaText"] = "传输中"
-            try:
-                self._persist_locked()
-                self._bump_task_mutation_locked(task_id)
-            except Exception:
-                task.clear()
-                task.update(prev_task)
-                raise
-            return self._public_task_view(task)
-
     @staticmethod
     def _pending_source_hashes(tasks: list[dict[str, Any]]) -> set[str | None]:
         return {_extract_btih_hex(str(t.get("sourceUri") or "")) for t in tasks

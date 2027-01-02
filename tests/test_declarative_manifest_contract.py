@@ -27,7 +27,6 @@ from hub.manifest import (
     RESERVED_FIRST_PARTY_PROJECTION_KEYS,
     RESERVED_FIRST_PARTY_SOCKETS,
     RESERVED_FIRST_PARTY_UNITS,
-    is_legacy_v16_compatible_manifest,
     load_verified_catalog,
     resolve_manifest_bridge,
     resolve_manifest_diagnostics,
@@ -513,7 +512,6 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 with zipfile.ZipFile(asset) as envelope, zipfile.ZipFile(envelope.open("package.zip")) as bundle:
                     manifest = json.loads(bundle.read("manifest.json"))
                 # Old Hub v1.6.1 parser accepts 11/11 compat bundles (no bridge/lanRouting/lifecycle/diagnostics/logging).
-                self.assertTrue(is_legacy_v16_compatible_manifest(manifest), f"{pid} compat manifest broke v1.6.1")
                 validate_legacy_v16_manifest_keys(manifest)
                 # New Hub also accepts 11/11 compat bundles and resolves identical metadata via fallback.
                 validate_manifest(manifest, for_install=True)
@@ -550,7 +548,6 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 with zipfile.ZipFile(asset) as envelope, zipfile.ZipFile(envelope.open("package.zip")) as bundle:
                     manifest = json.loads(bundle.read("manifest.json"))
                 self.assertTrue(bool(DECLARATIVE_MANIFEST_KEYS & manifest.keys()))
-                self.assertFalse(is_legacy_v16_compatible_manifest(manifest))
                 with self.assertRaises(SignatureError):
                     validate_legacy_v16_manifest_keys(manifest)
                 validate_manifest(manifest, for_install=True)

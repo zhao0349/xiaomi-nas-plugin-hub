@@ -36,7 +36,6 @@ COMPRESSIBLE_MEDIA_TYPES: frozenset[str] = frozenset(
 
 IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 REVALIDATE_CACHE_CONTROL = "private, no-cache"
-NO_STORE_CACHE_CONTROL = "no-store"
 
 _HEX_VERSION_RE = re.compile(r"^[0-9a-f]{8,64}$")
 _QVALUE_RE = re.compile(r"^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$")
@@ -233,11 +232,6 @@ class StaticAssetCache:
     @property
     def max_bytes(self) -> int:
         return self._max_bytes
-
-    @property
-    def current_bytes(self) -> int:
-        with self._lock:
-            return self._current_bytes
 
     def clear(self) -> None:
         with self._lock:

@@ -48,7 +48,6 @@ CATALOG_ERRORS = NETWORK_ERRORS + (SignatureError, ValueError)
 class Download:
     cancelled: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
-    connection: socket.socket | None = None
     connections: set[socket.socket] = field(default_factory=set)
 
     def check(self) -> None:
@@ -57,26 +56,14 @@ class Download:
 
     def register_socket(self, sock: socket.socket) -> None:
         self.connections.add(sock)
-        self.connection = sock
 
     def unregister_socket(self, sock: socket.socket) -> None:
         self.connections.discard(sock)
-        if self.connection is sock:
-            self.connection = next(iter(self.connections), None)
 
     def abort_all(self) -> None:
         for sock in list(self.connections):
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-
-    def attach(self, response: http.client.HTTPResponse) -> None:
-        # Retain a handle we can shut down even while urllib is blocked reading TLS.
-        borrowed = socket.socket(fileno=response.fileno())
-        try:
-            sock = borrowed.dup()
-        finally:
-            borrowed.detach()
-        self.register_socket(sock)
 
 
 def _open_source_url(url: str, *, timeout: float = 15, allowed_proxy_prefixes: Sequence[str] = ()):
@@ -489,7 +476,6 @@ class PluginDistribution:
                     with suppress(OSError):
                         sock.close()
                 transfer.connections.clear()
-                transfer.connection = None
                 transfer.finished.set()
 
     def preview(self, stream: BinaryIO, length: int, owner: str, *, developer_mode: bool = False) -> dict[str, Any]:

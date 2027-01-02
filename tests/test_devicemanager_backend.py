@@ -1478,7 +1478,6 @@ class DeviceManagerBackendTest(unittest.TestCase):
         active_raw = json.dumps(active_struct)
         self.assertEqual(dm._parse_smart_power_state(0, active_with_argv), "active")
         self.assertEqual(dm._parse_smart_power_state(0, active_struct), "active")
-        self.assertFalse(dm._is_smart_standby(0, active_raw, active_struct))
 
         # 2. Explicit standby (both legacy string and structured object)
         standby_payload = {
@@ -1487,7 +1486,6 @@ class DeviceManagerBackendTest(unittest.TestCase):
         }
         self.assertEqual(dm._parse_smart_power_state(2, {"power_mode": "STANDBY"}), "standby")
         self.assertEqual(dm._parse_smart_power_state(2, standby_payload), "standby")
-        self.assertTrue(dm._is_smart_standby(2, json.dumps(standby_payload), standby_payload))
 
         # 3. Empty, unrecognized string/object name, or unsupported message -> unknown
         unknown_empty: dict[str, Any] = {}
@@ -1506,11 +1504,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
             }
         }
         self.assertEqual(dm._parse_smart_power_state(1, unknown_empty), "unknown")
-        self.assertFalse(dm._is_smart_standby(1, "", unknown_empty))
         self.assertEqual(dm._parse_smart_power_state(0, unknown_weird), "unknown")
         self.assertEqual(dm._parse_smart_power_state(0, unknown_struct), "unknown")
         self.assertEqual(dm._parse_smart_power_state(2, unsupported_msg), "unknown")
-        self.assertFalse(dm._is_smart_standby(0, json.dumps(unknown_weird), unknown_weird))
 
         # End-to-end SmartSelfTestManager guard across active / standby / unknown / unsupported
         with tempfile.TemporaryDirectory() as tmp:
@@ -1940,9 +1936,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 self.assertEqual(len(smart_calls), 3)
                 for call in smart_calls:
                     self.assertIn("standby,0,2", call)
-                cached = backend.get_cached_drives()
-                self.assertIsNotNone(cached)
-                by_dev = {item["device"]: item for item in cached["items"]}  # type: ignore[index]
+                cached = backend.collect_drives(force=False, strict_nocheck=True)
+                self.assertEqual(len(smart_calls), 3)
+                by_dev = {item["device"]: item for item in cached["items"]}
                 self.assertEqual(by_dev["/dev/sda"]["powerState"], "active")
                 self.assertEqual(by_dev["/dev/sdb"]["powerState"], "standby")
                 self.assertEqual(by_dev["/dev/sdc"]["powerState"], "unknown")
@@ -1955,9 +1951,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 backend.run_diagnostics_tick()
                 self.assertEqual(len(smart_calls), 3)
 
-                # Once drive cache exceeds TTL, get_cached_drives() returns None
+                # Once drive cache exceeds TTL, collect_drives re-probes with strict -n standby,0,2
                 clock.advance(300.0)
-                self.assertIsNone(backend.get_cached_drives())
+                backend.collect_drives(force=False, strict_nocheck=True)
+                self.assertEqual(len(smart_calls), 6)
 
                 # Stale hot drive snapshot (cachedAtMs older than ttlSec) must NOT re-alert after cooldown
                 # and must clear stale active drive alerts rather than treating them as current facts

@@ -815,7 +815,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                     task_id="t1", item_id="i1", album_id="1", is_shared=False,
                     file_name="a.jpg", rel_path="相机/a.jpg", size_bytes=123, sha1="abc", date_taken_ms=1000,
                 )
-                self.assertTrue(db.is_item_synced("t1", "i1"))
+                self.assertIsNotNone(db.get_synced_item("t1", "i1"))
             finally:
                 db.close()
 
@@ -947,7 +947,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 cloud_digest = hashlib.sha1(b"cloud version").hexdigest()
                 book.record_rebuild_conflict("t", "a", "album", False, primary.name, primary.name,
                     "REBUILD_CONFLICT", "fixture", "{}", cloud_sha1=cloud_digest)
-                book.record_rebuild_sidecar("t", "sidecar:a", side_name, hashlib.sha1(side.read_bytes()).hexdigest())
+                book.record_rebuild_verified_batch("t", sidecars=[{"item_id": "sidecar:a", "rel_path": side_name, "disk_sha1": hashlib.sha1(side.read_bytes()).hexdigest()}])
                 item = dict(id="a", fileName=primary.name, sha1=cloud_digest, geoInfo={"address": "new"})
                 stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
                 args = dict(task=task, client=None, ledger=book, item=item, cancel_event=threading.Event(), stats=stats)
@@ -4315,19 +4315,19 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             b'<iq type="set" from="wm@xiaomi.com" to="1@xiaomi.com/dev" id="w1">'
             b'<watermark xmlns="xiaomi:watermark"><item name="micloud.gallery.sync">10002</item></watermark></iq>'
         )
-        iq_type, wm_val, ack = mipush.parse_watermark_xml_and_build_ack(xml_set)
+        iq_type, wms, ack = mipush.parse_watermarks_xml_and_build_ack(xml_set)
         self.assertEqual(iq_type, "set")
-        self.assertEqual(wm_val, "10002")
+        self.assertEqual(wms.get(mipush.GALLERY_WATERMARK_NAME), "10002")
         self.assertIsNotNone(ack)
         assert ack is not None
         self.assertIn(b'type="ack"', ack)
         self.assertNotIn(b"from=", ack)
         with self.assertRaises(ValueError):
-            mipush.parse_watermark_xml_and_build_ack(b'<!DOCTYPE foo><iq type="set"/>')
+            mipush.parse_watermarks_xml_and_build_ack(b'<!DOCTYPE foo><iq type="set"/>')
         with self.assertRaises(ValueError):
-            mipush.parse_watermark_xml_and_build_ack(b" " * 600 + b'<!DOCTYPE foo><iq type="set"/>')
+            mipush.parse_watermarks_xml_and_build_ack(b" " * 600 + b'<!DOCTYPE foo><iq type="set"/>')
         with self.assertRaises(ValueError):
-            mipush.parse_watermark_xml_and_build_ack(b"\xff\xfe" + '<iq type="set"/>'.encode("utf-16-le"))
+            mipush.parse_watermarks_xml_and_build_ack(b"\xff\xfe" + '<iq type="set"/>'.encode("utf-16-le"))
         with self.assertRaises(ValueError):
             mipush._read_varint(b"\x80" * 10 + b"\x01", 0)
         with self.assertRaises(ValueError):
@@ -4354,11 +4354,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             on_gallery_change=events.append,
             on_auth_expired=lambda _aid: None,
         )
-        self.assertFalse(listener._handle_gallery_watermark("result", "100"))
-        self.assertFalse(listener._handle_gallery_watermark("result", "100"))
-        self.assertTrue(listener._handle_gallery_watermark("set", "101"))
-        self.assertFalse(listener._handle_gallery_watermark("set", "101"))
-        self.assertTrue(listener._handle_gallery_watermark("result", "102"))
+        g = mipush.GALLERY_WATERMARK_NAME
+        self.assertEqual([g in listener._handle_watermarks(t, {g: v}) for t, v in [("result", "100"), ("result", "100"), ("set", "101"), ("set", "101"), ("result", "102")]], [False, False, True, False, True])
 
         # GSLB parser must drop private/loopback/NAT64/invalid IPs and disallowed ports
         gslb_payload = {
@@ -6011,7 +6008,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 # Without a cached tree a pure legacy repair may restore its
                 # exclusive path, but must not prematurely create reservations.
-                book.delete_drive_nodes(tid)
+                book.replace_drive_nodes(tid, [])
                 (target / "普通.txt").unlink()
                 (target / "当前/other.txt").unlink()
                 svc.enqueue_repair(tid, [{"itemId": "normal", "action": "redownload"},
