@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from hub.security import SecurityBoundaryError
-from hub.services import nvr_onvif
+from adapters.nvr.runtime.xmhub_nvr import onvif as nvr_onvif, onvif_transport as nvr_onvif_transport
 
 
 SAMPLE_WS_DISCOVERY_RESPONSE = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -100,7 +100,7 @@ class NvrOnvifTest(unittest.TestCase):
             scan.assert_not_called()
 
     def test_ws_discovery_parser_extracts_metadata_and_filters_unsafe_xaddrs(self):
-        devices = nvr_onvif.parse_ws_discovery_response(SAMPLE_WS_DISCOVERY_RESPONSE)
+        devices = nvr_onvif_transport.parse_ws_discovery_response(SAMPLE_WS_DISCOVERY_RESPONSE)
         self.assertEqual(len(devices), 1)
         dev = devices[0]
         self.assertEqual(dev["ip"], "192.168.31.120")
@@ -114,7 +114,7 @@ class NvrOnvifTest(unittest.TestCase):
     def test_wsse_password_digest_matches_onvif_specification(self):
         nonce = b"0123456789abcdef"
         dt = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
-        header = nvr_onvif.build_wsse_header("admin", "secret123", now_utc=dt, raw_nonce=nonce)
+        header = nvr_onvif_transport.build_wsse_header("admin", "secret123", now_utc=dt, raw_nonce=nonce)
         expected_digest = base64.b64encode(
             hashlib.sha1(nonce + b"2026-12-01T12:00:00Z" + b"secret123").digest()
         ).decode("ascii")
@@ -175,7 +175,7 @@ class NvrOnvifTest(unittest.TestCase):
                     return
 
                 # Validate Digest response matches expected_user/expected_pass.
-                expected_auth = nvr_onvif.build_http_digest_authorization(
+                expected_auth = nvr_onvif_transport.build_http_digest_authorization(
                     method="POST",
                     uri=self.path,
                     username=expected_user,
@@ -266,7 +266,7 @@ class NvrOnvifTest(unittest.TestCase):
 
             @staticmethod
             def _extract_param(header: str, key: str) -> str:
-                parsed = nvr_onvif._parse_digest_challenge(header) or {}
+                parsed = nvr_onvif_transport._parse_digest_challenge(header) or {}
                 return parsed.get(key, "")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), MockOnvifHandler)
@@ -275,7 +275,7 @@ class NvrOnvifTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        real_http_post = nvr_onvif._http_post_pinned
+        real_http_post = nvr_onvif_transport._http_post_pinned
 
         def routed_post(endpoint, payload, headers, timeout_sec):
             # Route the validated RFC1918 endpoint to our local mock server in-process.
@@ -283,7 +283,7 @@ class NvrOnvifTest(unittest.TestCase):
             return real_http_post(local_ep, payload, headers, timeout_sec)
 
         xaddr = f"http://192.168.31.120:{server.server_port}/onvif/device_service"
-        with patch.object(nvr_onvif, "_http_post_pinned", side_effect=routed_post):
+        with patch.object(nvr_onvif_transport, "_http_post_pinned", side_effect=routed_post):
             # 1. Wrong password returns 401 ONVIF_AUTH_FAILED.
             with self.assertRaises(SecurityBoundaryError) as auth_err:
                 nvr_onvif.resolve_onvif_camera({
