@@ -544,6 +544,41 @@ globalThis.cancelAnimationFrame = (id) => {{
         self.assertEqual(result["activeRafs"], 0)
 
 
+class UiSmokeMenuReadinessTest(unittest.TestCase):
+    def test_visible_disabled_trigger_and_item_are_clicked_once_when_ready(self) -> None:
+        session = mock.Mock()
+        commands = []
+        session.wait_u.side_effect = lambda js, sec=None: commands.append(("wait", js))
+        session.cdp.eval_js.side_effect = lambda js: commands.append(("eval", js))
+        smoke_mod.BrowserWalkthroughSession.choose_menu_item(session, "trigger", "item")
+
+        # Run the actual browser expressions with a deterministic busy -> ready transition.
+        script = r"""
+function exercise(triggerReady) {
+    const attempts = [];
+    let tick = 0, opened = false, itemReady = Infinity;
+    const button = (id, ready) => ({
+        getClientRects: () => [{}],
+        get disabled() { return tick < ready(); },
+        click() {
+            attempts.push([id, this.disabled]);
+            if (id === 'trigger' && !this.disabled) { opened = true; itemReady = tick + 2; }
+        }
+    });
+    const trigger = button('trigger', () => triggerReady), item = button('item', () => itemReady);
+    const document = {getElementById: id => id === 'trigger' ? trigger : opened ? item : null};
+    for (const [kind, js] of JSON.parse(process.argv[1])) {
+        if (kind === 'eval') { eval(js); continue; }
+        for (let n = 0; !eval(js); ++n, ++tick) if (n >= 6) throw Error('not ready');
+    }
+    return attempts;
+}
+console.log(JSON.stringify([exercise(0), exercise(2)]));
+"""
+        result = subprocess.run(["node", "-e", script, json.dumps(commands)], check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout), [[["trigger", False], ["item", False]]] * 2)
+
+
 class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
     def _clean_summary(self) -> dict[str, object]:
         summary: dict[str, object] = {flag: True for flag in smoke_mod.STRICT_FLAG_KEYS}

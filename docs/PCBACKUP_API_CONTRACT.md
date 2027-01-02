@@ -57,4 +57,4 @@
 | `SOURCE_NOT_AUTHORIZED / TARGET_PATH_CONFLICT / DATA_POOL_NOT_READY` | 复核伴侣源目录授权、NAS 目标目录是否与其他任务重叠，以及数据池实际挂载状态 |
 | `OFFSET_MISMATCH / SESSION_NOT_FOUND / STALE_BACKUP_SESSION / INCOMPLETE_UPLOAD / CHUNK_CHECKSUM_MISMATCH / CHECKSUM_MISMATCH / COMMIT_REQUIRED` | 查询当前任务、会话与偏移，按需重新制定计划或重传缺失的数据，再提交并确认结果 |
 
-NAS 路由与传输由 [pcbackup_service.py](../hub/services/pcbackup_service.py) 实现，客户端 TLS 固定与 HTTP 逻辑见 [tls_client.py](../companion/pcbackup/tls_client.py)；配对操作与便携包验签见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows/SMB 实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
+NAS 路由与传输由 [xmhub_pcbackup/http_server.py](../adapters/pcbackup/runtime/xmhub_pcbackup/http_server.py) 实现，客户端 TLS 固定与 HTTP 逻辑见 [tls_client.py](../companion/pcbackup/tls_client.py)；配对操作与便携包验签见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows/SMB 实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
