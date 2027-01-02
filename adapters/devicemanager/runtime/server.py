@@ -22,7 +22,6 @@ import hmac
 import json
 import logging
 import math
-import mimetypes
 import os
 import platform
 import re
@@ -67,7 +66,6 @@ except ImportError:  # pragma: no cover - fallback when vendored notification_re
 
 from hub import http_delivery as _dm_http_delivery
 from hub.security import (
-    NON_ADMIN_ROLES,
     SecurityBoundaryError,
     ZeroTrustPluginRequestHandler,
     account_in_admin_users as _account_in_admin_users,

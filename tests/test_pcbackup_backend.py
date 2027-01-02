@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from hub import native_entry
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_service
 from hub.services.pcbackup_service import (
@@ -439,7 +438,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 b.mutate_job(job_id=jid2, action="delete")
                 self.assertTrue(stg_dir.exists())
                 mounted[0] = True
-                b_rem = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
+                PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
                 self.assertFalse(stg_dir.exists())
 
             with self.subTest("commit_in_progress_rejects_late_chunk_with_409"):
@@ -1458,7 +1457,7 @@ class PcBackupBackendTest(unittest.TestCase):
             pool_mount.mkdir(parents=True)
             state_dir = root / "state"
             b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
-            j = b1.create_job(pc_name="Legacy", source_path=r"D:\Legacy", nas_target_path="/nas/pool0/u10001/data/Legacy")
+            b1.create_job(pc_name="Legacy", source_path=r"D:\Legacy", nas_target_path="/nas/pool0/u10001/data/Legacy")
             # Simulate pre-upgrade persisted pcbackup-jobs.json without retentionPolicy field
             jobs_file = state_dir / "pcbackup-jobs.json"
             raw_jobs = json.loads(jobs_file.read_text(encoding="utf-8"))

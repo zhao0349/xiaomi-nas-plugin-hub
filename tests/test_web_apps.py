@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -28,7 +27,7 @@ from hub.manifest import validate_manifest
 from hub.native_entry import install as install_native_entry
 from hub.native_entry import page_request, render_nginx, withdraw as withdraw_native_entry
 from hub.server import HubWebServer
-from hub.signing import ensure_signing_key, find_openssl, pack_deterministic_zip, sha256_digest, sign_detached
+from hub.signing import find_openssl, pack_deterministic_zip, sign_detached
 from hub.web_apps import (
     MAX_WEB_APPS,
     WEB_APP_COOKIE_PREFIX,
@@ -41,7 +40,7 @@ from hub.web_apps import (
     validate_png_bytes,
 )
 from hub.webapp_proxy import MAX_REWRITE_HTML_BYTES, WebAppProxyServer
-from tests._helpers import REPO_ROOT, UnixHTTPConnection, UnixHTTPHandler, build_sample_catalog, json_request, start_test_server
+from tests._helpers import REPO_ROOT, build_sample_catalog, json_request, start_test_server
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

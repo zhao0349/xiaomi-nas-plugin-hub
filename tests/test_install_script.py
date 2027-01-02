@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -26,11 +25,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from hub.deploy import detect_owner_user_ids
 from hub.installer import HubInstaller
-from hub.manifest import catalog_document, copy_catalog_index
+from hub.manifest import copy_catalog_index
 from hub.security import LanAuthManager
 from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
 from hub.stable_release import build_stable_release
-from hub.version import HUB_VERSION, parse_version
+from hub.version import HUB_VERSION
 from scripts.build_bootstrap import BOOTSTRAP_PATHS, build_archive
 from tests._helpers import build_sample_catalog
 

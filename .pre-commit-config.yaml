@@ -12,7 +12,7 @@ repos:
     rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
     hooks:
       - id: ruff-check
-        files: ^(hub|scripts|companion|plugin_sdk|tests)/
+        files: ^(hub|scripts|companion|plugin_sdk|adapters|tests)/
 
   - repo: https://github.com/rhysd/actionlint
     rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12

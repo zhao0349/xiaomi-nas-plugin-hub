@@ -381,7 +381,6 @@ class DiagnosticsV2Test(unittest.TestCase):
         catalog, pub, _ = build_sample_catalog(self.root / "repo", plugin_id="dockerctl")
         installer = HubInstaller(catalog, pub, root=self.root, user_id="u10001", execute_system=False)
         installer.install("dockerctl")
-        from hub.deploy import deploy_install
         # The existing helper initializes test owner credentials; separate from actual NAS.
         from tests.test_hub_diagnostics import HubDiagnosticsTest
         HubDiagnosticsTest.setUpClass()

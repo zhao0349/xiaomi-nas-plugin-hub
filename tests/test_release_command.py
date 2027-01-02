@@ -623,7 +623,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 # Point catalog's dockerctl entry at the legacy tag.
                 cur_cat_head = git_raw(remote, "rev-parse", "refs/heads/catalog")
                 cur_cat_dir = work / "cur-cat-legacy"
-                with tempfile.TemporaryDirectory(dir=work) as exp_tmp:
+                with tempfile.TemporaryDirectory(dir=work):
                     workflow.export_index(cur_cat_head, cur_cat_dir, cwd=source)
                 leg_cand_dir = work / "leg-cand"
                 actions_release.make_batch_candidate(

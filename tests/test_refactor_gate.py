@@ -202,7 +202,7 @@ class RefactorGateTest(unittest.TestCase):
 
         # Commit 1 shrinks below default 1000-line limit, permanently tightening the baseline.
         self._write("hub/big.py", self._lines(950))
-        c1 = self._commit("shrink to 950")
+        self._commit("shrink to 950")
 
         # Commit 2 grows back to 1100 in the same push batch.
         self._write("hub/big.py", self._lines(1100))

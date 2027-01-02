@@ -16,7 +16,7 @@
 ```bash
 # Python 静态检查（与 CI 门禁保持一致，规则见根目录 ruff.toml）
 python -m pip install ruff==0.17.6
-ruff check hub scripts companion plugin_sdk tests
+ruff check hub scripts companion plugin_sdk adapters tests
 
 # 完整测试，包含前端单测、类型检查、构建及产物比对
 python -X utf8 -m unittest discover -s tests -v
