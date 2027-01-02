@@ -12,7 +12,7 @@ import {
 } from '../../frontend/src/lib/notificationCenter';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
-import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
+import { DockerWorkbench } from '../../adapters/dockerctl/frontend/DockerWorkbench';
 import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbench';
 import { MiCloudBackupWorkbench } from '../../adapters/micloudbackup/frontend/MiCloudBackupWorkbench';
 import { NvrWorkbench } from '../../frontend/src/workbenches/NvrWorkbench';

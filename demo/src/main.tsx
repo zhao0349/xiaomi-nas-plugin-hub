@@ -18,7 +18,7 @@ import '../../frontend/src/components/WebAppCards.css';
 import '../../frontend/src/components/OfficialAppsMonitor.css';
 import '../../frontend/src/DeviceManagerApp.css';
 import '../../frontend/src/components/UpsMonitorConnection.css';
-import '../../frontend/src/workbenches/DockerWorkbench.css';
+import '../../adapters/dockerctl/frontend/DockerWorkbench.css';
 import '../../frontend/src/workbenches/DownloadWorkbench.css';
 import '../../frontend/src/components/TimePicker.css';
 import '../../frontend/src/workbenches/nvr/NvrWorkbench.css';

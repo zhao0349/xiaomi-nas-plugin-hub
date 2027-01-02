@@ -50,6 +50,11 @@ def build_archive(source_tar: Path, catalog: Path, output: Path, fingerprint: st
                 for member in source:
                     if member.name == "hub/services" or member.name.startswith("hub/services/"):
                         continue
+                    if (
+                        member.name == "shared/plugin_families"
+                        or member.name.startswith("shared/plugin_families/")
+                    ):
+                        continue
                     if member.name == PIN_PATH:
                         content = fingerprint_bytes + b"\n"
                         member.size = len(content)
