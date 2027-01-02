@@ -83,10 +83,12 @@ import {
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
+import { computeScrollTargetTop, prefersReducedMotion, scrollElementToTop } from '../lib/pickerState';
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
@@ -101,7 +103,6 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
   type DockerContainerItem,
   type DockerImageItem,
   type DockerImageSortOrder,
@@ -109,7 +110,6 @@ import {
   type DockerRestartPolicy,
   type DockerVolumeItem,
   filterSelectedContainerIds,
-  formatBackendUnavailableMessage,
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
@@ -123,7 +123,6 @@ import {
   normalizeDockerVolumesPayload,
   parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
-  prefersReducedMotion,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
   sortDockerImages,
@@ -2218,15 +2217,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           stickyHeaderHeight: measureStickyTopbarHeight(scrollContainer),
           gapPx: 14,
         });
-        if (typeof scrollContainer.scrollTo === 'function') {
-          try {
-            scrollContainer.scrollTo({ top: targetTop, behavior });
-          } catch {
-            scrollContainer.scrollTop = targetTop;
-          }
-        } else {
-          scrollContainer.scrollTop = targetTop;
-        }
+        scrollElementToTop(scrollContainer, targetTop, behavior);
       } else {
         const currentY =
           window.scrollY ?? window.pageYOffset ?? document.documentElement?.scrollTop ?? 0;

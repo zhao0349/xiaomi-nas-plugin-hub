@@ -3,9 +3,9 @@ import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../../components/FolderBrowserModal';
-import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
+import { inferStorageRootPath, normalizeDirectoryPath, mergeDirectoryOptions } from '../../lib/folderBrowserState';
 import { useToast } from '../../components/NotificationCenterProvider';
-import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
+
 import { buildFieldAriaProps } from '../../lib/useFormValidation';
 import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';

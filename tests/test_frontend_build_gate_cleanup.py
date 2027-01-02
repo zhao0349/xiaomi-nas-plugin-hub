@@ -92,26 +92,28 @@ class FrontendBuildGateChromiumCleanupTest(unittest.TestCase):
 
         class _FakeCDP:
             def __init__(self, _ws_url: str) -> None:
-                self._fallback = False
+                self._dom_fallback = False
+                self._media_fallback = False
 
             def call(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
                 if fail_on_navigate and method == "Page.navigate":
                     raise RuntimeError("simulated navigate failure")
                 if method == "Emulation.setEmulatedMedia":
                     features = (params or {}).get("features") or []
-                    self._fallback = bool(features)
+                    self._media_fallback = bool(features)
                 return {}
 
             def eval_js(self, expr: str) -> object:
                 if "document.readyState === 'complete'" in expr or expr == "window.__shadowReady":
                     return True
                 if "classList.add('no-backdrop-blur')" in expr or "setAttribute('data-glass-capability','fallback')" in expr:
-                    self._fallback = True
+                    self._dom_fallback = True
                     return None
                 if "removeAttribute('data-glass-capability')" in expr:
-                    self._fallback = False
+                    self._dom_fallback = False
                     return None
-                bg = "rgb(255, 255, 255)" if self._fallback else "rgba(255, 255, 255, 0.72)"
+                fallback = self._dom_fallback or self._media_fallback
+                bg = "rgb(255, 255, 255)" if fallback else "rgba(255, 255, 255, 0.72)"
                 snap = {
                     "padding": "36px 24px",
                     "borderRadius": "18px",
@@ -119,12 +121,18 @@ class FrontendBuildGateChromiumCleanupTest(unittest.TestCase):
                     "textAlign": "center",
                     "backgroundColor": bg,
                     "color": "rgb(71, 85, 105)",
-                    "backdropFilter": "none" if self._fallback else "blur(18px)",
+                    "backdropFilter": "none" if fallback else "blur(18px)",
                     "glass1": "rgba(255, 255, 255, 0.72)",
                     "glass1Fallback": "rgb(255, 255, 255)",
                     "textSecondary": "rgb(71, 85, 105)",
                 }
-                return {"doc": snap, "shadow": dict(snap)}
+                cd_snap = {
+                    "trackHeight": "10px",
+                    "fillBgImage": "linear-gradient(90deg, #ff3b30 0%, #ff6b57 100%)",
+                    "textColor": "rgb(220, 38, 38)",
+                    "dangerText": "rgb(220, 38, 38)",
+                }
+                return {"doc": snap, "shadow": dict(snap), "docCd": cd_snap, "dmShadowCd": dict(cd_snap)}
 
             def close(self) -> None:
                 events.append("cdp.close")

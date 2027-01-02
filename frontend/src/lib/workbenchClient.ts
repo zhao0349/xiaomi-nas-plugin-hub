@@ -436,3 +436,7 @@ export function workbenchApiPostBinary<T = Record<string, unknown>>(
     contentType,
   });
 }
+
+export function formatBackendUnavailableMessage(actionLabel: string): string {
+  return `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`;
+}

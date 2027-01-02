@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { findEnabledPickerIndex, prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
+import { findEnabledPickerIndex, prefersReducedMotion, stepWheelIndex } from '../lib/pickerState';
 
 export const WHEEL_ROW_HEIGHT = 40;
 
