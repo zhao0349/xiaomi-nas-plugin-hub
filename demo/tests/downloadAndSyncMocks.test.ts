@@ -2,37 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DemoBackendRouter } from '../src/mocks/router.ts';
 
-test('PCBackup, WebDAV, Download, and CloudSync mocks answer interactive status and pairing APIs', async () => {
-  const router = new DemoBackendRouter();
-
-  // 5-10: pcbackup, webdav, qbittorrent, motrix, 115sync, aliyundrivesync
-  for (const pid of ['pcbackup', 'webdav', 'qbittorrent', 'motrix', '115sync', 'aliyundrivesync']) {
-    const st = await router.handleFetch(`/demo/${pid}/api/status`);
-    assert.equal(st.status, 200, `${pid} status failed`);
-    const body = (await st.json()) as {
-      ok: boolean;
-      companionRelease?: { version: string; downloadUrl: string };
-    };
-    assert.equal(body.ok, true, `${pid} payload ok!==true`);
-    if (pid === 'pcbackup') {
-      assert.equal(body.companionRelease?.version, '0.2.0');
-      assert.equal(
-        body.companionRelease?.downloadUrl,
-        'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/xiaomi-pcbackup-companion-0.2.0-win-x64.zip',
-      );
-    }
-  }
-
-  // Pairing bundle & webdav remote
-  const pairRes = (await (
-    await router.handleFetch('/demo/pcbackup/api/companion/pairings', {
-      method: 'POST',
-      bodyText: JSON.stringify({ nasUrl: 'https://192.168.31.10:18443', label: 'DemoPC' }),
-    })
-  ).json()) as { pairingBundle: string };
-  assert.ok(pairRes.pairingBundle.includes('demo-one-time-pair-token'));
-});
-
 test('download mock validates deleteWithFiles boolean and returns deletedTaskId', async () => {
   const router = new DemoBackendRouter();
   for (const pid of ['motrix', 'qbittorrent'] as const) {

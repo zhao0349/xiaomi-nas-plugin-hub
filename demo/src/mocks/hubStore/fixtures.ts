@@ -18,17 +18,6 @@ export interface DemoSourceItem {
   error?: string;
 }
 
-export interface DemoAutoUpdateHistoryItem {
-  timestamp: number;
-  targetType: 'plugin';
-  targetId: string;
-  targetName: string;
-  fromVersion: string;
-  toVersion: string;
-  status: 'succeeded' | 'deferred';
-  reason: string;
-}
-
 export const CATEGORIES: CatalogCategory[] = [
   { id: 'monitoring', label: '监控运维' },
   { id: 'container', label: '容器服务' },
@@ -54,8 +43,6 @@ export const FIRST_PARTY_BRIDGE_IDS = new Set([
 
 export const DEMO_SAMPLE_FAVICON_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGNQKvr2nxLMMGrAqAGjBgwXAwALu4kfBhqRzQAAAABJRU5ErkJggg==';
-
-export const DEMO_WEB_APP_RESERVED_PORTS = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
 
 export function buildInitialPackages(nowMs: number): CatalogPackage[] {
   const mkExt = (license = 'GPL-3.0-only') => ({
@@ -401,31 +388,6 @@ export function buildInitialSources(): DemoSourceItem[] {
       url: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases',
       fingerprint: OFFICIAL_SIGNER,
       enabled: true,
-    },
-  ];
-}
-
-export function buildInitialAutoUpdateHistory(nowSec: number): DemoAutoUpdateHistoryItem[] {
-  return [
-    {
-      timestamp: nowSec - 86400 * 2,
-      targetType: 'plugin',
-      targetId: 'webdav',
-      targetName: 'WebDAV 文件桥',
-      fromVersion: '0.2.1',
-      toVersion: '0.2.2',
-      status: 'succeeded',
-      reason: '空闲时段自动更新成功',
-    },
-    {
-      timestamp: nowSec - 86400,
-      targetType: 'plugin',
-      targetId: 'songloft',
-      targetName: '小爱点歌台',
-      fromVersion: '0.1.7',
-      toVersion: '0.1.8',
-      status: 'deferred',
-      reason: '小爱音箱正在播放音乐',
     },
   ];
 }

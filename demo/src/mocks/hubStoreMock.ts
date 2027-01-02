@@ -20,7 +20,6 @@ import type {
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 import {
   buildDockerWebCandidates,
-  buildInitialAutoUpdateHistory,
   buildInitialOfficialApps,
   buildInitialPackages,
   buildInitialSources,
@@ -28,7 +27,6 @@ import {
   CATEGORIES,
   DEMO_SAMPLE_FAVICON_PNG_B64,
   DEMO_WEB_APP_PRESETS,
-  DEMO_WEB_APP_RESERVED_PORTS,
   FIRST_PARTY_BRIDGE_IDS,
   OFFICIAL_SIGNER,
   type DemoSourceItem,
@@ -84,7 +82,28 @@ export class HubStoreMock implements DemoEndpointHandler {
     autoUpdatePlugins: false,
     includeThirdPartySources: false,
   };
-  private autoUpdateHistory = buildInitialAutoUpdateHistory(Math.floor(Date.now() / 1000));
+  private autoUpdateHistory = [
+    {
+      timestamp: Math.floor(Date.now() / 1000) - 86400 * 2,
+      targetType: 'plugin' as const,
+      targetId: 'webdav',
+      targetName: 'WebDAV 文件桥',
+      fromVersion: '0.2.1',
+      toVersion: '0.2.2',
+      status: 'succeeded' as const,
+      reason: '空闲时段自动更新成功',
+    },
+    {
+      timestamp: Math.floor(Date.now() / 1000) - 86400,
+      targetType: 'plugin' as const,
+      targetId: 'songloft',
+      targetName: '小爱点歌台',
+      fromVersion: '0.1.7',
+      toVersion: '0.1.8',
+      status: 'deferred' as const,
+      reason: '小爱音箱正在播放音乐',
+    },
+  ];
   private developerMode: DeveloperModeStatus = {
     state: 'DISABLED',
     enabled: false,
@@ -111,7 +130,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private webApps: WebAppCardItem[] = [];
   private webAppIcons = new Map<string, string>();
   private nextWebAppId = 12003;
-  private readonly webAppReservedPorts = DEMO_WEB_APP_RESERVED_PORTS;
+  private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
   private readonly notificationStore = new DemoNotificationStore();
 
   constructor() {
