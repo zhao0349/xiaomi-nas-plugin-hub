@@ -26,6 +26,15 @@
 
 > 注：插件服务运行权限兼顾最小权限与 RP05 原厂数据池兼容要求，涉及读写用户数据池时的实机权限边界见 [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)。
 
+### Python 模块归属与打包边界
+
+为了在不改变现有公开 SDK（`plugin_sdk/`）和发行包结构的前提下收敛跨层依赖，仓库内的 Python 模块按单一所有权划分为四层：
+
+- **宿主与已登记共享模块（`hub/`）**：`hub/` 承载宿主安装、认证、网关、诊断和生命周期职责。目前明确允许第一方插件及其业务族复用的窄公共模块为 `hub/log_utils.py`、`hub/http_delivery.py`、`hub/notification_reporter.py` 与 `hub/download_labels.py`（其中 `http_delivery.py` 维持原路径随 SDK 打包）。`hub/security.py`、`hub/operations.py`、`hub/root_approval.py`、`hub/download_bridge.py` 与 `hub/nvr_transport.py` 仍保持现有实现与边界，待专项复核后再决定窄接口拆分方式。
+- **公共运行时原语（`shared/plugin_runtime/`）**：仅承载宿主与插件共用的窄原语，静态依赖限定在自身和 Python 标准库内，禁止反向引用 `hub/`、`plugin_sdk/`、`adapters/` 或 `shared/plugin_families/`。
+- **业务族源码共享（`shared/plugin_families/<family>/`）**：仅服务已登记的三组业务族成员——`cloudsync`（`115sync`、`aliyundrivesync`）、`downloader`（`qbittorrent`、`motrix`）和 `xiaomi_account`（`micloudbackup`、`songloft`）。打包时由 `scripts/build_catalog.py` 显式随成员插件打入 `_vendor/`，因此运行期各插件依然完全自包含、彼此无依赖；`scripts/build_bootstrap.py` 会排除 `hub/services/` 和 `shared/plugin_families/`，确保业务族代码不会进入 Hub 引导包。
+- **插件后端唯一包名（`xmhub_<id>`）**：迁入 `adapters/<plugin>/runtime/` 的后端代码统一使用唯一、合法的 Python 包名 `xmhub_<id>`（插件 ID 中的连字符替换为下划线，例如 `115sync` 对应 `xmhub_115sync`），测试文件必须放在 `spec.runtime` 映射目录之外。发布校验 `scripts/verify_release.py` 会对所有包含入口文件的插件包（包括后续不再携带 `_vendor/` 的自包含包）执行 `python -I` 隔离导入冒烟检查。
+
 ## 4. 状态协调与重启恢复机制
 
 ### 4.1 共享注册表写入协调（`hub/registry.py`）
