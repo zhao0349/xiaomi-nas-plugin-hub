@@ -36,7 +36,7 @@ from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
-from hub.services.dockerctl_service import DockerCtlBackend
+from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from hub.services.nvr_service import NvrHTTPServer
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
@@ -57,7 +57,7 @@ from tests._helpers import (
 
 
 def _load_dm_module():
-    path = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
+    path = REPO_ROOT / "adapters/devicemanager/runtime/server.py"
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("test_dm_auto_update_mod", path)

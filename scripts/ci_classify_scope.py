@@ -60,6 +60,8 @@ UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "adapters/dockerctl/runtime/",
+    "adapters/pcbackup/runtime/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
 )
@@ -126,7 +128,7 @@ def needs_ui_smoke(path: str) -> bool:
         return False
     if path.startswith("frontend/") and path.endswith((".test.ts", ".test.tsx")):
         return False
-    if path.startswith(UI_SMOKE_DIRS) or path.startswith("adapters/pcbackup/runtime/"):
+    if path.startswith(UI_SMOKE_DIRS):
         return True
     return _matches_adapter_subdir(path, ("ui", "assets", "frontend"))
 
