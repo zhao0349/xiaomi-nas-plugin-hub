@@ -1,0 +1,116 @@
+.hg-number-field {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--border-control);
+  background: var(--surface-recessed);
+  overflow: hidden;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.hg-number-field:focus-within {
+  border-color: var(--accent-primary);
+}
+
+.hg-number-field.is-disabled,
+.hg-number-field:has(.hg-number-input:disabled) {
+  opacity: 0.55;
+}
+
+.hg-number-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.hg-number-input:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
+
+.hg-number-input:disabled {
+  cursor: not-allowed;
+}
+
+.hg-number-unit {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding-right: 10px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  user-select: none;
+  cursor: text;
+}
+
+.hg-number-field.is-disabled .hg-number-unit,
+.hg-number-field:has(.hg-number-input:disabled) .hg-number-unit {
+  cursor: not-allowed;
+}
+
+.hg-number-stepper {
+  display: flex;
+  flex: none;
+  border-left: 1px solid var(--border-hairline);
+}
+
+.hg-number-step {
+  width: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.hg-number-step + .hg-number-step {
+  border-left: 1px solid var(--border-hairline);
+}
+
+.hg-number-step:hover:not(:disabled) {
+  background: var(--surface-glass-2);
+  color: var(--accent-primary-text);
+}
+
+.hg-number-step:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
+
+.hg-number-step:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@media (max-width: 640px) {
+  .hg-number-field {
+    height: 44px;
+  }
+
+  .hg-number-input {
+    font-size: 16px;
+  }
+
+  .hg-number-step {
+    width: 44px;
+  }
+}
