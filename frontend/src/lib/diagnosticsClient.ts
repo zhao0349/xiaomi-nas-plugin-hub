@@ -1,7 +1,8 @@
 import { formatByteSize } from './byteFormat';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
+import { formatZhDuration } from './timeFormat';
 
-export const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
+const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
 export const DIAGNOSTICS_WINDOW_OPTIONS = [15, 60, 180, 1440, 0] as const;
 export const DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT = 'api/diagnostics/prepare-download';
 
@@ -433,22 +434,8 @@ export function formatDiagnosticsBytes(bytes: number): string {
   });
 }
 
-export function formatUptimeDuration(seconds?: number | null): string | null {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
-    return null;
-  }
-  const totalMin = Math.floor(seconds / 60);
-  if (totalMin < 60) {
-    return `${Math.max(1, totalMin)} 分钟`;
-  }
-  const totalHours = Math.floor(totalMin / 60);
-  const remMin = totalMin % 60;
-  if (totalHours < 24) {
-    return remMin > 0 ? `${totalHours} 小时 ${remMin} 分钟` : `${totalHours} 小时`;
-  }
-  const days = Math.floor(totalHours / 24);
-  const remHours = totalHours % 24;
-  return remHours > 0 ? `${days} 天 ${remHours} 小时` : `${days} 天`;
+function formatUptimeDuration(seconds?: number | null): string | null {
+  return formatZhDuration(seconds, 'uptime-compact');
 }
 
 function collectServiceIssue(

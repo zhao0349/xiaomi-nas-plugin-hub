@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../../components/ConfirmActionModal';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
@@ -232,7 +233,32 @@ export function TaskModal({
   // Private Album (1000) state
   const [includePrivate, setIncludePrivate] = useState(false);
   const [privateConfirmed, setPrivateConfirmed] = useState(false);
-  const [privateConfirmOpen, setPrivateConfirmOpen] = useState(false);
+  const privateConfirm = useConfirmAction();
+  const closePrivateConfirm = privateConfirm.close;
+  const openPrivateConfirm = (noteMode: boolean) => {
+    privateConfirm.requestConfirm({
+      modalId: 'mcb-private-confirm',
+      nested: true,
+      title: noteMode ? '确认启用私密笔记备份' : '确认启用私密相册备份',
+      warningVariant: 'warn',
+      warning: noteMode
+        ? '私密笔记（folderId: 2）解密后将以明文 Markdown 与 JSON 形式备份到您指定的 NAS 目录。请确认该目录访问权限符合预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'
+        : '私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。',
+      cancelLabel: '取消',
+      confirmLabel: '我已知晓，确认启用',
+      confirmButtonClassName: 'hg-btn hg-btn-primary',
+      confirmTestId: 'mcb-private-confirm-btn',
+      onConfirm: () => {
+        if (noteMode) {
+          setPrivateNotesConfirmed(true);
+          setIncludePrivateNotes(true);
+        } else {
+          setPrivateConfirmed(true);
+          setIncludePrivate(true);
+        }
+      },
+    });
+  };
   const [privateParentPath, setPrivateParentPath] = useState('');
   const [privateFolderName, setPrivateFolderName] = useState('私密相册');
   const [privateHideDot, setPrivateHideDot] = useState(true);
@@ -342,7 +368,7 @@ export function TaskModal({
       noteReqSeqRef.current += 1;
       setBrowseTarget(null);
       setRebuildDraft(null);
-      setPrivateConfirmOpen(false);
+      closePrivateConfirm();
       clearSaveError();
       return;
     }
@@ -1099,7 +1125,7 @@ export function TaskModal({
         isOpen={isOpen}
         modalId="mcb-task-modal"
         size="wide"
-        coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen || rebuildDraft)}
+        coveredByNestedModal={Boolean(browseTarget || privateConfirm.isOpen || rebuildDraft)}
         title={
           editingTask
             ? `编辑${taskTypeLabel(taskType)}任务：${editingTask.name}`
@@ -1544,7 +1570,7 @@ export function TaskModal({
                   checked={includePrivateNotes}
                   onChange={(checked) => {
                     if (checked && !privateNotesConfirmed) {
-                      setPrivateConfirmOpen(true);
+                      openPrivateConfirm(true);
                     } else if (!checked) {
                       clearSaveError();
                       setIncludePrivateNotes(false);
@@ -1792,7 +1818,7 @@ export function TaskModal({
               checked={includePrivate}
               onChange={(checked) => {
                 if (checked && !privateConfirmed) {
-                  setPrivateConfirmOpen(true);
+                  openPrivateConfirm(false);
                 } else if (!checked) {
                   clearSaveError();
                   setIncludePrivate(false);
@@ -2116,43 +2142,7 @@ export function TaskModal({
         </div>
       </HyperGlassModal>
 
-      <HyperGlassModal
-        isOpen={privateConfirmOpen}
-        nested
-        modalId="mcb-private-confirm"
-        title={isNote ? '确认启用私密笔记备份' : '确认启用私密相册备份'}
-        onClose={() => setPrivateConfirmOpen(false)}
-        footer={
-          <div className="mcb-field-row">
-            <button type="button" className="hg-btn" onClick={() => setPrivateConfirmOpen(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-primary"
-              onClick={() => {
-                if (isNote) {
-                  setPrivateNotesConfirmed(true);
-                  setIncludePrivateNotes(true);
-                } else {
-                  setPrivateConfirmed(true);
-                  setIncludePrivate(true);
-                }
-                setPrivateConfirmOpen(false);
-              }}
-              data-testid="mcb-private-confirm-btn"
-            >
-              我已知晓，确认启用
-            </button>
-          </div>
-        }
-      >
-        <p className="hg-modal-warn-box">
-          {isNote
-            ? '私密笔记（folderId: 2）解密后将以明文 Markdown 与 JSON 形式备份到您指定的 NAS 目录。请确认该目录访问权限符合预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'
-            : '私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'}
-        </p>
-      </HyperGlassModal>
+      <ConfirmActionModal {...privateConfirm.modalProps} />
 
       {isOpen && rebuildDraft && (
         <RebuildModal draft={rebuildDraft} privateDir={anyPrivateEnabled ? effectivePrivatePreview : undefined}

@@ -1,4 +1,5 @@
 import { formatByteSize } from './byteFormat';
+import { formatClockDuration, formatZhDuration } from './timeFormat';
 
 export type PollingChannel = 'live' | 'details';
 
@@ -169,7 +170,7 @@ export function shouldReportChannelError(
   );
 }
 
-export function clampPercent(value: number | null | undefined): number {
+function clampPercent(value: number | null | undefined): number {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return 0;
   }
@@ -193,30 +194,11 @@ export function formatRateBps(bps: number | null | undefined): string {
 }
 
 export function formatUptimeZh(uptimeSec: number | null | undefined): string {
-  if (uptimeSec === null || uptimeSec === undefined || Number.isNaN(Number(uptimeSec))) {
-    return '不可用';
-  }
-  const total = Math.max(0, Math.floor(Number(uptimeSec)));
-  const days = Math.floor(total / 86400);
-  const hours = Math.floor((total % 86400) / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  if (days > 0) {
-    return `${days} 天 ${hours} 小时 ${mins} 分`;
-  }
-  if (hours > 0) {
-    return `${hours} 小时 ${mins} 分`;
-  }
-  return `${mins} 分钟`;
+  return formatZhDuration(uptimeSec, 'uptime');
 }
 
-export function formatDurationMmSs(sec: number | null | undefined): string {
-  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) {
-    return '00 分 00 秒';
-  }
-  const clean = Math.max(0, Math.floor(Number(sec)));
-  const mm = String(Math.floor(clean / 60)).padStart(2, '0');
-  const ss = String(clean % 60).padStart(2, '0');
-  return `${mm} 分 ${ss} 秒`;
+function formatDurationMmSs(sec: number | null | undefined): string {
+  return formatClockDuration(sec, { style: 'mmss-zh' });
 }
 
 export function formatWallClockTime(
@@ -1003,7 +985,7 @@ export const HISTORY_METRICS: ReadonlyArray<HistoryMetricMeta> = [
   },
 ];
 
-export function getHistoryMetricMeta(metric: HistoryMetricKey): HistoryMetricMeta {
+function getHistoryMetricMeta(metric: HistoryMetricKey): HistoryMetricMeta {
   return HISTORY_METRICS.find((m) => m.key === metric) ?? HISTORY_METRICS[0];
 }
 
@@ -1608,17 +1590,5 @@ export function createDefaultAlertRules(): AlertRulesConfig {
 }
 
 export function formatRemainingDurationZh(sec: number | null | undefined): string {
-  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) {
-    return '估算中';
-  }
-  const clean = Math.max(0, Math.floor(Number(sec)));
-  if (clean < 60) {
-    return `约 ${clean} 秒`;
-  }
-  const hours = Math.floor(clean / 3600);
-  const mins = Math.ceil((clean % 3600) / 60);
-  if (hours > 0) {
-    return `约 ${hours} 小时 ${mins} 分钟`;
-  }
-  return `约 ${mins} 分钟`;
+  return formatZhDuration(sec, 'remaining');
 }

@@ -1,3 +1,27 @@
+import { formatByteSize } from './byteFormat';
+import {
+  ROOT_APPROVAL_PENDING_CALIBRATION_INTERVAL_MS,
+  ROOT_APPROVAL_PENDING_FOCUS_COOLDOWN_MS,
+  ROOT_APPROVAL_REQUEST_COUNTDOWN_SEC,
+  ROOT_APPROVAL_REVOKE_COUNTDOWN_SEC,
+  buildRootApprovalChallengeTriplet,
+  canSubmitRootApprovalRequest,
+  canSubmitRootApprovalRevoke,
+  computeChallengeRemainingSec,
+  computeRootApprovalPendingDeadlineMs,
+  computeRootApprovalPendingRemainingSec,
+  isRootApprovalChallengeInvalidatedError,
+  isRootApprovalStateConflict,
+  normalizeRootApprovalChallenge,
+  normalizeRootApprovalPayload,
+  type RootApprovalChallenge,
+  type RootApprovalChallengeKind,
+  type RootApprovalChallengeTriplet,
+  type RootApprovalState,
+  type RootApprovalStatus,
+} from './rootApprovalState';
+import { formatUnixTimestamp } from './timeFormat';
+
 export type StandaloneWorkbenchPluginId =
   | 'songloft'
   | 'nvr'
@@ -54,43 +78,6 @@ export function findEnabledPickerIndex(
     if (!options[i].disabled) return i;
   }
   return -1;
-}
-
-export function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
-  }
-  try {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  } catch {
-    return false;
-  }
-}
-
-export interface ScrollTargetPositionInput {
-  elementTop: number;
-  containerTop: number;
-  currentScrollTop: number;
-  stickyHeaderHeight: number;
-  gapPx?: number;
-}
-
-export function computeScrollTargetTop(input: ScrollTargetPositionInput): number {
-  const elementTop = Number.isFinite(input.elementTop) ? input.elementTop : 0;
-  const containerTop = Number.isFinite(input.containerTop) ? input.containerTop : 0;
-  const currentScrollTop = Number.isFinite(input.currentScrollTop) ? input.currentScrollTop : 0;
-  const stickyHeaderHeight =
-    Number.isFinite(input.stickyHeaderHeight) && input.stickyHeaderHeight > 0
-      ? input.stickyHeaderHeight
-      : 0;
-  const gapPx =
-    typeof input.gapPx === 'number' && Number.isFinite(input.gapPx) && input.gapPx >= 0
-      ? input.gapPx
-      : 14;
-  return Math.max(
-    0,
-    Math.round(currentScrollTop + (elementTop - containerTop) - stickyHeaderHeight - gapPx),
-  );
 }
 
 export interface MobilePickerDraftState<T extends string = string> {
@@ -792,14 +779,14 @@ export type DockerComposeEngineSource =
   | 'external_binary'
   | 'missing';
 
-export type DockerHostPrivilegeState = 'DISABLED' | 'PENDING' | 'ENABLED';
+export type DockerHostPrivilegeState = RootApprovalState;
 
-export type DockerHostPrivilegeChallengeKind = 'request' | 'revoke';
+export type DockerHostPrivilegeChallengeKind = RootApprovalChallengeKind;
 
-export const HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC = 3;
-export const HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC = 1;
-export const HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS = 30_000;
-export const HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS = 3_000;
+export const HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC = ROOT_APPROVAL_REQUEST_COUNTDOWN_SEC;
+export const HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC = ROOT_APPROVAL_REVOKE_COUNTDOWN_SEC;
+export const HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS = ROOT_APPROVAL_PENDING_CALIBRATION_INTERVAL_MS;
+export const HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS = ROOT_APPROVAL_PENDING_FOCUS_COOLDOWN_MS;
 
 export type DockerComposeDigestTrustSource =
   | 'official_trusted'
@@ -807,36 +794,15 @@ export type DockerComposeDigestTrustSource =
   | 'host_privileged_recorded_sha256'
   | 'untrusted';
 
-export interface DockerHostPrivilegeStatus {
-  state: DockerHostPrivilegeState;
-  enabled: boolean;
-  pendingCode: string;
-  pendingExpiresAtMs: number | null;
-  pendingRemainingSec: number;
-  enabledAtMs: number | null;
-  expiresAtMs: number | null;
-  enabledVia: 'ssh_approve' | null;
-  updatedAtMs: number;
-  sshApproveCommand: string;
-  sshRequestCommand: string;
-  sshRevokeCommand: string;
-}
+export type DockerHostPrivilegeStatus = RootApprovalStatus;
+export type DockerHostPrivilegeChallenge = RootApprovalChallenge;
+export type DockerHostPrivilegeChallengeTriplet = RootApprovalChallengeTriplet;
 
-export interface DockerHostPrivilegeChallenge {
-  kind: DockerHostPrivilegeChallengeKind;
-  challengeId: string;
-  nonce: string;
-  issuedAtMs: number;
-  expiresAtMs: number;
-  ttlSec: number;
-  minDelaySec: number;
-}
-
-export interface DockerHostPrivilegeChallengeTriplet {
-  challengeId: string;
-  nonce: string;
-  issuedAtMs: number;
-}
+const DOCKER_HOST_PRIVILEGE_DEFAULT_COMMANDS = {
+  approve: 'python3 /data/plugin/dockerctl/current/server.py host-privilege approve --code <CODE>',
+  request: 'python3 /data/plugin/dockerctl/current/server.py host-privilege request',
+  revoke: 'python3 /data/plugin/dockerctl/current/server.py host-privilege revoke',
+};
 
 export interface DockerHostPrivilegeFinding {
   category: string;
@@ -914,9 +880,9 @@ export interface DockerNetworkItem {
   protectedReason: string;
 }
 
-export const DOCKER_RESOURCE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-export const DOCKER_NETWORK_ID_RE = /^[0-9a-f]{64}$/;
-export const DOCKER_SYSTEM_NETWORK_NAMES = new Set([
+const DOCKER_RESOURCE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const DOCKER_NETWORK_ID_RE = /^[0-9a-f]{64}$/;
+const DOCKER_SYSTEM_NETWORK_NAMES = new Set([
   'bridge',
   'host',
   'none',
@@ -936,14 +902,6 @@ export interface DockerOverviewSnapshot {
   hostPrivilege: DockerHostPrivilegeStatus | null;
 }
 
-function normalizeOptionalFiniteNumber(raw: unknown): number | null {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  const num = Number(raw);
-  return Number.isFinite(num) ? num : null;
-}
-
 function normalizeDigestTrustSource(raw: unknown): DockerComposeDigestTrustSource | null {
   const val = typeof raw === 'string' ? raw.trim() : '';
   if (
@@ -960,194 +918,50 @@ function normalizeDigestTrustSource(raw: unknown): DockerComposeDigestTrustSourc
 export function normalizeDockerHostPrivilegePayload(
   raw: unknown,
 ): DockerHostPrivilegeStatus | null {
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
-  const obj = raw as Record<string, unknown>;
-  const rawState = String(obj.state ?? 'DISABLED').trim().toUpperCase();
-  const state: DockerHostPrivilegeState =
-    rawState === 'ENABLED' ? 'ENABLED' : rawState === 'PENDING' ? 'PENDING' : 'DISABLED';
-  const pendingRem = Number(obj.pendingRemainingSec ?? 0);
-  const updatedAtMs = Number(obj.updatedAtMs ?? 0);
-  const viaRaw = typeof obj.enabledVia === 'string' ? obj.enabledVia.trim() : '';
-  return {
-    state,
-    enabled: state === 'ENABLED' && obj.enabled !== false,
-    pendingCode: state === 'PENDING' && typeof obj.pendingCode === 'string' ? obj.pendingCode : '',
-    pendingExpiresAtMs:
-      state === 'PENDING' ? normalizeOptionalFiniteNumber(obj.pendingExpiresAtMs) : null,
-    pendingRemainingSec:
-      state === 'PENDING' && Number.isFinite(pendingRem) && pendingRem > 0
-        ? Math.floor(pendingRem)
-        : 0,
-    enabledAtMs: state === 'ENABLED' ? normalizeOptionalFiniteNumber(obj.enabledAtMs) : null,
-    expiresAtMs: state === 'ENABLED' ? normalizeOptionalFiniteNumber(obj.expiresAtMs) : null,
-    enabledVia: state === 'ENABLED' && viaRaw === 'ssh_approve' ? 'ssh_approve' : null,
-    updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
-    sshApproveCommand:
-      typeof obj.sshApproveCommand === 'string' && obj.sshApproveCommand.trim()
-        ? obj.sshApproveCommand
-        : 'python3 /data/plugin/dockerctl/current/server.py host-privilege approve --code <CODE>',
-    sshRequestCommand:
-      typeof obj.sshRequestCommand === 'string' && obj.sshRequestCommand.trim()
-        ? obj.sshRequestCommand
-        : 'python3 /data/plugin/dockerctl/current/server.py host-privilege request',
-    sshRevokeCommand:
-      typeof obj.sshRevokeCommand === 'string' && obj.sshRevokeCommand.trim()
-        ? obj.sshRevokeCommand
-        : 'python3 /data/plugin/dockerctl/current/server.py host-privilege revoke',
-  };
+  return normalizeRootApprovalPayload(raw, DOCKER_HOST_PRIVILEGE_DEFAULT_COMMANDS);
 }
 
 export function normalizeDockerHostPrivilegeChallenge(
   raw: unknown,
   expectedKind: DockerHostPrivilegeChallengeKind,
 ): DockerHostPrivilegeChallenge | null {
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
-  const obj = raw as Record<string, unknown>;
-  const kindRaw = typeof obj.kind === 'string' ? obj.kind.trim() : '';
-  if (kindRaw !== expectedKind) {
-    return null;
-  }
-  const challengeId = typeof obj.challengeId === 'string' ? obj.challengeId.trim() : '';
-  const nonce = typeof obj.nonce === 'string' ? obj.nonce.trim() : '';
-  const issuedAtMs =
-    typeof obj.issuedAtMs === 'number' && Number.isFinite(obj.issuedAtMs) ? obj.issuedAtMs : null;
-  const expiresAtMs =
-    typeof obj.expiresAtMs === 'number' && Number.isFinite(obj.expiresAtMs) ? obj.expiresAtMs : null;
-  const ttlSec =
-    typeof obj.ttlSec === 'number' && Number.isFinite(obj.ttlSec) ? obj.ttlSec : null;
-  const minDelaySec =
-    typeof obj.minDelaySec === 'number' && Number.isFinite(obj.minDelaySec)
-      ? obj.minDelaySec
-      : null;
-
-  if (
-    !challengeId ||
-    !nonce ||
-    issuedAtMs === null ||
-    expiresAtMs === null ||
-    expiresAtMs < issuedAtMs ||
-    ttlSec === null ||
-    ttlSec <= 0 ||
-    minDelaySec === null ||
-    minDelaySec < 0
-  ) {
-    return null;
-  }
-
-  return {
-    kind: expectedKind,
-    challengeId,
-    nonce,
-    issuedAtMs,
-    expiresAtMs,
-    ttlSec,
-    minDelaySec,
-  };
+  return normalizeRootApprovalChallenge(raw, expectedKind);
 }
 
 export function buildHostPrivilegeChallengeTriplet(
   challenge: DockerHostPrivilegeChallenge,
 ): DockerHostPrivilegeChallengeTriplet {
-  return {
-    challengeId: challenge.challengeId,
-    nonce: challenge.nonce,
-    issuedAtMs: challenge.issuedAtMs,
-  };
+  return buildRootApprovalChallengeTriplet(challenge);
 }
 
 export function isHostPrivilegeStateConflict(errorCode: string | null | undefined): boolean {
-  return (
-    errorCode === 'HOST_PRIVILEGE_ALREADY_PENDING' ||
-    errorCode === 'HOST_PRIVILEGE_ALREADY_ENABLED' ||
-    errorCode === 'HOST_PRIVILEGE_NOT_ENABLED' ||
-    errorCode === 'HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE'
-  );
+  return isRootApprovalStateConflict(errorCode, 'HOST_PRIVILEGE');
 }
 
 export function isHostPrivilegeChallengeInvalidatedError(
   errorCode: string | null | undefined,
 ): boolean {
-  return (
-    errorCode === 'HOST_PRIVILEGE_CHALLENGE_INVALID' ||
-    errorCode === 'HOST_PRIVILEGE_CHALLENGE_EXPIRED' ||
-    isHostPrivilegeStateConflict(errorCode)
-  );
+  return isRootApprovalChallengeInvalidatedError(errorCode, 'HOST_PRIVILEGE');
 }
 
-export function computeChallengeRemainingSec(nowMs: number, targetMs: number): number {
-  if (!Number.isFinite(nowMs) || !Number.isFinite(targetMs) || targetMs <= nowMs) {
-    return 0;
-  }
-  return Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
-}
+export { computeChallengeRemainingSec };
 
 export function computeHostPrivilegePendingDeadlineMs(
   status: Pick<DockerHostPrivilegeStatus, 'state' | 'pendingRemainingSec'> | null | undefined,
   receivedAtMs: number,
 ): number | null {
-  if (
-    !status ||
-    status.state !== 'PENDING' ||
-    !Number.isFinite(receivedAtMs) ||
-    !Number.isFinite(status.pendingRemainingSec) ||
-    status.pendingRemainingSec <= 0
-  ) {
-    return null;
-  }
-  return receivedAtMs + Math.floor(status.pendingRemainingSec) * 1000;
+  return computeRootApprovalPendingDeadlineMs(status, receivedAtMs);
 }
 
 export function computeHostPrivilegePendingRemainingSec(
   nowMs: number,
   deadlineMs: number | null,
 ): number {
-  if (deadlineMs === null) {
-    return 0;
-  }
-  return computeChallengeRemainingSec(nowMs, deadlineMs);
+  return computeRootApprovalPendingRemainingSec(nowMs, deadlineMs);
 }
 
-export function canSubmitHostPrivilegeRequest(params: {
-  hasChallenge: boolean;
-  invalidated: boolean;
-  expired: boolean;
-  countdownRemainingSec: number;
-  checkboxChecked: boolean;
-  confirmAcked: boolean;
-  confirmSending: boolean;
-  submitting: boolean;
-}): boolean {
-  return (
-    params.hasChallenge &&
-    !params.invalidated &&
-    !params.expired &&
-    params.countdownRemainingSec === 0 &&
-    params.checkboxChecked &&
-    params.confirmAcked &&
-    !params.confirmSending &&
-    !params.submitting
-  );
-}
-
-export function canSubmitHostPrivilegeRevoke(params: {
-  hasChallenge: boolean;
-  invalidated: boolean;
-  expired: boolean;
-  countdownRemainingSec: number;
-  submitting: boolean;
-}): boolean {
-  return (
-    params.hasChallenge &&
-    !params.invalidated &&
-    !params.expired &&
-    params.countdownRemainingSec === 0 &&
-    !params.submitting
-  );
-}
+export const canSubmitHostPrivilegeRequest = canSubmitRootApprovalRequest;
+export const canSubmitHostPrivilegeRevoke = canSubmitRootApprovalRevoke;
 
 function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeFinding[] {
   if (!Array.isArray(rawFindings)) {
@@ -2211,14 +2025,7 @@ export interface CloudSyncTaskHistoryResponse {
 }
 
 export function formatCloudSyncHistoryTimestamp(timestampSec: number): string {
-  if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec <= 0) {
-    return '—';
-  }
-  const parsed = new Date(timestampSec * 1000);
-  if (Number.isNaN(parsed.getTime())) {
-    return '—';
-  }
-  return parsed.toLocaleString('zh-CN', { hour12: false });
+  return formatUnixTimestamp(timestampSec, { invalidFallback: '—' });
 }
 
 export function normalizeCloudSyncTaskHistoryPayload(
@@ -2333,22 +2140,6 @@ export function normalizeCloudSyncExtensions(raw: string): string[] {
   return out;
 }
 
-export function formatCloudSyncBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
   const chips: string[] = [];
   if (task.direction === 'bidirectional') {
@@ -2367,7 +2158,13 @@ export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
       chips.push(`排除 ${ruleCount} 项`);
     }
     if (typeof filters.maxFileSizeBytes === 'number' && filters.maxFileSizeBytes > 0) {
-      chips.push(`单文件 ≤ ${formatCloudSyncBytes(filters.maxFileSizeBytes)}`);
+      chips.push(
+        `单文件 ≤ ${formatByteSize(filters.maxFileSizeBytes, {
+          units: ['B', 'KB', 'MB', 'GB'],
+          invalidFallback: '0 B',
+          decimals: (_v, idx) => (idx >= 3 ? 2 : 1),
+        })}`,
+      );
     }
   }
   const up = typeof task.uploadLimitKbps === 'number' && task.uploadLimitKbps > 0 ? task.uploadLimitKbps : 0;

@@ -1,709 +1,191 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { copyTextToClipboard } from '../lib/clipboard';
-import {
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
-  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
-  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  buildHostPrivilegeChallengeTriplet,
-  canSubmitHostPrivilegeRequest,
-  canSubmitHostPrivilegeRevoke,
-  computeChallengeRemainingSec,
-  computeHostPrivilegePendingDeadlineMs,
-  computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
-  normalizeDockerHostPrivilegeChallenge,
-  prefersReducedMotion,
-  type DockerHostPrivilegeChallenge,
-} from '../lib/pluginWorkbenches';
+import { useMemo, useRef } from 'react';
 import {
   extractApiErrorCode,
   formatDeveloperModeExpiry,
-  isDeveloperModeChallengeInvalidatedError,
-  isDeveloperModeStateConflict,
   normalizeDeveloperModePayload,
-  type DeveloperModeState,
-  type DeveloperModeStatus,
 } from '../lib/developerModeState';
+import {
+  normalizeRootApprovalChallenge,
+  type RootApprovalChallenge,
+} from '../lib/rootApprovalState';
+import {
+  useRootApprovalFlow,
+  type RootApprovalApi,
+  type RootApprovalFlowCopy,
+} from '../lib/useRootApprovalFlow';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { useToast } from './NotificationCenterProvider';
 
-type Action = 'request' | 'revoke';
-type SyncReason = 'initial' | 'manual' | 'silent' | 'expiry' | 'conflict';
-type SyncUiMode = 'idle' | 'initial' | 'manual' | 'expiry';
-
-interface RefreshOptions {
-  reason?: SyncReason;
-  signal?: AbortSignal;
-}
-
 interface Response {
   developerMode?: unknown;
-  challenge?: DockerHostPrivilegeChallenge;
+  challenge?: RootApprovalChallenge;
   confirmed?: boolean;
 }
 
 type Request = (path: string, payload?: object, signal?: AbortSignal) => Promise<Response>;
 
+const DEVELOPER_MODE_COPY: RootApprovalFlowCopy = {
+  detectedEnabled: '检测到开发者模式已通过 root SSH 批准开启。',
+  pendingExpiredOnExpiry: '开发者模式 SSH 授权码已过期，当前保持关闭状态。',
+  pendingExpiredOnSilent: '开发者模式待审批申请已过期或取消，当前保持关闭状态。',
+  pendingExpiredOnManual: '当前没有待审批的开发者模式申请，保持关闭状态。',
+  formatPendingStillWaiting: (sec) =>
+    `已刷新状态，当前仍等待 root SSH 批准（剩余有效期 ${sec} 秒）。`,
+  fetchStatusFailed: '读取授权状态失败',
+  initRequestFailed: '发起授权失败',
+  initRevokeFailed: '发起授权失败',
+  requestExpiredInModal: '本次确认凭证已失效或过期，请关闭弹窗后重新打开再试。',
+  revokeExpiredInModal: '本次确认凭证已失效或过期，请关闭弹窗后重新打开再试。',
+  confirmNotAcked: '服务端未确认风险提示，请重新勾选。',
+  confirmFailedInvalidated: '确认风险提示失败',
+  confirmFailedRetryable: '确认风险提示失败',
+  submitRequestInvalidated: '更新授权状态失败',
+  submitRequestFailed: '更新授权状态失败',
+  submitRevokeInvalidated: '更新授权状态失败',
+  submitRevokeFailed: '更新授权状态失败',
+  formatRequestSubmittedPending: (pendingCode) =>
+    pendingCode
+      ? `已生成一次性授权码 ${pendingCode}（10 分钟内有效），请在下方高亮栏复制 SSH 命令完成授权。`
+      : '已提交开发者模式申请，请在下方高亮栏复制 SSH 命令完成授权。',
+  requestSubmittedUpdated: '开发者模式状态已更新。',
+  requestSubmittedFallbackRefresh: '无法读取更新后的授权状态。',
+  revokeSubmitted: '已关闭开发者模式。',
+  cancelPendingSucceeded: '已取消开发者模式申请。',
+  cancelPendingFailed: '取消申请失败',
+  copyCommandEmpty: () => '当前没有可复制的 SSH 授权命令，请先刷新状态。',
+  copyCommandCopied: () => '已复制 SSH 授权命令，请在 root SSH 终端执行。',
+  copyCommandFallback: (cmd) => `请手动复制 SSH 授权命令：${cmd}`,
+};
+
 export function useInstallDeveloperMode(request: Request) {
-  const [status, setStatus] = useState<DeveloperModeStatus | null>(null);
-  const statusRef = useRef<DeveloperModeStatus | null>(status);
-  statusRef.current = status;
-
-  const [pendingDeadlineMs, setPendingDeadlineMs] = useState<number | null>(null);
-  const [pendingRemainingSec, setPendingRemainingSec] = useState(0);
-  const [syncUiMode, setSyncUiMode] = useState<SyncUiMode>('idle');
-  const [mutationBusy, setMutationBusy] = useState(false);
-  const [statusError, setStatusError] = useState('');
-
-  const [action, setAction] = useState<Action | null>(null);
-  const [challenge, setChallenge] = useState<DockerHostPrivilegeChallenge | null>(null);
-  const [receivedAt, setReceivedAt] = useState(0);
-  const [now, setNow] = useState(0);
-  const [checked, setChecked] = useState(false);
-  const [acknowledged, setAcknowledged] = useState(false);
-  const [modalLoading, setModalLoading] = useState(false);
-  const [confirmSending, setConfirmSending] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [invalidated, setInvalidated] = useState(false);
-  const [modalError, setModalError] = useState('');
-
-  const bannerRef = useRef<HTMLDivElement | null>(null);
-  const [revealSeq, setRevealSeq] = useState(0);
-  const lastHandledRevealSeqRef = useRef(0);
-  const [bannerHighlighted, setBannerHighlighted] = useState(false);
-
-  const fetchSeqRef = useRef(0);
-  const inFlightSeqsRef = useRef<Set<number>>(new Set());
-  const revisionRef = useRef(0);
-  const lastSyncAtRef = useRef(0);
-  const expiredSyncCodeRef = useRef<string | null>(null);
-  const modalSeqRef = useRef(0);
-  const confirmSentRef = useRef(false);
-  const mountedRef = useRef(true);
   const requestRef = useRef(request);
   requestRef.current = request;
-  const activeChallengeRef = useRef<{
-    action: Action;
-    challenge: DockerHostPrivilegeChallenge;
-    expiresAtMs: number;
-  } | null>(null);
   const toast = useToast();
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      fetchSeqRef.current += 1;
-      modalSeqRef.current += 1;
-      const active = activeChallengeRef.current;
-      activeChallengeRef.current = null;
-      if (active && Date.now() < active.expiresAtMs) {
-        void requestRef
-          .current(
-            `developer-mode/${active.action}/cancel`,
-            buildHostPrivilegeChallengeTriplet(active.challenge),
-          )
-          .catch(() => {});
-      }
-    };
-  }, []);
-
-  const applyStatusSnapshot = useCallback(
-    (next: DeveloperModeStatus | null, receivedAtMs = Date.now()) => {
-      lastSyncAtRef.current = receivedAtMs;
-      statusRef.current = next;
-      setStatus(next);
-      if (next && next.state === 'PENDING') {
-        if (
-          expiredSyncCodeRef.current &&
-          expiredSyncCodeRef.current !== next.pendingCode
-        ) {
-          expiredSyncCodeRef.current = null;
+  const api = useMemo<RootApprovalApi>(
+    () => ({
+      fetchStatus: async ({ signal }) => {
+        try {
+          const result = await requestRef.current('developer-mode', undefined, signal);
+          const next = normalizeDeveloperModePayload(result.developerMode);
+          if (!next) {
+            return { ok: false, error: '无法读取开发者模式状态。' };
+          }
+          return { ok: true, data: { status: next } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '读取授权状态失败',
+            errorCode: extractApiErrorCode(err),
+          };
         }
-        const deadlineMs = computeHostPrivilegePendingDeadlineMs(next, receivedAtMs);
-        setPendingDeadlineMs(deadlineMs);
-        setPendingRemainingSec(
-          computeHostPrivilegePendingRemainingSec(receivedAtMs, deadlineMs),
-        );
-      } else {
-        expiredSyncCodeRef.current = null;
-        setPendingDeadlineMs(null);
-        setPendingRemainingSec(0);
-      }
-    },
+      },
+      initChallenge: async (nextAction) => {
+        try {
+          const result = await requestRef.current(`developer-mode/${nextAction}/init`, {});
+          const next = normalizeRootApprovalChallenge(result.challenge, nextAction);
+          if (!next) {
+            return { ok: false, error: '无法取得授权凭证，请关闭弹窗后重试。' };
+          }
+          return { ok: true, data: { challenge: next } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '发起授权失败',
+            errorCode: extractApiErrorCode(err),
+          };
+        }
+      },
+      confirmRequest: async (triplet) => {
+        try {
+          const result = await requestRef.current('developer-mode/request/confirm', {
+            ...triplet,
+            confirmed: true,
+          });
+          return { ok: true, data: { confirmed: Boolean(result.confirmed) } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '确认风险提示失败',
+            errorCode: extractApiErrorCode(err),
+          };
+        }
+      },
+      submitAction: async (activeAction, triplet) => {
+        try {
+          const result = await requestRef.current(`developer-mode/${activeAction}`, triplet);
+          const next = normalizeDeveloperModePayload(result.developerMode);
+          if (!next) {
+            return { ok: false, error: '无法读取更新后的授权状态。' };
+          }
+          return { ok: true, data: { status: next } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '更新授权状态失败',
+            errorCode: extractApiErrorCode(err),
+          };
+        }
+      },
+      cancelChallenge: async (activeAction, triplet) => {
+        await requestRef.current(`developer-mode/${activeAction}/cancel`, triplet);
+      },
+      cancelPending: async () => {
+        try {
+          const result = await requestRef.current('developer-mode/pending/cancel', {});
+          const next = normalizeDeveloperModePayload(result.developerMode);
+          if (!next) {
+            return { ok: false, error: '无法读取更新后的授权状态。' };
+          }
+          return { ok: true, data: { status: next } };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '取消申请失败',
+            errorCode: extractApiErrorCode(err),
+          };
+        }
+      },
+    }),
     [],
   );
 
-  const resetModalState = useCallback(() => {
-    confirmSentRef.current = false;
-    activeChallengeRef.current = null;
-    setAction(null);
-    setChallenge(null);
-    setReceivedAt(0);
-    setNow(0);
-    setChecked(false);
-    setAcknowledged(false);
-    setModalLoading(false);
-    setConfirmSending(false);
-    setSubmitting(false);
-    setInvalidated(false);
-    setModalError('');
-  }, []);
-
-  const refresh = useCallback(
-    async (optsOrSignal?: AbortSignal | RefreshOptions): Promise<DeveloperModeState | null> => {
-      const isSignal =
-        typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal;
-      const options: RefreshOptions | undefined = isSignal
-        ? undefined
-        : (optsOrSignal as RefreshOptions | undefined);
-      const reason: SyncReason = isSignal ? 'initial' : options?.reason ?? 'silent';
-      const signal: AbortSignal | undefined = isSignal
-        ? (optsOrSignal as AbortSignal)
-        : options?.signal;
-
-      const seq = ++fetchSeqRef.current;
-      const rev = revisionRef.current;
-      const prevState = statusRef.current?.state ?? null;
-      inFlightSeqsRef.current.add(seq);
-      if (reason === 'initial' || reason === 'manual' || reason === 'expiry') {
-        setSyncUiMode(reason);
-      }
-      if (reason === 'initial' || reason === 'manual') {
-        setStatusError('');
-      }
-      try {
-        const result = await request('developer-mode', undefined, signal);
-        const next = normalizeDeveloperModePayload(result.developerMode);
-        if (!next) {
-          throw new Error('无法读取开发者模式状态。');
-        }
-        if (
-          !mountedRef.current ||
-          signal?.aborted ||
-          seq !== fetchSeqRef.current ||
-          rev !== revisionRef.current
-        ) {
-          return null;
-        }
-        revisionRef.current += 1;
-        applyStatusSnapshot(next);
-        setStatusError('');
-
-        if (reason === 'conflict') {
-          // Keep the conflict error visible while updating authoritative status.
-        } else if (prevState === 'PENDING' && next.state === 'ENABLED') {
-          toast('检测到开发者模式已通过 root SSH 批准开启。');
-        } else if (prevState === 'PENDING' && next.state === 'DISABLED') {
-          if (reason === 'expiry') {
-            toast('开发者模式 SSH 授权码已过期，当前保持关闭状态。');
-          } else if (reason === 'silent') {
-            toast('开发者模式待审批申请已过期或取消，当前保持关闭状态。');
-          } else if (reason === 'manual') {
-            toast('当前没有待审批的开发者模式申请，保持关闭状态。');
-          }
-        } else if (reason === 'manual' && next.state === 'PENDING') {
-          toast(`已刷新状态，当前仍等待 root SSH 批准（剩余有效期 ${next.pendingRemainingSec} 秒）。`);
-        }
-        return next.state;
-      } catch (err) {
-        if (
-          !mountedRef.current ||
-          signal?.aborted ||
-          seq !== fetchSeqRef.current
-        ) {
-          return null;
-        }
-        const message = err instanceof Error ? err.message : '读取授权状态失败';
-        if (reason === 'initial' || reason === 'manual') {
-          if (reason === 'initial' && !statusRef.current) {
-            applyStatusSnapshot(null);
-          }
-          setStatusError(message);
-          if (reason === 'manual') {
-            toast(message);
-          }
-        }
-        return null;
-      } finally {
-        inFlightSeqsRef.current.delete(seq);
-        if (mountedRef.current && seq === fetchSeqRef.current) {
-          setSyncUiMode('idle');
-        }
-      }
-    },
-    [applyStatusSnapshot, request, toast],
-  );
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void refresh({ reason: 'initial', signal: controller.signal });
-    return () => controller.abort();
-  }, [refresh]);
-
-  // Local 1-second visual countdown anchored to snapshot receivedAtMs + pendingRemainingSec
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      status?.state !== 'PENDING' ||
-      !status.pendingCode ||
-      pendingDeadlineMs === null
-    ) {
-      return undefined;
-    }
-    const activeCode = status.pendingCode;
-    const deadlineMs = pendingDeadlineMs;
-    let timerId: number | null = null;
-    const syncCountdown = () => {
-      const nextSec = computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs);
-      setPendingRemainingSec((prev) => (prev === nextSec ? prev : nextSec));
-      if (nextSec <= 0) {
-        if (timerId !== null) {
-          window.clearInterval(timerId);
-          timerId = null;
-        }
-        if (expiredSyncCodeRef.current !== activeCode) {
-          expiredSyncCodeRef.current = activeCode;
-          void refresh({ reason: 'expiry' });
-        }
-      }
-    };
-    syncCountdown();
-    if (computeHostPrivilegePendingRemainingSec(Date.now(), deadlineMs) > 0) {
-      timerId = window.setInterval(syncCountdown, 1000);
-    }
-    return () => {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-      }
-    };
-  }, [pendingDeadlineMs, refresh, status?.pendingCode, status?.state]);
-
-  // Low-frequency silent calibration (30s, paused when hidden) + throttled focus/visibility sync
-  const isPendingCountingDown =
-    status?.state === 'PENDING' &&
-    Boolean(status.pendingCode) &&
-    pendingDeadlineMs !== null &&
-    pendingRemainingSec > 0;
-  useEffect(() => {
-    if (typeof window === 'undefined' || !isPendingCountingDown) {
-      return undefined;
-    }
-    const maybeCalibrate = (minElapsedMs: number) => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      if (inFlightSeqsRef.current.size > 0) {
-        return;
-      }
-      if (Date.now() - lastSyncAtRef.current < minElapsedMs) {
-        return;
-      }
-      void refresh({ reason: 'silent' });
-    };
-    const intervalId = window.setInterval(
-      () => maybeCalibrate(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS - 1000),
-      HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-    );
-    const handleVisibilityOrFocus = () => {
-      maybeCalibrate(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS);
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    }
-    window.addEventListener('focus', handleVisibilityOrFocus);
-    return () => {
-      window.clearInterval(intervalId);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      }
-      window.removeEventListener('focus', handleVisibilityOrFocus);
-    };
-  }, [isPendingCountingDown, refresh]);
-
-  // Smooth scroll + focus({ preventScroll: true }) + 1.2s arrival highlight inside .hg-modal-body
-  useEffect(() => {
-    if (
-      revealSeq <= 0 ||
-      revealSeq === lastHandledRevealSeqRef.current ||
-      status?.state !== 'PENDING' ||
-      action !== null ||
-      typeof window === 'undefined'
-    ) {
-      return undefined;
-    }
-    let cancelled = false;
-    let highlightTimer: number | null = null;
-    let cleanupAnimListener: (() => void) | null = null;
-    const rafId = window.requestAnimationFrame(() => {
-      if (cancelled) {
-        return;
-      }
-      const bannerEl = bannerRef.current;
-      if (!bannerEl) {
-        return;
-      }
-      lastHandledRevealSeqRef.current = revealSeq;
-      try {
-        bannerEl.focus({ preventScroll: true });
-      } catch {
-        // Do not fall back to parameterless focus(), which may cause an abrupt jump.
-      }
-      const reducedMotion = prefersReducedMotion();
-      const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
-      const scrollContainer = bannerEl.closest<HTMLElement>('.hg-modal-body');
-      if (scrollContainer) {
-        const targetTop = computeScrollTargetTop({
-          elementTop: bannerEl.getBoundingClientRect().top,
-          containerTop: scrollContainer.getBoundingClientRect().top,
-          currentScrollTop: scrollContainer.scrollTop,
-          stickyHeaderHeight: 0,
-          gapPx: 12,
-        });
-        if (typeof scrollContainer.scrollTo === 'function') {
-          try {
-            scrollContainer.scrollTo({ top: targetTop, behavior });
-          } catch {
-            scrollContainer.scrollTop = targetTop;
-          }
-        } else {
-          scrollContainer.scrollTop = targetTop;
-        }
-      }
-      if (!reducedMotion) {
-        setBannerHighlighted(true);
-        const finishHighlight = () => {
-          if (highlightTimer !== null) {
-            window.clearTimeout(highlightTimer);
-            highlightTimer = null;
-          }
-          cleanupAnimListener?.();
-          cleanupAnimListener = null;
-          setBannerHighlighted(false);
-        };
-        const onAnimEnd = (event: AnimationEvent) => {
-          if (event.target === bannerEl && event.animationName === 'hg-warn-banner-arrive') {
-            finishHighlight();
-          }
-        };
-        bannerEl.addEventListener('animationend', onAnimEnd);
-        cleanupAnimListener = () => bannerEl.removeEventListener('animationend', onAnimEnd);
-        highlightTimer = window.setTimeout(finishHighlight, 1350);
-      }
-    });
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
-      cleanupAnimListener?.();
-      if (highlightTimer !== null) {
-        window.clearTimeout(highlightTimer);
-      }
-      setBannerHighlighted(false);
-    };
-  }, [action, revealSeq, status?.state]);
-
-  const delay = challenge
-    ? Math.max(
-        challenge.minDelaySec,
-        action === 'request'
-          ? HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC
-          : HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-      )
-    : 0;
-  const remaining = challenge ? computeChallengeRemainingSec(now, receivedAt + delay * 1000) : 0;
-  const expired = Boolean(challenge && now >= receivedAt + challenge.ttlSec * 1000);
-
-  useEffect(() => {
-    if (!action || !challenge || invalidated || expired) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(timer);
-  }, [action, challenge, expired, invalidated]);
-
-  const open = async () => {
-    const current = statusRef.current;
-    if (mutationBusy || submitting || modalLoading || !current || current.state === 'PENDING') {
-      return;
-    }
-    const nextAction: Action = current.state === 'ENABLED' ? 'revoke' : 'request';
-    const seq = ++modalSeqRef.current;
-    confirmSentRef.current = false;
-    activeChallengeRef.current = null;
-    setAction(nextAction);
-    setChallenge(null);
-    setReceivedAt(0);
-    setNow(0);
-    setChecked(false);
-    setAcknowledged(false);
-    setConfirmSending(false);
-    setSubmitting(false);
-    setInvalidated(false);
-    setModalError('');
-    setModalLoading(true);
-    try {
-      const result = await request(`developer-mode/${nextAction}/init`, {});
-      const next = normalizeDockerHostPrivilegeChallenge(result.challenge, nextAction);
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        if (next) {
-          void request(
-            `developer-mode/${nextAction}/cancel`,
-            buildHostPrivilegeChallengeTriplet(next),
-          ).catch(() => {});
-        }
-        return;
-      }
-      if (!next) {
-        throw new Error('无法取得授权凭证，请关闭弹窗后重试。');
-      }
-      const start = Date.now();
-      activeChallengeRef.current = {
-        action: nextAction,
-        challenge: next,
-        expiresAtMs: start + next.ttlSec * 1000,
-      };
-      setReceivedAt(start);
-      setNow(start);
-      setChallenge(next);
-    } catch (err) {
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        return;
-      }
-      const code = extractApiErrorCode(err);
-      activeChallengeRef.current = null;
-      setInvalidated(true);
-      if (isDeveloperModeStateConflict(code)) {
-        void refresh({ reason: 'conflict' });
-      }
-      setModalError(err instanceof Error ? err.message : '发起授权失败');
-    } finally {
-      if (modalSeqRef.current === seq && mountedRef.current) {
-        setModalLoading(false);
-      }
-    }
-  };
-
-  const acknowledge = async (value: boolean) => {
-    setChecked(value);
-    if (
-      action !== 'request' ||
-      !value ||
-      acknowledged ||
-      confirmSentRef.current ||
-      !challenge ||
-      invalidated ||
-      expired ||
-      confirmSending ||
-      submitting
-    ) {
-      return;
-    }
-    const seq = modalSeqRef.current;
-    confirmSentRef.current = true;
-    setConfirmSending(true);
-    setModalError('');
-    try {
-      const result = await request('developer-mode/request/confirm', {
-        ...buildHostPrivilegeChallengeTriplet(challenge),
-        confirmed: true,
-      });
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        return;
-      }
-      if (!result.confirmed) {
-        throw new Error('服务端未确认风险提示，请重新勾选。');
-      }
-      setAcknowledged(true);
-    } catch (err) {
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        return;
-      }
-      const code = extractApiErrorCode(err);
-      const isInv = isDeveloperModeChallengeInvalidatedError(code);
-      if (isInv) {
-        activeChallengeRef.current = null;
-        setInvalidated(true);
-      }
-      if (isDeveloperModeStateConflict(code)) {
-        void refresh({ reason: 'conflict' });
-      }
-      confirmSentRef.current = false;
-      setChecked(false);
-      setModalError(err instanceof Error ? err.message : '确认风险提示失败');
-    } finally {
-      if (modalSeqRef.current === seq && mountedRef.current) {
-        setConfirmSending(false);
-      }
-    }
-  };
-
-  const canSubmit =
-    action === 'revoke'
-      ? canSubmitHostPrivilegeRevoke({
-          hasChallenge: Boolean(challenge),
-          invalidated,
-          expired,
-          countdownRemainingSec: remaining,
-          submitting,
-        })
-      : action === 'request'
-        ? canSubmitHostPrivilegeRequest({
-            hasChallenge: Boolean(challenge),
-            invalidated,
-            expired,
-            countdownRemainingSec: remaining,
-            checkboxChecked: checked,
-            confirmAcked: acknowledged,
-            confirmSending,
-            submitting,
-          })
-        : false;
-
-  const submit = async () => {
-    if (!canSubmit || !action || !challenge) {
-      return;
-    }
-    const activeAction = action;
-    const seq = modalSeqRef.current;
-    setSubmitting(true);
-    setModalError('');
-    try {
-      const result = await request(
-        `developer-mode/${activeAction}`,
-        buildHostPrivilegeChallengeTriplet(challenge),
-      );
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        return;
-      }
-      const next = normalizeDeveloperModePayload(result.developerMode);
-      if (!next) {
-        throw new Error('无法读取更新后的授权状态。');
-      }
-      modalSeqRef.current += 1;
-      revisionRef.current += 1;
-      applyStatusSnapshot(next);
-      setStatusError('');
-      resetModalState();
-      if (activeAction === 'request' && next.state === 'PENDING') {
-        setRevealSeq((prev) => prev + 1);
-        toast(
-          next.pendingCode
-            ? `已生成一次性授权码 ${next.pendingCode}（10 分钟内有效），请在下方高亮栏复制 SSH 命令完成授权。`
-            : '已提交开发者模式申请，请在下方高亮栏复制 SSH 命令完成授权。',
-        );
-      } else if (activeAction === 'revoke') {
-        toast('已关闭开发者模式。');
-      }
-    } catch (err) {
-      if (modalSeqRef.current !== seq || !mountedRef.current) {
-        return;
-      }
-      const code = extractApiErrorCode(err);
-      const isInv = isDeveloperModeChallengeInvalidatedError(code);
-      if (isInv) {
-        activeChallengeRef.current = null;
-        setInvalidated(true);
-      }
-      if (isDeveloperModeStateConflict(code)) {
-        void refresh({ reason: 'conflict' });
-      }
-      setSubmitting(false);
-      setModalError(err instanceof Error ? err.message : '更新授权状态失败');
-    }
-  };
-
-  const close = async () => {
-    if (submitting) {
-      return;
-    }
-    const activeAction = action;
-    const activeChallenge = challenge;
-    const shouldCancel = Boolean(activeAction && activeChallenge && !invalidated && !expired);
-    modalSeqRef.current += 1;
-    resetModalState();
-    if (shouldCancel && activeAction && activeChallenge) {
-      await request(
-        `developer-mode/${activeAction}/cancel`,
-        buildHostPrivilegeChallengeTriplet(activeChallenge),
-      ).catch(() => {});
-    }
-  };
-
-  const cancelPending = async () => {
-    if (mutationBusy || submitting) {
-      return;
-    }
-    setMutationBusy(true);
-    setStatusError('');
-    try {
-      const result = await request('developer-mode/pending/cancel', {});
-      const next = normalizeDeveloperModePayload(result.developerMode);
-      if (!next) {
-        throw new Error('无法读取更新后的授权状态。');
-      }
-      if (!mountedRef.current) {
-        return;
-      }
-      revisionRef.current += 1;
-      applyStatusSnapshot(next);
-      toast('已取消开发者模式申请。');
-    } catch (err) {
-      if (!mountedRef.current) {
-        return;
-      }
-      const code = extractApiErrorCode(err);
-      if (isDeveloperModeStateConflict(code)) {
-        void refresh({ reason: 'conflict' });
-      }
-      setStatusError(err instanceof Error ? err.message : '取消申请失败');
-    } finally {
-      if (mountedRef.current) {
-        setMutationBusy(false);
-      }
-    }
-  };
-
-  const copyCommand = async () => {
-    const cleanCmd = (statusRef.current?.sshApproveCommand ?? '').trim();
-    if (!cleanCmd) {
-      toast('当前没有可复制的 SSH 授权命令，请先刷新状态。');
-      return;
-    }
-    const copied = await copyTextToClipboard(cleanCmd, { focusAnchor: bannerRef.current });
-    if (copied) {
-      toast('已复制 SSH 授权命令，请在 root SSH 终端执行。');
-      return;
-    }
-    toast(`请手动复制 SSH 授权命令：${cleanCmd}`);
-  };
+  const flow = useRootApprovalFlow({
+    autoFetchOnMount: true,
+    errorCodePrefix: 'DEVELOPER_MODE',
+    scrollContainerSelector: '.hg-modal-body',
+    scrollGapPx: 12,
+    api,
+    copy: DEVELOPER_MODE_COPY,
+    notify: toast,
+  });
 
   return {
-    status,
-    pendingRemainingSec,
-    syncUiMode,
-    mutationBusy,
-    statusError,
-    action,
-    checked,
-    modalLoading,
-    confirmSending,
-    submitting,
-    invalidated,
-    modalError,
-    expired,
-    remaining,
-    canSubmit,
-    ready: Boolean(challenge),
-    bannerRef,
-    bannerHighlighted,
-    refresh,
-    open,
-    close,
-    acknowledge,
-    copyCommand,
-    cancelPending,
-    submit,
+    status: flow.status,
+    pendingRemainingSec: flow.pendingRemainingSec,
+    syncUiMode: flow.syncUiMode,
+    mutationBusy: flow.mutationBusy,
+    statusError: flow.statusError,
+    action: flow.action,
+    checked: flow.checked,
+    modalLoading: flow.modalLoading,
+    confirmSending: flow.confirmSending,
+    submitting: flow.submitting,
+    invalidated: flow.invalidated,
+    modalError: flow.modalError,
+    expired: flow.expired,
+    remaining: flow.remaining,
+    canSubmit: flow.canSubmit,
+    ready: flow.ready,
+    bannerRef: flow.bannerRef,
+    bannerHighlighted: flow.bannerHighlighted,
+    refresh: flow.refresh,
+    open: flow.open,
+    close: flow.close,
+    acknowledge: flow.acknowledge,
+    copyCommand: flow.copyCommand,
+    cancelPending: flow.cancelPending,
+    submit: flow.submit,
   };
 }
 

@@ -431,7 +431,7 @@ function getAndroidBridgeTransport(win?: NasWindowBridgeEnv | null): AndroidBrid
   return null;
 }
 
-export function detectNasDownloadPlatform(
+function detectNasDownloadPlatform(
   win?: NasWindowBridgeEnv | null,
   ctxBasePath?: string,
 ): NasDownloadPlatform {

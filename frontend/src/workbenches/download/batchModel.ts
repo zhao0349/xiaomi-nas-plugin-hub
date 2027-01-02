@@ -12,7 +12,7 @@ export const DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE = 2;
 export type DownloadTaskSortBy = 'default' | 'name' | 'progress' | 'size' | 'status';
 export type DownloadTaskSortDirection = 'asc' | 'desc';
 
-export function chunkDownloadBatch<T>(items: readonly T[], chunkSize: number): T[][] {
+function chunkDownloadBatch<T>(items: readonly T[], chunkSize: number): T[][] {
   const safeSize = Math.max(1, Math.trunc(Number.isFinite(chunkSize) ? chunkSize : 1));
   const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += safeSize) {

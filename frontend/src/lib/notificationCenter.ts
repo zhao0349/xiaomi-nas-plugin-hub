@@ -1,3 +1,5 @@
+import { normalizeSafeAssetBase } from './workbenchClient';
+
 export type NotificationStatus =
   | 'queued'
   | 'running'
@@ -83,7 +85,7 @@ const VALID_STATUSES = new Set<NotificationStatus>([
   'notice',
 ]);
 
-export const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
+const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
 export const NOTIFICATION_ACTIVE_POLL_MS = 1200;
 export const NOTIFICATION_IDLE_POLL_MS = 15000;
 export const NOTIFICATION_HEARTBEAT_INTERVAL_MS = 20000;
@@ -434,22 +436,6 @@ export function getNotificationClearActionCopy(
   }
   const desc = `清空所有已结束任务通知${keepActiveSuffix}`;
   return { label: '清空已结束', title: desc, ariaLabel: desc };
-}
-
-function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
-  const trimmed = (rawAssetBase ?? '').trim();
-  if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) {
-    return '';
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return '';
-    }
-    return parsed.href;
-  } catch {
-    return '';
-  }
 }
 
 export function resolveHubNotificationsBase(

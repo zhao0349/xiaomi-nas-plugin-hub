@@ -103,8 +103,8 @@ export interface WebAppFormDraft {
   resetIcon: boolean;
 }
 
-export const WEB_APP_MAX_ICON_BYTES = 512 * 1024;
-export const WEB_APP_ICON_CANVAS_SIZE = 256;
+const WEB_APP_MAX_ICON_BYTES = 512 * 1024;
+const WEB_APP_ICON_CANVAS_SIZE = 256;
 
 const ENTRY_PATH_REGEX = /^\/[A-Za-z0-9._~/-]{0,127}$/;
 // eslint-disable-next-line no-control-regex -- reject ASCII control characters in web app fields

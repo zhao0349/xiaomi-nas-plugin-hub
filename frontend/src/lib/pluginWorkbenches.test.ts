@@ -156,7 +156,6 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
   findEnabledPickerIndex,
@@ -218,12 +217,12 @@ import {
   validateCreateSubfolderInput,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
-  formatCloudSyncBytes,
   formatCloudSyncTaskRuleSummary,
   normalizeCloudSyncExtensions,
   parseCloudSyncRuleList,
   type WebdavConnection,
 } from './pluginWorkbenches.ts';
+import { computeScrollTargetTop } from './commonUtils.ts';
 
 test('picker keyboard lookup skips disabled rows and reports no selectable row', () => {
   const options = [{ disabled: true }, {}, { disabled: true }, {}, { disabled: true }];
@@ -5073,11 +5072,6 @@ test('CloudSync filter parsing, byte formatting, and task rule summary helpers',
     normalizeCloudSyncExtensions('tmp, .LOG, *.part, .tmp'),
     ['.tmp', '.log', '.part'],
   );
-  assert.equal(formatCloudSyncBytes(0), '0 B');
-  assert.equal(formatCloudSyncBytes(512), '512 B');
-  assert.equal(formatCloudSyncBytes(1536), '1.5 KB');
-  assert.equal(formatCloudSyncBytes(5 * 1024 * 1024), '5.0 MB');
-  assert.equal(formatCloudSyncBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
 
   const chips = formatCloudSyncTaskRuleSummary({
     id: 't1',

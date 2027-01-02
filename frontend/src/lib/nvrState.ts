@@ -1,6 +1,7 @@
 import { formatByteSize } from './byteFormat';
 import type { FrontendHostChannel } from './navigation';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
+import { formatClockDuration } from './timeFormat';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrEngineStatus = 'stopped' | 'starting' | 'running' | 'failed';
@@ -590,7 +591,7 @@ export function isG711AudioCodec(codec: string | null | undefined): boolean {
   );
 }
 
-export function isHevcVideoCodec(codec: string | null | undefined): boolean {
+function isHevcVideoCodec(codec: string | null | undefined): boolean {
   const norm = String(codec ?? '').trim().toLowerCase();
   return norm === 'hevc' || norm === 'h265' || norm === 'h.265';
 }
@@ -634,7 +635,7 @@ export function hasConfiguredSubStream(camera: NvrCameraItem): boolean {
   return true;
 }
 
-export function isStreamAudioAvailable(
+function isStreamAudioAvailable(
   camera: NvrCameraItem,
   quality: 'main' | 'sub',
 ): boolean {
@@ -651,7 +652,7 @@ export function isStreamAudioAvailable(
   return Boolean(probe.audioCodec);
 }
 
-export function resolveInitialLiveQuality(
+function resolveInitialLiveQuality(
   camera: NvrCameraItem,
   hostChannel: FrontendHostChannel,
   viewportWidth: number,
@@ -888,12 +889,7 @@ export function resolveLiveSettingsHints(options: {
 }
 
 export function formatDurationHms(rawSec: number): string {
-  const sec = Math.max(0, Math.floor(Number.isFinite(rawSec) ? rawSec : 0));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  return formatClockDuration(rawSec);
 }
 
 export function formatStorageCapacity(bytes: number | null | undefined): string {

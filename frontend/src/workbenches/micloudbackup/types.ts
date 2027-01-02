@@ -1,4 +1,5 @@
 import { formatByteSize } from '../../lib/byteFormat';
+import { formatUnixTimestamp } from '../../lib/timeFormat';
 
 export interface MiCloudAccountSummary {
   accountId: string;
@@ -260,14 +261,7 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {
-  if (!ts || !Number.isFinite(ts)) return '从未';
-  try {
-    const d = new Date(ts * 1000);
-    if (Number.isNaN(d.getTime())) return '—';
-    return d.toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return '—';
-  }
+  return formatUnixTimestamp(ts, { invalidFallback: '从未', nanFallback: '—' });
 }
 
 export function formatIsoTimestamp(ts: number | null | undefined): string | null {
@@ -279,19 +273,12 @@ export function formatIsoTimestamp(ts: number | null | undefined): string | null
 }
 
 export function formatCompactTimestamp(ts: number | null | undefined, nowMs: number = Date.now()): string {
-  if (!ts || !Number.isFinite(ts)) return '从未';
-  const d = new Date(ts * 1000);
-  if (Number.isNaN(d.getTime())) return '—';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const mm = pad(d.getMonth() + 1);
-  const dd = pad(d.getDate());
-  const hh = pad(d.getHours());
-  const min = pad(d.getMinutes());
-  const ref = new Date(nowMs);
-  if (d.getFullYear() === ref.getFullYear()) {
-    return `${mm}-${dd} ${hh}:${min}`;
-  }
-  return `${d.getFullYear()}-${mm}-${dd} ${hh}:${min}`;
+  return formatUnixTimestamp(ts, {
+    style: 'compact',
+    invalidFallback: '从未',
+    nanFallback: '—',
+    nowMs,
+  });
 }
 
 export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): string {

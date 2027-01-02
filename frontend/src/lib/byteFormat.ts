@@ -61,3 +61,11 @@ export function formatByteSize(
   const precision = typeof decimals === 'function' ? decimals(value, unitIndex) : decimals;
   return `${value.toFixed(precision)} ${units[unitIndex]}`;
 }
+
+export function formatCloudSyncBytes(bytes: number | null | undefined): string {
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB'],
+    invalidFallback: '0 B',
+    decimals: (_value, idx) => (idx >= 3 ? 2 : 1),
+  });
+}

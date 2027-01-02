@@ -1,4 +1,4 @@
-export const FOCUSABLE_SELECTOR =
+const FOCUSABLE_SELECTOR =
   'button, [href], input:not([type="hidden"]), select, textarea, summary, [tabindex]';
 
 function isNodeHiddenOrInert(el: HTMLElement): boolean {

@@ -53,7 +53,7 @@ import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
-import { HyperGlassModal } from './components/HyperGlassModal';
+import { ConfirmActionModal, useConfirmAction } from './components/ConfirmActionModal';
 import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
@@ -246,12 +246,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
   const [updateCenterFocusState, setUpdateCenterFocusState] = useState<FocusedBatchVerificationState>('idle');
   const focusBatchCheckSeqRef = useRef<number>(0);
-  const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
-    targetKey: string;
-    targetName: string;
-    isHub: boolean;
-    triggerElementId: string;
-  } | null>(null);
+  const confirmAction = useConfirmAction();
+  const closeConfirmAction = confirmAction.close;
   const [updateSnapshot, setUpdateSnapshot] = useState<UpdateCenterSnapshot | null>(null);
   const [checkingUpdatesAll, setCheckingUpdatesAll] = useState(false);
   const [checkingTargetKey, setCheckingTargetKey] = useState<string | null>(null);
@@ -334,7 +330,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       focusBatchCheckSeqRef.current += 1;
       setUpdateCenterFocusBatchId(null);
       setUpdateCenterFocusState('idle');
-      setConfirmCheckIgnored(null);
+      closeConfirmAction();
       setUpdateSnapshot(null);
       setReconnectingHub(false);
       setCustomInstallOpen(false);
@@ -345,7 +341,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
     });
-  }, [registerAuthCleanup, setModalState]);
+  }, [closeConfirmAction, registerAuthCleanup, setModalState]);
 
   const fetchCatalog = useCallback(
     async (mode: 'load' | 'refresh' | 'background' | 'silent' = 'load', overrideSessionToken?: string) => {
@@ -1637,21 +1633,36 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const requestSingleUpdateCheck = useCallback((
     targetKey: string,
-    targetName: string,
+    _targetName: string,
     ignoreMode: 'version' | 'all' | null | undefined,
     triggerElementId: string,
   ) => {
     if (ignoreMode === 'all') {
-      setConfirmCheckIgnored({
-        targetKey,
-        targetName,
-        isHub: targetKey === 'hub',
+      const isHub = targetKey === 'hub';
+      confirmAction.requestConfirm({
+        modalId: 'confirm-check-ignored',
+        nested: updateCenterOpen,
         triggerElementId,
+        ariaLabel: '确认取消永久忽略并检查更新',
+        closeAriaLabel: '关闭确认',
+        title: '确认取消永久忽略并检查更新？',
+        message: isHub
+          ? '当前 Hub 已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'
+          : '当前插件已配置为永久忽略更新，检查更新将取消这一配置，继续吗？',
+        cancelLabel: '取消',
+        cancelAutoFocus: true,
+        cancelButtonClassName: 'hg-btn hg-btn-glass',
+        confirmLabel: '确认继续',
+        confirmButtonClassName: 'hg-btn hg-btn-primary',
+        confirmTestId: 'hg-confirm-check-ignored-btn',
+        onConfirm: () => {
+          void executeSingleUpdateCheck(targetKey, true);
+        },
       });
       return;
     }
     void executeSingleUpdateCheck(targetKey, false);
-  }, [executeSingleUpdateCheck]);
+  }, [confirmAction, executeSingleUpdateCheck, updateCenterOpen]);
 
   const handleSetUpdateIgnore = useCallback(async (
     targetKey: string,
@@ -3007,7 +3018,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               }
             });
           }}
-          coveredByNestedModal={Boolean(confirmCheckIgnored)}
+          coveredByNestedModal={confirmAction.isOpen}
           iconUrl={safeHubIconUrl}
           onCheckAll={handleCheckAllUpdates}
           onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
@@ -3032,48 +3043,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }}
         />
       )}
-      {marketVisible && confirmCheckIgnored && (
-        <HyperGlassModal
-          isOpen
-          modalId="confirm-check-ignored"
-          nested={updateCenterOpen}
-          triggerElementId={confirmCheckIgnored.triggerElementId}
-          ariaLabel="确认取消永久忽略并检查更新"
-          closeAriaLabel="关闭确认"
-          title="确认取消永久忽略并检查更新？"
-          onClose={() => setConfirmCheckIgnored(null)}
-          footer={
-            <>
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-glass"
-                onClick={() => setConfirmCheckIgnored(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                data-testid="hg-confirm-check-ignored-btn"
-                onClick={() => {
-                  const targetKey = confirmCheckIgnored.targetKey;
-                  setConfirmCheckIgnored(null);
-                  void executeSingleUpdateCheck(targetKey, true);
-                }}
-              >
-                确认继续
-              </button>
-            </>
-          }
-        >
-          <p style={{ margin: 0, color: 'var(--text-primary)', lineHeight: 1.55 }}>
-            {confirmCheckIgnored.isHub
-              ? '当前 Hub 已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'
-              : '当前插件已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'}
-          </p>
-        </HyperGlassModal>
-      )}
+      {marketVisible && <ConfirmActionModal {...confirmAction.modalProps} />}
       {marketVisible && aboutOpen && (
         <HubAboutDialog
           apiUrl={hubUrl('api/hub-update')}

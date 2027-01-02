@@ -33,7 +33,7 @@ export interface AccessibleTooltipProps {
   children: React.ReactNode;
 }
 
-export const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
+const AccessibleTooltip: React.FC<AccessibleTooltipProps> = ({
   open,
   id,
   layerId,

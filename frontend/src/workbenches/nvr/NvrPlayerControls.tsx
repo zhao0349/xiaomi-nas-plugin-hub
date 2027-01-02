@@ -18,6 +18,7 @@ import {
   computeRotatedTrackFraction,
   type NvrFullscreenRotation,
 } from '../../lib/nvrFullscreenOrientation';
+import { formatClockDuration } from '../../lib/timeFormat';
 
 function isFocusVisibleTarget(target: EventTarget | null): boolean {
   const candidate = target as { matches?: (selector: string) => boolean } | null;
@@ -127,16 +128,6 @@ const SPEED_HOVER_CLOSE_MS = 180;
 const SPEED_HOVER_CLICK_GUARD_MS = 350;
 
 export const NVR_PLAYBACK_RATES = [0.5, 1, 2, 4] as const;
-
-export function formatMediaClock(rawSeconds: number): string {
-  const total = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.floor(rawSeconds) : 0;
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = String(m).padStart(2, '0');
-  const ss = String(s).padStart(2, '0');
-  return h > 0 ? `${String(h).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
-}
 
 export function NvrPlayIcon({ size = 30 }: { size?: number } = {}) {
   return <HyperGlassIcon name="play" size={size} className="nvr-stage-play-icon" />;
@@ -629,7 +620,7 @@ export function NvrPlayerControlBar({
           aria-valuemin={0}
           aria-valuemax={Math.floor(safeDuration)}
           aria-valuenow={Math.floor(displayTime)}
-          aria-valuetext={`${formatMediaClock(displayTime)} / ${formatMediaClock(safeDuration)}`}
+          aria-valuetext={`${formatClockDuration(displayTime)} / ${formatClockDuration(safeDuration)}`}
           aria-disabled={safeDuration <= 0}
           onPointerDown={handleTrackPointerDown}
           onPointerMove={handleTrackPointerMove}
@@ -664,7 +655,7 @@ export function NvrPlayerControlBar({
 
           {scrubber ? (
             <span className="nvr-player-time hg-tabular-nums">
-              {formatMediaClock(displayTime)} / {formatMediaClock(safeDuration)}
+              {formatClockDuration(displayTime)} / {formatClockDuration(safeDuration)}
             </span>
           ) : (
             config.leftSlot ?? null
