@@ -722,4 +722,3 @@ class ServiceVerifyMixin:
                     )
             except sqlite3.Error:
                 pass
-

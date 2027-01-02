@@ -722,4 +722,3 @@ class ServiceCommsSyncMixin:
         }
         json_bytes = json.dumps(payload_obj, ensure_ascii=False, indent=2).encode("utf-8")
         return vcf_bytes, json_bytes, contacts, source
-
