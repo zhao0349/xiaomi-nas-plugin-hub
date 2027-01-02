@@ -533,7 +533,7 @@ test('ConfirmActionModal supports info callout, cancelAutoFocus, cancelButtonCla
 test('all nine destructive triggers across five workbenches use ConfirmActionModal and hg-btn-danger-subtle', () => {
   const cases = [
     {
-      file: 'DockerWorkbench.tsx',
+      file: '../../../adapters/dockerctl/frontend/DockerWorkbench.tsx',
       modalIds: [
         'docker-confirm-remove-image-modal',
         'docker-confirm-uninstall-compose-modal',

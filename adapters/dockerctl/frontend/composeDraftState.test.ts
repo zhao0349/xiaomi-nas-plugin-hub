@@ -25,7 +25,7 @@ import {
   resolveDockerComposeEnginePresentation,
   shouldConfirmComposeStackNameSwitch,
 } from './composeDisplayModel';
-import type { DockerComposeStackDetail } from '../../lib/pluginWorkbenches';
+import type { DockerComposeStackDetail } from './model';
 
 const SYNTHETIC_STACK_A_DETAIL: DockerComposeStackDetail = {
   stack: {

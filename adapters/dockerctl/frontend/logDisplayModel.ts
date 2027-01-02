@@ -1,4 +1,4 @@
-import type { SegmentedOption } from '../../components/SegmentedControl';
+import type { SegmentedOption } from '../../../frontend/src/components/SegmentedControl';
 
 export type DockerLogTailOption = '100' | '200' | '500';
 export const DEFAULT_DOCKER_LOG_TAIL: DockerLogTailOption = '200';
