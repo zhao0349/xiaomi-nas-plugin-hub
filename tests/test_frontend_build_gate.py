@@ -1,4 +1,4 @@
-"""CI gate verifying Node toolchain (.nvmrc), TypeScript typecheck, unit tests, and production bundle freshness."""
+"""CI gate verifying Node toolchain (.nvmrc), ESLint, TypeScript typecheck, unit tests, and production bundle freshness."""
 
 from __future__ import annotations
 
@@ -148,8 +148,8 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
-        # The production build runs tsc --noEmit before bundling.
-        for task in ("test:unit", "build"):
+        # Run ESLint, unit tests, and the production build (which runs tsc --noEmit before bundling).
+        for task in ("lint", "test:unit", "build"):
             subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
 
         nvr_chunks_after = _collect_nvr_chunks()
@@ -438,6 +438,17 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertRegex(tag, r'\bsrc=["\']', f"Inline script violates CSP in {pid}: {tag}")
 
                 bundle_js = (ui_dir / "assets" / f"{pid}.js").read_text(encoding="utf-8")
+                self.assertRegex(
+                    bundle_js,
+                    rf'pluginId:"{re.escape(pid)}"[^}}]*?port:{int(spec["port"])}\b',
+                    f"{pid}.js published entry metadata does not match spec.json port {spec['port']}",
+                )
+                if pid == "motrix":
+                    self.assertRegex(
+                        bundle_js,
+                        r'pluginId:"motrix"[^}]*?iconFile:"icon\.png"',
+                        "motrix.js published entry metadata missing iconFile:'icon.png'",
+                    )
                 for marker in forbidden_demo_markers:
                     self.assertNotIn(
                         marker,

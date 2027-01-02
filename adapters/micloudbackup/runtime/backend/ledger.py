@@ -412,10 +412,32 @@ class AccountLedger:
             (task_id, str(album_id), str(sync_tag), int(time.time())),
         )
 
-    def reset_task_cursors(self, task_id: str) -> None:
-        with self._lock:
+    def reset_task_cursors(
+        self,
+        task_id: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if before_commit is not None:
+                before_commit()
+
+    def reset_album_cursors(self, task_id: str, album_ids: Iterable[str]) -> int:
+        ids = sorted({str(a or "").strip() for a in album_ids if str(a or "").strip()})
+        if not ids:
+            return 0
+        removed = 0
+        with self._lock, self._conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM task_cursors WHERE task_id = ? AND album_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+                removed += int(cur.rowcount or 0)
+        return removed
 
     def _mark_drive_local_reconcile_locked(self, task_id: str) -> str:
         row = self._conn.execute(
@@ -435,10 +457,6 @@ class AccountLedger:
             ).fetchone()
             val = str(row["sync_tag"]) if row else ""
             return "" if val in ("", "0") else val
-
-    def mark_drive_local_reconcile(self, task_id: str) -> str:
-        with self._lock, self._conn:
-            return self._mark_drive_local_reconcile_locked(task_id)
 
     def consume_drive_local_reconcile(self, task_id: str, token: str) -> None:
         if not token:
@@ -816,6 +834,10 @@ class AccountLedger:
         # A bulk decision covers all pending rows, not just the first UI page.
         return self._failed_items(task_id, include_payload=include_payload, limit=None, pending=True)
 
+    def list_non_conflict_failed_items(self, task_id: str, *, include_payload: bool = True) -> list[dict[str, Any]]:
+        # Scope pruning evaluates all ordinary failed rows, not just the first UI page.
+        return self._failed_items(task_id, include_payload=include_payload, limit=None, pending=False)
+
     def _failed_items(self, task_id: str, *, include_payload: bool, limit: int | None,
                       pending: bool | None, offset: int = 0) -> list[dict[str, Any]]:
         sql = """
@@ -889,6 +911,45 @@ class AccountLedger:
                 (task_id, str(item_id)),
             )
             self._conn.commit()
+
+    def prune_failed_items(
+        self,
+        task_id: str,
+        item_ids: Iterable[str],
+        *,
+        invalidate_cursor_albums: Iterable[str] = (),
+    ) -> int:
+        ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
+        albums = sorted({str(aid or "").strip() for aid in invalidate_cursor_albums if str(aid or "").strip()})
+        if not ids and not albums:
+            return 0
+        removed = 0
+        with self._lock, self._conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM failed_items
+                    WHERE task_id = ? AND item_id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM rebuild_choices c
+                          WHERE c.task_id = failed_items.task_id
+                            AND c.item_id = failed_items.item_id
+                            AND c.action = 'pending_conflict'
+                      )
+                    """,
+                    [task_id, *chunk],
+                )
+                removed += int(cur.rowcount or 0)
+            for i in range(0, len(albums), 500):
+                chunk = albums[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM task_cursors WHERE task_id = ? AND album_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+        return removed
 
     def clear_failed_items(self, task_id: str) -> int:
         with self._lock:
@@ -991,11 +1052,6 @@ class AccountLedger:
             except ValueError:
                 out["items"] = []
         return out
-
-    def delete_verify_report(self, task_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
-            self._conn.commit()
 
     def _drive_node_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -1273,6 +1329,37 @@ class AccountLedger:
             if before_commit is not None:
                 before_commit()
 
+    def reset_task_album_state(
+        self,
+        task_id: str,
+        album_id: str,
+        *,
+        reset_all_cursors: bool = False,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        aid = str(album_id)
+        with self._lock, self._conn:
+            if reset_all_cursors:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ?",
+                    (task_id,),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                    (task_id, aid),
+                )
+            self._conn.execute(
+                "DELETE FROM synced_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            if before_commit is not None:
+                before_commit()
+
     def get_sms_thread_cache_meta(self, task_id: str) -> dict[str, tuple[str, bool, bool]]:
         """Return `{thread_id: (fingerprint, published, has_messages)}` without loading blobs."""
         with self._lock:
@@ -1508,12 +1595,6 @@ class AccountLedger:
                 "SELECT parent_id, node_id, base_key, segment FROM rebuild_source_drive_segments "
                 "WHERE source_key = ? ORDER BY parent_id, node_id, base_key", (scope.source_key,),
             )]
-
-    def discard_rebuild_evidence(self, scope: RebuildLedgerScope) -> None:
-        """Explicitly forget a matching retired snapshot; no user files are touched."""
-        with self._lock, self._conn:
-            if self._source_matches_locked(scope):
-                self._discard_rebuild_source_locked(scope.source_key)
 
     @staticmethod
     def _choice_path_key(path: str) -> str:
