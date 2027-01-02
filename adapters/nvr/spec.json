@@ -37,7 +37,6 @@
     "hub/security.py",
     "hub/download_bridge.py",
     "hub/notification_reporter.py",
-    "hub/operations.py",
     "hub/nvr_transport.py"
   ],
   "ui": "ui",
