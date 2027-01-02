@@ -19,8 +19,6 @@ DEFAULT_CODE_MAX_LINES = 1000
 DEFAULT_TEST_MAX_LINES = 800
 DEFAULT_DOC_MAX_LINES = 500
 DEFAULT_MAX_BYTES = 65536  # 64 KiB
-OVERSIZED_LINE_ALLOWANCE = 20
-OVERSIZED_BYTE_ALLOWANCE = 2048  # 2 KiB
 
 GATE_TRIGGER_PATHS = frozenset({
     "scripts/check_refactor_gate.py",
@@ -354,16 +352,8 @@ def _check_file_sizes(
             else:
                 base_lines = count_physical_lines(base_data)
                 base_bytes = len(base_data)
-                allowed_lines = (
-                    base_lines + OVERSIZED_LINE_ALLOWANCE
-                    if base_lines > limit_lines
-                    else limit_lines
-                )
-                allowed_bytes = (
-                    base_bytes + OVERSIZED_BYTE_ALLOWANCE
-                    if base_bytes > limit_bytes
-                    else limit_bytes
-                )
+                allowed_lines = max(limit_lines, base_lines)
+                allowed_bytes = max(limit_bytes, base_bytes)
 
             reasons: list[str] = []
             if cand_lines > allowed_lines:

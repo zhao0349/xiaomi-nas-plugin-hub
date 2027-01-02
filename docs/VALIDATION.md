@@ -48,9 +48,9 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
 
 - **基线选择与基线脚本执行**：PR 检查将 GitHub 检出的合并结果 `HEAD` 与其第一父提交 `HEAD^1` 对比；分支推送对比推送前后提交（推送到 `refactor` 时附加 `--first-parent-chain` 沿第一父链逐提交检查）。CI 一律通过 `git show "$base:scripts/check_refactor_gate.py"` 从基线提交提取脚本到临时文件并传入 `--repo "$PWD"` 执行，例外清单 `scripts/refactor_gate_exceptions.json` 同样只从基线读取，候选对门禁规则或例外清单的修改在合入后才生效。
 - **门禁 PR 隔离与反自豁免**：凡修改 `scripts/check_refactor_gate.py`、`scripts/refactor_gate_exceptions.json`、`tests/test_refactor_gate.py` 或 `.github/workflows/ci.yml` 的变更，只允许同时包含上述门禁文件及 `docs/VALIDATION.md`，禁止与业务代码混提；同时拒绝在同一变更中为被修改文件新增或抬高例外限额。
-- **文件规模上限与存量增长额度**：手写文件统一受 `64 KiB`（65,536 字节）限制，物理行数默认上限分别为：手写源码/样式/配置/脚本 `1,000` 行、测试（`tests/`、`demo/tests/` 或 `test_*.py` / `*.test.*` / `*.spec.*`）`800` 行、Markdown 文档 `500` 行；已登记的 Vite 构建输出、依赖锁、上游原样源码及许可证文件不计入。
+- **文件规模上限与存量只减不增**：手写文件统一受 `64 KiB`（65,536 字节）限制，物理行数默认上限分别为：手写源码/样式/配置/脚本 `1,000` 行、测试（`tests/`、`demo/tests/` 或 `test_*.py` / `*.test.*` / `*.spec.*`）`800` 行、Markdown 文档 `500` 行；已登记的 Vite 构建输出、依赖锁、上游原样源码及许可证文件不计入。
   - 新增文件及默认上限内的存量文件改动后均须保持在默认上限内；存量超限文件降到默认上限以内后，永久按默认上限约束。
-  - 存量超限文件按行数和字节两个维度独立判断、互不抵消：仅在已超限的维度上，单次变更允许最多增加 `20` 行或 `2 KiB`（2,048 字节），未超限维度仍严格执行默认上限。
+  - 存量超限文件按行数和字节两个维度独立判断、互不抵消：已超限的维度只减不增（不启用单次增长额度），未超限维度仍严格执行默认上限。
   - 超限文件改名或搬迁后，新路径一律按默认上限计算，不沿用旧路径预算。极少数合法例外须由维护者单独登记在 `scripts/refactor_gate_exceptions.json`（仅接受仓库相对精确路径与非空理由，禁止通配符）。
 - **组件级依赖边界与 `shared/` 方向规则**：门禁将生产 Python 代码的 AST 静态导入与 `adapters/*/spec.json` 中的 `vendorModules` 统一归并为“组件 → 目标模块”边，组件划分为 `hub_core`（`hub/` 除 `hub/services/` 外）、`hub_services`、`plugin_sdk`、`adapters/<plugin>`、`shared/plugin_runtime` 与 `shared/plugin_families/<family>`。组件内部拆分文件不会新增违规边；存量违规按集合只减不增，禁止以删旧增新抵消；`hub/services/` 下禁止新增文件，Hub 内部禁止新增循环导入。
   - `hub_core` 与 `plugin_sdk` 不得引用 `hub/services/`、`adapters/` 或 `shared/plugin_families/`；`hub_services` 不得引用 `adapters/` 或 `shared/plugin_families/`。

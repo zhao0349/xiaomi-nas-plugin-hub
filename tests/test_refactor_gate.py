@@ -84,15 +84,11 @@ class RefactorGateTest(unittest.TestCase):
         shrunk = self._commit("shrink")
         self.assertEqual(gate.evaluate_refs(self.repo, base, shrunk), [])
 
-        # Growing an already line-oversized file by +20 lines passes; +21 lines fails.
-        self._write("hub/big.py", self._lines(1220))
-        grown_ok = self._commit("grow lines within +20 allowance")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, grown_ok), [])
-
-        self._write("hub/big.py", self._lines(1221))
-        grown_lines = self._commit("grow lines past +20 allowance")
+        # Growing an already line-oversized file by even +1 line fails.
+        self._write("hub/big.py", self._lines(1201))
+        grown_lines = self._commit("grow lines by +1")
         errors = gate.evaluate_refs(self.repo, base, grown_lines)
-        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1221 (allowed <= 1220)" in e for e in errors))
+        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1201 (allowed <= 1200)" in e for e in errors))
 
         # Byte dimension was NOT oversized on hub/big.py: minifying onto 1 line > 64 KiB fails at default 65536.
         self._write("hub/big.py", "a = '" + ("x" * 70000) + "'\n")
@@ -100,16 +96,16 @@ class RefactorGateTest(unittest.TestCase):
         errors = gate.evaluate_refs(self.repo, base, minified)
         self.assertTrue(any("hub/big.py" in e and "allowed <= 65536" in e for e in errors))
 
-        # Byte-oversized file allows +2048 bytes, fails at +2049 bytes, and keeps strict 1000-line default.
+        # Byte-oversized file must not grow by even +1 byte and keeps strict 1000-line default.
         _git(self.repo, "checkout", "-B", "wide-test", base)
-        self._write("hub/wide.py", wide_base + ("#" * 2047) + "\n")
-        wide_ok = self._commit("grow bytes within +2 KiB")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, wide_ok), [])
+        self._write("hub/wide.py", wide_line * 499)
+        wide_shrunk = self._commit("shrink bytes on byte-oversized file")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, wide_shrunk), [])
 
-        self._write("hub/wide.py", wide_base + ("#" * 2048) + "\n")
-        wide_over = self._commit("grow bytes past +2 KiB")
+        self._write("hub/wide.py", wide_base[:-1] + "a\n")
+        wide_over = self._commit("grow bytes by +1")
         errors = gate.evaluate_refs(self.repo, base, wide_over)
-        self.assertTrue(any("hub/wide.py" in e and f"allowed <= {len(wide_base) + 2048}" in e for e in errors))
+        self.assertTrue(any("hub/wide.py" in e and f"allowed <= {len(wide_base)}" in e for e in errors))
 
         self._write("hub/wide.py", self._lines(1001))
         wide_lines_over = self._commit("grow lines on byte-oversized file")
