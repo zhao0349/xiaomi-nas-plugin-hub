@@ -2,6 +2,7 @@
 """Focused synthetic tests for picker CLI cleanup and UI smoke strict-failure screenshots."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 import json
 import shutil
@@ -12,6 +13,7 @@ import unittest
 from unittest import mock
 
 from scripts import check_picker_interactions as picker_mod
+from scripts import chromium_cdp as cdp_mod
 from scripts import ui_smoke_walkthrough as smoke_mod
 
 
@@ -73,14 +75,89 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
             events,
             wait_outcomes=[subprocess.TimeoutExpired(cmd="chrome", timeout=5.0), 0],
         )
-        picker_mod._terminate_process(proc, timeout=5.0)
+        cdp_mod.terminate_process(proc, timeout=5.0)
         self.assertEqual(
             events,
             ["proc.terminate", "proc.wait(5.0)", "proc.kill", "proc.wait(5.0)"],
         )
         # Subsequent cleanup invocation is a no-op once reaped.
-        picker_mod._terminate_process(proc, timeout=5.0)
+        cdp_mod.terminate_process(proc, timeout=5.0)
         self.assertEqual(len(events), 4)
+
+    def test_launch_chromium_passes_extra_args_cwd_and_enable_domains(self) -> None:
+        events: list[str] = []
+        captured_cmds: list[list[str]] = []
+        captured_cwds: list[object] = []
+        enabled_domains: list[str] = []
+        fake_proc = _FakeProc(events)
+
+        def fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+            captured_cmds.append(list(cmd))
+            captured_cwds.append(kwargs.get("cwd"))
+            user_data_arg = next(a for a in cmd if a.startswith("--user-data-dir="))
+            prof = Path(user_data_arg.split("=", 1)[1])
+            (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
+            return fake_proc
+
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
+
+        class _FakeCDP:
+            def __init__(self, _ws_url: str) -> None:
+                self.console_errors: list[str] = []
+                self.page_errors: list[str] = []
+
+            def call(self, method: str, _params: object = None) -> None:
+                enabled_domains.append(method)
+
+            def close(self) -> None:
+                events.append("cdp.close")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+            mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(cdp_mod, "no_proxy_open", return_value=_FakeResp()),
+            mock.patch.object(cdp_mod, "CDPClient", _FakeCDP),
+        ):
+            root = Path(tmp)
+            with ExitStack() as stack:
+                cdp_mod.launch_chromium(
+                    root,
+                    stack,
+                    extra_args=("--no-proxy-server", "--ignore-certificate-errors"),
+                    enable_domains=(),
+                    cwd=root,
+                )
+
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("--no-proxy-server", captured_cmds[0])
+        self.assertIn("--ignore-certificate-errors", captured_cmds[0])
+        self.assertEqual(captured_cwds, [root])
+        self.assertEqual(enabled_domains, [])
+        self.assertEqual(events, ["cdp.close", "proc.terminate", "proc.wait(5.0)"])
+
+    def test_serve_fixture_dir_registers_lifo_teardown(self) -> None:
+        events: list[str] = []
+        fake_srv = _FakeServer(events)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(cdp_mod, "ThreadingHTTPServer", return_value=fake_srv),
+        ):
+            with ExitStack() as stack:
+                origin = cdp_mod.serve_fixture_dir(Path(tmp), stack)
+                self.assertEqual(origin, "http://127.0.0.1:43210")
+        self.assertEqual(
+            [e for e in events if e != "server.serve_forever"],
+            ["server.shutdown", "server.close"],
+        )
 
     def test_run_standalone_still_cleans_up_server_when_proc_terminate_raises(self) -> None:
         events: list[str] = []
@@ -115,11 +192,11 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
                 events.append("cdp.close")
 
         with (
-            mock.patch.object(picker_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
-            mock.patch.object(picker_mod, "ThreadingHTTPServer", return_value=fake_srv),
-            mock.patch.object(picker_mod.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=_FakeResp()),
-            mock.patch.object(picker_mod, "CDPClient", _FakeCDP),
+            mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+            mock.patch.object(cdp_mod, "ThreadingHTTPServer", return_value=fake_srv),
+            mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(cdp_mod, "no_proxy_open", return_value=_FakeResp()),
+            mock.patch.object(cdp_mod, "CDPClient", _FakeCDP),
             mock.patch.object(picker_mod, "check_picker_interactions", return_value=None),
         ):
             with self.assertRaisesRegex(RuntimeError, "terminate failed"):
@@ -169,11 +246,11 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
                 events.append("cdp.close")
 
         with (
-            mock.patch.object(picker_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
-            mock.patch.object(picker_mod, "ThreadingHTTPServer", return_value=fake_srv),
-            mock.patch.object(picker_mod.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(picker_mod, "_NO_PROXY_OPEN", return_value=_FakeResp()),
-            mock.patch.object(picker_mod, "CDPClient", _FakeCDP),
+            mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+            mock.patch.object(cdp_mod, "ThreadingHTTPServer", return_value=fake_srv),
+            mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(cdp_mod, "no_proxy_open", return_value=_FakeResp()),
+            mock.patch.object(cdp_mod, "CDPClient", _FakeCDP),
             mock.patch.object(picker_mod, "check_picker_interactions", side_effect=AssertionError("picker failed")),
         ):
             with self.assertRaisesRegex(AssertionError, "picker failed"):
@@ -279,7 +356,7 @@ globalThis.cancelAnimationFrame = (id) => {{
   }}
 }};
 
-{picker_mod.WAIT_FOR_JS}
+{cdp_mod.WAIT_FOR_JS}
 
 (async () => {{
   const result = await ({scenario_js})();
@@ -306,6 +383,9 @@ globalThis.cancelAnimationFrame = (id) => {{
             timeout=5.0,
         )
         return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_picker_reuses_shared_wait_for_js(self) -> None:
+        self.assertIs(picker_mod.WAIT_FOR_JS, cdp_mod.WAIT_FOR_JS)
 
     def test_false_predicate_with_attribute_mutations_times_out_and_cleans_observers(self) -> None:
         result = self._run_wait_for_harness(

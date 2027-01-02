@@ -15,11 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from chromium_cdp import CDPClient, find_chromium_binary
+from chromium_cdp import launch_chromium
 
 
 @contextmanager
@@ -80,7 +79,6 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     origin = f"https://127.0.0.1:{port}"
-    profile = work / "chrome"
     gid = str(os.getgid())
     with ExitStack() as stack:
         pc_process = stack.enter_context(running([
@@ -108,19 +106,13 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
                 return False
         wait_for(ready, "installed PC Unix socket and Hub LAN listener")
 
-        stack.enter_context(running([
-            find_chromium_binary(), "--headless=new", "--remote-debugging-port=0",
-            f"--user-data-dir={profile}", "--no-sandbox", "--no-first-run", "--no-proxy-server",
-            "--disable-dev-shm-usage", "--disable-background-networking", "--ignore-certificate-errors", "about:blank",
-        ], work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        debug_port = profile / "DevToolsActivePort"
-        wait_for(lambda: debug_port.is_file() and debug_port.stat().st_size, "Chrome DevTools")
-        debugger = debug_port.read_text().splitlines()[0]
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-            f"http://127.0.0.1:{debugger}/json/list", timeout=5
-        ) as response:
-            tab = next(t for t in json.load(response) if t["type"] == "page")
-        browser = stack.enter_context(closing(CDPClient(tab["webSocketDebuggerUrl"])))
+        browser = launch_chromium(
+            work,
+            stack,
+            extra_args=("--no-proxy-server", "--ignore-certificate-errors"),
+            enable_domains=(),
+            cwd=work,
+        )
         def expect(js):
             return wait_for(lambda: browser.eval_js(js), js)
 
