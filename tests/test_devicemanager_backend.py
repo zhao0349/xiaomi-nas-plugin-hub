@@ -1179,10 +1179,12 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     mgr.update_rules(bad_body)
 
             # Configure rules with valid HTTPS webhook
-            mgr.update_rules({
-                **base_rules_payload,
-                "webhook": {"enabled": True, "url": "https://hooks.example.test/nas-alert"},
-            })
+            fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+            with patch.object(dm.socket, "getaddrinfo", return_value=fake_addrinfo):
+                mgr.update_rules({
+                    **base_rules_payload,
+                    "webhook": {"enabled": True, "url": "https://hooks.example.test/nas-alert"},
+                })
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE((state_dir / "alert-rules.json").stat().st_mode), 0o600)
 
@@ -3315,6 +3317,320 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertTrue(history_file.exists(), "history.json was not flushed on SIGTERM shutdown")
             saved = json.loads(history_file.read_text(encoding="utf-8"))
             self.assertTrue(any(pt["cpuPercent"] == 33.5 for pt in saved))
+
+    def test_alert_rules_api_rejects_ssrf_and_credentialed_webhook_urls(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        sink_hits: list[str] = []
+
+        class _SinkHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                sink_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        sink_server = HTTPServer(("127.0.0.1", 0), _SinkHandler)
+        sink_port = int(sink_server.server_address[1])
+        sink_thread = threading.Thread(target=sink_server.serve_forever, daemon=True)
+        sink_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ui_dir = root / "ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text(
+                    '<html><head><meta name="csrf-token" content="__CSRF_TOKEN__">'
+                    '<meta name="session-token" content="__SESSION_TOKEN__"></head><body>DM</body></html>',
+                    encoding="utf-8",
+                )
+                (root / "proc").mkdir(parents=True)
+                (root / "sys").mkdir(parents=True)
+                backend = dm.DeviceMonitorBackend(
+                    state_dir=root / "state",
+                    proc_root=root / "proc",
+                    sys_root=root / "sys",
+                    cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                    boot_id_reader=lambda: "boot-ssrf",
+                )
+                server = dm.DeviceManagerHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                )
+                port = server.server_address[1]
+                start_test_server(server)
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                try:
+                    mtls = {
+                        "X-Real-IP": "192.168.31.88",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    }
+                    with urlopen(Request(f"{base}/index.html", headers=mtls), timeout=5) as resp:
+                        html = resp.read().decode("utf-8")
+                    csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
+                    sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)
+                    assert csrf_match is not None and sess_match is not None
+                    auth_hdrs = {
+                        "X-DeviceManager-Session": sess_match.group(1),
+                        "X-CSRF-Token": csrf_match.group(1),
+                        "Content-Type": "application/json",
+                    }
+                    base_payload = {
+                        "cooldownSec": 60,
+                        "webhook": {"enabled": True, "url": ""},
+                        "rules": {
+                            "driveTemp": {"enabled": False, "warn": 50, "critical": 60},
+                            "sensorTemp": {"enabled": False, "warn": 80, "critical": 90},
+                            "badSectors": {"enabled": False, "warn": 1, "critical": 10},
+                            "smartHealth": {"enabled": False},
+                            "storageUsage": {"enabled": True, "warn": 10, "critical": 20},
+                        },
+                    }
+                    blocked_urls = [
+                        f"http://127.0.0.1:{sink_port}/internal-ssrf-canary",
+                        f"http://localhost:{sink_port}/hook",
+                        f"http://sub.localhost:{sink_port}/hook",
+                        f"http://[::1]:{sink_port}/hook",
+                        f"http://[::ffff:127.0.0.1]:{sink_port}/hook",
+                        "http://169.254.169.254/latest/meta-data/",
+                        "http://100.100.100.200/latest/meta-data/",
+                        "http://[fd00:ec2::254]/latest/meta-data/",
+                        "http://metadata.google.internal/computeMetadata/v1/",
+                        "http://0.0.0.0/hook",
+                        "http://255.255.255.255/hook",
+                        "http://224.0.0.1/hook",
+                        "http://user:pass@93.184.216.34/hook",
+                        "https://93.184.216.34/hook#frag",
+                        "https://93.184.216.34\\hook",
+                        "https://[fe80::1%25eth0]/hook",
+                    ]
+                    for bad_url in blocked_urls:
+                        with self.subTest(bad_url=bad_url):
+                            with self.assertRaises(HTTPError) as ctx:
+                                urlopen(
+                                    Request(
+                                        f"{base}/api/alerts/rules",
+                                        data=json.dumps({
+                                            **base_payload,
+                                            "webhook": {"enabled": True, "url": bad_url},
+                                        }).encode("utf-8"),
+                                        headers=auth_hdrs,
+                                        method="POST",
+                                    ),
+                                    timeout=5,
+                                )
+                            self.assertEqual(ctx.exception.code, 400)
+                            ctx.exception.close()
+
+                    # DNS resolving to loopback or metadata must also be rejected with HTTP 400
+                    orig_getaddrinfo = socket.getaddrinfo
+                    for rebind_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254"):
+                        def _scoped_getaddrinfo(
+                            host: Any,
+                            addr_port: Any,
+                            *args: Any,
+                            _ip: str = rebind_ip,
+                            **kwargs: Any,
+                        ) -> Any:
+                            if host == "rebind.example.test":
+                                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_ip, 443))]
+                            return orig_getaddrinfo(host, addr_port, *args, **kwargs)
+
+                        with patch.object(dm.socket, "getaddrinfo", side_effect=_scoped_getaddrinfo):
+                            with self.assertRaises(HTTPError) as ctx:
+                                urlopen(
+                                    Request(
+                                        f"{base}/api/alerts/rules",
+                                        data=json.dumps({
+                                            **base_payload,
+                                            "webhook": {"enabled": True, "url": "https://rebind.example.test/hook"},
+                                        }).encode("utf-8"),
+                                        headers=auth_hdrs,
+                                        method="POST",
+                                    ),
+                                    timeout=5,
+                                )
+                            self.assertEqual(ctx.exception.code, 400)
+                            ctx.exception.close()
+
+                    # Legitimate LAN, public IPv4, and IPv6 receivers remain accepted
+                    for good_url in (
+                        "http://192.168.1.50:8080/hook",
+                        "https://93.184.216.34/hook",
+                        "https://[2001:db8::1]:8443/hook?token=abc",
+                    ):
+                        with self.subTest(good_url=good_url):
+                            with urlopen(
+                                Request(
+                                    f"{base}/api/alerts/rules",
+                                    data=json.dumps({
+                                        **base_payload,
+                                        "webhook": {"enabled": True, "url": good_url},
+                                    }).encode("utf-8"),
+                                    headers=auth_hdrs,
+                                    method="POST",
+                                ),
+                                timeout=5,
+                            ) as resp:
+                                body = json.loads(resp.read().decode("utf-8"))
+                                self.assertTrue(body["ok"])
+                                self.assertEqual(body["alerts"]["rules"]["webhook"]["url"], good_url)
+
+                    self.assertEqual(sink_hits, [])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    backend.close()
+        finally:
+            sink_server.shutdown()
+            sink_server.server_close()
+
+    def test_default_webhook_sender_pins_ip_blocks_redirects_and_ignores_proxy(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        sink_hits: list[str] = []
+        redirector_requests: list[dict[str, Any]] = []
+        redirector_mode = ["redirect"]
+
+        class _SinkHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                sink_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                sink_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        sink_server = HTTPServer(("127.0.0.1", 0), _SinkHandler)
+        sink_port = int(sink_server.server_address[1])
+        threading.Thread(target=sink_server.serve_forever, daemon=True).start()
+
+        class _RedirectorHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                redirector_requests.append({
+                    "path": self.path,
+                    "host": self.headers.get("Host", ""),
+                    "body": raw.decode("utf-8", errors="replace"),
+                })
+                if redirector_mode[0] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{sink_port}/internal-ssrf-canary")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        redir_server = HTTPServer(("127.0.0.1", 0), _RedirectorHandler)
+        redir_port = int(redir_server.server_address[1])
+        threading.Thread(target=redir_server.serve_forever, daemon=True).start()
+
+        try:
+            # 1. Dial-time re-validation rejects stale loopback/metadata URLs before dialing
+            self.assertFalse(
+                dm._default_webhook_sender(f"http://127.0.0.1:{sink_port}/internal-ssrf-canary", {"event": "test"})
+            )
+            self.assertFalse(
+                dm._default_webhook_sender("http://169.254.169.254/latest/meta-data/", {"event": "test"})
+            )
+            self.assertEqual(sink_hits, [])
+
+            # 2. Pinned connection must not follow 302 redirect to loopback and must ignore HTTP_PROXY/HTTPS_PROXY
+            pinned_target = (
+                f"http://hooks.example.test:{redir_port}/alert?src=dm",
+                "http",
+                redir_port,
+                "hooks.example.test",
+                "127.0.0.1",
+            )
+            proxy_env = {
+                "HTTP_PROXY": f"http://127.0.0.1:{sink_port}",
+                "HTTPS_PROXY": f"http://127.0.0.1:{sink_port}",
+                "http_proxy": f"http://127.0.0.1:{sink_port}",
+                "https_proxy": f"http://127.0.0.1:{sink_port}",
+            }
+            with (
+                patch.dict(os.environ, proxy_env, clear=False),
+                patch.object(dm, "_resolve_and_validate_webhook_url", return_value=pinned_target),
+            ):
+                ok_redirect = dm._default_webhook_sender(
+                    f"http://hooks.example.test:{redir_port}/alert?src=dm",
+                    {"rule": "storageUsage"},
+                )
+                self.assertFalse(ok_redirect)
+                self.assertEqual(sink_hits, [])
+                self.assertEqual(len(redirector_requests), 1)
+                self.assertEqual(redirector_requests[0]["host"], f"hooks.example.test:{redir_port}")
+                self.assertEqual(redirector_requests[0]["path"], "/alert?src=dm")
+
+                # 200 OK succeeds while still bypassing proxy env vars
+                redirector_mode[0] = "ok"
+                ok_direct = dm._default_webhook_sender(
+                    f"http://hooks.example.test:{redir_port}/alert?src=dm",
+                    {"rule": "storageUsage"},
+                )
+                self.assertTrue(ok_direct)
+                self.assertEqual(sink_hits, [])
+
+            # 3. HTTPS sender uses _PinnedHTTPSConnection with IPv6 bracketed Host and TLS SNI
+            captured: dict[str, Any] = {}
+
+            class _FakePinnedHTTPS:
+                def __init__(self, target_ip: str, port: int, server_hostname: str, timeout: float) -> None:
+                    captured["target_ip"] = target_ip
+                    captured["port"] = port
+                    captured["server_hostname"] = server_hostname
+                    captured["timeout"] = timeout
+
+                def request(self, method: str, target: str, body: bytes, headers: dict[str, str]) -> None:
+                    captured["method"] = method
+                    captured["target"] = target
+                    captured["headers"] = headers
+
+                def getresponse(self) -> Any:
+                    resp = Mock()
+                    resp.status = 204
+                    resp.read.return_value = b""
+                    return resp
+
+                def close(self) -> None:
+                    captured["closed"] = True
+
+            with patch.object(dm, "_PinnedHTTPSConnection", _FakePinnedHTTPS):
+                ok_ipv6 = dm._default_webhook_sender(
+                    "https://[2001:db8::1]:8443/hook",
+                    {"rule": "driveTemp"},
+                    timeout_sec=3.0,
+                )
+            self.assertTrue(ok_ipv6)
+            self.assertEqual(captured["target_ip"], "2001:db8::1")
+            self.assertEqual(captured["port"], 8443)
+            self.assertEqual(captured["server_hostname"], "2001:db8::1")
+            self.assertEqual(captured["headers"]["Host"], "[2001:db8::1]:8443")
+            self.assertTrue(captured["closed"])
+        finally:
+            redir_server.shutdown()
+            redir_server.server_close()
+            sink_server.shutdown()
+            sink_server.server_close()
 
 
 if __name__ == "__main__":
