@@ -12,17 +12,16 @@ from unittest import mock
 
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
-from xmhub_nvr.alerts import (
+from adapters.nvr.runtime.xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
+from adapters.nvr.runtime.xmhub_nvr.alerts import (
     DEFAULT_ALERT_CONFIG,
     NvrAlertManager,
     normalize_alert_config,
     validate_webhook_url,
 )
-from xmhub_nvr.history import RecordingHistory
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.quota import BYTES_PER_GIB, NvrQuotaPruner
+from adapters.nvr.runtime.xmhub_nvr.history import RecordingHistory
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.quota import BYTES_PER_GIB, NvrQuotaPruner
 
 
 class _FakeNotificationReporter:
@@ -257,7 +256,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         self.assertEqual(yaml_cfg["cleanup"]["retention_days"], 45)
 
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
-        with mock.patch("xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
             alerts = self.engine.configure_alerts(
                 {
                     "enabled": True,
@@ -303,7 +302,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         self.assertIn("endTime", events[0])
 
         # Verify RecordingHistory.coverage() returns both coverage and motionEvents.
-        from xmhub_nvr.history import _db_time as _hist_db_time
+        from adapters.nvr.runtime.xmhub_nvr.history import _db_time as _hist_db_time
         cam_dir = self.library / cam_id
         cam_dir.mkdir(parents=True, exist_ok=True)
         seg_file = cam_dir / "motion1.mp4"
@@ -367,7 +366,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             return real_unlink(path)
 
         pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1200)
-        with mock.patch("xmhub_nvr.quota.os.unlink", side_effect=flaky_unlink):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.quota.os.unlink", side_effect=flaky_unlink):
             result = pruner.prune_once()
 
         # Only removable_path actually unlinked; missing and failed-unlink rows remain indexed and uncounted.
@@ -441,7 +440,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             return real_lstat(path)
 
         tight_pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1000)
-        with mock.patch("xmhub_nvr.quota.os.lstat", side_effect=indeterminate_lstat):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.quota.os.lstat", side_effect=indeterminate_lstat):
             res_err = tight_pruner.prune_once()
         self.assertEqual(res_err["removed"], 0)
         self.assertEqual(res_err["quotaRemoved"], 0)
@@ -562,7 +561,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             return real_lstat(path)
 
         pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
-        with mock.patch("xmhub_nvr.quota.os.lstat", side_effect=shrink_old_before_recheck):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.quota.os.lstat", side_effect=shrink_old_before_recheck):
             result = pruner.prune_once()
 
         self.assertEqual(old_stat_calls["count"], 2)
@@ -597,7 +596,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         from_iso = from_dt.isoformat().replace("+00:00", "Z")
         to_iso = to_dt.isoformat().replace("+00:00", "Z")
 
-        from xmhub_nvr.history import _db_time as _hist_db_time
+        from adapters.nvr.runtime.xmhub_nvr.history import _db_time as _hist_db_time
         cam_dir = self.library / cam_id
         cam_dir.mkdir(parents=True, exist_ok=True)
         seg_file = cam_dir / "continuous_old.mp4"

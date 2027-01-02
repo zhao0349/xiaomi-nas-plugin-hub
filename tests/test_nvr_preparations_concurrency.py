@@ -20,11 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.media_helpers import inspect_original
-from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
-from xmhub_nvr.renditions import VOD_IDLE
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.renditions import VOD_IDLE
 from tests._helpers import start_test_server
 from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
@@ -57,7 +56,7 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
         self.fail("Preparation did not complete in time")
 
     def test_preparation_fails_fast_and_preserves_precheck_error_order(self):
-        from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         truncated = self.source.parent / "truncated_prep.mp4"
@@ -157,7 +156,7 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_concurrent_vod_and_preparation_share_plugin_concurrency_limit(self):
-        from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         count = 24
@@ -280,7 +279,7 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_cancelling_queued_preparation_unblocks_cached_preparation_while_vod_holds_workers(self):
-        from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         for idx in range(8):
@@ -378,7 +377,7 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
                     ),
-                    patch("xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect),
+                    patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect),
                     patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
                     patch.object(self.media.renditions, "vod", return_value=cached_dir),
                 ):
@@ -434,7 +433,7 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_overlapping_recordings_discard_unused_futures_promptly(self):
-        from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         pairs = 32
@@ -633,13 +632,13 @@ class NvrPreparationConcurrencyTests(unittest.TestCase):
             start_test_server(upstream)
             try:
                 with (
-                    patch("xmhub_nvr.preparations.VOD_LIMIT", 3 * 1024 * 1024),
+                    patch("adapters.nvr.runtime.xmhub_nvr.preparations.VOD_LIMIT", 3 * 1024 * 1024),
                     patch.object(
                         self.media,
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
                     ),
-                    patch("xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect),
+                    patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect),
                     patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
                     patch.object(self.media.renditions, "vod", return_value=cached_dir),
                 ):

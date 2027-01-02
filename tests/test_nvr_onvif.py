@@ -11,8 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from hub.security import SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr import onvif as nvr_onvif, onvif_transport as nvr_onvif_transport
+from adapters.nvr.runtime.xmhub_nvr import onvif as nvr_onvif, onvif_transport as nvr_onvif_transport
 
 
 SAMPLE_WS_DISCOVERY_RESPONSE = b"""<?xml version="1.0" encoding="UTF-8"?>

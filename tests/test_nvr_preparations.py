@@ -20,11 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.media_helpers import inspect_original
-from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
-from xmhub_nvr.renditions import VOD_IDLE
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.renditions import VOD_IDLE
 from tests._helpers import start_test_server
 from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
@@ -266,7 +265,7 @@ class NvrPreparationTests(unittest.TestCase):
             self.media.serve(handler, f"/media/prepared/{ref}/0/f0-9.m4s", {})
             relay.assert_called_once_with(handler, "/api/cameras/cam/playback/clip0/f0-9.m4s")
         with patch("time.monotonic", return_value=now + VOD_IDLE + 5), \
-                patch("xmhub_nvr.renditions.CACHE_LIMIT", total):
+                patch("adapters.nvr.runtime.xmhub_nvr.renditions.CACHE_LIMIT", total):
             with self.assertRaises(SecurityBoundaryError) as error:
                 renditions._reserve(cache, 1)
             self.assertEqual(error.exception.code, "NVR_CACHE_LIMIT")
@@ -275,7 +274,7 @@ class NvrPreparationTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertGreater(len(response.wfile.getvalue()), 0)
         with patch("time.monotonic", return_value=now + 2 * VOD_IDLE + 10), \
-                patch("xmhub_nvr.renditions.CACHE_LIMIT", total):
+                patch("adapters.nvr.runtime.xmhub_nvr.renditions.CACHE_LIMIT", total):
             renditions._reserve(cache, 1)
             self.assertFalse(any(cache.iterdir()))
 

@@ -15,8 +15,7 @@ from unittest.mock import Mock, patch
 from hub import log_utils, security
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
+from adapters.nvr.runtime.xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
 
 
 class NvrEngineTest(unittest.TestCase):

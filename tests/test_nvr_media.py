@@ -21,11 +21,10 @@ from zoneinfo import ZoneInfoNotFoundError
 from hub.notification_reporter import HubNotificationReporter
 from hub.nvr_transport import FlvStreamNormalizer
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.media_helpers import CHUNK, MAX_MANIFEST, inspect_original
-from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
-from xmhub_nvr.mp4 import inspect_mp4
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import CHUNK, MAX_MANIFEST, inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.mp4 import inspect_mp4
 from tests._helpers import start_test_server
 
 
@@ -132,7 +131,7 @@ class NvrMediaTests(unittest.TestCase):
         replacement.write_bytes(self.data)
         os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
         self.assertEqual(inspect_original(self.src, info), (None, None, None))
-        with patch("xmhub_nvr.media_helpers.open_regular", side_effect=lambda *args: replacement.open("rb")):
+        with patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.open_regular", side_effect=lambda *args: replacement.open("rb")):
             for operation in (lambda: self.media.prepare_download({"recordingId": "first", "mode": "original"}),
                               lambda: self.media.serve(Response(), "/media/recordings/first/file", {})):
                 with self.assertRaises(SecurityBoundaryError) as error:
@@ -143,7 +142,7 @@ class NvrMediaTests(unittest.TestCase):
         with self.src.open("rb") as stream:
             stream.seek(11)
             for limit in ("MAX_BOXES", "MAX_HEADER_BYTES"):
-                with patch("xmhub_nvr.mp4." + limit, 12), self.assertRaises(SecurityBoundaryError):
+                with patch("adapters.nvr.runtime.xmhub_nvr.mp4." + limit, 12), self.assertRaises(SecurityBoundaryError):
                     inspect_mp4(stream, self.src.stat())
                 self.assertEqual(stream.tell(), 11)
             with patch.object(stream, "read", wraps=stream.read) as reads:
@@ -286,7 +285,7 @@ class NvrMediaTests(unittest.TestCase):
         day = {"cameraId": "cam", "date": "2026-01-01"}
         picked = {**day, "hour": 8, "minute": 0}
         with patch.object(self.media, "_timezone", return_value=timezone(timedelta(hours=8))), \
-             patch("xmhub_nvr.history.time.monotonic", return_value=100) as clock:
+             patch("adapters.nvr.runtime.xmhub_nvr.history.time.monotonic", return_value=100) as clock:
             for query, total in ((day, 3), ({**day, "hour": 8}, 3), (picked, 2)):
                 self.assertEqual(h.bulk_preview(query), {"count": total})
             self.assertFalse(h.bulk_pending)
@@ -336,8 +335,8 @@ class NvrMediaTests(unittest.TestCase):
         def init():
             challenge = h.bulk_preview(day, "owner")["challenge"]
             return {k: challenge[k] for k in ("challengeId", "issuedAtMs", "nonce")}
-        with patch("xmhub_nvr.history.time.monotonic", return_value=100) as timer, \
-             patch("xmhub_nvr.history.time.time", return_value=5000) as wall:
+        with patch("adapters.nvr.runtime.xmhub_nvr.history.time.monotonic", return_value=100) as timer, \
+             patch("adapters.nvr.runtime.xmhub_nvr.history.time.time", return_value=5000) as wall:
             first = init()
             h.bulk_action("confirm", {**first, "confirmed": True}, "owner")
             # Replacing a row leaves the count the same. No replacement or
@@ -378,7 +377,7 @@ class NvrMediaTests(unittest.TestCase):
         # an externally removed recording must not turn browsing into a scan.
         self.src.unlink()
         with patch.object(self.media, "_path", side_effect=AssertionError("list opened media")), \
-             patch("xmhub_nvr.media_helpers.inspect_original", side_effect=AssertionError("list parsed audio")), \
+             patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.inspect_original", side_effect=AssertionError("list parsed audio")), \
              patch.object(self.media.renditions, "vod", side_effect=AssertionError("list prepared media")), \
              patch.object(self.engine, "recording_root", wraps=self.engine.recording_root) as root:
             self.assertEqual(self.media.days({"cameraId":"cam", "month":"2026-01"})["days"], ["2026-01-01"])
@@ -434,7 +433,7 @@ class NvrMediaTests(unittest.TestCase):
     def test_missing_live_cache_does_not_abort_reaper(self):
         import time
         from unittest.mock import Mock
-        from xmhub_nvr.renditions import Renditions
+        from adapters.nvr.runtime.xmhub_nvr.renditions import Renditions
         renditions = Renditions(self.engine, self.engine.sandbox)
         missing = self.engine.state_dir / "absent-live"
         idle = self.engine.state_dir / "idle-live"
@@ -458,15 +457,15 @@ class NvrMediaTests(unittest.TestCase):
     def test_extending_legacy_playlist_leases_never_shortens_existing_lease(self):
         directory=self.engine.state_dir/"cache"
         directory.mkdir()
-        with patch("xmhub_nvr.renditions.time.monotonic", return_value=100):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.time.monotonic", return_value=100):
             self.media.renditions.extend_leases([directory], seconds=180)
-        with patch("xmhub_nvr.renditions.time.monotonic",return_value=110):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.time.monotonic",return_value=110):
             self.media.renditions.pin(directory)
         self.assertEqual(self.media.renditions.leases[directory],280)
 
     def test_media_slots_leave_control_capacity_and_started_response_is_not_rewritten(self):
         from unittest.mock import Mock
-        from xmhub_nvr.service import NvrRequestHandler
+        from adapters.nvr.runtime.xmhub_nvr.service import NvrRequestHandler
         handler=object.__new__(NvrRequestHandler)
         handler.path="/apps/nvr/media/live/cam/ws"
         handler.command="GET"
@@ -496,7 +495,7 @@ class NvrMediaTests(unittest.TestCase):
 
     def test_active_native_live_grant_checks_revocation_without_shortening_session(self):
         from unittest.mock import Mock
-        from xmhub_nvr.service import NvrRequestHandler, MEDIA_COOKIE
+        from adapters.nvr.runtime.xmhub_nvr.service import NvrRequestHandler, MEDIA_COOKIE
         handler=object.__new__(NvrRequestHandler)
         server=Mock()
         server.health_only=False
@@ -507,20 +506,20 @@ class NvrMediaTests(unittest.TestCase):
         server.revocations.is_digest_revoked.return_value=False
         handler.server=server
         handler.headers={"Cookie":f"{MEDIA_COOKIE}=100.700.u10001.projection.1.projection.digest.fixture"}
-        with patch("xmhub_nvr.service.time.time",return_value=120), patch("xmhub_nvr.service.time.monotonic",return_value=1):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.time",return_value=120), patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=1):
             check=handler._authorize_media("projection")
             self.assertTrue(check())
-        with patch("xmhub_nvr.service.time.time",return_value=900), patch("xmhub_nvr.service.time.monotonic",return_value=4):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.time",return_value=900), patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=4):
             self.assertTrue(check())  # regular connected viewing isn't cut at grant expiry
         server.revocations.is_digest_revoked.return_value=True
-        with patch("xmhub_nvr.service.time.monotonic",return_value=7):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=7):
             self.assertFalse(check())
 
     def test_fixed_offset_calendar_without_installed_zoneinfo(self):
         self.engine.db.execute("DELETE FROM recordings")
         self.engine.add("midnight", self.src, start="2025-12-31 15:59:50", end="2025-12-31 16:00:10")
         self.engine.device_time_zone = "Etc/GMT-8"
-        with patch("xmhub_nvr.media.ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
+        with patch("adapters.nvr.runtime.xmhub_nvr.media.ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
             previous = self.media.days({"cameraId":"cam", "month":"2025-12"})
             following = self.media.days({"cameraId":"cam", "month":"2026-01"})
             self.assertEqual(previous["days"], ["2025-12-31"])
@@ -579,7 +578,7 @@ class NvrMediaTests(unittest.TestCase):
         self.engine.add("g711", clip, start="2026-01-05 00:00:00", end="2026-01-05 00:00:01")
         source_bytes = clip.read_bytes()
         self.assertEqual(inspect_original(clip, clip.stat())[0], "pcm_alaw")
-        with patch("xmhub_nvr.renditions.FFMPEG", ffmpeg):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.FFMPEG", ffmpeg):
             result = Response()
             self.media.serve(result, "/media/vod/cam/playlist.m3u8",
                              {"from":"2026-01-05T00:00:00Z", "to":"2026-01-05T00:00:01Z"})

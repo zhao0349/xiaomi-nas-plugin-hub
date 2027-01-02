@@ -20,11 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.media_helpers import inspect_original
-from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
-from xmhub_nvr.renditions import VOD_IDLE
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.renditions import VOD_IDLE
 from tests._helpers import start_test_server
 from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
@@ -233,7 +232,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                         serial_media,
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
-                    ), patch("xmhub_nvr.playlist_fetcher.PLAYLIST_FETCH_WORKERS", 1):
+                    ), patch("adapters.nvr.runtime.xmhub_nvr.playlist_fetcher.PLAYLIST_FETCH_WORKERS", 1):
                         serial = serial_media.preparations.prepare(req)
                         if serial["state"] != "ready":
                             deadline = time.monotonic() + 10.0
@@ -332,7 +331,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
             )
 
-        with patch("xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect), \
+        with patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.inspect_original", side_effect=fake_inspect), \
                 patch.object(self.media, "_fetch_playlist", side_effect=fake_fetch):
             result = self.media.preparations.prepare({
                 "cameraId": "cam",

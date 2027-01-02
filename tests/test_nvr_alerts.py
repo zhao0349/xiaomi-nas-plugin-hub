@@ -12,17 +12,16 @@ from unittest import mock
 
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
-from xmhub_nvr.alerts import (
+from adapters.nvr.runtime.xmhub_nvr import engine as nvr_engine, engine_config as nvr_engine_config, rtsp as nvr_rtsp
+from adapters.nvr.runtime.xmhub_nvr.alerts import (
     DEFAULT_ALERT_CONFIG,
     NvrAlertManager,
     normalize_alert_config,
     validate_webhook_url,
 )
-from xmhub_nvr.history import RecordingHistory
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.quota import BYTES_PER_GIB, NvrQuotaPruner
+from adapters.nvr.runtime.xmhub_nvr.history import RecordingHistory
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.quota import BYTES_PER_GIB, NvrQuotaPruner
 
 
 class _FakeNotificationReporter:
@@ -66,7 +65,7 @@ def _create_recordings_db(db_path: Path, rows: list[tuple]) -> None:
 class NvrWebhookValidationTests(unittest.TestCase):
     def test_validate_webhook_url_accepts_public_https(self):
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
-        with mock.patch("xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
             normalized, scheme, port, host, ip = validate_webhook_url("https://hooks.example.com/nvr-alerts")
         self.assertEqual(normalized, "https://hooks.example.com/nvr-alerts")
         self.assertEqual(scheme, "https")
@@ -94,7 +93,7 @@ class NvrWebhookValidationTests(unittest.TestCase):
     def test_validate_webhook_url_rejects_dns_resolving_to_loopback_or_link_local(self):
         for ip in ("127.0.0.1", "::1", "169.254.169.254"):
             fake_addrinfo = [(2, 1, 6, "", (ip, 443))]
-            with mock.patch("xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
+            with mock.patch("adapters.nvr.runtime.xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
                 with self.assertRaises(SecurityBoundaryError):
                     validate_webhook_url("https://rebind.example.com/hook")
 
@@ -109,7 +108,7 @@ class NvrAlertManagerTests(unittest.TestCase):
             return True
 
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
-        with mock.patch("xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
+        with mock.patch("adapters.nvr.runtime.xmhub_nvr.alerts.socket.getaddrinfo", return_value=fake_addrinfo):
             cfg = normalize_alert_config(
                 {
                     **DEFAULT_ALERT_CONFIG,
@@ -240,7 +239,7 @@ class NvrAlertDefaultsTests(unittest.TestCase):
         self.engine = self._make_engine(self.base / "state")
 
     def _make_engine(self, state_dir: Path | None = None, **kwargs):
-        from xmhub_nvr.engine import ManagedNvrEngine
+        from adapters.nvr.runtime.xmhub_nvr.engine import ManagedNvrEngine
         return ManagedNvrEngine(state_dir or (self.base / "state"), self.sandbox, self.binary, **kwargs)
 
     def test_alert_defaults_for_fresh_install_upgrade_and_explicit_user_config(self):

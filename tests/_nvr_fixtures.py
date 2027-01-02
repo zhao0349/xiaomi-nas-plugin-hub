@@ -1,28 +1,12 @@
-"""Shared test helpers and runtime sys.path registration for NVR backend tests."""
+"""Shared lightweight test doubles for NVR backend tests."""
 
 from __future__ import annotations
 
 import io
 import sqlite3
-import sys
 import threading
-from pathlib import Path
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-NVR_RUNTIME_DIR = REPO_ROOT / "adapters" / "nvr" / "runtime"
-
-
-def ensure_nvr_runtime_path() -> None:
-    runtime_str = str(NVR_RUNTIME_DIR)
-    if runtime_str not in sys.path:
-        sys.path.insert(0, runtime_str)
-
-
-ensure_nvr_runtime_path()
-
-from xmhub_nvr.service import NvrHTTPServer as NvrHTTPServer  # noqa: E402
 
 
 class FakeMediaResponse:

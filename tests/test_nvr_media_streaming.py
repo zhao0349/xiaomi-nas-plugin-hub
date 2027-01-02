@@ -21,11 +21,10 @@ from zoneinfo import ZoneInfoNotFoundError
 from hub.notification_reporter import HubNotificationReporter
 from hub.nvr_transport import FlvStreamNormalizer
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-import tests._nvr_fixtures  # noqa: F401
-from xmhub_nvr.media import NvrMedia
-from xmhub_nvr.media_helpers import CHUNK, MAX_MANIFEST, inspect_original
-from xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
-from xmhub_nvr.mp4 import inspect_mp4
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import CHUNK, MAX_MANIFEST, inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.mp4 import inspect_mp4
 from tests._helpers import start_test_server
 
 
@@ -249,7 +248,7 @@ class NvrMediaStreamingTests(unittest.TestCase):
 
                     # Verify exact byte-for-byte identity against serial execution (1 worker).
                     serial_res = Response()
-                    with patch("xmhub_nvr.playlist_fetcher.PLAYLIST_FETCH_WORKERS", 1):
+                    with patch("adapters.nvr.runtime.xmhub_nvr.playlist_fetcher.PLAYLIST_FETCH_WORKERS", 1):
                         self.media.serve(serial_res, "/media/vod/cam/playlist.m3u8", query)
                     self.assertEqual(parallel_res.wfile.getvalue(), serial_res.wfile.getvalue())
                     playlist = parallel_res.wfile.getvalue().decode("utf-8")
