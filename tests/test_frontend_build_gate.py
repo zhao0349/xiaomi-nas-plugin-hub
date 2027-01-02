@@ -638,6 +638,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         """Verify generated standalone styles.css styles .hg-state-panel in Document, ShadowRoot, and reduced-transparency."""
         if _skip_frontend_build_gate():
             self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Chromium standalone CSS DOM regression")
+        from scripts.check_picker_interactions import _terminate_process
         from scripts.chromium_cdp import CDPClient, find_chromium_binary
 
         standalone_css = (REPO_ROOT / "adapters" / "micloudbackup" / "ui" / "styles.css").read_bytes()
@@ -686,15 +687,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
 
-            def _stop_proc() -> None:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-
-            stack.callback(_stop_proc)
+            stack.callback(_terminate_process, proc)
             port_file, deadline, ws_url = prof / "DevToolsActivePort", time.time() + 30.0, ""
             while time.time() < deadline and proc.poll() is None and not ws_url:
                 if port_file.is_file():
