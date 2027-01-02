@@ -4,7 +4,7 @@ import { formatByteSize } from './byteFormat.ts';
 import {
   formatBytes as formatDeviceManagerBytes,
   formatRateBps,
-} from './deviceManagerState.ts';
+} from '../../../adapters/devicemanager/frontend/state/pollingAndFormat.ts';
 import { formatDiagnosticsBytes } from './diagnosticsClient.ts';
 import { formatStorageCapacity } from './nvrState.ts';
 import { formatStorageBytes } from './pluginCardState.ts';

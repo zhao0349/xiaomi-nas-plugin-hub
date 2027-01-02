@@ -81,9 +81,7 @@ export const WEBAPP_SHELL_VERSIONED_ASSETS = [
 ];
 
 export function getPluginLegacyEntryRelPath(pluginId: string): string {
-  return pluginId === "devicemanager"
-    ? "frontend/src/devicemanager-main.tsx"
-    : `frontend/src/entries/${pluginId}-main.tsx`;
+  return `frontend/src/entries/${pluginId}-main.tsx`;
 }
 
 export function getPluginAdapterEntryRelPath(pluginId: string): string {

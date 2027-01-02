@@ -2,23 +2,22 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { monitorSampleUrl } from '../components/UpsMonitorConnection';
-import {
-  deriveUpsPanelModel,
-  mergeHistoryPoints,
-  type HistoryPoint,
-} from './deviceManagerState.ts';
-import { InteractiveChart } from '../components/InteractiveChart.tsx';
+import { monitorSampleUrl } from './components/UpsMonitorConnection.tsx';
+import { InteractiveChart } from './components/InteractiveChart.tsx';
+import { DeviceManagerApp } from './DeviceManagerApp.tsx';
 import {
   createDeviceManagerRuntimeController,
-  DeviceManagerApp,
   receiveUps,
   resolveDeviceManagerBasePath,
   resolveMetaToken,
   selectUpsReading,
-  type DetailsSnapshotPayload,
-  type LiveSnapshotPayload,
-} from '../DeviceManagerApp.tsx';
+} from './runtime/controller.ts';
+import type {
+  DetailsSnapshotPayload,
+  LiveSnapshotPayload,
+} from './runtime/types.ts';
+import { mergeHistoryPoints, type HistoryPoint } from './state/chartGeometry.ts';
+import { deriveUpsPanelModel } from './state/hardwareModels.ts';
 
 function fakeRes(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: async () => body } as Response;

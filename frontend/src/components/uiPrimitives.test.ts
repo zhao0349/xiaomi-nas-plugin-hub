@@ -222,7 +222,7 @@ test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanel
 });
 
 test('InteractiveChart exposes horizontal slider role on focusable container and hides decorative SVG', async () => {
-  const { InteractiveChart } = await import('./InteractiveChart');
+  const { InteractiveChart } = await import('../../../adapters/devicemanager/frontend/components/InteractiveChart');
   const t0 = 1700000000000;
   const html = renderToStaticMarkup(React.createElement(InteractiveChart, {
     activeMetric: 'cpuPercent',

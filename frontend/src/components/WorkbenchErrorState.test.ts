@@ -7,10 +7,8 @@ import {
   resolveWorkbenchViewState,
   type WorkbenchLoadStatus,
 } from './WorkbenchErrorState.tsx';
-import {
-  DeviceManagerApp,
-  resolveDeviceManagerSummaryValue,
-} from '../DeviceManagerApp.tsx';
+import { DeviceManagerApp } from '../../../adapters/devicemanager/frontend/DeviceManagerApp.tsx';
+import { resolveDeviceManagerSummaryValue } from '../../../adapters/devicemanager/frontend/runtime/controller.ts';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import {
   normalizeDownloadEngineStatusPayload,

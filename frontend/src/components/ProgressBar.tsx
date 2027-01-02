@@ -3,7 +3,7 @@ import {
   deriveProgressBarModel,
   type ProgressBarModel,
   type ProgressBarSpec,
-} from '../lib/deviceManagerState';
+} from '../lib/progressBarState';
 
 export interface ProgressBarProps {
   spec?: ProgressBarSpec;

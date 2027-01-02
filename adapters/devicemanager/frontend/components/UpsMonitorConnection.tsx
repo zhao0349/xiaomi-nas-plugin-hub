@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { copyTextToClipboard } from '../lib/clipboard';
-import type { UpsSnapshot } from '../lib/deviceManagerState';
-import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
-import { useToast } from './NotificationCenterProvider';
+import { copyTextToClipboard } from '../../../../frontend/src/lib/clipboard';
+import { HyperGlassIcon, type HyperGlassIconName } from '../../../../frontend/src/components/HyperGlassIcon';
+import { useToast } from '../../../../frontend/src/components/NotificationCenterProvider';
+import type { UpsSnapshot } from '../state/hardwareModels';
 
 type UpsReading = { sampledAtMs: number; ups: UpsSnapshot };
 type Pairing = { paired: boolean; clientId?: string };
