@@ -62,6 +62,7 @@ UI_SMOKE_DIRS = (
     "hub/",
     "adapters/dockerctl/runtime/",
     "adapters/motrix/runtime/",
+    "adapters/pcbackup/runtime/",
     "adapters/qbittorrent/runtime/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
