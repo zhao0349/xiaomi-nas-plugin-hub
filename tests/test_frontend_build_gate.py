@@ -358,6 +358,12 @@ class FrontendBuildGateTest(unittest.TestCase):
                     f"Emitted styles.css for {owner} has {len(non_empty_lines)} lines; expected minified CSS",
                 )
 
+        self.assertRegex(
+            bundle_css["devicemanager"],
+            r"@media\s*\(\s*max-width:\s*768px\s*\)",
+            "Expected adapters/devicemanager/ui/styles.css to retain the 768px responsive breakpoint",
+        )
+
         # Prefix / marker ownership: each marker must exist in its owning bundle(s) and nowhere else.
         ownership_rules: tuple[tuple[set[str], tuple[str, ...]], ...] = (
             ({"dockerctl"}, (".hg-docker-", ".hg-docker-container-row", ".hg-docker-topology-card")),

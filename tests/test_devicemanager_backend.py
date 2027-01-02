@@ -636,7 +636,6 @@ class DeviceManagerBackendTest(unittest.TestCase):
         self.assertIn("./assets/devicemanager.js", index_html)
         self.assertNotIn("app.js", index_html)
         self.assertNotIn("standalone.js", index_html)
-        self.assertRegex((ui_dir / "styles.css").read_text(encoding="utf-8"), r"@media\s*\(\s*max-width:\s*768px\s*\)")
         service_unit = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.service").read_text(encoding="utf-8")
         nginx_conf = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.conf").read_text(encoding="utf-8")
         self.assertNotIn("Group=www-data", service_unit)
