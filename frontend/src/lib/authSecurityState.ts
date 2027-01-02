@@ -1,3 +1,5 @@
+import { isPlainObject } from './commonUtils';
+
 export interface HubAuthSecurityStatus {
   customPasswordConfigured: boolean;
   corrupted: boolean;
@@ -5,10 +7,6 @@ export interface HubAuthSecurityStatus {
 }
 
 const DEFAULT_CORRUPTED_MESSAGE = '管理密码记录损坏，请重新设置密码';
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export function normalizeHubAuthSecurityStatus(raw: unknown): HubAuthSecurityStatus | null {
   if (!isPlainObject(raw) || raw.ok !== true) {

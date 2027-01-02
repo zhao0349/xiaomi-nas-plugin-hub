@@ -1,4 +1,6 @@
+import { formatByteSize } from './byteFormat';
 import type { AdaptivePickerOption } from './pickerState';
+import { formatUnixTimestamp } from './timeFormat';
 import {
   resolveTaskProgressPresentation,
   type TaskProgressPresentation,
@@ -1822,14 +1824,7 @@ export interface CloudSyncTaskHistoryResponse {
 }
 
 export function formatCloudSyncHistoryTimestamp(timestampSec: number): string {
-  if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec <= 0) {
-    return '—';
-  }
-  const parsed = new Date(timestampSec * 1000);
-  if (Number.isNaN(parsed.getTime())) {
-    return '—';
-  }
-  return parsed.toLocaleString('zh-CN', { hour12: false });
+  return formatUnixTimestamp(timestampSec, { invalidFallback: '—', nanFallback: '—' });
 }
 
 export function normalizeCloudSyncTaskHistoryPayload(
@@ -1945,19 +1940,11 @@ export function normalizeCloudSyncExtensions(raw: string): string[] {
 }
 
 export function formatCloudSyncBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB'],
+    invalidFallback: '0 B',
+    decimals: (_value, idx) => (idx >= 3 ? 2 : 1),
+  });
 }
 
 export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
