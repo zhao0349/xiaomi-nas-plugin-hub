@@ -621,4 +621,3 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
                     self.socket_path.unlink()
             except OSError:
                 pass
-

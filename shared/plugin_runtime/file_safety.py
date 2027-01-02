@@ -660,4 +660,3 @@ def resolve_data_owner_identity(data_root: Path) -> tuple[int, int, list[int]] |
         return uid, gid, os.getgrouplist(login.pw_name, gid)
     except (KeyError, OSError):
         return None
-

@@ -110,4 +110,3 @@ class FlvStreamNormalizer:
         trailing = bytes(self._buf)
         self._buf.clear()
         return trailing
-

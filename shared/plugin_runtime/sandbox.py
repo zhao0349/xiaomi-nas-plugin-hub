@@ -723,4 +723,3 @@ class DataPoolSandbox:
             requested_data_parts=self._extract_requested_data_parts(combined),
         )
         return norm_target
-

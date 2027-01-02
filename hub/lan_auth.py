@@ -767,4 +767,3 @@ class LanAuthManager:
             self._persist_locked(prev_state)
             self._corrupted_reason = None
             return epoch
-
