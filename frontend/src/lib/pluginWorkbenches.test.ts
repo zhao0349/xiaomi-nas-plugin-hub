@@ -159,8 +159,6 @@ import {
   startVerifyAppId,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
-  formatCloudSyncBytes,
-  formatCloudSyncTaskRuleSummary,
   normalizeCloudSyncExtensions,
   parseCloudSyncRuleList,
   type WebdavConnection,
@@ -4103,7 +4101,7 @@ test('shouldMarkVerifySessionSubmitted isolates late submit callback from a clos
   assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
 });
 
-test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
+test('CloudSync filter parsing helpers', () => {
   assert.deepEqual(
     parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),
     ['*.tmp', '.DS_Store', '@eaDir/**'],
@@ -4112,44 +4110,11 @@ test('CloudSync filter parsing, byte formatting, and task rule summary helpers',
     normalizeCloudSyncExtensions('tmp, .LOG, *.part, .tmp'),
     ['.tmp', '.log', '.part'],
   );
-  assert.equal(formatCloudSyncBytes(0), '0 B');
-  assert.equal(formatCloudSyncBytes(512), '512 B');
-  assert.equal(formatCloudSyncBytes(1536), '1.5 KB');
-  assert.equal(formatCloudSyncBytes(5 * 1024 * 1024), '5.0 MB');
-  assert.equal(formatCloudSyncBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
-
-  const chips = formatCloudSyncTaskRuleSummary({
-    id: 't1',
-    accountId: 'a1',
-    name: 'Bidirectional Photos',
-    direction: 'bidirectional',
-    nasPath: '/nas/pool0/u10001/data/Photos',
-    cloudPath: '/Photos',
-    schedule: '6h',
-    percent: 100,
-    serverConfirmedCompleted: true,
-    status: 'completed',
-    lastRunText: 'ok',
-    conflictPolicy: 'prefer_local',
-    filters: {
-      excludeGlobs: ['.DS_Store'],
-      excludeExtensions: ['.tmp', '.part'],
-      maxFileSizeBytes: 500 * 1024 * 1024,
-    },
-    uploadLimitKbps: 1024,
-    downloadLimitKbps: 2048,
-  });
-  assert.deepEqual(chips, [
-    '双向 · 本地优先',
-    '排除 3 项',
-    '单文件 ≤ 500.0 MB',
-    '限速 ↑1024 / ↓2048 KB/s',
-  ]);
 });
 
 test('CloudSync cross-layer history contract: real Python get_task_history() 21 entries -> frontend parser & timestamp formatter', async () => {
   const { execFileSync } = await import('node:child_process');
-  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('./pluginWorkbenches');
+  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('../workbenches/cloudsync/presentationModel');
   const pyScript = `
 import json, tempfile
 from pathlib import Path
