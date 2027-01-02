@@ -19,7 +19,6 @@ WINDOWS_FILES = frozenset(
         "LICENSE",
         "adapters/devicemanager/assets/devicemanager.png",
         "hub/services/__init__.py",
-        "hub/services/pcbackup_service.py",
         "scripts/build_pcbackup_companion.py",
         "scripts/ci_classify_windows_scope.py",
         "scripts/download_plugin_sdk.py",
@@ -27,7 +26,7 @@ WINDOWS_FILES = frozenset(
         "scripts/verify_pcbackup_companion.py",
         "tests/_helpers.py",
         "tests/_pcbackup_tls.py",
-        "tests/test_pcbackup_companion.py",
+        "tests/pcbackup/__init__.py",
         "tests/test_release_command.py",
     }
 )
@@ -37,7 +36,7 @@ SHARED_PLUGIN_RUNTIME_DIR = "shared/plugin_runtime/"
 
 
 def needs_windows(path: str) -> bool:
-    if path in WINDOWS_FILES or path.startswith("companion/"):
+    if path in WINDOWS_FILES or path.startswith(("companion/", "tests/pcbackup/test_companion_")):
         return True
     if path.startswith("adapters/pcbackup/"):
         return not path.startswith("adapters/pcbackup/ui/")

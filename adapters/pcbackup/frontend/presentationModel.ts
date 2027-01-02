@@ -1,14 +1,14 @@
-import type { AdaptivePickerOption } from '../../lib/pickerState';
+import type { AdaptivePickerOption } from '../../../frontend/src/lib/pickerState';
 import {
   resolveTaskProgressPresentation,
   type TaskProgressPresentation,
-} from '../../lib/taskProgressState';
+} from '../../../frontend/src/lib/taskProgressState';
 import type {
   PcBackupDeviceItem,
   PcBackupJobItem,
   PcBackupRetentionMode,
   PcBackupRetentionPolicy,
-} from '../../lib/pluginWorkbenches';
+} from './model';
 
 export const PCBACKUP_RETENTION_MODE_OPTIONS: readonly AdaptivePickerOption<PcBackupRetentionMode>[] = [
   { value: 'off', label: '关闭历史版本', description: '默认关闭；仅保留最新镜像，不额外归档修改前版本（停用时不会清理已有历史）' },
