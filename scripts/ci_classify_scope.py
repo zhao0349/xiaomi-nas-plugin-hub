@@ -9,12 +9,14 @@ from typing import Iterable
 
 try:
     from scripts.ci_classify_windows_scope import (
+        SHARED_PLUGIN_RUNTIME_DIR as SHARED_PLUGIN_RUNTIME_DIR,
         WINDOWS_FILES as WINDOWS_FILES,
         classify_windows_scope,
         needs_windows as needs_windows,
     )
 except ImportError:  # pragma: no cover - direct script execution
     from ci_classify_windows_scope import (  # type: ignore[no-redef]
+        SHARED_PLUGIN_RUNTIME_DIR as SHARED_PLUGIN_RUNTIME_DIR,
         WINDOWS_FILES as WINDOWS_FILES,
         classify_windows_scope,
         needs_windows as needs_windows,
@@ -43,13 +45,24 @@ UI_SMOKE_FILES = frozenset(
     }
 )
 
+# Registered shared plugin family source roots (kept in sync with
+# scripts/check_refactor_gate.py PLUGIN_FAMILY_MEMBERS).
+SHARED_PLUGIN_FAMILY_DIRS = (
+    "shared/plugin_families/cloudsync/",
+    "shared/plugin_families/downloader/",
+    "shared/plugin_families/xiaomi_account/",
+)
+
 # scripts/ui_smoke_walkthrough.py runs the real offline Hub & plugin service
-# backends under hub/. Only modules outside its runtime import closure are
-# excluded below.
+# backends under hub/ and future shared runtime / family roots. Only modules
+# outside its runtime import closure are excluded below.
 UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "adapters/dockerctl/runtime/",
+    SHARED_PLUGIN_RUNTIME_DIR,
+    *SHARED_PLUGIN_FAMILY_DIRS,
 )
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(
@@ -87,6 +100,8 @@ FRONTEND_FILES = frozenset(
         "scripts/check_picker_interactions.py",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
+        "tests/helpers/frontend_gate_runner.py",
+        "tests/test_adapter_frontend_tooling.py",
         "tests/test_frontend_build_gate.py",
         "tsconfig.json",
         "vite.config.mts",
@@ -114,7 +129,7 @@ def needs_ui_smoke(path: str) -> bool:
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui", "assets"))
+    return _matches_adapter_subdir(path, ("ui", "assets", "frontend"))
 
 
 def needs_frontend(path: str) -> bool:
@@ -124,7 +139,7 @@ def needs_frontend(path: str) -> bool:
         return True
     if path.startswith(FRONTEND_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui",))
+    return _matches_adapter_subdir(path, ("ui", "frontend"))
 
 
 def classify_validation_scope(

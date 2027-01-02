@@ -33,11 +33,16 @@ WINDOWS_FILES = frozenset(
 )
 
 
+SHARED_PLUGIN_RUNTIME_DIR = "shared/plugin_runtime/"
+
+
 def needs_windows(path: str) -> bool:
     if path in WINDOWS_FILES or path.startswith("companion/"):
         return True
     if path.startswith("adapters/pcbackup/"):
         return not path.startswith("adapters/pcbackup/ui/")
+    if path.startswith(SHARED_PLUGIN_RUNTIME_DIR):
+        return True
     # Shared Hub core modules & metadata under hub/ (excluding hub/web/
     # and unrelated plugin services under hub/services/).
     if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
