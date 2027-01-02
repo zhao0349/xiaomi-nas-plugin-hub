@@ -20,6 +20,10 @@ from .signing import (
 )
 
 
+class ManifestResourceConflictError(SignatureError):
+    """Raised when a manifest claims a Hub-reserved plugin ID, port, numeric ID, or path."""
+
+
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$")
 SERVICE_UNIT_RE = re.compile(r"^[a-z0-9-]+\.service$")
@@ -463,6 +467,21 @@ RESERVED_FIRST_PARTY_UNITS: frozenset[str] = frozenset(
     "nginx.service",
     "docker.service",
     "crond.service",
+})
+
+HUB_RESERVED_PORTS: frozenset[int] = frozenset({18119, 18443})
+WEB_APP_ID_MIN = 12001
+WEB_APP_ID_MAX = 12999
+HUB_SELF_APP_ID = 11002
+HUB_RESERVED_PLUGIN_IDS: frozenset[str] = frozenset({
+    "pluginhub",
+    "plugin-hub",
+    "communitystore",
+    "www",
+})
+HUB_RESERVED_RELEASE_ROOTS: frozenset[str] = frozenset({
+    "/data/plugin/plugin-hub",
+    "/data/plugin/www",
 })
 
 DEFAULT_GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
@@ -1157,6 +1176,48 @@ def resolve_manifest_logging(
     return {"persistent": False, "filename": None}
 
 
+def _validate_reserved_resources(data: Mapping[str, Any], *, is_extension: bool) -> None:
+    plugin_id = data["id"]
+    numeric_id = data["pluginId"]
+    port = data["port"]
+    release_root = data["paths"]["releaseRoot"]
+    if plugin_id in HUB_RESERVED_PLUGIN_IDS:
+        raise ManifestResourceConflictError(
+            f"Plugin id {plugin_id!r} is reserved by Hub; choose an unreserved plugin id."
+        )
+    if port in HUB_RESERVED_PORTS:
+        reserved_ports = ", ".join(str(p) for p in sorted(HUB_RESERVED_PORTS))
+        raise ManifestResourceConflictError(
+            f"Port {port} is reserved by Hub ({reserved_ports}); choose an unreserved port."
+        )
+    if release_root in HUB_RESERVED_RELEASE_ROOTS:
+        raise ManifestResourceConflictError(
+            f"paths.releaseRoot {release_root!r} is reserved by Hub; choose an unreserved path."
+        )
+    if data.get("entry") == {"type": "unix-http"} and WEB_APP_ID_MIN <= numeric_id <= WEB_APP_ID_MAX:
+        raise ManifestResourceConflictError(
+            f"pluginId {numeric_id} is reserved for custom web app cards "
+            f"({WEB_APP_ID_MIN}-{WEB_APP_ID_MAX}); choose an unreserved pluginId."
+        )
+    if is_extension:
+        if plugin_id in RESERVED_FIRST_PARTY_PROJECTION_IDS:
+            raise ManifestResourceConflictError(
+                f"Plugin id {plugin_id!r} is reserved for a built-in first-party plugin; "
+                "choose an unreserved plugin id."
+            )
+        if numeric_id == HUB_SELF_APP_ID:
+            raise ManifestResourceConflictError(
+                f"pluginId {numeric_id} is reserved by Hub ({HUB_SELF_APP_ID}); "
+                "choose an unreserved pluginId."
+            )
+        if numeric_id in RESERVED_FIRST_PARTY_PROJECTION_IDS.values():
+            proj_ids = sorted(RESERVED_FIRST_PARTY_PROJECTION_IDS.values())
+            raise ManifestResourceConflictError(
+                f"pluginId {numeric_id} is reserved for built-in first-party projections "
+                f"({proj_ids[0]}-{proj_ids[-1]}); choose an unreserved pluginId."
+            )
+
+
 def validate_manifest(data: Any, *, for_install: bool = False) -> dict[str, Any]:
     """Keep legacy state readable, but never admit a new package with an unordered version."""
     if not isinstance(data, dict):
@@ -1228,6 +1289,9 @@ def validate_manifest(data: Any, *, for_install: bool = False) -> dict[str, Any]
                 raise SignatureError("Invalid extension minHubVersion") from exc
         if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
             raise SignatureError("Invalid extension compatibility fields")
+
+    if for_install:
+        _validate_reserved_resources(data, is_extension=is_extension)
 
     _validate_data_version_fields(data, context="manifest")
     _validate_update_policy_fields(data, context="manifest")

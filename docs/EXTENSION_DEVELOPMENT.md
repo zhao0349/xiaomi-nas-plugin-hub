@@ -78,14 +78,14 @@
 
 | 字段 | 规范要求 |
 | --- | --- |
-| `id`、`name`、`summary` | `id` 需保持全局稳定，长度为 3–40 个小写字母、数字或连字符，且须以字母或数字开头；显示名称 `name` 最长 40 个字符 |
+| `id`、`name`、`summary` | `id` 需保持全局稳定，长度为 3–40 个小写字母、数字或连字符，且须以字母或数字开头；不可使用 Hub 保留标识（`pluginhub`、`plugin-hub`、`communitystore`、`www`）或内置第一方插件标识（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`、`nvr`）；显示名称 `name` 最长 40 个字符 |
 | `version`、`minHubVersion` | 插件自身版本号与所需的最低 Hub 版本；本套外部扩展契约自 Hub `1.3.2` 起生效（若声明 `dataVersion` 则 `minHubVersion` 须不低于 `1.3.4`） |
 | `dataVersion`、`minDataVersion` | 可选整数（`>= 1`），用于声明插件读写与迁移的数据格式版本区间（`1 <= minDataVersion <= dataVersion`，省略 `minDataVersion` 时默认为 `1`）。省略两字段时打包清单不写入对应键，以兼容 Hub `1.3.2`–`1.3.3`；声明后 Hub 会在同 `dataVersion` 区间内允许手动一步降级并继续沿用数据，跨版本不兼容时则默认拦截 |
 | `autoUpdate`、`suppressUpdate` | 可选布尔值。`autoUpdate` 默认为 `true`，设为 `false` 时禁止该版本通过自动更新升级，仅允许机主手动更新；`suppressUpdate` 默认为 `false`，设为 `true` 时完全停止通过市场清单推送安装或更新该版本（仍可在 GitHub Release 手动下载 `.mihub` 离线安装） |
 | `architecture` | 纯网页插件或仅依赖标准库 Python 的插件填 `any`；若随包携带 RP05 原生编译二进制，则填 `linux-arm64` |
 | `author`、`source`、`license` | 作者名称、公开 HTTPS 源码仓库页面及标准许可证标识（如 `GPL-3.0-only`） |
 | `category` | 归属分类，可选 `monitoring`、`container`、`backup`、`download`、`files` 或 `media` |
-| `pluginId`、`port` | 固件注册用的正整数应用 ID 与 `1024–65535` 范围内的端口号；若与设备上已安装插件冲突，安装器会明确报错拦截（实际业务通信统一走独立 Unix socket） |
+| `pluginId`、`port` | 固件注册用的正整数应用 ID 与 `1024–65535` 范围内的端口号；其中 `pluginId` 不可使用 Hub 与内置保留号段（`11002`、`11101–11109` 及自定义 Web 卡片保留号段 `12001–12999`），`port` 不可使用 Hub 保留端口（`18119`、`18443`）；SDK 会在初始化、校验与打包阶段拦截上述保留值，若与设备上已安装插件冲突，安装器也会明确报错拦截（实际业务通信统一走独立 Unix socket） |
 
 ## 运行、调试与升级
 

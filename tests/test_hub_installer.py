@@ -2258,6 +2258,113 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
                 inst.control_plugin_service("motrix", "start")
             self.assertEqual(unmanaged_ctx.exception.code, "PLUGIN_NOT_MANAGED")
 
+    def test_reserved_resources_single_sourced_and_rejected_with_409_conflict(self) -> None:
+        from hub import installer as installer_mod
+        from hub import manifest as manifest_mod
+        from hub import web_apps as web_apps_mod
+
+        # Shared constants are single-sourced from hub.manifest.
+        self.assertIs(web_apps_mod.HUB_RESERVED_PORTS, manifest_mod.HUB_RESERVED_PORTS)
+        self.assertEqual(web_apps_mod.WEB_APP_ID_MIN, manifest_mod.WEB_APP_ID_MIN)
+        self.assertEqual(web_apps_mod.WEB_APP_ID_MAX, manifest_mod.WEB_APP_ID_MAX)
+        self.assertEqual(web_apps_mod.HUB_SELF_APP_ID, manifest_mod.HUB_SELF_APP_ID)
+        self.assertIs(installer_mod.HUB_RESERVED_PORTS, manifest_mod.HUB_RESERVED_PORTS)
+        self.assertIs(installer_mod.HUB_RESERVED_PLUGIN_IDS, manifest_mod.HUB_RESERVED_PLUGIN_IDS)
+        self.assertIs(installer_mod.HUB_RESERVED_RELEASE_ROOTS, manifest_mod.HUB_RESERVED_RELEASE_ROOTS)
+
+        def _ext_manifest(
+            *,
+            plugin_id: str = "extvalid",
+            numeric_id: int = 59100,
+            port: int = 19900,
+            release_root: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "schemaVersion": 1,
+                "id": plugin_id,
+                "name": "Ext Valid",
+                "version": "1.0.0",
+                "pluginId": numeric_id,
+                "port": port,
+                "paths": {
+                    "releaseRoot": release_root or f"/data/plugin/{plugin_id}",
+                    "uiKey": plugin_id,
+                    "iconName": f"{plugin_id}.icon",
+                },
+                "service": f"xmhub-{plugin_id}.service",
+                "nginx": f"xmhub-{plugin_id}.conf",
+                "healthPath": "/healthz",
+                "entry": {"type": "unix-http"},
+                "extension": {
+                    "author": "Example",
+                    "source": "https://github.com/example/ext",
+                    "license": "GPL-3.0-only",
+                    "minHubVersion": "1.6.0",
+                    "architecture": "any",
+                },
+                "registry": {"frontend": {"title": "Ext Valid", "type": "url", "sortid": numeric_id}},
+            }
+
+        # Valid external manifest passes for_install=True.
+        validate_manifest(_ext_manifest(), for_install=True)
+
+        # All reserved values raise ManifestResourceConflictError at install validation time.
+        for bad_kwargs in (
+            {"plugin_id": "pluginhub"},
+            {"plugin_id": "plugin-hub"},
+            {"plugin_id": "communitystore"},
+            {"plugin_id": "www"},
+            {"plugin_id": "nvr"},
+            {"port": 18119},
+            {"port": 18443},
+            {"numeric_id": 11002},
+            {"numeric_id": 11101},
+            {"numeric_id": 11109},
+            {"numeric_id": 12001},
+            {"numeric_id": 12999},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(manifest_mod.ManifestResourceConflictError):
+                    validate_manifest(_ext_manifest(**bad_kwargs), for_install=True)
+
+        # Non-extension with reserved releaseRoot also raises ManifestResourceConflictError.
+        non_ext_reserved_root = {
+            "schemaVersion": 1,
+            "id": "demoapp",
+            "name": "Demo App",
+            "version": "1.0.0",
+            "pluginId": 19100,
+            "port": 19901,
+            "paths": {"releaseRoot": "/data/plugin/www", "uiKey": "demoapp", "iconName": "demoapp.icon"},
+            "service": "xiaomi-demoapp.service",
+            "nginx": "xiaomi-demoapp.conf",
+            "healthPath": "/healthz",
+            "registry": {"frontend": {"title": "Demo App", "type": "url", "sortid": 19100}},
+        }
+        with self.assertRaises(manifest_mod.ManifestResourceConflictError):
+            validate_manifest(non_ext_reserved_root, for_install=True)
+
+        # Legacy state loading (for_install=False) remains backward compatible.
+        self.assertEqual(validate_manifest(_ext_manifest(numeric_id=12001), for_install=False)["pluginId"], 12001)
+
+        # HubInstaller maps ManifestResourceConflictError to HTTP 409 PLUGIN_RESOURCE_CONFLICT.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx, sample_kwargs in enumerate((
+                {"plugin_id": "plugin-hub", "port": 19910},
+                {"plugin_id": "demoapp", "port": 18119},
+                {"plugin_id": "demoapp", "port": 18443},
+            )):
+                with self.subTest(installer_case=sample_kwargs):
+                    catalog, key, _ = build_sample_catalog(root / f"sample-{idx}", **sample_kwargs)
+                    inst = HubInstaller(catalog, key, "u10001", root=root / f"nas-{idx}", execute_system=False)
+                    with self.assertRaises(HubError) as caught:
+                        inst.install(sample_kwargs["plugin_id"])
+                    self.assertEqual(
+                        (caught.exception.code, caught.exception.status_code),
+                        ("PLUGIN_RESOURCE_CONFLICT", 409),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

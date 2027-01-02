@@ -26,9 +26,16 @@ from . import log_utils
 from .docker_mount_guard import check_and_correct_docker_mount
 from .manifest import (
     CATEGORY_LABELS,
+    HUB_RESERVED_PLUGIN_IDS,
+    HUB_RESERVED_PORTS,
+    HUB_RESERVED_RELEASE_ROOTS,
+    HUB_SELF_APP_ID,
+    ManifestResourceConflictError,
     PLUGIN_ID_RE,
     RESERVED_FIRST_PARTY_PROJECTION_IDS,
     SEMVER_RE,
+    WEB_APP_ID_MAX,
+    WEB_APP_ID_MIN,
     compare_semver,
     load_verified_catalog,
     resolve_manifest_lifecycle,
@@ -1726,14 +1733,14 @@ class HubInstaller:
         if manifest.get("entry") and previous_state and previous_state["manifest"]["pluginId"] != manifest["pluginId"]:
             raise HubError("插件升级须保留原生入口数字 ID。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
 
-        if plugin_id in ("pluginhub", "communitystore"):
+        if plugin_id in HUB_RESERVED_PLUGIN_IDS:
             conflict(plugin_id, "已有应用")
         if plugin_id in registry and not previous_state:
             existing_rec = registry.get(plugin_id)
             if not isinstance(existing_rec, dict) or _is_official_app_installed(existing_rec):
                 conflict(plugin_id, "已有应用")
 
-        from .web_apps import HUB_RESERVED_PORTS, WEB_APP_ID_MAX, WEB_APP_ID_MIN, load_web_apps_document
+        from .web_apps import load_web_apps_document
 
         if manifest["port"] in HUB_RESERVED_PORTS:
             conflict(str(manifest["port"]), "Hub")
@@ -1758,7 +1765,7 @@ class HubInstaller:
 
         if not developer_package:
             return
-        if paths["releaseRoot"] in ("/data/plugin/plugin-hub", "/data/plugin/www"):
+        if paths["releaseRoot"] in HUB_RESERVED_RELEASE_ROOTS:
             conflict(paths["releaseRoot"], "插件市场")
         if previous_state:
             # Uninstall uses the active manifest to remove these specific resources.
@@ -1890,8 +1897,11 @@ class HubInstaller:
     ) -> None:
         package_id = manifest["id"]
         if extension := manifest.get("extension"):
-            if package_id in (*RESERVED_FIRST_PARTY_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
-                manifest["pluginId"] in (11002, *RESERVED_FIRST_PARTY_PROJECTION_IDS.values())
+            if (
+                package_id in HUB_RESERVED_PLUGIN_IDS
+                or package_id in RESERVED_FIRST_PARTY_PROJECTION_IDS
+                or manifest["pluginId"] == HUB_SELF_APP_ID
+                or manifest["pluginId"] in RESERVED_FIRST_PARTY_PROJECTION_IDS.values()
             ):
                 raise HubError("插件与内置入口的标识冲突。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
             effective_hub_version = hub_version if hub_version is not None else HUB_VERSION
@@ -2144,6 +2154,8 @@ class HubInstaller:
                 extract_verified_bundle(bundle_path, staging_dir)
                 raw_manifest = json.loads((staging_dir / "manifest.json").read_text(encoding="utf-8"))
                 manifest = validate_manifest(raw_manifest, for_install=True)
+            except ManifestResourceConflictError as exc:
+                raise HubError(str(exc), code="PLUGIN_RESOURCE_CONFLICT", status_code=409) from exc
             except (OSError, json.JSONDecodeError, SignatureError) as exc:
                 raise HubError(f"Invalid bundle manifest or payload: {exc}") from exc
 

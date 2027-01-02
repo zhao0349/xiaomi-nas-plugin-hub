@@ -1,6 +1,7 @@
 """An author can initialize and package either starter with the standalone SDK."""
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -229,3 +230,111 @@ class PluginSdkInitTests(unittest.TestCase):
         self.assertIn("contents: read", top_part)
         self.assertNotIn("contents: write", top_part)
         self.assertIn("contents: write", jobs_part)
+
+    def test_standalone_cli_rejects_hub_reserved_resources(self) -> None:
+        from hub.manifest import (
+            HUB_RESERVED_PLUGIN_IDS,
+            HUB_RESERVED_PORTS,
+            HUB_SELF_APP_ID,
+            RESERVED_FIRST_PARTY_PROJECTION_IDS,
+            WEB_APP_ID_MAX,
+            WEB_APP_ID_MIN,
+        )
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            sdk = root / "xmhub-plugin.pyz"
+            build(sdk)
+            cli = [sys.executable, "-X", "utf8", str(sdk)]
+
+            reserved_cases = [
+                *((pid, 59020, 19890, pid) for pid in sorted(HUB_RESERVED_PLUGIN_IDS)),
+                ("devicemanager", 59020, 19890, "devicemanager"),
+                ("nvr", 59020, 19890, "nvr"),
+                *(("validext", 59020, port, str(port)) for port in sorted(HUB_RESERVED_PORTS)),
+                ("validext", HUB_SELF_APP_ID, 19890, str(HUB_SELF_APP_ID)),
+                *(("validext", pid_num, 19890, str(pid_num)) for pid_num in (
+                    min(RESERVED_FIRST_PARTY_PROJECTION_IDS.values()),
+                    max(RESERVED_FIRST_PARTY_PROJECTION_IDS.values()),
+                )),
+                ("validext", WEB_APP_ID_MIN, 19890, str(WEB_APP_ID_MIN)),
+                ("validext", WEB_APP_ID_MAX, 19890, str(WEB_APP_ID_MAX)),
+            ]
+
+            for idx, (pid, numeric_id, port, expected_token) in enumerate(reserved_cases):
+                with self.subTest(cmd="init", id=pid, plugin_id=numeric_id, port=port):
+                    target = root / f"init-bad-{idx}"
+                    res = subprocess.run(
+                        [
+                            *cli, "init", str(target), "--template", "static",
+                            "--id", pid, "--plugin-id", str(numeric_id), "--port", str(port),
+                            "--author", "Example", "--source", "https://github.com/example/ext",
+                        ],
+                        cwd=root,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(expected_token, res.stderr)
+                    self.assertFalse(target.exists())
+
+            # Initialize a valid project and verify check, pack, and publish reject mutated reserved values.
+            project = root / "valid-project"
+            subprocess.run(
+                [
+                    *cli, "init", str(project), "--template", "static",
+                    "--id", "goodext", "--plugin-id", "59021", "--port", "19891",
+                    "--author", "Example", "--source", "https://github.com/example/goodext",
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=project, check=True)
+            subprocess.run(["git", "add", "."], cwd=project, check=True)
+            subprocess.run(["git", "commit", "--quiet", "-m", "init"], cwd=project, check=True)
+            head_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=project, text=True
+            ).strip()
+            base_meta = json.loads((project / "plugin.json").read_text(encoding="utf-8"))
+            dummy_key = root / "outside-signing.pem"
+
+            mutations = [
+                ({"id": "plugin-hub"}, "plugin-hub"),
+                ({"id": "nvr"}, "nvr"),
+                ({"port": 18119}, "18119"),
+                ({"port": 18443}, "18443"),
+                ({"pluginId": HUB_SELF_APP_ID}, str(HUB_SELF_APP_ID)),
+                ({"pluginId": 11105}, "11105"),
+                ({"pluginId": WEB_APP_ID_MIN}, str(WEB_APP_ID_MIN)),
+            ]
+            for patch_fields, expected_token in mutations:
+                mutated = {**base_meta, **patch_fields}
+                (project / "plugin.json").write_text(json.dumps(mutated), encoding="utf-8")
+                with self.subTest(mutation=patch_fields):
+                    check_res = subprocess.run([*cli, "check", "."], cwd=project, capture_output=True, text=True)
+                    self.assertNotEqual(check_res.returncode, 0)
+                    self.assertIn(expected_token, check_res.stderr)
+
+                    pack_res = subprocess.run(
+                        [*cli, "pack", ".", "--unsigned", "--out", "out"],
+                        cwd=project,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(pack_res.returncode, 0)
+                    self.assertIn(expected_token, pack_res.stderr)
+
+                    pub_env = {**os.environ, "GITHUB_REPOSITORY": "example/goodext", "GITHUB_SHA": head_sha}
+                    pub_res = subprocess.run(
+                        [*cli, "publish", ".", "--key", str(dummy_key)],
+                        cwd=project,
+                        env=pub_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(pub_res.returncode, 0)
+                    self.assertIn(expected_token, pub_res.stderr)
