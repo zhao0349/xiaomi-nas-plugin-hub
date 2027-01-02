@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
 import './BatchManageTasksModal.css';
 import { mcbPost } from './client';
 import {
@@ -11,13 +11,15 @@ import {
   pruneTaskSelection,
   resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
-  taskTypeLabel,
   toggleTaskSelection,
-  type MiCloudAccountSummary,
   type MiCloudBatchTaskAction,
   type MiCloudBatchToolbarMetrics,
   type MiCloudBatchToolbarMode,
   type MiCloudRetryFailedResponse,
+} from './filters';
+import {
+  taskTypeLabel,
+  type MiCloudAccountSummary,
   type MiCloudTaskSummary,
 } from './types';
 

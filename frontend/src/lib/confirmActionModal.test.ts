@@ -609,7 +609,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
 test('all five migrated confirmation modals use ConfirmActionModal without custom HyperGlassModal', () => {
   const cases = [
     {
-      relPath: 'workbenches/MiCloudBackupWorkbench.tsx',
+      relPath: '../../adapters/micloudbackup/frontend/MiCloudBackupWorkbench.tsx',
       modalIds: ['mcb-delete-account-modal', 'mcb-delete-task-modal'],
       tokens: [
         'mcb-confirm-delete-account-btn',

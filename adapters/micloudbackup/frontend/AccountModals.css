@@ -1,4 +1,4 @@
-@import "../../components/XiaomiAccountLoginModal.css";
+@import "../../../frontend/src/components/XiaomiAccountLoginModal.css";
 
 .mcb-code-input {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

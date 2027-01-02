@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
-import { useToast } from '../../components/NotificationCenterProvider';
-import { copyTextToClipboard } from '../../lib/clipboard';
-import { triggerBrowserBlobDownload } from '../../lib/nasDownload';
-import { detectFrontendHostChannel } from '../../lib/navigation';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { HyperGlassTextarea } from '../../../frontend/src/components/HyperGlassTextarea';
+import { useToast } from '../../../frontend/src/components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../../../frontend/src/lib/clipboard';
+import { triggerBrowserBlobDownload } from '../../../frontend/src/lib/nasDownload';
+import { detectFrontendHostChannel } from '../../../frontend/src/lib/navigation';
 import { mcbFetchRebuildReport } from './client';
 import type { MiCloudRunRecord } from './types';
 

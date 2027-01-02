@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { ProgressBar } from '../../components/ProgressBar';
-import { ScrollableRegion } from '../../components/ScrollableRegion';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { ProgressBar } from '../../../frontend/src/components/ProgressBar';
+import { ScrollableRegion } from '../../../frontend/src/components/ScrollableRegion';
 import './VerifyModal.css';
 import { mcbGet, mcbPost } from './client';
 import {

@@ -19,14 +19,14 @@ import {
   resolveDownloadSummaryError,
 } from '../workbenches/download/model.ts';
 import { DockerWorkbench } from '../../../adapters/dockerctl/frontend/DockerWorkbench.tsx';
+import { deriveMiCloudToolbarState } from '../../../adapters/micloudbackup/frontend/filters.ts';
 import {
   applyMiCloudReadFailure,
   applyMiCloudReadSuccess,
   createEmptyMiCloudReadErrors,
-  deriveMiCloudToolbarState,
   getActiveMiCloudReadError,
   resolveMiCloudRetryScope,
-} from '../workbenches/micloudbackup/types.ts';
+} from '../../../adapters/micloudbackup/frontend/recoveryGuidance.ts';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
 
 function withProviders(node: React.ReactElement): string {

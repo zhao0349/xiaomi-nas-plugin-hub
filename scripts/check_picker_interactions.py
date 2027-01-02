@@ -36,9 +36,9 @@ import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
 import { HyperGlassModal } from './frontend/src/components/HyperGlassModal';
-import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
-import { BatchManageTasksModal } from './frontend/src/workbenches/micloudbackup/BatchManageTasksModal';
-import { AccountLoginModal, E2eeUnlockModal } from './frontend/src/workbenches/micloudbackup/AccountModals';
+import { MiCloudBackupWorkbench } from './adapters/micloudbackup/frontend/MiCloudBackupWorkbench';
+import { BatchManageTasksModal } from './adapters/micloudbackup/frontend/BatchManageTasksModal';
+import { AccountLoginModal, E2eeUnlockModal } from './adapters/micloudbackup/frontend/AccountModals';
 import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench';
 import { ReorderList } from './frontend/src/workbenches/songloft/ReorderList';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';

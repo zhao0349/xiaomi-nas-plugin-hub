@@ -14,7 +14,7 @@ import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../adapters/dockerctl/frontend/DockerWorkbench';
 import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbench';
-import { MiCloudBackupWorkbench } from '../../frontend/src/workbenches/MiCloudBackupWorkbench';
+import { MiCloudBackupWorkbench } from '../../adapters/micloudbackup/frontend/MiCloudBackupWorkbench';
 import { NvrWorkbench } from '../../adapters/nvr/frontend/NvrWorkbench';
 import { PcBackupWorkbench } from '../../adapters/pcbackup/frontend/PcBackupWorkbench';
 import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
