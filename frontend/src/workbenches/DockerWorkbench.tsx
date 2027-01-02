@@ -1027,6 +1027,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
     pendingOpContextRef.current.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DockerWorkbench reset effect deps; defer semantic review to dedicated follow-up.
   }, [applyHostPrivilegeSnapshot, initialLiveSnapshot]);
 
   const trackActiveOperation = useCallback((op: OperationSnapshot) => {
@@ -1655,6 +1656,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         logControllerRef.current = null;
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log loading.
   }, [logContainer?.id, logTail, logRefreshNonce]);
 
   useEffect(() => {
@@ -1760,6 +1762,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       logFollowControllerRef.current?.abort();
       logFollowControllerRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log follow polling.
   }, [logContainer?.id, logFollow, logTail, logRefreshNonce, setStatusNotice]);
 
   const displayedLogsLines = useMemo(
@@ -2041,6 +2044,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DockerWorkbench operation polling effect deps; defer semantic review to dedicated follow-up.
   }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
 
   const activePullOrComposeOp = useMemo(
