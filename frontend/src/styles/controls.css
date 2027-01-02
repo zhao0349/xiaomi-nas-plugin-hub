@@ -294,6 +294,10 @@ from {
   position: relative;
 }
 
+.hg-progress-track-ups-countdown {
+  height: 10px;
+}
+
 .hg-progress-fill {
   height: 100%;
   border-radius: 999px;
@@ -320,6 +324,10 @@ from {
   background: linear-gradient(90deg, var(--status-danger-icon), #EF4444);
 }
 
+.hg-progress-tone-danger-countdown {
+  background: linear-gradient(90deg, var(--status-warn-icon), var(--status-danger-icon));
+}
+
 .hg-progress-text-normal,
 .hg-progress-text-primary {
   color: var(--text-secondary);
@@ -333,7 +341,8 @@ from {
   color: var(--status-warn-text);
 }
 
-.hg-progress-text-danger {
+.hg-progress-text-danger,
+.hg-progress-text-danger-countdown {
   color: var(--status-danger-text);
 }
 

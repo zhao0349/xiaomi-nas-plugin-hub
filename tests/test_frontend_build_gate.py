@@ -368,6 +368,10 @@ class FrontendBuildGateTest(unittest.TestCase):
             r"@media\s*\(\s*max-width:\s*768px\s*\)",
             "Expected adapters/devicemanager/ui/styles.css to retain the 768px responsive breakpoint",
         )
+        for marker in (".hg-progress-track-ups-countdown", ".hg-progress-tone-danger-countdown", ".hg-progress-text-danger-countdown"):
+            self.assertIn(marker, bundle_css["devicemanager"], f"Missing UPS countdown class {marker!r} in devicemanager styles.css")
+        for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
+            self.assertIn(".plugin-workbench-mount", bundle_css[pid], f"Missing .plugin-workbench-mount in {pid} styles.css")
 
         # Shared error/empty state panel styles (.hg-state-panel) are rendered by shared
         # WorkbenchErrorState.tsx (variant="panel") and must exist in hub AND all 11 standalone plugins.
@@ -433,6 +437,8 @@ class FrontendBuildGateTest(unittest.TestCase):
                     ".hg-plugin-card",
                     ".hg-storage-accordion",
                     ".managed-plugin-host",
+                    ".hg-official-",
+                    ".hg-coexistence-",
                 ),
             ),
         )
@@ -634,33 +640,42 @@ class FrontendBuildGateTest(unittest.TestCase):
                 self.assertTrue(any(e.startswith(f"{screen}: {expected_error}") for e in errors), errors)
 
     def test_standalone_state_panel_css_dom_regression(self) -> None:
-        """Verify generated standalone styles.css styles .hg-state-panel in Document, ShadowRoot, and reduced-transparency."""
+        """Verify generated standalone styles.css styles .hg-state-panel and UPS countdown ProgressBar in Document/ShadowRoot."""
         if _skip_frontend_build_gate():
             self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Chromium standalone CSS DOM regression")
         from scripts.check_picker_interactions import _terminate_process
         from scripts.chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 
         standalone_css = (REPO_ROOT / "adapters" / "micloudbackup" / "ui" / "styles.css").read_bytes()
+        dm_css = (REPO_ROOT / "adapters" / "devicemanager" / "ui" / "styles.css").read_bytes()
         self.assertNotIn(b".hg-plugin-card", standalone_css)
+        countdown_markup = (
+            "<div class='hg-progress-wrap'><div class='hg-progress-meta'>"
+            "<span class='hg-progress-value hg-progress-text-danger-countdown'>00:45</span></div>"
+            "<div class='hg-progress-track hg-progress-track-ups-countdown'>"
+            "<div class='hg-progress-fill hg-progress-tone-danger-countdown' style='width:50%'></div></div></div>"
+        )
         fixture_html = (
             "<!doctype html><html lang='zh-CN' data-theme='light'><head><meta charset='utf-8'>"
             "<link rel='stylesheet' href='/styles.css'></head><body>"
             "<section id='docPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>"
-            "<div id='shadowHost' data-theme='light'></div>"
+            f"<div id='docCountdown'>{countdown_markup}</div>"
+            "<div id='shadowHost' data-theme='light'></div><div id='dmShadowHost' data-theme='light'></div>"
             "<script>"
-            "const host=document.getElementById('shadowHost');"
-            "const sr=host.attachShadow({mode:'open'});"
-            "const link=document.createElement('link');link.rel='stylesheet';link.href='/styles.css';"
-            "window.__shadowReady=new Promise((res,rej)=>{link.onload=()=>res(true);link.onerror=()=>rej(new Error('css load failed'));});"
-            "const p=document.createElement('section');p.id='shadowPanel';p.className='hg-state-panel';"
-            "p.setAttribute('role','alert');p.innerHTML='<h2>无法读取小米云备份状态</h2><p>503</p>';"
-            "sr.append(link,p);"
+            "const mk=(id,href,html)=>{const h=document.getElementById(id),sr=h.attachShadow({mode:'open'});"
+            "const l=document.createElement('link');l.rel='stylesheet';l.href=href;"
+            "const ready=new Promise((res,rej)=>{l.onload=()=>res(true);l.onerror=()=>rej(new Error('css load failed'));});"
+            "const w=document.createElement('div');w.innerHTML=html;sr.append(l,...w.childNodes);return ready;};"
+            "window.__shadowReady=Promise.all(["
+            "mk('shadowHost','/styles.css',`<section id='shadowPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>`),"
+            f"mk('dmShadowHost','/dm-styles.css',`<div id='shadowCountdown'>{countdown_markup}</div>`)]);"
             "</script></body></html>"
         ).encode("utf-8")
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                body, ctype = (standalone_css, "text/css; charset=utf-8") if self.path == "/styles.css" else (fixture_html, "text/html; charset=utf-8")
+                routes = {"/styles.css": (standalone_css, "text/css; charset=utf-8"), "/dm-styles.css": (dm_css, "text/css; charset=utf-8")}
+                body, ctype = routes.get(self.path, (fixture_html, "text/html; charset=utf-8"))
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
@@ -685,7 +700,6 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-
             stack.callback(_terminate_process, proc)
             port_file, deadline, ws_url = prof / "DevToolsActivePort", time.time() + 30.0, ""
             while time.time() < deadline and proc.poll() is None and not ws_url:
@@ -704,40 +718,19 @@ class FrontendBuildGateTest(unittest.TestCase):
             self.assertTrue(ws_url, "Timed out waiting for headless Chromium CDP target")
             cdp = CDPClient(ws_url)
             stack.callback(cdp.close)
-            cdp.call("Page.enable")
-            cdp.call("Runtime.enable")
-            cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})
+            for method, params in (("Page.enable", None), ("Runtime.enable", None), ("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})):
+                cdp.call(method, params)
             deadline = time.time() + 15.0
-            while time.time() < deadline:
-                if cdp.eval_js("document.readyState === 'complete' && !!document.getElementById('shadowHost')?.shadowRoot?.getElementById('shadowPanel')"):
-                    break
+            while time.time() < deadline and not cdp.eval_js("document.readyState === 'complete' && !!document.getElementById('dmShadowHost')?.shadowRoot?.getElementById('shadowCountdown')"):
                 time.sleep(0.05)
             cdp.eval_js("window.__shadowReady")
 
             read_styles_js = """(() => {
-              const probe = (root, expr) => {
-                const el = document.createElement('div');
-                el.style.background = expr;
-                root.appendChild(el);
-                const bg = getComputedStyle(el).backgroundColor;
-                el.remove();
-                return bg;
-              };
-              const docEl = document.getElementById('docPanel');
-              const sr = document.getElementById('shadowHost').shadowRoot;
-              const shEl = sr.getElementById('shadowPanel');
-              const snap = (el, root) => {
-                const cs = getComputedStyle(el);
-                return {
-                  padding: cs.padding, borderRadius: cs.borderRadius, borderTopWidth: cs.borderTopWidth,
-                  textAlign: cs.textAlign, backgroundColor: cs.backgroundColor, color: cs.color,
-                  backdropFilter: cs.backdropFilter,
-                  glass1: probe(root, 'var(--surface-glass-1)'),
-                  glass1Fallback: probe(root, 'var(--surface-glass-1-fallback)'),
-                  textSecondary: probe(root, 'var(--text-secondary)'),
-                };
-              };
-              return { doc: snap(docEl, document.body), shadow: snap(shEl, sr) };
+              const probe = (root, expr) => { const el = document.createElement('div'); el.style.background = expr; root.appendChild(el); const bg = getComputedStyle(el).backgroundColor; el.remove(); return bg; };
+              const sr = document.getElementById('shadowHost').shadowRoot, dmSr = document.getElementById('dmShadowHost').shadowRoot;
+              const snap = (el, root) => { const cs = getComputedStyle(el); return { padding: cs.padding, borderRadius: cs.borderRadius, borderTopWidth: cs.borderTopWidth, textAlign: cs.textAlign, backgroundColor: cs.backgroundColor, color: cs.color, backdropFilter: cs.backdropFilter, glass1: probe(root, 'var(--surface-glass-1)'), glass1Fallback: probe(root, 'var(--surface-glass-1-fallback)'), textSecondary: probe(root, 'var(--text-secondary)') }; };
+              const snapCd = (wrap, root) => ({ trackHeight: getComputedStyle(wrap.querySelector('.hg-progress-track-ups-countdown')).height, fillBgImage: getComputedStyle(wrap.querySelector('.hg-progress-tone-danger-countdown')).backgroundImage, textColor: getComputedStyle(wrap.querySelector('.hg-progress-text-danger-countdown')).color, dangerText: probe(root, 'var(--status-danger-text)') });
+              return { doc: snap(document.getElementById('docPanel'), document.body), shadow: snap(sr.getElementById('shadowPanel'), sr), docCd: snapCd(document.getElementById('docCountdown'), document.body), dmShadowCd: snapCd(dmSr.getElementById('shadowCountdown'), dmSr) };
             })()"""
 
             for theme in ("light", "dark"):
@@ -745,44 +738,33 @@ class FrontendBuildGateTest(unittest.TestCase):
                 cdp.eval_js(
                     f"document.documentElement.dataset.theme={json.dumps(theme)};"
                     f"document.getElementById('shadowHost').dataset.theme={json.dumps(theme)};"
+                    f"document.getElementById('dmShadowHost').dataset.theme={json.dumps(theme)};"
                     "document.documentElement.classList.remove('no-backdrop-blur');"
                     "document.documentElement.removeAttribute('data-glass-capability');"
                 )
                 base = cdp.eval_js(read_styles_js)
                 for surface in ("doc", "shadow"):
                     s = base[surface]
-                    self.assertEqual(s["padding"], "36px 24px", (theme, surface, s))
-                    self.assertEqual(s["borderRadius"], "18px", (theme, surface, s))
-                    self.assertEqual(s["borderTopWidth"], "1px", (theme, surface, s))
-                    self.assertEqual(s["textAlign"], "center", (theme, surface, s))
-                    self.assertEqual(s["color"], s["textSecondary"], (theme, surface, s))
-                    self.assertEqual(s["backgroundColor"], s["glass1"], (theme, surface, s))
+                    self.assertEqual((s["padding"], s["borderRadius"], s["borderTopWidth"], s["textAlign"]), ("36px 24px", "18px", "1px", "center"), (theme, surface, s))
+                    self.assertEqual((s["color"], s["backgroundColor"]), (s["textSecondary"], s["glass1"]), (theme, surface, s))
                     self.assertNotEqual(s["glass1"], s["glass1Fallback"], (theme, surface, s))
+                for cd_surface in ("docCd", "dmShadowCd"):
+                    cd = base[cd_surface]
+                    self.assertEqual(cd["trackHeight"], "10px", (theme, cd_surface, cd))
+                    self.assertTrue(cd["fillBgImage"].startswith("linear-gradient("), (theme, cd_surface, cd))
+                    self.assertEqual(cd["textColor"], cd["dangerText"], (theme, cd_surface, cd))
 
-                # 1) .no-backdrop-blur fallback (Document + ShadowRoot :host-context)
-                cdp.eval_js("document.documentElement.classList.add('no-backdrop-blur');")
-                no_blur = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(no_blur[surface]["backgroundColor"], no_blur[surface]["glass1Fallback"], (theme, surface, no_blur[surface]))
-                    self.assertEqual(no_blur[surface]["backdropFilter"], "none", (theme, surface, no_blur[surface]))
-
-                # 2) data-glass-capability="fallback" (Document + ShadowRoot :host-context)
-                cdp.eval_js(
-                    "document.documentElement.classList.remove('no-backdrop-blur');"
-                    "document.documentElement.setAttribute('data-glass-capability','fallback');"
-                )
-                cap_fb = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(cap_fb[surface]["backgroundColor"], cap_fb[surface]["glass1Fallback"], (theme, surface, cap_fb[surface]))
-                    self.assertEqual(cap_fb[surface]["backdropFilter"], "none", (theme, surface, cap_fb[surface]))
-
-                # 3) prefers-reduced-transparency: reduce (Document + ShadowRoot)
-                cdp.eval_js("document.documentElement.removeAttribute('data-glass-capability');")
-                cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-transparency", "value": "reduce"}]})
-                reduced = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(reduced[surface]["backgroundColor"], reduced[surface]["glass1Fallback"], (theme, surface, reduced[surface]))
-                    self.assertEqual(reduced[surface]["backdropFilter"], "none", (theme, surface, reduced[surface]))
+                # 1) .no-backdrop-blur fallback, 2) data-glass-capability="fallback", 3) prefers-reduced-transparency: reduce
+                for mode, setup_js, features in (
+                    ("no-backdrop-blur", "document.documentElement.classList.add('no-backdrop-blur');", []),
+                    ("glass-capability-fallback", "document.documentElement.classList.remove('no-backdrop-blur');document.documentElement.setAttribute('data-glass-capability','fallback');", []),
+                    ("reduced-transparency", "document.documentElement.removeAttribute('data-glass-capability');", [{"name": "prefers-reduced-transparency", "value": "reduce"}]),
+                ):
+                    cdp.eval_js(setup_js)
+                    cdp.call("Emulation.setEmulatedMedia", {"features": features})
+                    res = cdp.eval_js(read_styles_js)
+                    for surface in ("doc", "shadow"):
+                        self.assertEqual((res[surface]["backgroundColor"], res[surface]["backdropFilter"]), (res[surface]["glass1Fallback"], "none"), (theme, mode, surface, res[surface]))
 
 
 if __name__ == "__main__":

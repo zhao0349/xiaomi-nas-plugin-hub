@@ -584,6 +584,8 @@ main.hg-main:focus:not(:focus-visible) {
   margin: 0 auto;
 }
 
+/* Keep legacy .m5c-workbench-mount selector alongside .plugin-workbench-mount for pre-upgrade bundles. */
+.plugin-workbench-mount,
 .m5c-workbench-mount {
   display: block;
   width: 100%;
