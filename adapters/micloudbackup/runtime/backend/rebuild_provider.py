@@ -327,6 +327,14 @@ class TaskRebuildProvider:
                     mediaType=m.get("mediaType", ""), mimeType=m.get("mimeType", ""), dateTakenMs=m.get("dateTakenMs", 0))
 
     @staticmethod
+    def _record_row(book, tid, row, *, pending_sidecar=""):
+        book.record_synced_item(task_id=tid, item_id=row["itemId"], album_id=row["albumId"],
+                                is_shared=row["isShared"], file_name=row["fileName"], rel_path=row["relPath"],
+                                size_bytes=row["sizeBytes"], sha1=row["sha1"], disk_sha1=row["diskSha1"],
+                                media_type=row["mediaType"], mime_type=row["mimeType"], date_taken_ms=row["dateTakenMs"],
+                                pending_sidecar=pending_sidecar)
+
+    @staticmethod
     def _group_paths(root, snap, conflicts):
         # A sidecar may not describe a primary whose conflict is unresolved.
         # A generated note referring to a deferred attachment must also wait.

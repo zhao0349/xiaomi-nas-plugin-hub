@@ -1037,6 +1037,11 @@ def _unescape_compose_dollars(value: str) -> str:
     return value.replace("$$", "$")
 
 
+def _escape_compose_dollars(value: str) -> str:
+    """Escape literal `$` as `$$` when emitting host paths into Docker Compose YAML/JSON."""
+    return value.replace("$", "$$")
+
+
 def _audit_service_tmpfs_entry(raw_entry: Any, *, svc_name: str) -> str:
     if not isinstance(raw_entry, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_entry):
         raise SecurityBoundaryError(
