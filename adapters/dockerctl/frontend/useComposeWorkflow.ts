@@ -6,7 +6,7 @@ import {
 } from '../../../frontend/src/lib/operationState';
 import {
   parseHostPrivilegeConfirmPayload,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/lib/hostPrivilege';
 import {
   formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,

@@ -49,7 +49,7 @@ import {
   type PcBackupRetentionPolicy,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
-} from '../lib/pluginWorkbenches';
+} from './pcbackup/model';
 import {
   buildPcBackupDeviceDisplayLabels,
   formatPcBackupRetentionLabel,

@@ -51,7 +51,7 @@ import {
   startVerifyAppId,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
-} from '../lib/pluginWorkbenches';
+} from './cloudsync/model';
 import {
   CLOUD_SYNC_HISTORY_DIRECTION_LABEL,
   CLOUD_SYNC_HISTORY_STATUS_META,

@@ -6,7 +6,7 @@ import type {
   CloudSyncHistoryStatus,
   CloudSyncTask,
   CloudSyncTaskHistoryResponse,
-} from '../../lib/pluginWorkbenches';
+} from './model';
 
 export const CLOUD_SYNC_HISTORY_STATUS_META: Record<
   CloudSyncHistoryStatus,

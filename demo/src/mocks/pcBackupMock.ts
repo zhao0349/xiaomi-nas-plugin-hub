@@ -5,7 +5,7 @@ import type {
   PcBackupFileVersionItem,
   PcBackupJobItem,
   PcBackupRetentionPolicy,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/workbenches/pcbackup/model';
 import { formatPcBackupRetentionLabel } from '../../../frontend/src/workbenches/pcbackup/presentationModel';
 import {
   errorResponse,

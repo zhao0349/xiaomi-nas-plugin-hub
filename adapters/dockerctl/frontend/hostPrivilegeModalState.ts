@@ -2,7 +2,7 @@ import type {
   DockerHostPrivilegeChallenge,
   DockerHostPrivilegeConfirmPayload,
   DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/lib/hostPrivilege';
 import type { ComposeSubmittedDraftSnapshot } from './composeDraftState';
 
 export interface HostPrivChallengeModalState {

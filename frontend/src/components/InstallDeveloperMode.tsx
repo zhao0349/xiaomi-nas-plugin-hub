@@ -14,7 +14,7 @@ import {
   computeHostPrivilegePendingRemainingSec,
   normalizeDockerHostPrivilegeChallenge,
   type DockerHostPrivilegeChallenge,
-} from '../lib/pluginWorkbenches';
+} from '../lib/hostPrivilege';
 import {
   extractApiErrorCode,
   formatDeveloperModeExpiry,

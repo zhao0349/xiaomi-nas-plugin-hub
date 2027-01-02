@@ -47,7 +47,7 @@ import {
   type WebdavProvider,
   type WebdavTaskFormState,
   WEBDAV_SCHEDULE_OPTIONS,
-} from '../lib/pluginWorkbenches';
+} from './webdav/model';
 
 interface SavedWebdavTask {
   id: string;
