@@ -33,7 +33,7 @@ from .mirror_transport import (
     is_official_mirror_url,
     race_verified_metadata,
 )
-from .security import SecurityBoundaryError, ensure_private_dir
+from .security import SecurityBoundaryError, ensure_private_dir, safe_child_path
 from .signing import MAX_BUNDLE_BYTES, SignatureError, sha256_digest, validated_bundle_entries
 from .updater import _open_url
 
@@ -269,8 +269,8 @@ class PluginDistribution:
         for plugin_id, choices in offered.items():
             entry = choices[0]
             if len(choices) > 1:
-                state_file = self.installer.state_dir / (plugin_id + ".json")
                 try:
+                    state_file = safe_child_path(self.installer.state_dir, f"{plugin_id}.json")
                     bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.exists() or state_file.is_symlink() else None
                 except (ValueError, TypeError, OSError, SecurityBoundaryError):
                     entry["sourceIssue"] = "无法读取插件安装来源，请修复该插件状态后重试。"

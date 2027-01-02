@@ -128,6 +128,24 @@ class SharedPluginRuntimeContractTest(unittest.TestCase):
             with self.assertRaises(verify_release.VerificationError):
                 verify_release._smoke_verify_vendored_runtime(stage, "broken.bundle.zip", REPO_ROOT)
 
+    def test_safe_child_path_and_diagnostics_state_lookup_reject_traversal(self) -> None:
+        from hub import diagnostics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "state"
+            base.mkdir(parents=True)
+            self.assertEqual(plugin_runtime.safe_child_path(base, "dockerctl.json"), base / "dockerctl.json")
+            for bad in ("", ".", "..", "../escape.json", "a/b.json", "a\\b.json", "bad\x00.json"):
+                with self.assertRaises(plugin_runtime.SecurityBoundaryError):
+                    plugin_runtime.safe_child_path(base, bad)
+
+            # _read_states_readonly must reject traversal plugin_id values cleanly
+            root = Path(tmp) / "nas"
+            state_dir = root / "data" / "plugin" / "plugin-hub" / "state"
+            state_dir.mkdir(parents=True)
+            (root / "data" / "plugin" / "plugin-hub" / "secret.json").write_text('{"managed": true}', encoding="utf-8")
+            self.assertEqual(diagnostics._read_states_readonly(root, "u10001", "../secret"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,33 @@ def leaf_certificate_sha256(pem_text: str) -> str:
     return hashlib.sha256(der_bytes).hexdigest()
 
 
+def safe_child_path(base_dir: Path, filename: str) -> Path:
+    """Resolve a single-segment child path strictly contained within ``base_dir``."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or filename in (".", "..")
+    ):
+        raise SecurityBoundaryError(
+            "UNSAFE_PATH",
+            "非法子路径名称",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    base_norm = os.path.normpath(os.fspath(base_dir))
+    base_prefix = base_norm if base_norm.endswith(os.sep) else f"{base_norm}{os.sep}"
+    target_norm = os.path.normpath(os.path.join(base_norm, filename))
+    if not target_norm.startswith(base_prefix) or os.path.dirname(target_norm) != base_norm:
+        raise SecurityBoundaryError(
+            "UNSAFE_PATH",
+            "目标路径超出允许目录范围",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return Path(target_norm)
+
+
 def read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
     """Safely read a regular non-symlink, non-hardlinked file using O_NOFOLLOW + fstat."""
     lst = os.lstat(path)

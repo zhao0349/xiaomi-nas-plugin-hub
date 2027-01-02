@@ -86,7 +86,7 @@ from ..security import (
     ensure_private_dir,
     is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
-    read_private_json,
+    read_private_json, safe_child_path,
     sigterm_shutdown_context,
     unwrap_ip_addresses,
 )
@@ -7369,12 +7369,8 @@ class DockerCtlBackend:
     def _container_upgrade_tx_path(self, tx_id: str) -> Path:
         cleaned = (tx_id or "").strip()
         if not UPGRADE_TX_ID_RE.fullmatch(cleaned):
-            raise SecurityBoundaryError(
-                "INVALID_TRANSACTION_ID",
-                "容器升级事务标识格式非法",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        return self.container_upgrades_dir / f"{cleaned}.json"
+            raise SecurityBoundaryError("INVALID_TRANSACTION_ID", "容器升级事务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return safe_child_path(self.container_upgrades_dir, f"{cleaned}.json")
 
     def _save_container_upgrade_tx(self, record: dict[str, Any]) -> None:
         ensure_private_dir(self.container_upgrades_dir, mode=0o700)

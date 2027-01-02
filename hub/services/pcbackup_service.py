@@ -42,7 +42,7 @@ from ..security import (
     load_native_access_and_proxy_token,
     leaf_certificate_sha256,
     read_private_json,
-    read_regular_file_bytes,
+    read_regular_file_bytes, safe_child_path,
     sigterm_shutdown_context,
 )
 
@@ -600,15 +600,16 @@ class PcBackupBackend:
             ),
         }
 
-    def _manifest_file(self, job_id: str) -> Path:
+    def _job_state_path(self, job_id: str, suffix: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(job_id):
             raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.manifests_dir / f"{job_id}.json"
+        return safe_child_path(self.manifests_dir, f"{job_id}{suffix}")
+
+    def _manifest_file(self, job_id: str) -> Path:
+        return self._job_state_path(job_id, ".json")
 
     def _manifest_delta_file(self, job_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(job_id):
-            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.manifests_dir / f"{job_id}-delta.jsonl"
+        return self._job_state_path(job_id, "-delta.jsonl")
 
     @classmethod
     def _append_manifest_delta_bytes(cls, path: Path, payload: bytes, confirmed_size: int) -> int:
@@ -875,34 +876,27 @@ class PcBackupBackend:
         return applied_entries, len(raw)
 
     def _tombstones_file(self, job_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(job_id):
-            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.manifests_dir / f"{job_id}-tombstones.json"
+        return self._job_state_path(job_id, "-tombstones.json")
 
     def _versions_file(self, job_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(job_id):
-            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.manifests_dir / f"{job_id}-versions.json"
+        return self._job_state_path(job_id, "-versions.json")
 
     def _restore_intent_file(self, job_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(job_id):
-            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.manifests_dir / f"{job_id}-restore.json"
+        return self._job_state_path(job_id, "-restore.json")
+
+    def _session_state_path(self, session_id: str, suffix: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return safe_child_path(self.sessions_dir, f"{session_id}{suffix}")
 
     def _session_plan_file(self, session_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(session_id):
-            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.sessions_dir / f"{session_id}-plan.json"
+        return self._session_state_path(session_id, "-plan.json")
 
     def _session_offsets_file(self, session_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(session_id):
-            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.sessions_dir / f"{session_id}-offsets.json"
+        return self._session_state_path(session_id, "-offsets.json")
 
     def _session_commit_file(self, session_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(session_id):
-            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return self.sessions_dir / f"{session_id}-commit.json"
+        return self._session_state_path(session_id, "-commit.json")
 
     def _load_state(self) -> dict[str, Any]:
         loaded = self._read_bounded_json(self.state_file, default=None)

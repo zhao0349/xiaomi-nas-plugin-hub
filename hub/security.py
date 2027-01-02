@@ -67,6 +67,7 @@ from shared.plugin_runtime.security_io import (
     read_stream_with_deadline as read_stream_with_deadline,
     resolve_data_owner_identity as resolve_data_owner_identity,
     resolve_data_owner_ids as resolve_data_owner_ids,
+    safe_child_path as safe_child_path,
     unwrap_ip_addresses as unwrap_ip_addresses,
     validate_http_header_part as validate_http_header_part,
     validate_subfolder_name as validate_subfolder_name,

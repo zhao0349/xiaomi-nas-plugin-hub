@@ -46,7 +46,7 @@ from .native_entry import (
 )
 from .version import HUB_VERSION
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from .security import SecurityBoundaryError, read_regular_file_bytes, safe_child_path
 from .signing import (
     SignatureError,
     extract_verified_bundle,
@@ -727,7 +727,7 @@ class HubInstaller:
     def _manifest_for_plugin(self, plugin_id: str) -> dict[str, Any] | None:
         if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
             return None
-        for path in (self.state_dir / f"{plugin_id}.json", self.retained_dir / f"{plugin_id}.json"):
+        for path in (self._state_file(plugin_id), safe_child_path(self.retained_dir, f"{plugin_id}.json")):
             if path.is_symlink() or not path.is_file():
                 continue
             try:
@@ -1901,7 +1901,7 @@ class HubInstaller:
 
     def _load_installed_state_checked(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
         package_id = manifest["id"]
-        state_file = self.state_dir / f"{package_id}.json"
+        state_file = self._state_file(package_id)
         if not state_file.exists() and not state_file.is_symlink():
             return None
         state = self._read_state_file(state_file)
@@ -2145,7 +2145,7 @@ class HubInstaller:
 
             if manifest["id"] != package_id or (expected_version is not None and manifest["version"] != expected_version):
                 raise HubError("Catalog package identity does not match bundle manifest")
-            state_file = self.state_dir / f"{package_id}.json"
+            state_file = self._state_file(package_id)
             required_clean_mode = self._watermark_reset_clean_mode(package_id)
             clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
             previous_state, compat = self.evaluate_install_compatibility(
@@ -2509,6 +2509,9 @@ class HubInstaller:
             if not preserve_backup_on_abort:
                 shutil.rmtree(backup_dir, ignore_errors=True)
 
+    def _state_file(self, pid: str) -> Path:
+        return safe_child_path(self.state_dir, f"{pid}.json")
+
     @staticmethod
     def _read_state_file(state_file: Path) -> dict[str, Any]:
         raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
@@ -2522,7 +2525,7 @@ class HubInstaller:
             raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
             raise HubError(f"Invalid plugin id: {package_id!r}")
-        state_file = self.state_dir / f"{package_id}.json"
+        state_file = self._state_file(package_id)
         if state_file.is_symlink() or not state_file.is_file():
             raise HubError(f"Plugin {package_id!r} is not managed by Plugin Hub")
         try:
@@ -2687,13 +2690,9 @@ class HubInstaller:
             raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
         if not isinstance(clean_mode, str) or clean_mode not in ("config", "all"):
             raise HubError(f"Invalid cleanMode: {clean_mode!r}", code="INVALID_REQUEST", status_code=400)
-        state_file = self.state_dir / f"{package_id}.json"
+        state_file = self._state_file(package_id)
         if state_file.is_symlink() or state_file.is_file():
-            raise HubError(
-                f"插件 {package_id} 当前仍处于已安装状态，请通过卸载弹窗执行清理。",
-                code="PLUGIN_INSTALLED",
-                status_code=409,
-            )
+            raise HubError(f"插件 {package_id} 当前仍处于已安装状态，请通过卸载弹窗执行清理。", code="PLUGIN_INSTALLED", status_code=409)
         inv = self.inventory()
         if package_id in inv and not inv[package_id].get("managed"):
             raise HubError(
@@ -3102,7 +3101,7 @@ class HubInstaller:
             raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
         if not isinstance(enabled, bool):
             raise HubError("enabled must be a boolean", code="INVALID_REQUEST", status_code=400)
-        state_file = self.state_dir / f"{package_id}.json"
+        state_file = self._state_file(package_id)
         if state_file.is_symlink() or not state_file.is_file():
             raise HubError(
                 f"插件 {package_id} 尚未通过社区插件中心安装",
@@ -3781,7 +3780,7 @@ class HubInstaller:
         """Return (is_installed, is_service_active_or_none) for notification GC."""
         if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
             return False, None
-        state_file = self.state_dir / f"{plugin_id}.json"
+        state_file = self._state_file(plugin_id)
         if not state_file.is_symlink() and state_file.is_file():
             try:
                 state = self._read_state_file(state_file)

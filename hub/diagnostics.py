@@ -37,7 +37,7 @@ from .manifest import (LEGACY_V16_MANIFEST_FALLBACKS, PLUGIN_ID_RE,
                        resolve_manifest_bridge, resolve_manifest_diagnostics,
                        resolve_manifest_logging, validate_github_mirrors, validate_manifest)
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from .security import SecurityBoundaryError, read_regular_file_bytes, safe_child_path
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 from .version import HUB_VERSION
 
@@ -821,23 +821,21 @@ def _format_journal_timestamp(raw_usec: Any) -> str:
 
 
 def _read_states_readonly(resolved_root: Path, user_id: str, plugin_id: str | None = None) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
-    hub_base = resolved_root / "data/plugin/plugin-hub"
-    state_dir = hub_base / "state"
-    states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    state_dir = resolved_root / "data/plugin/plugin-hub/state"
+    states = {}
     if not _has_non_symlink_ancestors(state_dir, resolved_root) or not state_dir.is_dir():
         return states
-    files = [state_dir / f"{plugin_id}.json"] if plugin_id is not None else sorted(state_dir.glob("*.json"))
+    try:
+        files = [safe_child_path(state_dir, f"{plugin_id}.json")] if plugin_id is not None else sorted(state_dir.glob("*.json"))
+    except SecurityBoundaryError:
+        return states
     for state_file in files:
         if state_file.is_symlink() or not state_file.is_file():
             continue
         try:
-            raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
-            state = json.loads(raw.decode("utf-8"))
-            if not isinstance(state, dict) or state.get("managed") is not True:
-                continue
-            raw_uid = str(state.get("userId") or "").strip()
-            norm_uid = raw_uid if raw_uid.startswith("u") else (f"u{raw_uid}" if raw_uid else "")
-            if norm_uid != user_id:
+            state = json.loads(read_regular_file_bytes(state_file, max_bytes=1024 * 1024).decode("utf-8"))
+            raw_uid = str(state.get("userId") or "").strip() if isinstance(state, dict) else ""
+            if not isinstance(state, dict) or state.get("managed") is not True or (raw_uid if raw_uid.startswith("u") else f"u{raw_uid}" if raw_uid else "") != user_id:
                 continue
             manifest = validate_manifest(state.get("manifest"))
             if manifest["id"] == state_file.stem:
