@@ -4770,12 +4770,35 @@ class AliyunDriveOpenTransferAdapter:
                         if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
                             return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
 
-                    comp_res = self._post_alipan(
-                        "/adrive/v1.0/openFile/complete",
-                        access_token,
-                        {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
-                        required_keys=("file_id",),
-                    )
+                    try:
+                        comp_res = self._post_alipan(
+                            "/adrive/v1.0/openFile/complete",
+                            access_token,
+                            {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
+                            required_keys=("file_id",),
+                        )
+                    except CloudProviderError as exc:
+                        if not resuming_file or exc.reason != "not_found":
+                            raise
+                        # A previous complete may have succeeded before its response was lost.
+                        # Only a missing file as well as a missing upload invalidates this checkpoint.
+                        comp_res = self._post_alipan(
+                            "/adrive/v1.0/openFile/get",
+                            access_token,
+                            {"drive_id": drive_id, "file_id": file_id},
+                            required_keys=("drive_id", "file_id", "parent_file_id", "type", "size"),
+                        )
+                        # get returns both location IDs, but does not promise a status field.
+                        if (
+                            comp_res.get("file_id") != file_id
+                            or comp_res.get("drive_id") != drive_id
+                            or comp_res.get("parent_file_id") != parent_folder_id
+                            or comp_res.get("type") != "file"
+                            or ("status" in comp_res and comp_res["status"] != "available")
+                            or comp_res.get("size") is None
+                            or (file_size > 0 and not str(comp_res.get("content_hash") or "").strip())
+                        ):
+                            raise CloudProviderError("provider_error", "阿里云盘无法确认已合并的文件")
                 except CloudProviderError as exc:
                     if resuming_file and exc.reason == "not_found":
                         guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)

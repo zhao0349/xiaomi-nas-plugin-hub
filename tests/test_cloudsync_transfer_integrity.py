@@ -399,6 +399,56 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                         ledger = guard.read_transfer_ledger(upload_state_factory=factory)
                         self.assertNotIn("one.bin", ledger["completedFiles"])
 
+    def test_aliyundrive_conflict_only_reuses_verified_existing_file(self):
+        data = b"current"
+        good = {"file_id": "existing", "drive_id": "drive", "parent_file_id": "root",
+                "type": "file", "name": "report.txt",
+                "size": len(data), "content_hash": hashlib.sha1(data).hexdigest()}
+        for changes in ({}, {"type": "folder"}, {"size": 1}, {"content_hash": "f" * 40},
+                        {"content_hash": ""}, {"content_hash_name": "crc64"}):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp) / "source"
+                source.mkdir()
+                (source / "report.txt").write_bytes(data)
+                factory = lambda key: Path(temp) / (key + ".json")
+                guard = cloud.TransferIoGuard()
+                adapter = cloud.AliyunDriveOpenTransferAdapter(
+                    api_base="https://example.invalid", timeout_sec=2, part_bytes=65536,
+                    map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error)
+                calls, modes = [], []
+
+                def post(route, _token, body, **_kw):
+                    calls.append(route.rsplit("/", 1)[-1])
+                    if route.endswith("/openFile/create"):
+                        modes.append((body["type"], body["check_name_mode"]))
+                        return {"file_id": "existing", "exist": True}
+                    self.assertEqual(route, "/adrive/v1.0/openFile/get")
+                    self.assertEqual(body, {"drive_id": "drive", "file_id": "existing"})
+                    return {**good, **changes}
+
+                params = dict(access_token="fixture", host_nas_dir=source, cloud_path="/", resume_offset_bytes=0,
+                              progress_callback=lambda *_: True, upload_state_factory=factory)
+                with (
+                    patch.object(adapter, "get_default_drive_id", return_value="drive"),
+                    patch.object(adapter, "_post_alipan", side_effect=post),
+                ):
+                    if changes:
+                        with self.assertRaises(cloud.CloudProviderError) as ctx:
+                            adapter.execute_upload(**params)
+                        self.assertEqual(ctx.exception.reason, "provider_error")
+                    else:
+                        self.assertTrue(adapter.execute_upload(**params)["completed"])
+                self.assertEqual(calls, ["create", "get"])
+                self.assertEqual(modes, [("file", "auto_rename")])
+                manifest = guard.read_committed_upload_manifest(
+                    cloud_path="/", target_root_id="alipan:drive:root", upload_state_factory=factory)
+                if changes:
+                    self.assertEqual(manifest, {})
+                    self.assertNotIn("report.txt", guard.read_transfer_ledger(
+                        upload_state_factory=factory).get("completedFiles", {}))
+                else:
+                    self.assertEqual(manifest["report.txt"]["remoteFileId"], "existing")
+
     def test_production_upload_read_participates_in_quiescence(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
