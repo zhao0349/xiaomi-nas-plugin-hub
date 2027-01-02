@@ -36,7 +36,7 @@ from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
-from hub.services.dockerctl_service import DockerCtlBackend
+from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from hub.services.nvr_service import NvrHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer

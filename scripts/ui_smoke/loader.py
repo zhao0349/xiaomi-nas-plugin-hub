@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_BACKEND_REGISTRY: dict[str, tuple[str, str]] = {
     "devicemanager": ("file", "adapters/devicemanager/runtime/server.py"),
     "cloudsync": ("module", "hub.services.cloudsync_service"),
-    "dockerctl": ("module", "hub.services.dockerctl_service"),
+    "dockerctl": ("module", "adapters.dockerctl.runtime.xmhub_dockerctl"),
     "download": ("module", "hub.services.download_service"),
     "nvr": ("module", "hub.services.nvr_service"),
     "pcbackup": ("module", "hub.services.pcbackup_service"),
