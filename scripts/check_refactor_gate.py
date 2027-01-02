@@ -89,6 +89,7 @@ ALLOWED_PLUGIN_HUB_MODULES = frozenset({
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/notification_reporter.py",
+    "hub/download_labels.py",
 })
 
 # Registered plugin family members allowed to import shared/plugin_families/<family>/.

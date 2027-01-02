@@ -350,6 +350,9 @@ class RefactorGateTest(unittest.TestCase):
         self._write("hub/services/legacy.py", "")
         self._write("hub/private.py", "")
         self._write("hub/log_utils.py", "")
+        self._write("hub/download_labels.py", "")
+        for name in ("security", "operations", "root_approval", "download_bridge", "nvr_transport"):
+            self._write(f"hub/{name}.py", "")
         self._write("plugin_sdk/client.py", "")
         base = self._commit("before shared layers")
 
@@ -366,12 +369,14 @@ class RefactorGateTest(unittest.TestCase):
             self._write(f"{root}/common.py", "")
             self._write(
                 f"{root}/engine.py",
-                "from . import common\nfrom shared.plugin_runtime import util\nfrom hub import log_utils\n",
+                "from . import common\nfrom shared.plugin_runtime import util\n"
+                "from hub import download_labels, log_utils\n",
             )
             for member in members:
                 self._write(
                     f"adapters/{member}/runtime/server.py",
-                    f"from shared.plugin_families.{family} import engine\nfrom plugin_sdk import client\n",
+                    f"from shared.plugin_families.{family} import engine\n"
+                    "from hub import download_labels\nfrom plugin_sdk import client\n",
                 )
                 self._write(f"adapters/{member}/spec.json", json.dumps({"vendorModules": [f"{root}/engine.py"]}))
         self._write("adapters/motrix/runtime/extra.py", "from shared.plugin_families import downloader\n")
@@ -386,6 +391,10 @@ class RefactorGateTest(unittest.TestCase):
         for source in non_members:
             self._write(source, "from shared.plugin_families.cloudsync import engine\n")
         self._write("adapters/dockerctl/spec.json", json.dumps({"vendorModules": [cloud]}))
+        self._write(
+            "adapters/dockerctl/runtime/extra.py",
+            "from hub import security, operations, root_approval, download_bridge, nvr_transport\n",
+        )
         self._write("shared/plugin_families/unknown/engine.py", "")
         self._write("adapters/115sync/runtime/extra.py", "import shared.plugin_families.unknown.engine\n")
         runtime = "shared/plugin_runtime/util.py"
@@ -397,13 +406,17 @@ class RefactorGateTest(unittest.TestCase):
         )
         self._write(
             cloud,
-            "from hub import private\nfrom adapters.aliyundrivesync.runtime import server\n"
+            "from hub import private, security, operations, root_approval, download_bridge, nvr_transport\n"
+            "from adapters.aliyundrivesync.runtime import server\n"
             "from ..downloader import engine\n",
         )
         bad = self._commit("foreign consumers, unknown family and reverse dependencies")
         errors = gate.evaluate_refs(self.repo, allowed, bad)
         for source in non_members:
             self.assertTrue(any(f"{source} -> {cloud}" in e for e in errors), source)
+        for mod in ("security", "operations", "root_approval", "download_bridge", "nvr_transport"):
+            self.assertTrue(any(f"adapters/dockerctl/runtime/extra.py -> hub/{mod}.py" in e for e in errors), mod)
+            self.assertTrue(any(f"{cloud} -> hub/{mod}.py" in e for e in errors), mod)
         for source, target in (
             ("adapters/dockerctl/spec.json", cloud),
             ("adapters/115sync/runtime/extra.py", "shared/plugin_families/unknown/engine.py"),
