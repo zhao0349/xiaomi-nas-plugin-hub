@@ -79,9 +79,17 @@
       "backend/gallery.py",
       "backend/ledger.py",
       "backend/paths.py",
+      "backend/repair_executor.py",
+      "backend/repair_structured.py",
       "backend/repair_verify.py",
       "backend/service.py",
+      "backend/sync_common.py",
+      "backend/sync_drive.py",
+      "backend/sync_media.py",
+      "backend/sync_notes.py",
       "backend/sync_runner.py",
+      "backend/sync_structured.py",
+      "backend/task_rules.py",
       "backend/task_store.py"
     ]
   },

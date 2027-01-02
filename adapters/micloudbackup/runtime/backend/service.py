@@ -104,21 +104,20 @@ from sms import (
     list_thread_messages,
     sms_thread_fingerprint,
 )
-from sync_runner import (
+from sync_common import (
     MAX_ITEM_ATTEMPTS,
-    SyncRunner,
     _DrivePathClaims,
     _compute_progress_percent,
     _drive_segment_map,
     _has_legacy_shared_paths,
 )
-from task_store import (
+from sync_runner import SyncRunner
+from task_rules import (
     SCHEDULE_SECONDS,
     STRUCTURED_TASK_TYPES,
     VALID_MEDIA_FILTERS,
     VALID_SCHEDULES,
     VALID_TASK_TYPES,
-    TaskStore,
     _HHMM_RE,
     _SAFE_ID_RE,
     _drive_top_folder_in_scope,
@@ -131,6 +130,7 @@ from task_store import (
     _samefile_if_present,
     _task_root_paths,
 )
+from task_store import TaskStore
 
 
 def _safe_load_json(path: Path) -> dict[str, Any]:
