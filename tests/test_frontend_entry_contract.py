@@ -98,8 +98,24 @@ def _run_tsx_inline(node_bin: str, env: dict[str, str], script: str) -> str:
     return proc.stdout
 
 
+def _resolve_unique_repo_entry_rel(test_case: unittest.TestCase, pid: str) -> str:
+    legacy_rel = (
+        "frontend/src/devicemanager-main.tsx"
+        if pid == "devicemanager"
+        else f"frontend/src/entries/{pid}-main.tsx"
+    )
+    adapter_rel = f"adapters/{pid}/frontend/main.tsx"
+    present = [rel for rel in (legacy_rel, adapter_rel) if (REPO_ROOT / rel).is_file()]
+    test_case.assertEqual(
+        len(present),
+        1,
+        f"Plugin {pid} must have exactly one valid frontend entry ({legacy_rel} or {adapter_rel}), found: {present}",
+    )
+    return present[0]
+
+
 class FrontendEntryContractTest(unittest.TestCase):
-    def test_current_entries_and_html_asset_fingerprints_match_disk_artifacts(self) -> None:
+    def test_unique_plugin_entries_and_html_asset_fingerprints_match_disk_artifacts(self) -> None:
         self.assertTrue((REPO_ROOT / "frontend" / "src" / "main.tsx").is_file())
         _assert_html_fingerprints(self, REPO_ROOT / "hub" / "web", HUB_VERSIONED_ASSETS, "index.html")
         _assert_html_fingerprints(
@@ -111,17 +127,7 @@ class FrontendEntryContractTest(unittest.TestCase):
 
         for pid in ALL_PLUGIN_IDS:
             with self.subTest(plugin=pid):
-                legacy_entry = (
-                    REPO_ROOT / "frontend" / "src" / "devicemanager-main.tsx"
-                    if pid == "devicemanager"
-                    else REPO_ROOT / "frontend" / "src" / "entries" / f"{pid}-main.tsx"
-                )
-                adapter_entry = REPO_ROOT / "adapters" / pid / "frontend" / "main.tsx"
-                self.assertTrue(legacy_entry.is_file(), f"Missing current plugin entry: {legacy_entry}")
-                self.assertFalse(
-                    adapter_entry.exists(),
-                    f"Real plugin {pid} should not be migrated ahead of schedule: {adapter_entry}",
-                )
+                _resolve_unique_repo_entry_rel(self, pid)
                 icon_name = "icon.png" if pid == "motrix" else "icon.svg"
                 _assert_html_fingerprints(
                     self,
@@ -201,11 +207,7 @@ console.log(JSON.stringify({{
             self.assertEqual(tuple(payload["webappShellVersioned"]), WEBAPP_SHELL_VERSIONED_ASSETS)
 
             for pid in ALL_PLUGIN_IDS:
-                expected_entry = (
-                    "frontend/src/devicemanager-main.tsx"
-                    if pid == "devicemanager"
-                    else f"frontend/src/entries/{pid}-main.tsx"
-                )
+                expected_entry = _resolve_unique_repo_entry_rel(self, pid)
                 self.assertEqual(payload["repoEntries"][pid], expected_entry)
                 expected_icon = "icon.png" if pid == "motrix" else "icon.svg"
                 self.assertEqual(
