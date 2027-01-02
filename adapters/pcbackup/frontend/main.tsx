@@ -1,5 +1,5 @@
-import { PcBackupWorkbench } from '../workbenches/PcBackupWorkbench';
-import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import { PcBackupWorkbench } from './PcBackupWorkbench';
+import { mountStandaloneWorkbench } from '../../../frontend/src/workbenches/WorkbenchShell';
 
 mountStandaloneWorkbench(
   {

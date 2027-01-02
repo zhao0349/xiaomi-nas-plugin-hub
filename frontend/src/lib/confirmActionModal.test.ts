@@ -576,7 +576,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
       triggerIds: ['webdav-share-stop-btn'],
     },
     {
-      file: 'PcBackupWorkbench.tsx',
+      file: '../../../adapters/pcbackup/frontend/PcBackupWorkbench.tsx',
       modalIds: ['pcbackup-confirm-delete-job-modal'],
       triggerIds: ['pcbackup-delete-${job.id}'],
     },
