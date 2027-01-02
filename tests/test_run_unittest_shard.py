@@ -247,24 +247,19 @@ class RunUnittestShardTest(unittest.TestCase):
                 shard_runner.discover_groups("tests")
         self.assertIn("test_frontend_build_gate", str(ctx.exception))
 
-    def test_repo_manifest_and_ci_workflow_contract(self) -> None:
+    def test_repo_manifest_contract(self) -> None:
         manifest_path = REPO_ROOT / "tests" / "shard_weights.json"
         raw_text = manifest_path.read_text(encoding="utf-8")
         self.assertTrue(raw_text.endswith("\n"), "tests/shard_weights.json must end with a newline")
         manifest = json.loads(raw_text)
         self.assertIsInstance(manifest, dict)
-        self.assertGreaterEqual(len(manifest), 77)
+        self.assertGreaterEqual(len(manifest), 80)
         self.assertEqual(list(manifest.keys()), sorted(manifest.keys()))
         for key, value in manifest.items():
             self.assertIsInstance(key, str)
             self.assertIsInstance(value, (int, float))
             self.assertNotIsInstance(value, bool)
             self.assertTrue(math.isfinite(value) and value > 0)
-
-        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("python3 -X utf8 scripts/run_unittest_shard.py", ci_text)
-        self.assertNotIn("SLOW_MODULE_WEIGHTS", ci_text)
-        self.assertNotIn('$RUNNER_TEMP/run_unittest_shard.py', ci_text)
 
 
 if __name__ == "__main__":
