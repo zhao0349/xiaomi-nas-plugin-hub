@@ -7,7 +7,6 @@ process supervision. The Linux CLI is a protocol client, not a Windows package.
 """
 
 import argparse
-import errno
 import http.client
 import json
 import os
@@ -22,9 +21,9 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 if __package__:
-    from .chromium_cdp import CDPClient, find_chromium_binary
+    from .chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 else:
-    from chromium_cdp import CDPClient, find_chromium_binary
+    from chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 
 
 @contextmanager
@@ -116,22 +115,7 @@ def _stop_chrome(child):
         child.wait(timeout=8)
 
 
-@contextmanager
-def _chrome_profile(work: Path):
-    directory = tempfile.TemporaryDirectory(prefix="chrome-", dir=work)
-    try:
-        yield Path(directory.name)
-    finally:
-        # A Chrome helper can still write between scandir and rmdir after the
-        # browser process has been reaped. Retry only removal of this profile.
-        for delay in (0.05, 0.1, 0.2, None):
-            try:
-                directory.cleanup()
-                break
-            except OSError as exc:
-                if exc.errno != errno.ENOTEMPTY or delay is None:
-                    raise
-                time.sleep(delay)
+_chrome_profile = chrome_profile_dir
 
 
 @contextmanager
