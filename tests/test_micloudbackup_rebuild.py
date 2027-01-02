@@ -21,9 +21,9 @@ from unittest import mock
 from hub.security import DataPoolSandbox
 
 if __package__:
-    from . import _micloud_fixtures as fixture
+    from . import test_micloudbackup_backend as fixture
 else:  # unittest discover -s tests
-    import _micloud_fixtures as fixture
+    import test_micloudbackup_backend as fixture
 
 # The plugin's production modules use a flat import layout. Give the prototype
 # its own module key, consistent with the existing backend fixture loader.

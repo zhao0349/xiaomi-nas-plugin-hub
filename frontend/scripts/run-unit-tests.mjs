@@ -4,9 +4,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..', '..');
-const frontendSrcDir = path.join(repoRoot, 'frontend', 'src');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const repoRoot = path.resolve(__dirname, '..', '..');
 
 function collectTestFiles(dir, results = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -21,11 +21,11 @@ function collectTestFiles(dir, results = []) {
   return results;
 }
 
-function discoverTestFiles() {
-  if (!fs.existsSync(frontendSrcDir)) {
+export function discoverTestFiles(rootDir) {
+  if (!fs.existsSync(rootDir)) {
     return [];
   }
-  return collectTestFiles(frontendSrcDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return collectTestFiles(rootDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 function resolveTsxCli() {
@@ -33,12 +33,11 @@ function resolveTsxCli() {
   return require.resolve('tsx/cli');
 }
 
-function main() {
-  const rawArgs = process.argv.slice(2);
-  const testFiles = discoverTestFiles();
+export function runDiscoveredTsxTests({ rootDir, emptyMessage, signalLabel, rawArgs = process.argv.slice(2) }) {
+  const testFiles = discoverTestFiles(rootDir);
 
   if (testFiles.length === 0) {
-    console.error('No frontend unit test files (*.test.ts) found under frontend/src.');
+    console.error(emptyMessage);
     process.exit(1);
   }
 
@@ -69,10 +68,16 @@ function main() {
     process.exit(1);
   }
   if (result.signal) {
-    console.error(`Frontend unit test runner terminated by signal ${result.signal}.`);
+    console.error(`${signalLabel} terminated by signal ${result.signal}.`);
     process.exit(1);
   }
   process.exit(result.status ?? 1);
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  runDiscoveredTsxTests({
+    rootDir: path.join(repoRoot, 'frontend', 'src'),
+    emptyMessage: 'No frontend unit test files (*.test.ts) found under frontend/src.',
+    signalLabel: 'Frontend unit test runner',
+  });
+}

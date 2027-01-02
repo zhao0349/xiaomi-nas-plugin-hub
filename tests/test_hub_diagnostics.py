@@ -1121,7 +1121,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         import time
 
         from hub import log_utils
-        from tests._micloud_fixtures import auth, mcb_app, service, DataPoolSandbox
+        from tests.test_micloudbackup_backend import auth, mcb_app, service, DataPoolSandbox
 
         private_marker = "SYNTHETIC_NEVER_LOG_VALUE"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1256,7 +1256,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         from urllib.parse import urlsplit
 
         from hub import log_utils
-        from tests._micloud_fixtures import auth
+        from tests.test_micloudbackup_backend import auth
 
         stream = io.StringIO()
         logger = log_utils.configure_service_logger(
@@ -1330,7 +1330,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         from urllib.parse import urlsplit
 
         from hub import log_utils
-        from tests._micloud_fixtures import auth
+        from tests.test_micloudbackup_backend import auth
 
         stream = io.StringIO()
         logger = log_utils.configure_service_logger(

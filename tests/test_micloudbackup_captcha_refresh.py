@@ -14,7 +14,7 @@ from typing import Any
 from unittest import mock
 
 from hub.services import xiaomi_auth
-from tests._micloud_fixtures import auth, mcb_app, service
+from tests.test_micloudbackup_backend import auth, mcb_app, service
 
 
 def _json(payload: dict[str, Any]) -> bytes:

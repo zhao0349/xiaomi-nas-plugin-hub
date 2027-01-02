@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
@@ -46,23 +47,107 @@ from hub.services.cloudsync_service import (
     normalize_cloud_remote_path,
     run_cloudsync_cli,
 )
-from tests._cloudsync_fixtures import (
-    NO_PROXY_OPEN as _NO_PROXY_OPEN,
-    StubCloudGateway,
-    cloudsync_http_client as _http_client,
-    connect_stub as _connect_stub,
-    make_cdn_server,
-    make_combined_cloud_server,
-    make_dual_cloud_server,
-    make_ledger_resume_server,
-    make_qr_pkce_server,
-    make_refresh_server,
-    make_wipe_race_alipan_server,
-    run_capture as _run_capture,
-    wait_until as _wait_until,
-)
-from tests._helpers import MockHTTPResponse, MockHTTPServer, start_test_server
+from tests._helpers import start_test_server
 
+_NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
+def _run_capture(fn: Any, err_box: list[Exception]) -> None:
+    try:
+        fn()
+    except Exception as exc:
+        err_box.append(exc)
+
+
+def _wait_until(pred: Callable[[], bool], timeout: float = 5.0, interval: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return pred()
+
+
+def _send_json_resp(handler: BaseHTTPRequestHandler, status: int, obj: Any) -> None:
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+def _http_client(srv: CloudSyncHTTPServer, provider_id: str = "115sync", user_id: str = "u10001", proxy_token: str = "cs-proxy-tok"):
+    port = srv.server_address[1]
+    hdr_name = f"X-{provider_id.capitalize()}-Session"
+    mtls_hdrs = {
+        "X-Xiaomi-Proxy-Token": proxy_token,
+        "X-Xiaomi-Client-Verify": "SUCCESS",
+        "X-Xiaomi-Client-DN": f"CN=nas.{user_id}.client",
+        "X-Xiaomi-Authenticated-User": user_id,
+    }
+    base = f"http://127.0.0.1:{port}/plugin/{user_id}/{provider_id}"
+    with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/index.html", headers=mtls_hdrs), timeout=5) as resp:
+        csrf_tok, sess_tok = resp.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+    api_hdrs = {**mtls_hdrs, "Content-Type": "application/json", hdr_name: sess_tok, "X-CSRF-Token": csrf_tok}
+
+    def post_json(subpath: str, payload: dict[str, Any] | bytes | None) -> tuple[int, dict[str, Any]]:
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(f"{base}{subpath}", data=raw, headers=api_hdrs, method="POST")
+        try:
+            with _NO_PROXY_OPEN(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            try:
+                return err.code, json.loads(err.read().decode("utf-8"))
+            finally:
+                err.close()
+
+    return base, api_hdrs, post_json
+
+
+class StubCloudGateway:
+    def __init__(self) -> None:
+        self.valid_app_ids: dict[str, str] = {
+            "115-open-884210": "https://qrcode.115.com/scan/884210",
+            "115-open-999111": "https://qrcode.115.com/scan/999111",
+            "aliyun-open-992031": "https://openapi.alipan.com/qr/992031",
+        }
+        self.network_down = False
+        self.next_poll_result: dict[str, Any] = {"status": "pending"}
+        self.health_error: str | None = None
+        self._qr_seq = 0
+
+    def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
+        if self.network_down:
+            raise CloudProviderError("network_error", "暂时无法验证，请重试")
+        if app_id not in self.valid_app_ids:
+            raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+        self._qr_seq += 1
+        return {"qrCodeToken": f"{provider_id}-qr-tok-{self._qr_seq}", "qrUrl": self.valid_app_ids[app_id], "expiresInSec": 300}
+
+    def poll_device_auth(self, provider_id: str, app_id: str, qr_code_token: str) -> dict[str, Any]:
+        if self.network_down:
+            raise CloudProviderError("network_error", "暂时无法连接远端授权服务")
+        return dict(self.next_poll_result)
+
+    def probe_account_health(self, provider_id: str, app_id: str, access_token: str) -> dict[str, Any]:
+        if self.health_error:
+            raise CloudProviderError(self.health_error, "健康探测异常")
+        return {"ok": True}
+
+    def execute_resumable_sync(self, *, resume_offset_bytes: int, progress_callback: Callable[[int, int, bool], bool], **_kw: Any) -> dict[str, Any]:
+        for _ in range(25):
+            if not progress_callback(45, resume_offset_bytes, False):
+                return {"aborted": True, "offsetBytes": resume_offset_bytes}
+            time.sleep(0.02)
+        return {"aborted": True, "offsetBytes": resume_offset_bytes}
+
+
+def _connect_stub(backend: CloudSyncBackend, gw: StubCloudGateway, *, app_id: str = "115-open-884210", account_id: str = "acct-1", account_name: str = "主账号", access_token: str = "tok-1", refresh_token: str = "ref-1") -> dict[str, Any]:
+    backend.verify_and_save_app_id(app_id)
+    gw.next_poll_result = {"status": "authorized", "accountId": account_id, "accountName": account_name, "accessToken": access_token, "refreshToken": refresh_token}
+    return backend.poll_qr_session()
 
 
 class CloudSyncBackendTest(unittest.TestCase):
@@ -131,8 +216,81 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "queries": [],
             }
 
-            srv = make_qr_pkce_server(state).start()
-            srv_u = srv.url
+            class QrAndPkceHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path)
+                    qs = {k: v[0] for k, v in urllib.parse.parse_qs(p.query).items()}
+                    if p.path == "/get/status/":
+                        state["queries"].append(qs)
+                        m = state["m115"]
+                        if m == "waiting_scan":
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 0}})
+                        elif m == "scanned":
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 1}})
+                        elif m == "expired":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40199002, "message": "二维码已过期", "data": {}})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+                    if p.path == "/open/user/info":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"user_id": "u115-strict", "user_name": "115严格扫码"}})
+                        return
+                    if p.path.startswith("/oauth/qrcode/") and p.path.endswith("/status"):
+                        m = state["mali"]
+                        if m == "QRCodeExpired":
+                            _send_json_resp(self, 200, {"status": "QRCodeExpired"})
+                        elif m == "LoginSuccess":
+                            _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-code-ok"})
+                        else:
+                            _send_json_resp(self, 200, {"status": m})
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                    if self.path == "/open/authDeviceCode":
+                        form = urllib.parse.parse_qs(raw)
+                        uid = f"u115-uid-{len(state['c115']) + 1}"
+                        state["c115"][uid] = form.get("code_challenge", [""])[0]
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"uid": uid, "time": 1795000123, "sign": "sig-115", "qrcode": f"https://qrcode.115.com/s/{uid}", "expires_in": 300}})
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        state["ex_calls"] += 1
+                        if state["tok115"] == "biz_error_200":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40101017, "errno": 40101017, "data": {}, "message": "老乡验证失败！", "error": "老乡验证失败！"})
+                            return
+                        form = urllib.parse.parse_qs(raw)
+                        uid, verifier = form.get("uid", [""])[0], form.get("code_verifier", [""])[0]
+                        expect_c = base64.b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii") if verifier else ""
+                        if not verifier or expect_c != state["c115"].get(uid):
+                            _send_json_resp(self, 400, {"state": 0, "code": 40140117, "message": "PKCE mismatch"})
+                            return
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": "tok-115-pkce", "refresh_token": "ref-115-pkce", "expires_in": 7200}})
+                        return
+                    body = json.loads(raw or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        sid = f"ali-sid-{len(state['cali']) + 1}"
+                        state["cali"][sid] = str(body.get("code_challenge") or "")
+                        _send_json_resp(self, 200, {"sid": sid, "qrCodeUrl": f"https://openapi.alipan.com/qr/{sid}", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        ver = str(body.get("code_verifier") or "")
+                        if not ver or ver not in state["cali"].values():
+                            _send_json_resp(self, 400, {"code": "InvalidCodeVerifier"})
+                            return
+                        _send_json_resp(self, 200, {"access_token": "tok-ali-pkce", "refresh_token": "ref-ali-pkce", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "ali-u1", "nick_name": "阿里严格扫码", "default_drive_id": "drv-1"})
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), QrAndPkceHandler)
+            start_test_server(srv)
+            srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
                 with self.subTest("115sync_qr_routes_40101017_and_pkce_restart"):
                     st_115 = root / "pkce-115"
@@ -185,7 +343,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     finally:
                         bali_r.close()
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_two_account_isolation_epoch_fencing_and_dual_level_logout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,14 +516,85 @@ class CloudSyncBackendTest(unittest.TestCase):
             worker_finished_request = threading.Event()
             srv_url_ref: list[str] = [""]
 
-            race_srv = make_wipe_race_alipan_server(
-                blob=blob, blob_sha1=blob_sha1, mode_holder=mode_holder,
-                pre_headers_entered=pre_headers_entered, pre_headers_release=pre_headers_release,
-                mid_stream_entered=mid_stream_entered, mid_stream_release=mid_stream_release,
-                upload_put_entered=upload_put_entered, upload_put_release=upload_put_release,
-                worker_finished_request=worker_finished_request, srv_url_ref=srv_url_ref,
-            ).start()
-            srv_url_ref[0] = race_srv.url
+            class WipeRaceAlipanHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/qrcode/race-sid-1/status":
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "race-code-1"})
+                        return
+                    if parsed.path == "/oss-race/download/file-race-1":
+                        try:
+                            if mode_holder[0] == "block_pre_headers":
+                                pre_headers_entered.set()
+                                pre_headers_release.wait(timeout=5.0)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob)
+                                self.wfile.flush()
+                                return
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(blob)))
+                            self.end_headers()
+                            self.wfile.write(blob[:65536])
+                            self.wfile.flush()
+                            mid_stream_entered.set()
+                            mid_stream_release.wait(timeout=5.0)
+                            try:
+                                self.wfile.write(blob[65536:])
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        finally:
+                            worker_finished_request.set()
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 0:
+                        self.rfile.read(length)
+                    try:
+                        upload_put_entered.set()
+                        upload_put_release.wait(timeout=5.0)
+                        self.send_response(200)
+                        self.send_header("ETag", '"etag-race-1"')
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    finally:
+                        worker_finished_request.set()
+
+                def do_POST(self) -> None:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        _send_json_resp(self, 200, {"sid": "race-sid-1", "qrCodeUrl": "https://example.com/qr", "expires_in": 300})
+                    elif self.path == "/oauth/access_token":
+                        _send_json_resp(self, 200, {"access_token": "race-tok-1", "refresh_token": "race-ref-1", "expires_in": 7200})
+                    elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "race-acct-1", "nick_name": "竞态测试", "default_drive_id": "drv-race"})
+                    elif self.path == "/adrive/v1.0/openFile/get_by_path":
+                        _send_json_resp(self, 200, {"file_id": "fld-race-docs", "type": "folder", "name": "Docs"})
+                    elif self.path == "/adrive/v1.0/openFile/list":
+                        _send_json_resp(self, 200, {"items": [{"file_id": "file-race-1", "parent_file_id": "fld-race-docs", "name": "delayed-stream.bin", "type": "file", "size": len(blob), "content_hash": blob_sha1, "content_hash_name": "sha1"}], "next_marker": ""})
+                    elif self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        _send_json_resp(self, 200, {"url": f"{srv_url_ref[0]}/oss-race/download/file-race-1"})
+                    elif self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            _send_json_resp(self, 200, {"file_id": "fld-race-up", "type": "folder"})
+                        else:
+                            parts = [{"part_number": p["part_number"], "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}"} for p in body.get("part_info_list") or []]
+                            _send_json_resp(self, 200, {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts})
+                    else:
+                        _send_json_resp(self, 404, {"code": "NotFound"})
+
+            race_srv = ThreadingHTTPServer(("127.0.0.1", 0), WipeRaceAlipanHandler)
+            srv_url_ref[0] = f"http://127.0.0.1:{race_srv.server_address[1]}"
+            start_test_server(race_srv)
 
             def _new_backend(sub_name: str) -> tuple[CloudSyncBackend, Path]:
                 st_d = root / sub_name
@@ -456,7 +686,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 pre_headers_release.set()
                 mid_stream_release.set()
                 upload_put_release.set()
-                race_srv.stop()
+                race_srv.shutdown()
+                race_srv.server_close()
 
     def test_normalize_cloud_remote_path_spaces_and_whitespace_rejection(self) -> None:
         self.assertEqual((normalize_cloud_remote_path("/Photos "), normalize_cloud_remote_path("/ Photos/Sub ")), ("/Photos ", "/ Photos/Sub "))
@@ -493,8 +724,142 @@ class CloudSyncBackendTest(unittest.TestCase):
             }
             blobs = {"fid-chunjie": chunjie_b, "fid-yuandan": yuandan_b, "fid-slash": slash_b, "fid-under": under_b, "fid-json": json_doc, "lead": lead_b, "plain": plain_b}
 
-            srv = make_combined_cloud_server(st, blobs, lead_b=lead_b, plain_b=plain_b, slash_b=slash_b, json_doc=json_doc).start()
-            st["url"] = srv.url
+            class CombinedCloudHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_PUT(self) -> None:
+                    data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    if self.path.startswith("/upload/"):
+                        uid = self.path.rsplit("/", 1)[-1]
+                        if uid in st["pending_up"]:
+                            st["pending_up"][uid]["buf"].extend(data)
+                    self.send_response(200); self.send_header("ETag", '"etag&<1>"'); self.send_header("Content-Length", "0"); self.end_headers()
+
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(p.query)
+                    if p.path == "/oauth/qrcode/ali-s/status":
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-c"}); return
+                    if p.path.startswith("/cdn/"):
+                        fid = p.path.rsplit("/", 1)[-1]
+                        blob = blobs[fid]
+                        rng = self.headers.get("Range", "")
+                        st["range_by_fid"].setdefault(fid, []).append(rng)
+                        start = int(rng.split("=", 1)[1].split("-", 1)[0]) if rng.startswith("bytes=") else 0
+                        pay = blob[start:]
+                        self.send_response(206 if start > 0 else 200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(pay)))
+                        if start > 0:
+                            self.send_header("Content-Range", f"bytes {start}-{len(blob) - 1}/{len(blob)}")
+                        self.end_headers()
+                        if fid == "fid-chunjie" and st["pause_cj"]:
+                            st["pause_cj"] = False
+                            self.wfile.write(pay[:65536]); self.wfile.flush()
+                            st["mid_ent"].set(); st["mid_rel"].wait(timeout=5.0); return
+                        self.wfile.write(pay); return
+                    if p.path == "/open/upload/get_token":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"endpoint": st["url"], "AccessKeyId": "ak", "AccessKeySecret": "sk", "SecurityToken": "sts"}}); return
+                    if p.path == "/open/ufile/files":
+                        if st["bad_int"]:
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": "not-an-int", "data": []}); return
+                        cid, off, m = (qs.get("cid") or ["0"])[0], int((qs.get("offset") or ["0"])[0]), st["115_mode"]
+                        if cid == "0":
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 1, "data": [{"fn": "Root", "fc": "0", "fid": "cid-r"}]}); return
+                        if cid == "d1":
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 0, "data": []}); return
+                        if m == "spaces":
+                            items = [{"fn": " report.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": hashlib.sha1(lead_b).hexdigest()}, {"fn": "report.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 4, "sha1": hashlib.sha1(plain_b).hexdigest()}]
+                        elif m == "dup":
+                            items = [{"fn": "dup.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": hashlib.sha1(lead_b).hexdigest()}, {"fn": "dup.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 4, "sha1": hashlib.sha1(plain_b).hexdigest()}]
+                        elif m == "fld_vs_file":
+                            items = [{"fn": "docs", "fc": "0", "fid": "d1"}, {"fn": "docs", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": hashlib.sha1(lead_b).hexdigest()}]
+                        elif m in ("bad_count", "empty_zero"):
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": st["115_count"], "data": []}); return
+                        elif m == "trunc":
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 3, "data": ([{"fn": "a.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 10}, {"fn": "b.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 10}] if off == 0 else [])}); return
+                        elif m == "bad_entry":
+                            items = [st["bad_item"]]
+                        else:
+                            items = [{"fid": "cid-1", "fn": "Up", "fc": "0"}]
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "count": len(items), "data": items}); return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    if self.path.startswith("/open/upload/init"):
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"status": 1, "bucket": "bkt", "object": "obj/test.bin", "pick_code": "pc-1", "callback": {"callback": "{}", "callback_var": "{}"}}}); return
+                    if "uploads" in self.path:
+                        xml = b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                        self.send_response(200); self.send_header("Content-Type", "application/xml"); self.send_header("Content-Length", str(len(xml))); self.end_headers(); self.wfile.write(xml); return
+                    if "uploadId=up-1" in self.path:
+                        st["xml_bodies"].append(raw)
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "fid-1"}}); return
+                    if self.path == "/open/folder/get_info":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-r"}}); return
+                    if self.path == "/open/ufile/downurl":
+                        suf = "lead" if "pc1" in raw.decode("utf-8") else "plain"
+                        fid = "f1" if suf == "lead" else "f2"
+                        sh = hashlib.sha1(lead_b if suf == "lead" else plain_b).hexdigest()
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {fid: {"url": f"{st['url']}/cdn/{suf}", "sha1": sh}}}); return
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        _send_json_resp(self, 200, {"sid": "ali-s", "qrCodeUrl": "https://openapi.alipan.com/qr/s", "expires_in": 300})
+                    elif self.path == "/oauth/access_token":
+                        _send_json_resp(self, 200, {"access_token": "ali-t", "refresh_token": "ali-r", "expires_in": 7200})
+                    elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "ali-owner", "nick_name": "Combined", "default_drive_id": "drv-1"})
+                    elif self.path == "/adrive/v1.0/openFile/get_by_path":
+                        _send_json_resp(self, 200, {"file_id": "ali-root", "type": "folder"})
+                    elif self.path == "/adrive/v1.0/openFile/list":
+                        pid, m = body.get("parent_file_id"), st["ali_mode"]
+                        if m == "cjk":
+                            if pid == "ali-root":
+                                _send_json_resp(self, 200, {"items": list(st["cjk_items"]), "next_marker": ""})
+                            elif pid == "fld-sub-a":
+                                _send_json_resp(self, 200, {"items": [{"file_id": "fid-slash", "name": "b.bin", "type": "file", "size": len(slash_b)}], "next_marker": ""})
+                            else:
+                                _send_json_resp(self, 200, {"items": [], "next_marker": ""})
+                        elif m == "json":
+                            _send_json_resp(self, 200, {"items": [{"file_id": "fid-json", "name": "draft.json", "type": "file", "size": len(json_doc), "content_hash_name": "sha1", "content_hash": hashlib.sha1(json_doc).hexdigest()}], "next_marker": ""})
+                        elif m == "autorename":
+                            _send_json_resp(self, 200, {"items": [{"file_id": "dir-sync", "name": "Sync", "type": "folder"}], "next_marker": ""} if pid == "root" else {"items": list(st["remote_files"]), "next_marker": ""})
+                        elif m == "spaces":
+                            _send_json_resp(self, 200, {"items": [{"name": " report.txt", "file_id": "af1", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": hashlib.sha1(lead_b).hexdigest()}, {"name": "report.txt", "file_id": "af2", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": hashlib.sha1(plain_b).hexdigest()}], "next_marker": ""})
+                        elif m == "dup":
+                            _send_json_resp(self, 200, {"items": [{"name": "dup.txt", "file_id": "af1", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": hashlib.sha1(lead_b).hexdigest()}, {"name": "dup.txt", "file_id": "af2", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": hashlib.sha1(plain_b).hexdigest()}], "next_marker": ""})
+                        elif m == "bad_entry":
+                            _send_json_resp(self, 200, {"items": [st["bad_item"]], "next_marker": ""})
+                    elif self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = str(body.get("file_id") or "")
+                        suf = "lead" if fid == "af1" else ("plain" if fid == "af2" else fid)
+                        _send_json_resp(self, 200, {"url": f"{st['url']}/cdn/{suf}"})
+                    elif self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            _send_json_resp(self, 200, {"file_id": "dir-sync", "file_name": body.get("name")}); return
+                        req_n = str(body.get("name") or "notes.txt")
+                        exist = {f["name"] for f in st["remote_files"]}
+                        act_n = req_n
+                        if act_n in exist and body.get("check_name_mode") == "auto_rename":
+                            stem, dot, ext = req_n.partition("."); n = 1
+                            while act_n in exist:
+                                act_n = f"{stem} ({n}){dot}{ext}"; n += 1
+                        fid = f"fid-{len(st['remote_files']) + len(st['pending_up']) + 1}"
+                        uid = f"up-{fid}"
+                        st["pending_up"][uid] = {"file_id": fid, "name": act_n, "size": int(body.get("size") or 0), "sha1": str(body.get("content_hash") or "").upper(), "buf": bytearray()}
+                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "file_name": act_n, "rapid_upload": False, "part_info_list": [{"part_number": 1, "upload_url": f"{st['url']}/upload/{uid}"}]})
+                    elif self.path == "/adrive/v1.0/openFile/complete":
+                        meta = st["pending_up"].pop(str(body.get("upload_id") or ""))
+                        entry = {"file_id": meta["file_id"], "name": meta["name"], "type": "file", "size": meta["size"], "content_hash_name": "sha1", "content_hash": meta["sha1"]}
+                        st["remote_files"].append(entry)
+                        _send_json_resp(self, 200, entry)
+                    else:
+                        _send_json_resp(self, 404, {"code": "NotFound"})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), CombinedCloudHandler)
+            st["url"] = f"http://127.0.0.1:{srv.server_address[1]}"
+            start_test_server(srv)
             try:
                 gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": st["url"], "115sync": st["url"]})
                 a115 = Open115TransferAdapter(api_base=st["url"], timeout_sec=4.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)
@@ -614,7 +979,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertEqual(a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard), {"completed": True, "transferredBytes": 0})
                     self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g), {})
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_token_auto_refresh_and_concurrent_single_use_serialization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -631,8 +997,82 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "gate_ent": threading.Event(), "gate_rel": threading.Event(), "use_gate": False,
             }
 
-            srv = make_refresh_server(s).start()
-            srv_u = srv.url
+            class RefreshHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path).path
+                    if p == "/get/status/":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                    elif p == "/open/user/info":
+                        if self.headers.get("Authorization") != f"Bearer {s['acc115']}":
+                            _send_json_resp(self, 401, {"state": 0, "code": 40140125, "message": "expired"})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"user_id": "u115-r", "user_name": "115续期"}})
+                    elif p.startswith("/oauth/qrcode/") and p.endswith("/status"):
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-c"})
+                    else:
+                        _send_json_resp(self, 404, {})
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                    if self.path == "/open/authDeviceCode":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"uid": "u115-r-qr", "time": 1, "sign": "s", "qrcode": "https://qrcode.115.com/r", "expires_in": 300}})
+                    elif self.path == "/open/deviceCodeToToken":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}})
+                    elif self.path == "/open/refreshToken":
+                        got = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}.get("refresh_token", "")
+                        s["calls115"].append(got)
+                        if not s["allow115"] or got != s["ref115"]:
+                            _send_json_resp(self, 200, {"state": 0, "code": 40140116, "message": "expired", "data": {}})
+                        else:
+                            s["acc115"], s["ref115"] = "115-t2", "115-r2"
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}})
+                    elif self.path in ("/open/folder/get_info", "/open/upload/init"):
+                        if self.headers.get("Authorization") != f"Bearer {s['acc115']}":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40140125, "message": "expired"})
+                        elif self.path == "/open/folder/get_info":
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-r"}})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                    else:
+                        body = json.loads(raw or "{}")
+                        if self.path == "/oauth/authorize/qrcode":
+                            _send_json_resp(self, 200, {"sid": "ali-r-s", "qrCodeUrl": "https://openapi.alipan.com/qr/r", "expires_in": 300})
+                        elif self.path == "/oauth/access_token":
+                            if body.get("grant_type") == "refresh_token":
+                                rt = str(body.get("refresh_token") or "")
+                                s["ali_calls"].append(rt)
+                                if s["ali_outage"]:
+                                    _send_json_resp(self, 503, {"message": "down"}); return
+                                if rt in s["consumed_ali"] or rt != "ali-r1":
+                                    _send_json_resp(self, 401, {"code": "AccessTokenInvalid", "message": "replayed"}); return
+                                s["consumed_ali"].add(rt)
+                                if s["use_gate"]:
+                                    s["gate_ent"].set(); s["gate_rel"].wait(timeout=4.0)
+                                s["accali"] = "ali-t2"
+                                _send_json_resp(self, 200, {"access_token": "ali-t2", "refresh_token": "ali-r2", "expires_in": 7200})
+                            else:
+                                _send_json_resp(self, 200, {"access_token": s["accali"], "refresh_token": "ali-r1", "expires_in": 7200})
+                        elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                            if self.headers.get("Authorization") != f"Bearer {s['accali']}":
+                                _send_json_resp(self, 401, {"code": "AccessTokenInvalid"})
+                            else:
+                                _send_json_resp(self, 200, {"user_id": "uali-r", "nick_name": "阿里续期", "default_drive_id": "drv-r"})
+                        elif self.path == "/adrive/v1.0/openFile/create":
+                            if self.headers.get("Authorization") != f"Bearer {s['accali']}":
+                                _send_json_resp(self, 401, {"code": "AccessTokenInvalid"})
+                            elif body.get("type") == "folder":
+                                _send_json_resp(self, 200, {"file_id": "fld-r", "type": "folder"})
+                            else:
+                                _send_json_resp(self, 200, {"file_id": "fid-r", "rapid_upload": True})
+                        else:
+                            _send_json_resp(self, 404, {})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RefreshHandler)
+            srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
+            start_test_server(srv)
             try:
                 with self.subTest("115_auto_refresh_and_revoked_scheduler_stop"):
                     b115 = CloudSyncBackend(provider_id="115sync", state_dir=root / "r115", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.04)
@@ -677,7 +1117,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                         s["gate_rel"].set()
                         bali.close()
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_rotating_refresh_token_persist_failure_survival(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -802,8 +1243,46 @@ class CloudSyncBackendTest(unittest.TestCase):
             mode, mid_ent, rel_st, srv_u = ["fast"], threading.Event(), threading.Event(), [""]
             ranges: list[str] = []
 
-            srv = make_cdn_server(get_act_f=lambda: act_f, mode=mode, ranges=ranges, mid_ent=mid_ent, rel_st=rel_st, srv_u=srv_u).start()
-            srv_u[0] = srv.url
+            class CdnHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path).path
+                    if p == "/open/ufile/files":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "count": 1, "data": [{"fid": "fb", "fc": "1", "fn": act_f["name"], "fs": len(act_f["pay"]), "pc": "pc1", "sha1": act_f["sha1"], "fta": "1"}]})
+                    elif p == "/cdn/big":
+                        data = act_f["pay"]; rng = self.headers.get("Range", ""); ranges.append(rng)
+                        st_off = int(rng.split("=", 1)[1].split("-", 1)[0]) if rng.startswith("bytes=") else 0
+                        sl = data[st_off:]
+                        self.send_response(206 if st_off > 0 else 200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(len(sl)))
+                        if st_off > 0:
+                            self.send_header("Content-Range", f"bytes {st_off}-{len(data)-1}/{len(data)}")
+                        self.end_headers()
+                        if mode[0] == "fast":
+                            self.wfile.write(sl); return
+                        sent = 0
+                        while sent < len(sl):
+                            try:
+                                self.wfile.write(sl[sent : sent + 65536]); self.wfile.flush()
+                            except OSError:
+                                break
+                            sent += 65536
+                            if sent >= 512 * 1024:
+                                mid_ent.set(); rel_st.wait(timeout=3.0); time.sleep(0.02)
+                    else:
+                        _send_json_resp(self, 404, {})
+
+                def do_POST(self) -> None:
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    if self.path == "/open/folder/get_info":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-b"}})
+                    elif self.path == "/open/ufile/downurl":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"fb": {"file_name": act_f["name"], "file_size": len(act_f["pay"]), "pick_code": "pc1", "sha1": act_f["sha1"], "url": {"url": f"{srv_u[0]}/cdn/big"}}}})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+            srv_u[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+            start_test_server(srv)
             gw_h = RealHttpCloudProviderGateway(timeout_sec=3.0, api_base_overrides={"115sync": srv_u[0]})
             co_st = root / "co-st"
             b = CloudSyncBackend(provider_id="115sync", state_dir=co_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_h, start_workers=True, scheduler_poll_sec=60.0)
@@ -850,7 +1329,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     finally:
                         br.close()
             finally:
-                rel_st.set(); b.close(); srv.stop()
+                rel_st.set(); b.close(); srv.shutdown(); srv.server_close()
 
     def test_sharded_transfer_ledger_over_1mib_and_size_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -925,12 +1404,75 @@ class CloudSyncBackendTest(unittest.TestCase):
             dl_f1, dl_f2, fail_dl2 = b"GOOD_001", b"GOOD_002", [True]
             dl_s1, dl_s2 = hashlib.sha1(dl_f1).hexdigest(), hashlib.sha1(dl_f2).hexdigest()
 
-            srv = make_ledger_resume_server(
-                long_drv=long_drv, long_fld=long_fld, sub2=sub2, dl_f1=dl_f1, dl_f2=dl_f2, dl_s1=dl_s1, dl_s2=dl_s2,
-                fail_dl2=fail_dl2, up_names=up_names, up_blobs=up_blobs, up_bufs=up_bufs, up_n=up_n, up_p=up_p,
-                lg_by_p=lg_by_p, tail_ent=tail_ent, tail_rel=tail_rel, block_tail=block_tail, seq=seq, srv_u=srv_u,
-            ).start()
-            srv_u[0] = srv.url
+            class LedgerAndResumeHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_PUT(self) -> None:
+                    chunk = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    _, _, _, uid, ps = urllib.parse.urlsplit(self.path).path.split("/", 4)
+                    up_bufs.setdefault(uid, {})[int(ps)] = chunk
+                    self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+
+                def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/lg-s/status":
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "lg-c"})
+                    elif self.path.startswith("/open/ufile/files"):
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "count": 2, "data": [{"fid": "115-f1", "fn": "a.bin", "fc": "1", "fs": 8, "pc": "pc1", "sha1": dl_s1.upper()}, {"fid": "115-f2", "fn": "b.bin", "fc": "1", "fs": 8, "pc": "pc2", "sha1": dl_s2.upper()}]})
+                    elif self.path in ("/cdn/f1", "/cdn/f2"):
+                        if self.path == "/cdn/f2" and fail_dl2[0]:
+                            self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers(); return
+                        p_bytes = dl_f1 if self.path == "/cdn/f1" else dl_f2
+                        self.send_response(200); self.send_header("Content-Length", str(len(p_bytes))); self.end_headers(); self.wfile.write(p_bytes)
+                    else:
+                        _send_json_resp(self, 404, {})
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                    if self.path == "/open/folder/get_info":
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-dl"}}); return
+                    if self.path == "/open/ufile/downurl":
+                        p1 = "pc1" in raw; fid = "115-f1" if p1 else "115-f2"; sh = dl_s1 if p1 else dl_s2
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {fid: {"url": {"url": f"{srv_u[0]}/cdn/{'f1' if p1 else 'f2'}"}, "sha1": sh}}}); return
+                    body = json.loads(raw or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        _send_json_resp(self, 200, {"sid": "lg-s", "qrCodeUrl": "https://openapi.alipan.com/qr/lg", "expires_in": 300})
+                    elif self.path == "/oauth/access_token":
+                        _send_json_resp(self, 200, {"access_token": "lg-tok", "refresh_token": "lg-ref", "expires_in": 7200})
+                    elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "lg-owner", "nick_name": "LG", "default_drive_id": long_drv})
+                    elif self.path == "/adrive/v1.0/openFile/get_by_path":
+                        _send_json_resp(self, 200, {"file_id": "ali-dir", "type": "folder"})
+                    elif self.path == "/adrive/v1.0/openFile/list":
+                        pid = str(body.get("parent_file_id") or "")
+                        if pid in ("ali-dir", "root"):
+                            _send_json_resp(self, 200, {"items": [{"file_id": "af1", "name": "a.bin", "type": "file", "size": 8, "content_hash_name": "sha1", "content_hash": dl_s1.upper()}, {"file_id": "af2", "name": "b.bin", "type": "file", "size": 8, "content_hash_name": "sha1", "content_hash": dl_s2.upper()}], "next_marker": ""})
+                        else:
+                            items = lg_by_p.get(pid, []); off = int(body.get("marker") or "0"); lim = int(body.get("limit") or 200)
+                            _send_json_resp(self, 200, {"items": items[off : off + lim], "next_marker": str(off + lim) if off + lim < len(items) else ""})
+                    elif self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        _send_json_resp(self, 200, {"url": f"{srv_u[0]}/cdn/{'f1' if body.get('file_id') == 'af1' else 'f2'}"})
+                    elif self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            _send_json_resp(self, 200, {"file_id": f"fld-{body.get('name')}" if body.get("name") != sub2 else long_fld, "type": "folder"}); return
+                        fn = str(body.get("name") or "")
+                        if fn == "zzz-tail.arw" and block_tail[0]:
+                            block_tail[0] = False; tail_ent.set(); tail_rel.wait(timeout=5.0)
+                        seq[0] += 1; fid, uid = f"f-{seq[0]}", f"u-{seq[0]}"
+                        up_n[uid], up_p[uid] = fn, str(body.get("parent_file_id") or "")
+                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": [{"part_number": p["part_number"], "upload_url": f"{srv_u[0]}/oss-lg/up/{uid}/{p['part_number']}"} for p in body.get("part_info_list", [])]})
+                    elif self.path == "/adrive/v1.0/openFile/complete":
+                        uid = str(body.get("upload_id") or ""); fn = up_n[uid]
+                        blob = b"".join(v for _, v in sorted(up_bufs[uid].items()))
+                        up_names.append(fn); up_blobs[fn] = blob
+                        lg_by_p.setdefault(up_p[uid], []).append({"file_id": str(body["file_id"]), "parent_file_id": up_p[uid], "name": fn, "type": "file", "size": len(blob), "content_hash_name": "sha1", "content_hash": hashlib.sha1(blob).hexdigest()})
+                        _send_json_resp(self, 200, {"file_id": body["file_id"], "name": fn})
+                    else:
+                        _send_json_resp(self, 404, {})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), LedgerAndResumeHandler)
+            srv_u[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+            start_test_server(srv)
             lg_st = root / "lg-ali-st"
             gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u[0], "115sync": srv_u[0]})
             try:
@@ -977,7 +1519,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")["completed"])
                         self.assertEqual(((dd / "a.bin").read_bytes(), (dd / "b.bin").read_bytes()), (dl_f1, dl_f2))
             finally:
-                tail_rel.set(); srv.stop()
+                tail_rel.set(); srv.shutdown(); srv.server_close()
 
     def test_restart_recovers_zombie_transfers_and_ticks_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1265,17 +1807,25 @@ class CloudSyncBackendTest(unittest.TestCase):
     def test_control_plane_redirect_ssrf_blocked(self) -> None:
         hits: list[str] = []
 
-        def _hit(req: Any) -> MockHTTPResponse:
-            hits.append(req.raw_path)
-            return MockHTTPResponse(200, b"")
+        class SecretH(BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None: return
+            def do_GET(self) -> None: hits.append(self.path); self.send_response(200); self.end_headers()
+            def do_POST(self) -> None: hits.append(self.path); self.send_response(200); self.end_headers()
 
-        sec_srv = MockHTTPServer({}, fallback=_hit).start()
-        red_srv = MockHTTPServer(
-            {},
-            fallback=lambda _r: MockHTTPResponse(302, b"", headers={"Location": f"{sec_srv.url}/pwn"}),
-        ).start()
+        sec_srv = ThreadingHTTPServer(("127.0.0.1", 0), SecretH)
+
+        class RedirH(BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None: return
+            def do_GET(self) -> None:
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{sec_srv.server_address[1]}/pwn"); self.send_header("Content-Length", "0"); self.end_headers()
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0)); self.do_GET()
+
+        red_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirH)
+        start_test_server(sec_srv)
+        start_test_server(red_srv)
         try:
-            cb = red_srv.url
+            cb = f"http://127.0.0.1:{red_srv.server_address[1]}"
             with self.assertRaises(CloudProviderError):
                 Open115TransferAdapter(api_base=cb, timeout_sec=2.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)._request_115("GET", "/open/user/info", "t")
             with self.assertRaises(CloudProviderError):
@@ -1285,8 +1835,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 gw_c.verify_and_start_device_auth("115sync", "app-1")
             self.assertEqual(hits, [])
         finally:
-            red_srv.stop()
-            sec_srv.stop()
+            red_srv.shutdown(); red_srv.server_close()
+            sec_srv.shutdown(); sec_srv.server_close()
 
     def test_existing_task_migration_and_in_place_update_with_checkpoint_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1537,9 +2087,20 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertLess(time.monotonic() - t1, 0.6)
 
             # 3. Download streaming pacing at 128 KB/s
-            srv = MockHTTPServer({("GET", "/file.bin"): payload}).start()
+            class _DlHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _DlHandler)
+            start_test_server(srv)
             try:
-                dl_url = f"{srv.url}/file.bin"
+                dl_url = f"http://127.0.0.1:{srv.server_address[1]}/file.bin"
                 dest_dir = root / "dl_dest"
                 dest_dir.mkdir()
                 dest_file = dest_dir / "file.bin"
@@ -1562,14 +2123,15 @@ class CloudSyncBackendTest(unittest.TestCase):
                     progress_callback=lambda *_a: True,
                     map_http_error=RealHttpCloudProviderGateway._map_http_error,
                     io_guard=guard_dl,
-                    allowed_origins=frozenset({("http", "127.0.0.1", srv.port)}),
+                    allowed_origins=frozenset({("http", "127.0.0.1", srv.server_address[1])}),
                 )
                 elapsed_dl = time.monotonic() - t2
                 self.assertIsNone(dl_res)
                 self.assertEqual(dest_file.read_bytes(), payload)
                 self.assertGreaterEqual(elapsed_dl, 0.30)
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_filters_history_pagination_and_bidirectional_conflicts_both_providers(self) -> None:
         """End-to-end test for exclusion filters, transfer history, and bidirectional sync on 115 & Aliyun."""
@@ -1626,12 +2188,229 @@ class CloudSyncBackendTest(unittest.TestCase):
                     folder_id_to_prefix[fid] = prefix
                     return fid
 
-                srv = make_dual_cloud_server(
-                    cloud_lock=cloud_lock, cloud_files=cloud_files, folder_id_to_prefix=folder_id_to_prefix,
-                    up_pending=up_pending, seq=seq, srv_url=srv_url, cloud_children=_cloud_children,
-                    ensure_folder_id=_ensure_folder_id, put_cloud=_put_cloud,
-                ).start()
-                srv_url[0] = srv.url
+                class _DualCloudHandler(BaseHTTPRequestHandler):
+                    def log_message(self, *_a: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        if parsed.path.startswith("/cdn/"):
+                            fid = parsed.path.rsplit("/", 1)[-1]
+                            with cloud_lock:
+                                target = next((m for m in cloud_files.values() if m["fid"] == fid), None)
+                            if not target:
+                                self.send_response(404); self.end_headers(); return
+                            data = target["content"]
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                        if parsed.path == "/open/user/info":
+                            _send_json_resp(self, 200, {"state": True, "data": {"user_id": "u-115", "user_name": "U115"}})
+                            return
+                        if parsed.path == "/open/folder/get_info":
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root", "file_name": "CloudRoot", "file_category": "0"}})
+                            return
+                        if parsed.path == "/open/ufile/files":
+                            cid = (qs.get("cid") or ["sync-root"])[0]
+                            prefix = folder_id_to_prefix.get(cid, "")
+                            dirs, files = _cloud_children(prefix)
+                            rows: list[dict[str, Any]] = []
+                            for d in dirs:
+                                sub_p = f"{prefix}/{d}" if prefix else d
+                                rows.append({"fid": _ensure_folder_id(sub_p), "fn": d, "fc": "0", "fs": 0})
+                            for name, meta in files:
+                                rows.append({
+                                    "fid": meta["fid"],
+                                    "fn": name,
+                                    "fc": "1",
+                                    "fs": len(meta["content"]),
+                                    "sha1": hashlib.sha1(meta["content"]).hexdigest().upper(),
+                                    "pc": f"pc-{meta['fid']}",
+                                    "upt": meta["mtime"],
+                                })
+                            _send_json_resp(self, 200, {"state": True, "count": len(rows), "data": rows})
+                            return
+                        if parsed.path == "/open/upload/get_token":
+                            _send_json_resp(self, 200, {
+                                "state": True,
+                                "data": {
+                                    "endpoint": srv_url[0],
+                                    "AccessKeyId": "ak",
+                                    "AccessKeySecret": "sk",
+                                    "SecurityToken": "st",
+                                },
+                            })
+                            return
+                        _send_json_resp(self, 404, {})
+
+                    def do_PUT(self) -> None:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        data = self.rfile.read(n)
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        if parsed.path.startswith("/bkt/"):
+                            obj_key = urllib.parse.unquote(parsed.path[len("/bkt/") :])
+                            info = up_pending.setdefault(obj_key, {"rel": obj_key, "parts": {}})
+                            if "partNumber" in qs or "uploadId" in qs:
+                                pno = int((qs.get("partNumber") or ["1"])[0])
+                                info.setdefault("parts", {})[pno] = data
+                                self.send_response(200)
+                                self.send_header("ETag", f'"e{pno}"')
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
+                            fid = _put_cloud(info.get("rel", obj_key), data, int(time.time()))
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": fid}})
+                            return
+                        if parsed.path.startswith("/ali-oss/"):
+                            parts = parsed.path.split("/")
+                            uid = parts[2]
+                            pno = int(parts[3])
+                            up_pending.setdefault(uid, {}).setdefault("parts", {})[pno] = data
+                            self.send_response(200)
+                            self.send_header("ETag", f'"p{pno}"')
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        self.send_response(404); self.end_headers()
+
+                    def do_POST(self) -> None:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        raw = self.rfile.read(n)
+                        parsed = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        # 115 OSS multipart initiate (?uploads) and complete (?uploadId=)
+                        if parsed.path.startswith("/bkt/"):
+                            obj_key = urllib.parse.unquote(parsed.path[len("/bkt/") :])
+                            if "uploads" in parsed.query and "uploadId" not in qs:
+                                xml_body = f"<InitiateMultipartUploadResult><UploadId>up-{seq[0]}</UploadId></InitiateMultipartUploadResult>".encode("utf-8")
+                                seq[0] += 1
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/xml")
+                                self.send_header("Content-Length", str(len(xml_body)))
+                                self.end_headers()
+                                self.wfile.write(xml_body)
+                                return
+                            info = up_pending.get(obj_key, {})
+                            rel = info.get("rel", obj_key)
+                            parts_map = info.get("parts", {})
+                            blob = b"".join(v for _, v in sorted(parts_map.items()))
+                            fid = _put_cloud(rel, blob, int(time.time()))
+                            _send_json_resp(self, 200, {"state": True, "data": {"file_id": fid}})
+                            return
+                        # Form-encoded 115 endpoints
+                        if parsed.path.startswith("/open/"):
+                            form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8", errors="replace")).items()}
+                            if parsed.path == "/open/folder/get_info":
+                                _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root", "file_name": "CloudRoot", "file_category": "0"}})
+                                return
+                            if parsed.path == "/open/folder/add":
+                                parent_p = folder_id_to_prefix.get(form.get("pid", "sync-root"), "")
+                                name = form.get("file_name", "")
+                                if form.get("pid") in ("0", "root") and name == "CloudRoot":
+                                    _send_json_resp(self, 200, {"state": True, "data": {"file_id": "sync-root"}})
+                                    return
+                                sub_p = f"{parent_p}/{name}" if parent_p else name
+                                _send_json_resp(self, 200, {"state": True, "data": {"file_id": _ensure_folder_id(sub_p)}})
+                                return
+                            if parsed.path == "/open/ufile/downurl":
+                                pc = form.get("pick_code", "")
+                                fid = pc[3:] if pc.startswith("pc-") else pc
+                                _send_json_resp(self, 200, {"state": True, "data": {fid: {"url": {"url": f"{srv_url[0]}/cdn/{fid}"}}}})
+                                return
+                            if parsed.path == "/open/upload/init":
+                                target = form.get("target", "U_1_sync-root")
+                                cid = target.split("_", 2)[-1]
+                                parent_p = folder_id_to_prefix.get(cid, "")
+                                fname = form.get("file_name", "")
+                                rel = f"{parent_p}/{fname}" if parent_p else fname
+                                obj_key = f"obj-{seq[0]}-{rel}"
+                                seq[0] += 1
+                                up_pending[obj_key] = {"rel": rel, "parts": {}}
+                                _send_json_resp(self, 200, {
+                                    "state": True,
+                                    "data": {
+                                        "status": 1,
+                                        "bucket": "bkt",
+                                        "object": obj_key,
+                                        "callback": {"callback": "cb", "callback_var": "cv"},
+                                    },
+                                })
+                                return
+                            _send_json_resp(self, 404, {})
+                            return
+                        # JSON Aliyun endpoints
+                        body = json.loads(raw.decode("utf-8")) if raw else {}
+                        if parsed.path == "/adrive/v1.0/user/getDriveInfo":
+                            _send_json_resp(self, 200, {"user_id": "u-ali", "nick_name": "UAli", "default_drive_id": "drv-1"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/get_by_path":
+                            _send_json_resp(self, 200, {"file_id": "sync-root", "type": "folder"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/list":
+                            pid = str(body.get("parent_file_id") or "sync-root")
+                            prefix = folder_id_to_prefix.get(pid, "")
+                            dirs, files = _cloud_children(prefix)
+                            items: list[dict[str, Any]] = []
+                            for d in dirs:
+                                sub_p = f"{prefix}/{d}" if prefix else d
+                                items.append({"file_id": _ensure_folder_id(sub_p), "name": d, "type": "folder", "size": 0})
+                            for name, meta in files:
+                                items.append({
+                                    "file_id": meta["fid"],
+                                    "name": name,
+                                    "type": "file",
+                                    "size": len(meta["content"]),
+                                    "content_hash_name": "sha1",
+                                    "content_hash": hashlib.sha1(meta["content"]).hexdigest().upper(),
+                                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta["mtime"])),
+                                })
+                            _send_json_resp(self, 200, {"items": items, "next_marker": ""})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                            fid = str(body.get("file_id") or "")
+                            _send_json_resp(self, 200, {"url": f"{srv_url[0]}/cdn/{fid}"})
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/create":
+                            parent_id = str(body.get("parent_file_id") or "sync-root")
+                            name = str(body.get("name") or "")
+                            if body.get("type") == "folder" and parent_id == "root" and name == "CloudRoot":
+                                _send_json_resp(self, 200, {"file_id": "sync-root", "type": "folder"})
+                                return
+                            parent_p = folder_id_to_prefix.get(parent_id, "")
+                            rel = f"{parent_p}/{name}" if parent_p else name
+                            if body.get("type") == "folder":
+                                _send_json_resp(self, 200, {"file_id": _ensure_folder_id(rel), "type": "folder"})
+                                return
+                            seq[0] += 1
+                            uid = f"u-{seq[0]}"
+                            fid = f"fid-{seq[0]}"
+                            up_pending[uid] = {"rel": rel, "fid": fid, "parts": {}}
+                            _send_json_resp(self, 200, {
+                                "file_id": fid,
+                                "upload_id": uid,
+                                "rapid_upload": False,
+                                "part_info_list": [
+                                    {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/ali-oss/{uid}/{p['part_number']}"}
+                                    for p in body.get("part_info_list", [])
+                                ],
+                            })
+                            return
+                        if parsed.path == "/adrive/v1.0/openFile/complete":
+                            uid = str(body.get("upload_id") or "")
+                            info = up_pending[uid]
+                            blob = b"".join(v for _, v in sorted(info["parts"].items()))
+                            fid = _put_cloud(info["rel"], blob, int(time.time()), fid=info["fid"])
+                            _send_json_resp(self, 200, {"file_id": fid, "name": info["rel"].rsplit("/", 1)[-1]})
+                            return
+                        _send_json_resp(self, 404, {})
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), _DualCloudHandler)
+                srv_url[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+                start_test_server(srv)
 
                 # Seed initial files: local-only, remote-only, shared, plus excluded files on both sides
                 now_ts = int(time.time())
@@ -1792,7 +2571,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertFalse(b_path.exists())
                 finally:
                     backend.close()
-                    srv.stop()
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_bidirectional_missing_remote_digest_preserves_baseline_and_requires_verification(self) -> None:
         """Same-size local edit with missing remote SHA-1 must NOT claim completed or overwrite baseline."""

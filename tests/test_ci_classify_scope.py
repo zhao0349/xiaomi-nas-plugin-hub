@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 import os
 import re
 import subprocess
@@ -409,102 +408,58 @@ class CiClassifyScopeTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
                 self.assertFalse(_skip_frontend_build_gate())
 
-    @staticmethod
-    def _load_workflow_yaml(path: Path) -> dict[str, object]:
-        try:
-            import yaml  # type: ignore[import-not-found]
-        except ModuleNotFoundError:
-            raw = subprocess.check_output(
-                [
-                    "ruby",
-                    "-ryaml",
-                    "-rjson",
-                    "-e",
-                    "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
-                    str(path),
-                ],
-                text=True,
-            )
-            return json.loads(raw)
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        assert isinstance(loaded, dict)
-        return loaded
-
     def test_ci_workflow_wires_shard1_static_frontend_checks_when_frontend_skipped(self) -> None:
-        wf = self._load_workflow_yaml(REPO_ROOT / ".github" / "workflows" / "ci.yml")
-        jobs = wf["jobs"]
-        assert isinstance(jobs, dict)
-        self.assertNotIn("windows-companion-e2e", jobs)
-
-        changes_checkout = next(s for s in jobs["changes"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
-        self.assertEqual((changes_checkout.get("with") or {}).get("filter"), "blob:none")
-        verify_py = jobs["verify-python"]
-        py_steps = verify_py["steps"]
-        lint_step = next(s for s in py_steps if ".github/requirements-lint.txt" in str(s.get("run", "")))
-        self.assertIn("SHARD_INDEX", str(lint_step.get("run", "")))
-        self.assertTrue(any("ruff" in str(s.get("run", "")) for s in py_steps))
-        static_fg = next(
-            s for s in py_steps
-            if "unittest -v tests.test_frontend_build_gate" in str(s.get("run", ""))
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('SKIP_FRONTEND_BUILD_GATE: "1"', ci_text)
+        self.assertIn("needs.changes.outputs.frontend_needed == 'false'", ci_text)
+        self.assertIn("needs.changes.outputs.frontend_needed != 'false'", ci_text)
+        self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", ci_text)
+        self.assertNotIn("windows-companion-e2e:", ci_text)
+        # Preserve #407 treeless checkout, shard-1 Ruff install/cache, and Noto CJK font cache fallback.
+        self.assertIn("filter: blob:none", ci_text)
+        self.assertIn(".github/requirements-lint.txt", ci_text)
+        self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
+        self.assertIn("fc-cache -f", ci_text)
+        # Picker checks run in verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
+        self.assertIn("python3 -X utf8 scripts/check_picker_interactions.py", ci_text)
+        self.assertIn("--capture-screenshots", ci_text)
+        ui_smoke_match = re.search(
+            r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",
+            ci_text,
+            flags=re.M | re.S,
         )
-        self.assertEqual((static_fg.get("env") or {}).get("SKIP_FRONTEND_BUILD_GATE"), "1")
-        self.assertIn("needs.changes.outputs.frontend_needed == 'false'", str(static_fg.get("if", "")))
-
-        verify_fe = jobs["verify-frontend"]
-        self.assertIn("needs.changes.outputs.frontend_needed != 'false'", str(verify_fe.get("if", "")))
-        fe_runs = "\n".join(str(s.get("run", "")) for s in verify_fe["steps"])
-        self.assertIn("scripts/check_picker_interactions.py", fe_runs)
-
-        ui_smoke = jobs["verify-ui-smoke"]
-        ui_uses = [str(s.get("uses", "")) for s in ui_smoke["steps"]]
-        self.assertFalse(any(u.startswith("actions/setup-node@") for u in ui_uses))
-        ui_runs = "\n".join(str(s.get("run", "")) for s in ui_smoke["steps"])
-        self.assertNotIn("npm ci", ui_runs)
-        self.assertIn("--capture-screenshots", ui_runs)
-        self.assertIn("fc-cache -f", ui_runs)
-        font_caches = [
-            str((s.get("with") or {}).get("key", ""))
-            for s in ui_smoke["steps"]
-            if str(s.get("uses", "")).startswith("actions/cache@")
-        ]
-        self.assertTrue(any("fonts-noto-cjk-" in key for key in font_caches))
-        screenshot_step = next(s for s in ui_smoke["steps"] if "--capture-screenshots" in str(s.get("run", "")))
-        capture_expr = str((screenshot_step.get("env") or {}).get("CAPTURE_SCREENSHOTS", ""))
-        self.assertIn("workflow_dispatch", capture_expr)
-        self.assertIn("refs/heads/main", capture_expr)
+        self.assertIsNotNone(ui_smoke_match, "Could not locate verify-ui-smoke job in ci.yml")
+        assert ui_smoke_match is not None
+        ui_smoke_block = ui_smoke_match.group(1)
+        self.assertNotIn("actions/setup-node", ui_smoke_block)
+        self.assertNotIn("npm ci", ui_smoke_block)
+        self.assertIn("--capture-screenshots", ui_smoke_block)
+        self.assertIn("workflow_dispatch", ui_smoke_block)
+        self.assertIn("refs/heads/main", ui_smoke_block)
 
     def test_windows_companion_workflow_split_and_caching(self) -> None:
-        win_wf = self._load_workflow_yaml(REPO_ROOT / ".github" / "workflows" / "windows-companion.yml")
-        self.assertIn("Windows Companion", str(win_wf.get("name", "")))
-        triggers = win_wf.get("on") or win_wf.get(True) or win_wf.get("true")
-        assert isinstance(triggers, dict)
-        self.assertIn("pull_request", triggers)
-        self.assertIn("workflow_dispatch", triggers)
-        pr_cfg = triggers["pull_request"] or {}
-        self.assertNotIn("paths", pr_cfg)
-        self.assertNotIn("paths-ignore", pr_cfg)
-
-        jobs = win_wf["jobs"]
-        assert isinstance(jobs, dict)
-        changes_runs = "\n".join(str(s.get("run", "")) for s in jobs["changes"]["steps"])
-        self.assertIn("scripts/ci_classify_windows_scope.py", changes_runs)
-
-        e2e_steps = jobs["windows-companion-e2e"]["steps"]
-        checkout = next(s for s in e2e_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
-        self.assertEqual((checkout.get("with") or {}).get("filter"), "blob:none")
-        cache_step = next(s for s in e2e_steps if str(s.get("uses", "")).startswith("actions/cache@"))
-        cache_key = str((cache_step.get("with") or {}).get("key", ""))
-        self.assertIn("companion-venv", cache_key)
-        self.assertIn("companion/pcbackup/requirements-build.txt", cache_key)
-
-        e2e_runs = "\n".join(str(s.get("run", "")) for s in e2e_steps)
-        self.assertIn("VENV_CACHE_HIT", e2e_runs)
-        self.assertIn("companion/pcbackup/requirements-build.txt", e2e_runs)
-        self.assertIn("tests/test_pcbackup_companion.py", e2e_runs)
-        self.assertNotIn("tests/test_pcbackup_backend.py", e2e_runs)
-        self.assertIn("test_signing_openssl_discovery_parity_with_sdk_downloader", e2e_runs)
-        self.assertIn("scripts/build_pcbackup_companion.py", e2e_runs)
-        self.assertIn("scripts/e2e_pcbackup_windows_exe.py", e2e_runs)
+        win_wf = (REPO_ROOT / ".github" / "workflows" / "windows-companion.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Windows Companion PyInstaller Build & .exe E2E", win_wf)
+        self.assertIn("pull_request: {}", win_wf)
+        self.assertIn("workflow_dispatch: {}", win_wf)
+        self.assertNotIn("\n    paths:", win_wf)
+        self.assertNotIn("\n    paths-ignore:", win_wf)
+        self.assertIn("python3 scripts/ci_classify_windows_scope.py", win_wf)
+        self.assertIn("filter: blob:none", win_wf)
+        self.assertIn("actions/cache@", win_wf)
+        self.assertIn("companion-venv", win_wf)
+        self.assertIn("hashFiles('companion/pcbackup/requirements-build.txt')", win_wf)
+        self.assertIn("VENV_CACHE_HIT", win_wf)
+        self.assertIn("Remove-Item -LiteralPath $venvDir -Recurse -Force", win_wf)
+        self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
+        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
+        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
+        self.assertIn(
+            "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
+            win_wf,
+        )
+        self.assertIn("scripts/build_pcbackup_companion.py", win_wf)
+        self.assertIn("scripts/e2e_pcbackup_windows_exe.py", win_wf)
 
 
 if __name__ == "__main__":

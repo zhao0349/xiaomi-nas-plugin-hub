@@ -266,6 +266,7 @@ jobs:
           # greedy LPT sharding balances wall-clock runtime across runners.
           # Unlisted/new modules automatically fall back to test-case count.
           SLOW_MODULE_WEIGHTS = {
+              "test_micloudbackup_backend": 90,
               "test_micloudbackup_rebuild_structured": 67,
               "test_hub_installer": 51,
               "test_declarative_manifest_contract": 40,
