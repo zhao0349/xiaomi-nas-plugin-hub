@@ -15,7 +15,17 @@ from hub import diagnostics, log_utils
 from hub.download_bridge import sanitize_export_filename
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
-from hub.services import dockerctl_service as docker
+from adapters.dockerctl.runtime.xmhub_dockerctl import (
+    cli_errors as dk_cli,
+    compose_audit as dk_audit,
+    compose_engine as dk_engine,
+    compose_installer as dk_installer,
+    compose_paths as dk_paths,
+    containers as dk_containers,
+    http_server as dk_http,
+    images as dk_images,
+    upgrade as dk_upgrade,
+)
 from hub.services import cloudsync_service as cloud
 from hub.services import download_service as download
 from hub.services.download_service import _container_path_to_host_path
@@ -63,18 +73,18 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
     def test_invalid_wait_parameter_returns_400(self):
         for bad in (True, -1, float("inf"), 10**400):
             with self.subTest(bad=type(bad)), self.assertRaises(SecurityBoundaryError) as ctx:
-                docker.DockerCtlRequestHandler._opt_nonneg_float({"wait": bad}, "wait")
+                dk_http.DockerCtlRequestHandler._opt_nonneg_float({"wait": bad}, "wait")
             self.assertEqual(ctx.exception.code, "INVALID_FIELD_TYPE")
             self.assertEqual(ctx.exception.status, 400)
-        self.assertEqual(docker.DockerCtlRequestHandler._opt_nonneg_float({"wait": 1}, "wait"), 1)
+        self.assertEqual(dk_http.DockerCtlRequestHandler._opt_nonneg_float({"wait": 1}, "wait"), 1)
 
     def test_structured_stdout_does_not_return_partial_success(self):
         script = 'print("{}\\n"*64, end="")'
         argv = [sys.executable, "-c", script, "--format"]
         with self.assertRaises(SecurityBoundaryError) as ctx:
-            docker._default_cmd_runner(argv, max_stdout_bytes=64)
+            dk_cli._default_cmd_runner(argv, max_stdout_bytes=64)
         self.assertEqual(ctx.exception.code, "DOCKER_OUTPUT_TOO_LARGE")
-        rc, out, _ = docker._default_cmd_runner([sys.executable, "-c", script], max_stdout_bytes=64)
+        rc, out, _ = dk_cli._default_cmd_runner([sys.executable, "-c", script], max_stdout_bytes=64)
         self.assertEqual(rc, 0)
         self.assertEqual(len(out), 64)
 
@@ -89,10 +99,10 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         @contextlib.contextmanager
         def fake(*args, **kwargs):
             yield Resp(), "https://example.invalid/"
-        with tempfile.TemporaryDirectory() as d, patch.object(docker, "_open_compose_response", fake):
+        with tempfile.TemporaryDirectory() as d, patch.object(dk_installer, "_open_compose_response", fake):
             path = Path(d) / "compose.tmp"
             with self.assertRaises(SecurityBoundaryError) as ctx:
-                docker.download_compose_binary_to_file("https://example.invalid/", path)
+                dk_installer.download_compose_binary_to_file("https://example.invalid/", path)
             self.assertEqual(ctx.exception.code, "COMPOSE_DOWNLOAD_FAILED")
             self.assertFalse(path.exists())
 
@@ -165,11 +175,11 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         @contextlib.contextmanager
         def fake(*args, **kwargs):
             yield Resp(), "https://example.invalid/"
-        with tempfile.TemporaryDirectory() as d, patch.object(docker, "_open_compose_response", fake):
+        with tempfile.TemporaryDirectory() as d, patch.object(dk_installer, "_open_compose_response", fake):
             path = Path(d) / "compose.tmp"
-            with patch.object(docker.time, "monotonic", side_effect=[0., 0., 2.]):
+            with patch.object(dk_installer.time, "monotonic", side_effect=[0., 0., 2.]):
                 with self.assertRaises(SecurityBoundaryError) as ctx:
-                    docker.download_compose_binary_to_file("https://example.invalid/", path, total_timeout_sec=1.)
+                    dk_installer.download_compose_binary_to_file("https://example.invalid/", path, total_timeout_sec=1.)
             self.assertEqual(ctx.exception.code, "COMPOSE_DOWNLOAD_TIMEOUT")
             self.assertFalse(path.exists())
 
@@ -219,18 +229,18 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
     def test_compose_nonfinite_value_rejected_as_client_error(self):
         for number in ("NaN", "1e500", "-Infinity"):
             with self.subTest(number=number), self.assertRaises(SecurityBoundaryError) as ctx:
-                docker.audit_and_rewrite_compose_yaml('{"services":{"app":{"environment":{"COUNT":'+number+'}}}}', Mock())
+                dk_audit.audit_and_rewrite_compose_yaml('{"services":{"app":{"environment":{"COUNT":'+number+'}}}}', Mock())
             self.assertEqual(ctx.exception.status, 400)
 
     def test_disappearing_volume_relists_once_not_partial_success(self):
-        backend = Mock()
-        backend._resource_cli.side_effect = ["v1\nv2", SecurityBoundaryError("DOCKER_RESOURCE_DISAPPEARED","gone",409),
-                                             "v2", '[{"Name":"v2"}]']
-        self.assertEqual(docker.DockerCtlBackend._inspect_resources(backend,"volume"), [{"Name":"v2"}])
-        self.assertEqual(backend._resource_cli.call_count, 4)
-        backend._resource_cli.side_effect = ["v1", SecurityBoundaryError("DAEMON_UNAVAILABLE","offline",503)]
+        svc = dk_containers.DockerContainerService(Mock())
+        svc._resource_cli = Mock(side_effect=["v1\nv2", SecurityBoundaryError("DOCKER_RESOURCE_DISAPPEARED","gone",409),
+                                              "v2", '[{"Name":"v2"}]'])
+        self.assertEqual(svc._inspect_resources("volume"), [{"Name":"v2"}])
+        self.assertEqual(svc._resource_cli.call_count, 4)
+        svc._resource_cli.side_effect = ["v1", SecurityBoundaryError("DAEMON_UNAVAILABLE","offline",503)]
         with self.assertRaises(SecurityBoundaryError) as ctx:
-            docker.DockerCtlBackend._inspect_resources(backend,"volume")
+            svc._inspect_resources("volume")
         self.assertEqual(ctx.exception.code, "DAEMON_UNAVAILABLE")
 
     def test_resume_preflight_reserves_only_remaining_then_reports_local_disk_full(self):
@@ -329,7 +339,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         b._get_engine_client.return_value.inspect_container.return_value = {
             "Name":"/demo","Id":"abc","HostConfig":{"AutoRemove":True}}
         with self.assertRaises(SecurityBoundaryError) as ctx:
-            docker.DockerCtlBackend._prepare_container_upgrade(b,container_id="demo")
+            dk_upgrade.DockerUpgradeService(b)._prepare_container_upgrade(container_id="demo")
         self.assertEqual(ctx.exception.code,"AUTO_REMOVE_CONTAINER_UNSUPPORTED")
 
     def test_oversize_messages_drop_whole_and_normal_relative_urls_hide_query(self):
@@ -339,33 +349,35 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         self.assertNotIn("part=sample", log_utils.redact_secrets(text))
 
     def test_compose_url_encodes_unicode_without_double_escaping(self):
-        _,_,_,target,_ = docker.validate_compose_download_url("https://example.org/构建/one%20two?q=三", resolve_dns=False)
+        _,_,_,target,_ = dk_installer.validate_compose_download_url("https://example.org/构建/one%20two?q=三", resolve_dns=False)
         self.assertEqual(target, "/%E6%9E%84%E5%BB%BA/one%20two?q=%E4%B8%89")
 
     def test_compose_version_probe_skips_non_executable_candidate(self):
         b = Mock()
         b._native_compose_plugin_finder.return_value = "/usr/lib/compose"
-        b._managed_compose_bin_path.return_value = Path("/opt/managed/compose")
-        b._is_managed_compose_regular_file.return_value = False
         b._external_compose_which.return_value = "/usr/bin/docker-compose"
         b._trusted_host_compose_verifier.return_value = True
         b.cmd_runner.side_effect = [PermissionError("not executable"), (0,"v2.0.0","")]
-        payload,cmd,_ = docker.DockerCtlBackend._probe_installed_engines(b)
+        svc = dk_engine.DockerComposeEngineService(b)
+        svc._managed_compose_bin_path = Mock(return_value=Path("/opt/managed/compose"))
+        svc._is_managed_compose_regular_file = Mock(return_value=False)
+        payload,cmd,_ = svc._probe_installed_engines()
         self.assertEqual((payload["source"],cmd),("external_binary",["/usr/bin/docker-compose"]))
 
     def test_reserved_container_and_busy_image_report_conflicts(self):
         b = Mock()
         b._load_all_container_upgrade_txs.return_value = [{"containerName":"app","originalContainerId":"abcd1234ef",
                                                             "backupContainerName":"app-backup"}]
-        b._validate_container_ref.side_effect = lambda x:x
+        c_svc = dk_containers.DockerContainerService(b)
+        c_svc._validate_container_ref = Mock(side_effect=lambda x: x)
         for ref in ("app-backup","abcd12","app"):
             with self.subTest(ref=ref), self.assertRaises(SecurityBoundaryError) as ctx:
-                docker.DockerCtlBackend.container_action(b,targets=[ref],action="remove")
+                c_svc.container_action(targets=[ref],action="remove")
             self.assertEqual(ctx.exception.code,"UPGRADE_RECOVERY_PENDING")
         b.cmd_runner.assert_not_called()
         b.cmd_runner.return_value = (1, "", "conflict: image in use by running container")
         with self.assertRaises(SecurityBoundaryError) as ctx:
-            docker.DockerCtlBackend.remove_image(b,image_ref="local/demo:1")
+            dk_images.DockerImageService(b).remove_image(image_ref="local/demo:1")
         self.assertEqual(ctx.exception.code,"IMAGE_IN_USE")
 
     def test_redirect_does_not_read_unneeded_body(self):
@@ -435,10 +447,10 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
             root=Path(tmp); pool=root/"pool"; (pool/"u10001"/"data").mkdir(parents=True)
             alias=root/"shared"; alias.symlink_to(pool/"u10001",target_is_directory=True)
             paths=set()
-            docker._assert_not_protected_host_path(str(alias),DataPoolSandbox(pool_mount=pool,owner_id="u10001"),
+            dk_paths._assert_not_protected_host_path(str(alias),DataPoolSandbox(pool_mount=pool,owner_id="u10001"),
                                                    resolved_paths=paths)
             self.assertIn("/nas/pool0/u10001", paths)
-            self.assertTrue(any(docker._protected_parent_exposure_note(p) for p in paths))
+            self.assertTrue(any(dk_paths._protected_parent_exposure_note(p) for p in paths))
 
     def test_partial_orphan_batch_reports_completed_count_and_keeps_files(self):
         b=Mock(); b._lock=threading.RLock(); b.provider_id="motrix"
