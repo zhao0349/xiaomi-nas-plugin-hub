@@ -6,17 +6,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_resolved = Path(__file__).resolve()
-_candidates = [_resolved.parent / "_vendor"]
-if len(_resolved.parents) > 3:
-    _candidates.append(_resolved.parents[3])
-for candidate in _candidates:
-    if (candidate / "hub" / "services" / "dockerctl_service.py").is_file():
-        if str(candidate) not in sys.path:
-            sys.path.insert(0, str(candidate))
-        break
+_runtime_dir = Path(__file__).resolve().parent
+for _path in (_runtime_dir / "_vendor", _runtime_dir):
+    if _path.is_dir() and str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
-from hub.services.dockerctl_service import run_dockerctl_cli
+from xmhub_dockerctl.http_server import run_dockerctl_cli
 
 
 def main(argv: list[str] | None = None) -> int:

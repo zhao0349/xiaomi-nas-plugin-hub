@@ -59,9 +59,9 @@ from hub.server import (
     prepare_unix_socket_path,
     resolve_socket_gid,
 )
-from hub.services import cloudsync_service, dockerctl_service, download_service
+from hub.services import cloudsync_service, download_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
-from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer, http_server as dk_http
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from xmhub_webdav import WebdavBackend, WebdavHTTPServer, http_server as webdav_service
@@ -791,7 +791,7 @@ class HubServerTest(unittest.TestCase):
             self.assertEqual(load_native_access_and_proxy_token(native_access_file=na_file, proxy_token_file=pt_file, owner_uid="u10001"), ({"u10001"}, "gateway-secret-token-2026-abcdef"))
 
             for mod, cls_name, runner in (
-                (dockerctl_service, "DockerCtlHTTPServer", lambda: dockerctl_service.run_dockerctl_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dk"), "--compose-dir", str(root / "dkc"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
+                (dk_http, "DockerCtlHTTPServer", lambda: dk_http.run_dockerctl_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dk"), "--compose-dir", str(root / "dkc"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (webdav_service, "WebdavHTTPServer", lambda: webdav_service.run_webdav_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "wd"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (download_service, "DownloadHTTPServer", lambda: download_service.run_download_cli("qbittorrent", 19305, "/run/qb.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "qb"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (cloudsync_service, "CloudSyncHTTPServer", lambda: cloudsync_service.run_cloudsync_cli("115sync", 19306, "/run/115.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "115"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
