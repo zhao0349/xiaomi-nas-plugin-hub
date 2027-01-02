@@ -45,7 +45,7 @@ import adapters.qbittorrent.runtime.xmhub_qbittorrent  # noqa: F401
 from shared.plugin_families.downloader import DownloadBackend, DownloadHTTPServer
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
-from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from adapters.webdav.runtime import xmhub_webdav as wd
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
 
@@ -1751,10 +1751,10 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
                 return (0 if finish_webdav_copy.wait(timeout=15) else 1), "", ""
             return 0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""
 
-        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=walkthrough_rclone)
+        wd_b = wd.WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=walkthrough_rclone)
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
-        wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters/webdav/ui", **kw_proxy)
+        wd_srv = wd.WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
         qb_driver = WalkthroughDownloadDriver()
         qb_notifier = HubNotificationReporter("qbittorrent", "qBittorrent", tcp_address=notif_addr)
         qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver, notification_reporter=qb_notifier)

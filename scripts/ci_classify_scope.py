@@ -64,6 +64,7 @@ UI_SMOKE_DIRS = (
     "adapters/motrix/runtime/",
     "adapters/pcbackup/runtime/",
     "adapters/qbittorrent/runtime/",
+    "adapters/webdav/runtime/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
 )
