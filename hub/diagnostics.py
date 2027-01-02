@@ -826,7 +826,17 @@ def _read_states_readonly(resolved_root: Path, user_id: str, plugin_id: str | No
     states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     if not _has_non_symlink_ancestors(state_dir, resolved_root) or not state_dir.is_dir():
         return states
-    files = [state_dir / f"{plugin_id}.json"] if plugin_id is not None else sorted(state_dir.glob("*.json"))
+    if plugin_id is not None:
+        if not isinstance(plugin_id, str) or "\x00" in plugin_id or not PLUGIN_ID_RE.fullmatch(plugin_id):
+            return states
+        state_base = os.path.normpath(str(state_dir))
+        state_prefix = state_base if state_base.endswith(os.sep) else state_base + os.sep
+        state_norm = os.path.normpath(os.path.join(state_base, f"{plugin_id}.json"))
+        if not state_norm.startswith(state_prefix):
+            return states
+        files = [Path(state_norm)]
+    else:
+        files = sorted(state_dir.glob("*.json"))
     for state_file in files:
         if state_file.is_symlink() or not state_file.is_file():
             continue
