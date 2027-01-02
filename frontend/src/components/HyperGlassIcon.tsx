@@ -10,15 +10,40 @@ import {
   type WorkbenchMediaIconName,
 } from './icons/workbenchMediaIcons';
 
-export type HyperGlassIconName =
+type CanonicalHyperGlassIconName =
   | NavigationIconName
   | HardwarePluginIconName
   | WorkbenchMediaIconName;
 
-const ICON_REGISTRY: Record<HyperGlassIconName, IconPathRenderer> = {
+const CANONICAL_ICON_REGISTRY: Record<CanonicalHyperGlassIconName, IconPathRenderer> = {
   ...NAVIGATION_ICONS,
   ...HARDWARE_PLUGIN_ICONS,
   ...WORKBENCH_MEDIA_ICONS,
+};
+
+const ICON_ALIAS_REGISTRY = {
+  'webdav-lock': CANONICAL_ICON_REGISTRY['external-lock'],
+  'pc-sync': CANONICAL_ICON_REGISTRY['theme-auto'],
+  'standby-moon': CANONICAL_ICON_REGISTRY['theme-moon'],
+  'cpu-chip': CANONICAL_ICON_REGISTRY['plugin-monitoring'],
+  'volume-disk': CANONICAL_ICON_REGISTRY['storage-pool'],
+  'network-virtual': CANONICAL_ICON_REGISTRY['net-duplex'],
+  'drive-smart': CANONICAL_ICON_REGISTRY['disk-io'],
+  'ups-bolt': CANONICAL_ICON_REGISTRY['ups-power'],
+  'docker-box': CANONICAL_ICON_REGISTRY['plugin-container'],
+  'torrent-file': CANONICAL_ICON_REGISTRY['plugin-download'],
+  'folder': CANONICAL_ICON_REGISTRY['plugin-files'],
+  'cloud-key': CANONICAL_ICON_REGISTRY['settings-gear'],
+  'camera-video': CANONICAL_ICON_REGISTRY['plugin-media'],
+} satisfies Record<string, IconPathRenderer>;
+
+export type HyperGlassIconAliasName = keyof typeof ICON_ALIAS_REGISTRY;
+
+export type HyperGlassIconName = CanonicalHyperGlassIconName | HyperGlassIconAliasName;
+
+const ICON_REGISTRY: Record<HyperGlassIconName, IconPathRenderer> = {
+  ...CANONICAL_ICON_REGISTRY,
+  ...ICON_ALIAS_REGISTRY,
 };
 
 export interface HyperGlassIconProps {

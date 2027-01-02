@@ -7,17 +7,13 @@ export type HardwarePluginIconName =
   | 'plugin-download'
   | 'plugin-files'
   | 'plugin-media'
-  | 'cpu-chip'
   | 'memory-dimm'
   | 'storage-pool'
   | 'net-duplex'
   | 'disk-io'
   | 'thermometer'
   | 'cooling-fan'
-  | 'ups-power'
-  | 'ups-bolt'
-  | 'drive-smart'
-  | 'standby-moon';
+  | 'ups-power';
 
 export const HARDWARE_PLUGIN_ICONS: Record<HardwarePluginIconName, IconPathRenderer> = {
   'plugin-monitoring': (toneOpacity) => (
@@ -107,30 +103,6 @@ export const HARDWARE_PLUGIN_ICONS: Record<HardwarePluginIconName, IconPathRende
       />
       <rect x="3.5" y="6" width="12" height="12" rx="2.5" />
       <polygon points="15.5 10 20.5 7 20.5 17 15.5 14" />
-    </>
-
-  ),
-  'cpu-chip': (toneOpacity) => (
-    <>
-      <rect
-        x="6"
-        y="6"
-        width="12"
-        height="12"
-        rx="2.5"
-        fill="currentColor"
-        fillOpacity={toneOpacity}
-      />
-      <rect x="6" y="6" width="12" height="12" rx="2.5" />
-      <rect x="9.2" y="9.2" width="5.6" height="5.6" rx="1" />
-      <line x1="9" y1="3" x2="9" y2="6" />
-      <line x1="15" y1="3" x2="15" y2="6" />
-      <line x1="9" y1="18" x2="9" y2="21" />
-      <line x1="15" y1="18" x2="15" y2="21" />
-      <line x1="3" y1="9" x2="6" y2="9" />
-      <line x1="3" y1="15" x2="6" y2="15" />
-      <line x1="18" y1="9" x2="21" y2="9" />
-      <line x1="18" y1="15" x2="21" y2="15" />
     </>
 
   ),
@@ -238,52 +210,6 @@ export const HARDWARE_PLUGIN_ICONS: Record<HardwarePluginIconName, IconPathRende
       />
       <rect x="5" y="4" width="14" height="16" rx="2.5" />
       <polyline points="12.8 7.5 9.8 12.2 12.5 12.2 11.2 16.5 14.2 11.8 11.5 11.8 12.8 7.5" />
-    </>
-
-  ),
-  'ups-bolt': (toneOpacity) => (
-    <>
-      <rect
-        x="5"
-        y="4"
-        width="14"
-        height="16"
-        rx="2.5"
-        fill="currentColor"
-        fillOpacity={toneOpacity}
-      />
-      <rect x="5" y="4" width="14" height="16" rx="2.5" />
-      <polyline points="12.8 7.5 9.8 12.2 12.5 12.2 11.2 16.5 14.2 11.8 11.5 11.8 12.8 7.5" />
-    </>
-
-  ),
-  'drive-smart': (toneOpacity) => (
-    <>
-      <rect
-        x="4"
-        y="4"
-        width="16"
-        height="16"
-        rx="3"
-        fill="currentColor"
-        fillOpacity={toneOpacity}
-      />
-      <rect x="4" y="4" width="16" height="16" rx="3" />
-      <circle cx="12" cy="11" r="4" />
-      <circle cx="12" cy="11" r="1" fill="currentColor" />
-      <line x1="14.5" y1="14.5" x2="17" y2="17" />
-      <circle cx="7.5" cy="17" r="0.8" fill="currentColor" />
-    </>
-
-  ),
-  'standby-moon': (toneOpacity) => (
-    <>
-      <path
-        d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.2 8.2 0 1 0 10.7 10.7z"
-        fill="currentColor"
-        fillOpacity={toneOpacity}
-      />
-      <path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.2 8.2 0 1 0 10.7 10.7z" />
     </>
 
   ),
