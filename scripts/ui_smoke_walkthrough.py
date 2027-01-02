@@ -43,7 +43,7 @@ from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerC
 import adapters.motrix.runtime.xmhub_motrix  # noqa: F401
 import adapters.qbittorrent.runtime.xmhub_qbittorrent  # noqa: F401
 from shared.plugin_families.downloader import DownloadBackend, DownloadHTTPServer
-from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+from adapters.nvr.runtime import xmhub_nvr as nvr
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from adapters.webdav.runtime import xmhub_webdav as wd
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
@@ -621,7 +621,7 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
     return failures
 
 
-def _seed_nvr_playback_fixture(nvr_engine: ManagedNvrEngine, library: Path) -> None:
+def _seed_nvr_playback_fixture(nvr_engine: nvr.ManagedNvrEngine, library: Path) -> None:
     """Seed one camera, one indexed recording, and a running engine stub so playback date rail renders."""
     cam_id = "cam-smoke"
     stream_ref = "stream-smoke"
@@ -839,7 +839,7 @@ class _WalkthroughSession(BrowserWalkthroughSession):
         active_task: dict[str, Any],
         gw_115: WalkthroughCloudGateway,
         nvr_sandbox: DataPoolSandbox,
-        nvr_engine: ManagedNvrEngine,
+        nvr_engine: nvr.ManagedNvrEngine,
         password: str,
     ) -> None:
         super().__init__(
@@ -1768,11 +1768,11 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
         c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters/115sync/ui", **kw_proxy)
         ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", **kw_proxy)
         nvr_sandbox = DataPoolSandbox(pool_mount, "u10001", require_ready=True)
-        nvr_engine = ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
+        nvr_engine = nvr.ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
         nvr_notifier = HubNotificationReporter("nvr", "摄像头录像", tcp_address=notif_addr)
         notif_reporters.extend((dk_notifier, qb_notifier, mx_notifier, nvr_notifier))
-        nvr_media = NvrMedia(nvr_engine, nvr_sandbox, notification_reporter=nvr_notifier)
-        nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters/nvr/ui", **kw_proxy)
+        nvr_media = nvr.NvrMedia(nvr_engine, nvr_sandbox, notification_reporter=nvr_notifier)
+        nvr_srv = nvr.NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters/nvr/ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
         for rep in reversed(notif_reporters):

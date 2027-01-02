@@ -623,7 +623,7 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
       ],
     },
     {
-      relPath: 'workbenches/NvrWorkbench.tsx',
+      relPath: '../../adapters/nvr/frontend/NvrWorkbench.tsx',
       modalIds: ['nvr-delete-camera-modal'],
       tokens: [
         'nvr-confirm-delete-camera-btn',
