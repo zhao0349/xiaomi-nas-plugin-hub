@@ -63,6 +63,6 @@
 在线演示站与离线单文件体验包（`demo/`）定位于实时更新、长期维护（由 [`.github/workflows/deploy-demo-pages.yml`](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段校验并在合入 `main` 后自动发布）。虽然大多数常规组件与内联逻辑修改会自动带入演示站，但涉及到样式入口、静态资源、接口契约与外链跳转的深层改动无法仅靠自动构建闭环。凡涉及 `frontend/` 或前端所消费接口契约的 PR，合并前须在同一次 PR 内完成以下同步复查，避免长期积压后再集中补修：
 
 1. **新增样式表与静态资源**：新增独立 `.css`（尤其仅由插件市场引入的样式文件）须同步在 `demo/src/main.tsx` 导入；新增图标或静态图片须同步核对 `demo/src/shims/demoAssets.ts` 与 `resolveDemoImageDataUrl` 映射，确认在线站与离线单文件包均无样式丢失或裂图。
-2. **接口契约、字段与元数据**：前端新增或变更的 API 路由、返回字段、错误状态、版本号与原生入口键（`xmhub<id>`），须同步更新 `demo/src/mocks/` 中对应的内存 Mock，并补充或更新 `demo/tests/demoRuntime.test.ts` 的回归校验。
+2. **接口契约、字段与元数据**：前端新增或变更的 API 路由、返回字段、错误状态、版本号与原生入口键（`xmhub<id>`），须同步更新 `demo/src/mocks/` 中对应的内存 Mock。`demo/src/mocks/` 应保持薄而轻量的夹具驱动（fixture-driven）实现，聚焦页面渲染所需的数据结构、最小内存变更与关键 UI 错误触发，避免复刻后端复杂状态机与深层校验逻辑；`demo/tests/demoRuntime.test.ts` 仅保留精简的契约冒烟测试（路由、资源改写、外链拦截、诊断导出、重置及核心接口形态）。
 3. **外链、下载与新窗口跳转**：新增或改动的 `<a href>`、文件下载、`window.open`、自定义 URI 协议或局域网端口跳转，须逐项确认在 GitHub Pages 在线站与本地 `file://` 离线体验包中的可达性——公开可达资源（如仓库地址、真实已发布附件、`data:` / `blob:` 导出）保持直达；依赖真实 NAS 本地端口、容器服务、宿主机协议或模拟账号的入口须在 `demo/src/runtime/installDemoRuntime.ts` 中合理拦截，提供清晰说明或站内模拟预览，避免 404 与超时死链。
 4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run lint && npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。
