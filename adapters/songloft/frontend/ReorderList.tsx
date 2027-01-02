@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { isFocusLost } from '../../lib/modalStack';
+import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
+import { isFocusLost } from '../../../frontend/src/lib/modalStack';
 
 export interface Move {
   songId: number;

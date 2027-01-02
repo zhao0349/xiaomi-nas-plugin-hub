@@ -157,9 +157,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/micloudbackup/ui/index.html",
             "adapters/micloudbackup/ui/styles.css",
             "frontend/src/workbenches/micloudbackup/BatchManageTasksModal.tsx",
-            "frontend/src/workbenches/songloft/AccountPanel.tsx",
             "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
-            "frontend/src/workbenches/SongloftWorkbench.tsx",
             "frontend/src/lib/formatBytes.test.ts",
             "frontend/src/components/AdaptivePicker.test.tsx",
         )

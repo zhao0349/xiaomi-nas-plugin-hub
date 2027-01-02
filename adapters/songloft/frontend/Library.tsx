@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
 import { LibraryManager, type Playlists } from './LibraryManager';
 import { resolveSelectedPlaylist } from './libraryState';
 import { TransportControls, type OtherPlayback, type PlayMode } from './TransportControls';

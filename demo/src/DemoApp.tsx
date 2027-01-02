@@ -17,7 +17,7 @@ import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbe
 import { MiCloudBackupWorkbench } from '../../frontend/src/workbenches/MiCloudBackupWorkbench';
 import { NvrWorkbench } from '../../frontend/src/workbenches/NvrWorkbench';
 import { PcBackupWorkbench } from '../../frontend/src/workbenches/PcBackupWorkbench';
-import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
+import { SongloftWorkbench } from '../../adapters/songloft/frontend/SongloftWorkbench';
 import { WebdavWorkbench } from '../../frontend/src/workbenches/WebdavWorkbench';
 import { WorkbenchShell, type StandaloneWorkbenchMeta } from '../../frontend/src/workbenches/WorkbenchShell';
 import type { DeveloperModeState } from '../../frontend/src/lib/developerModeState';

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
+import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../../frontend/src/lib/workbenchClient';
 import type { OtherPlayback } from './TransportControls';
 
 export class SongloftApiError extends Error {

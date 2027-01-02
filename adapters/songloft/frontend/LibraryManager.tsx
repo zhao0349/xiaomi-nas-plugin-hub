@@ -1,17 +1,17 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { HyperGlassRadio } from '../../components/HyperGlassRadio';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { HyperGlassRadio } from '../../../frontend/src/components/HyperGlassRadio';
 import {
   SegmentedControl,
   SegmentedTabPanel,
-} from '../../components/SegmentedControl';
+} from '../../../frontend/src/components/SegmentedControl';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
-} from '../../lib/useFormValidation';
+} from '../../../frontend/src/lib/useFormValidation';
 import { post, read, useAction, useRead } from './client';
 import { resolveLibraryViewState, type Playlist, type Playlists } from './libraryState';
 import { ReorderList, type Move } from './ReorderList';

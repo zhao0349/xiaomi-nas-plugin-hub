@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
 import type { PlayerCommand } from './usePlayback';
 import { secondsAt, type PlaybackClock } from './playbackClock';
 import { resolveTransportPrimaryState } from './trackRowState';

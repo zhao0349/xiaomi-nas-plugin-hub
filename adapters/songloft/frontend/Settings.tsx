@@ -2,11 +2,11 @@ import { useEffect, useId, useRef, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
-} from '../../components/FolderBrowserModal';
-import { inferStorageRootPath, normalizeDirectoryPath, mergeDirectoryOptions } from '../../lib/folderBrowserState';
-import { useToast } from '../../components/NotificationCenterProvider';
+} from '../../../frontend/src/components/FolderBrowserModal';
+import { inferStorageRootPath, normalizeDirectoryPath, mergeDirectoryOptions } from '../../../frontend/src/lib/folderBrowserState';
+import { useToast } from '../../../frontend/src/components/NotificationCenterProvider';
 
-import { buildFieldAriaProps } from '../../lib/useFormValidation';
+import { buildFieldAriaProps } from '../../../frontend/src/lib/useFormValidation';
 import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';
 

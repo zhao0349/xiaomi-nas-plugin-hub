@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ConfirmActionModal, useConfirmAction } from '../../components/ConfirmActionModal';
-import { useToast } from '../../components/NotificationCenterProvider';
+import { ConfirmActionModal, useConfirmAction } from '../../../frontend/src/components/ConfirmActionModal';
+import { useToast } from '../../../frontend/src/components/NotificationCenterProvider';
 import {
   closeReservedXiaomiAuthPopup,
   getXiaomiQrPresentation,
@@ -20,13 +20,13 @@ import {
   XiaomiLoginRedirectPanel,
   type PopupWindowHandle,
   type XiaomiLoginTab,
-} from '../../components/XiaomiAccountLoginModal';
-import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
-import { encodeQrMatrix } from '../../lib/qrSvg';
+} from '../../../frontend/src/components/XiaomiAccountLoginModal';
+import { detectFrontendHostChannel, type FrontendHostChannel } from '../../../frontend/src/lib/navigation';
+import { encodeQrMatrix } from '../../../frontend/src/lib/qrSvg';
 import {
   useXiaomiCredentialLogin,
   type XiaomiCredentialLoginEndpoints,
-} from '../../lib/xiaomiLoginFlow';
+} from '../../../frontend/src/lib/xiaomiLoginFlow';
 import { post, read, SongloftApiError, useRead, type SongloftAccountList } from './client';
 import { BindingAttempt } from './bindingAttempt';
 

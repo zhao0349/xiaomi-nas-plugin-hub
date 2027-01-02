@@ -4,11 +4,11 @@ import {
   SegmentedTabPanel,
   segmentedPanelId,
   segmentedTabId,
-} from '../components/SegmentedControl';
-import { SongloftSettings } from './songloft/Settings';
-import { SongloftLibrary, useSongloftSpeakers } from './songloft/Library';
-import { createSongloftReads, removeAccountFromReads, SongloftReads, useRead, type EngineState } from './songloft/client';
-import './songloft/songloft.css';
+} from '../../../frontend/src/components/SegmentedControl';
+import { SongloftSettings } from './Settings';
+import { SongloftLibrary, useSongloftSpeakers } from './Library';
+import { createSongloftReads, removeAccountFromReads, SongloftReads, useRead, type EngineState } from './client';
+import './songloft.css';
 
 type Mode = 'cloud' | 'local';
 type Page = Mode | 'settings';

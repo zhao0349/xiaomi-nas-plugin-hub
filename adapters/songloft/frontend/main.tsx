@@ -1,5 +1,5 @@
-import { SongloftWorkbench } from '../workbenches/SongloftWorkbench';
-import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import { SongloftWorkbench } from './SongloftWorkbench';
+import { mountStandaloneWorkbench } from '../../../frontend/src/workbenches/WorkbenchShell';
 
 mountStandaloneWorkbench(
   {
