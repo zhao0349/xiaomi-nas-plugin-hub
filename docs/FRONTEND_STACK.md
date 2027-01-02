@@ -42,7 +42,8 @@
    - 服务端启用严格 `Content-Security-Policy`（`script-src 'self'; style-src 'self'`），禁止页面内联脚本；因此主题预初始化逻辑放进外部 `./theme-init.js` 在首次绘制前同步执行。
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
-   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；根目录 `eslint.config.mjs` 通过 ESLint 9 与 `eslint-plugin-react-hooks` 覆盖 `frontend/src`、`demo/src`、`demo/tests`、`vite.config.mts` 及构建/测试脚本，本地运行 `npm run lint`（`eslint . --max-warnings=0`）即可复现 CI 静态检查。
+   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；根目录 `eslint.config.mjs` 通过 ESLint 9 与 `eslint-plugin-react-hooks` 覆盖 `frontend/src`、`adapters/*/frontend`、`demo/src`、`demo/tests`、`vite.config.mts` 及构建/测试脚本（同时保持 `adapters/*/ui` 构建产物排除），本地运行 `npm run lint`（`eslint . --max-warnings=0`）即可复现 CI 静态检查。
+   - `tsconfig.json`、`frontend/scripts/run-unit-tests.mjs` 与 `frontend/scripts/check-prohibited-aria-labels.mjs` 同步覆盖 `frontend/src` 与插件就近前端源根 `adapters/*/frontend`；`demo/` 仍由 `npm run test:demo` 与 `demo/tsconfig.json` 独立校验，现有生产构建入口与产物路径保持不变。
    - `tests/test_frontend_build_gate.py` 会依次执行 `npm run lint`、`npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
