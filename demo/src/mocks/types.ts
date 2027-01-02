@@ -1,5 +1,4 @@
-import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
-import { validateCreateSubfolderInput } from '../../../frontend/src/lib/pluginWorkbenches';
+import { deriveImmediateChildDirectories, validateCreateSubfolderInput } from '../../../frontend/src/lib/folderBrowserState';
 
 export interface DemoRequestContext {
   method: string;
@@ -18,9 +17,6 @@ export interface DemoEndpointHandler {
   handle(req: DemoRequestContext): Response | Promise<Response>;
 }
 
-export type DemoRouteHandler = (req: DemoRequestContext) => Response | Promise<Response>;
-export type DemoRouteMap = Record<string, DemoRouteHandler>;
-
 export function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -28,25 +24,8 @@ export function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-export function okResponse(extra?: Record<string, unknown>, status = 200): Response {
-  return jsonResponse({ ok: true, ...extra }, status);
-}
-
 export function errorResponse(error: string, status = 400, extra?: Record<string, unknown>): Response {
   return jsonResponse({ ok: false, error, ...extra }, status);
-}
-
-export function notFoundResponse(scope: string, req: DemoRequestContext): Response {
-  return errorResponse(`Unsupported ${scope} demo route: ${req.method} ${req.path}`, 404);
-}
-
-export function dispatchRoutes(
-  req: DemoRequestContext,
-  routes: DemoRouteMap,
-  scope: string,
-): Response | Promise<Response> {
-  const handler = routes[`${req.method} ${req.path}`];
-  return handler ? handler(req) : notFoundResponse(scope, req);
 }
 
 export function svgResponse(svg: string, status = 200): Response {
@@ -107,18 +86,4 @@ export function validateDemoCreateSubfolder(
     };
   }
   return { ok: true, nextPath: check.nextPath };
-}
-
-export function handleDirectoryMkdir(
-  req: DemoRequestContext,
-  directories: string[],
-  defaultParent: string,
-): Response {
-  const body = req.bodyJson<{ parentPath?: string; parent?: string; name?: unknown }>();
-  const parent =
-    String(body.parentPath || body.parent || defaultParent).replace(/\/+$/, '') || defaultParent;
-  const validated = validateDemoCreateSubfolder(parent, body.name, directories);
-  if (!validated.ok) return validated.response;
-  if (!directories.includes(validated.nextPath)) directories.push(validated.nextPath);
-  return okResponse({ path: validated.nextPath, directories });
 }

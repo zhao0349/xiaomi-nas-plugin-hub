@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor]
   # Keep all PR target branches, including stacked feature branches.
   pull_request: {}
   workflow_dispatch: {}
@@ -152,6 +152,39 @@ jobs:
           print("SDK version check passed.", *changed)
           PY
 
+      - name: Check file-size and import-boundary ratchet
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
+            base="$PR_BASE"
+          elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            base=""
+          fi
+          if [[ -z "$base" ]]; then
+            echo "Skipping refactor gate: no parent/base commit available."
+            exit 0
+          fi
+          gate_script="$RUNNER_TEMP/check_refactor_gate_base.py"
+          if ! git show "$base:scripts/check_refactor_gate.py" > "$gate_script"; then
+            echo "Refactor gate baseline script missing at $base:scripts/check_refactor_gate.py" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/refactor" ]]; then
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD --first-parent-chain
+          else
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD
+          fi
+
       - name: Scan documentation changes with the release privacy rules
         if: steps.scope.outputs.docs_only == 'true'
         run: python3 scripts/verify_release.py --scan-source-only
@@ -161,8 +194,11 @@ jobs:
     needs: changes
     if: >-
       ${{
-        needs.changes.outputs.force_full == 'true' ||
-        needs.changes.outputs.docs_only != 'true'
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
+        (
+          needs.changes.outputs.force_full == 'true' ||
+          needs.changes.outputs.docs_only != 'true'
+        )
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -363,10 +399,13 @@ jobs:
     needs: changes
     if: >-
       ${{
-        needs.changes.outputs.force_full == 'true' ||
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
         (
-          needs.changes.outputs.docs_only != 'true' &&
-          needs.changes.outputs.frontend_needed != 'false'
+          needs.changes.outputs.force_full == 'true' ||
+          (
+            needs.changes.outputs.docs_only != 'true' &&
+            needs.changes.outputs.frontend_needed != 'false'
+          )
         )
       }}
     runs-on: ubuntu-latest
@@ -401,10 +440,13 @@ jobs:
     needs: changes
     if: >-
       ${{
-        needs.changes.outputs.force_full == 'true' ||
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
         (
-          needs.changes.outputs.docs_only != 'true' &&
-          needs.changes.outputs.ui_smoke_needed != 'false'
+          needs.changes.outputs.force_full == 'true' ||
+          (
+            needs.changes.outputs.docs_only != 'true' &&
+            needs.changes.outputs.ui_smoke_needed != 'false'
+          )
         )
       }}
     runs-on: ubuntu-latest
@@ -469,8 +511,11 @@ jobs:
     needs: changes
     if: >-
       ${{
-        needs.changes.outputs.force_full == 'true' ||
-        needs.changes.outputs.docs_only != 'true'
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
+        (
+          needs.changes.outputs.force_full == 'true' ||
+          needs.changes.outputs.docs_only != 'true'
+        )
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -632,6 +677,7 @@ jobs:
     if: >-
       ${{
         always() &&
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
         (
           needs.changes.result != 'success' ||
           needs.changes.outputs.force_full == 'true' ||

@@ -3,7 +3,7 @@ import {
   computeDesktopPopoverLayout,
   measureDesktopPopoverContainerCoords,
   resolveDesktopPopoverFixedContainer,
-} from '../lib/pluginWorkbenches';
+} from '../lib/pickerState';
 import { resolvePickerPortalTarget } from './MobilePickerSheet';
 import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
