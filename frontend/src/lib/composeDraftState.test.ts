@@ -22,7 +22,7 @@ import {
   buildDockerComposeStackRows,
   shouldConfirmComposeStackNameSwitch,
   type DockerComposeStackDetail,
-} from '../workbenches/docker/composeModel';
+} from './pluginWorkbenches';
 
 const SYNTHETIC_STACK_A_DETAIL: DockerComposeStackDetail = {
   stack: {

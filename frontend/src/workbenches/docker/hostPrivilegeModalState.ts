@@ -1,6 +1,6 @@
 import type { ComposeSubmittedDraftSnapshot } from '../../lib/composeDraftState';
+import type { DockerHostPrivilegeChallenge } from '../../lib/pluginWorkbenches';
 import type {
-  DockerHostPrivilegeChallenge,
   DockerHostPrivilegeConfirmPayload,
   DockerHostPrivilegeStatus,
 } from './model';

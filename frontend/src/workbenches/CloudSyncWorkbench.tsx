@@ -28,7 +28,6 @@ import {
   type CloudSyncDirection,
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
-  type CloudSyncHistoryStatus,
   type CloudSyncTaskHistoryResponse,
   formatCloudSyncBytes,
   formatCloudSyncHistoryTimestamp,
@@ -39,6 +38,8 @@ import {
   type CloudSyncState,
   type CloudSyncTask,
   type CloudSyncViewPhase,
+  HISTORY_DIRECTION_LABEL,
+  HISTORY_STATUS_META,
   closeCloudLogoutModal,
   createInitialCloudSyncState,
   executeCloudLogoutRecoveryAction,
@@ -119,19 +120,6 @@ interface LiveCloudTaskActionPayload {
   sessionEpoch?: number;
   error?: string;
 }
-
-const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
-  transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
-  skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
-  conflicted: { label: '冲突副本', pillClass: 'hg-pill-warn' },
-  failed: { label: '失败', pillClass: 'hg-pill-danger' },
-};
-
-const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
-  upload: '上传',
-  download: '下载',
-  bidirectional: '双向',
-};
 
 function buildQrSvgPath(matrix: boolean[][]): string {
   const parts: string[] = [];

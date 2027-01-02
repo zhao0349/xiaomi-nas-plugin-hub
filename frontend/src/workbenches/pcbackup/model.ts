@@ -367,3 +367,32 @@ export function formatRemainingPairingSeconds(expiresAtSec: number, nowSec: numb
   const secs = diff % 60;
   return `${mins} 分 ${String(secs).padStart(2, '0')} 秒`;
 }
+
+export function formatUnixTime(ts: number): string {
+  if (!ts || !Number.isFinite(ts)) {
+    return '尚未连接';
+  }
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch {
+    return String(ts);
+  }
+}
+
+export function formatBytesHuman(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = safe;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatVersionReason(reason: string): string {
+  if (reason === 'deleted') return '删除前保留';
+  if (reason === 'pre_restore') return '恢复前保留';
+  return '修改前保留';
+}

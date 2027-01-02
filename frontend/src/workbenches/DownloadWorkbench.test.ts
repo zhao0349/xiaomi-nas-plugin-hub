@@ -4,13 +4,11 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkbenchListState } from '../components/WorkbenchListState.tsx';
 import type { WorkbenchLoadStatus } from '../components/WorkbenchErrorState.tsx';
-import {
-  resolveDownloadEngineBarPresentation,
-  resolveDownloadSummaryError,
-  runDownloadLiveStatusFetch,
-} from './DownloadWorkbench.tsx';
+import { runDownloadLiveStatusFetch } from './DownloadWorkbench.tsx';
 import {
   normalizeDownloadEngineStatusPayload,
+  resolveDownloadEngineBarPresentation,
+  resolveDownloadSummaryError,
   type DownloadManagedEngineSnapshot,
 } from './download/model.ts';
 

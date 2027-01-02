@@ -34,8 +34,11 @@ import {
   buildDefaultLanHttpsNasUrl,
   buildPcBackupDeviceDisplayLabels,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
+  formatBytesHuman,
   formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
+  formatUnixTime,
+  formatVersionReason,
   getSelectableDevices,
   getSelectableSourcesForDevice,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
@@ -97,35 +100,6 @@ const DEFAULT_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
   sha256: null,
   filename: null,
 };
-
-function formatUnixTime(ts: number): string {
-  if (!ts || !Number.isFinite(ts)) {
-    return '尚未连接';
-  }
-  try {
-    return new Date(ts * 1000).toLocaleString();
-  } catch {
-    return String(ts);
-  }
-}
-
-function formatBytesHuman(bytes: number): string {
-  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let val = safe;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
-}
-
-function formatVersionReason(reason: string): string {
-  if (reason === 'deleted') return '删除前保留';
-  if (reason === 'pre_restore') return '恢复前保留';
-  return '修改前保留';
-}
 
 function OpenCompanionLink() {
   const [requested, setRequested] = useState(false);

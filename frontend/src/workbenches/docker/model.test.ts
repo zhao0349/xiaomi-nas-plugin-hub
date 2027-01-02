@@ -3,27 +3,14 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
-  DEFAULT_DOCKER_LOG_TAIL,
-  DOCKER_LOG_TAIL_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
   HOST_PRIVILEGE_ENDPOINTS,
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
-  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
-  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   HOST_PRIVILEGE_RISK_ACK_TEXT,
-  buildHostPrivilegeChallengeTriplet,
-  canSubmitHostPrivilegeRequest,
-  canSubmitHostPrivilegeRevoke,
-  computeChallengeRemainingSec,
-  computeHostPrivilegePendingDeadlineMs,
-  computeHostPrivilegePendingRemainingSec,
   isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
   needsNewComposeDigestConfirmation,
   normalizeDockerComposeEnginePayload,
   normalizeDockerContainersList,
-  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerImagesList,
   normalizeDockerOverviewPayload,
@@ -35,7 +22,6 @@ import {
   resolveDockerTabRefreshScope,
   sortDockerImages,
 } from './model.ts';
-import { normalizeDockerComposeStackDetail } from './composeModel.ts';
 import {
   buildDockerNetworkRemovePayload,
   normalizeDockerNetworksPayload,
@@ -43,7 +29,21 @@ import {
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
 } from './topologyModel.ts';
-import { computeScrollTargetTop } from '../../lib/pluginWorkbenches.ts';
+import {
+  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
+  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
+  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+  buildHostPrivilegeChallengeTriplet,
+  canSubmitHostPrivilegeRequest,
+  canSubmitHostPrivilegeRevoke,
+  computeChallengeRemainingSec,
+  computeHostPrivilegePendingDeadlineMs,
+  computeHostPrivilegePendingRemainingSec,
+  computeScrollTargetTop,
+  normalizeDockerComposeStackDetail,
+  normalizeDockerHostPrivilegeChallenge,
+} from '../../lib/pluginWorkbenches.ts';
 import { HostPrivilegeModals } from './HostPrivilegeModals.tsx';
 import { DockerWorkbench } from '../DockerWorkbench.tsx';
 
@@ -67,8 +67,6 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(sortDockerImages(images, 'pulled_asc')[0].id, '1');
   assert.equal(sortDockerImages(images, 'created_desc')[0].id, '1');
 
-  assert.equal(DEFAULT_DOCKER_LOG_TAIL, '200');
-  assert.deepEqual(DOCKER_LOG_TAIL_OPTIONS.map((opt) => opt.id), ['100', '200', '500']);
   assert.equal(resolveDockerTabRefreshScope('images', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('volumes', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('images', true), 'images');

@@ -2,8 +2,19 @@ import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import {
+  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
+  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
+  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+  buildHostPrivilegeChallengeTriplet,
+  canSubmitHostPrivilegeRequest,
+  canSubmitHostPrivilegeRevoke,
+  computeChallengeRemainingSec,
+  computeHostPrivilegePendingDeadlineMs,
+  computeHostPrivilegePendingRemainingSec,
   computeScrollTargetTop,
   formatBackendUnavailableMessage,
+  normalizeDockerHostPrivilegeChallenge,
   prefersReducedMotion,
 } from '../../lib/pluginWorkbenches';
 import {
@@ -23,19 +34,8 @@ import {
 } from './hostPrivilegeModalState';
 import {
   HOST_PRIVILEGE_ENDPOINTS,
-  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
-  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
-  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
-  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  buildHostPrivilegeChallengeTriplet,
-  canSubmitHostPrivilegeRequest,
-  canSubmitHostPrivilegeRevoke,
-  computeChallengeRemainingSec,
-  computeHostPrivilegePendingDeadlineMs,
-  computeHostPrivilegePendingRemainingSec,
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
-  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   type DockerHostPrivilegeStatus,
 } from './model';

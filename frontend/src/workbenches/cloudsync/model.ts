@@ -690,3 +690,16 @@ export function executeCloudLogoutRecoveryAction(
     outcome: 'logout_completed',
   };
 }
+
+export const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
+  transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
+  skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
+  conflicted: { label: '冲突副本', pillClass: 'hg-pill-warn' },
+  failed: { label: '失败', pillClass: 'hg-pill-danger' },
+};
+
+export const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
+  upload: '上传',
+  download: '下载',
+  bidirectional: '双向',
+};

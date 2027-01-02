@@ -11,7 +11,7 @@ import {
   isDockerComposeEngineHealthy,
   resolveDockerComposeEnginePresentation,
   type DockerComposeStackItem,
-} from './composeModel';
+} from '../../lib/pluginWorkbenches';
 import {
   formatDigestTrustLabel,
   type DockerComposeEngineStatus,

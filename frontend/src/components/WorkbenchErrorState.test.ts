@@ -11,12 +11,13 @@ import {
   DeviceManagerApp,
   resolveDeviceManagerSummaryValue,
 } from '../DeviceManagerApp.tsx';
+import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import {
-  DownloadWorkbench,
+  normalizeDownloadEngineStatusPayload,
   resolveDownloadEngineBarPresentation,
   resolveDownloadEngineHeaderText,
   resolveDownloadSummaryError,
-} from '../workbenches/DownloadWorkbench.tsx';
+} from '../workbenches/download/model.ts';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import {
   applyMiCloudReadFailure,
@@ -27,7 +28,6 @@ import {
   resolveMiCloudRetryScope,
 } from '../workbenches/micloudbackup/types.ts';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
-import { normalizeDownloadEngineStatusPayload } from '../workbenches/download/model.ts';
 
 function withProviders(node: React.ReactElement): string {
   return renderToStaticMarkup(

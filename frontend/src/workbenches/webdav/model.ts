@@ -225,3 +225,23 @@ export function resolveWebdavEditPasswordPolicy(
     hintText,
   };
 }
+
+export const PROVIDERS: Record<WebdavProvider, string> = {
+  webdav: 'WebDAV',
+  openlist: 'OpenList',
+  onedrive: 'OneDrive',
+  drive: 'Google Drive',
+  pikpak: 'PikPak',
+  huaweidrive: '华为云空间',
+};
+
+export function usesDav(provider?: WebdavProvider): boolean {
+  return !provider || provider === 'webdav' || provider === 'openlist';
+}
+
+export function sameDirectoryEndpoint(
+  left: WebdavConnection | null,
+  right: WebdavConnection | null,
+): boolean {
+  return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
+}

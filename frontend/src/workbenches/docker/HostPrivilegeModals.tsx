@@ -9,9 +9,11 @@ import {
   type HostPrivRevokeModalState,
 } from './hostPrivilegeModalState';
 import {
-  HOST_PRIVILEGE_RISK_ACK_TEXT,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
+} from '../../lib/pluginWorkbenches';
+import {
+  HOST_PRIVILEGE_RISK_ACK_TEXT,
   formatDigestTrustLabel,
 } from './model';
 

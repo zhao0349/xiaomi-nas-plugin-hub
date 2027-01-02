@@ -19,7 +19,7 @@ import {
 import {
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
-} from '../workbenches/docker/model';
+} from './pluginWorkbenches';
 
 test('normalizeDeveloperModePayload handles invalid inputs and all three states', () => {
   assert.equal(normalizeDeveloperModePayload(null), null);

@@ -11,10 +11,11 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
+  computeScrollTargetTop,
   normalizeDockerHostPrivilegeChallenge,
+  prefersReducedMotion,
   type DockerHostPrivilegeChallenge,
-} from '../workbenches/docker/model';
-import { computeScrollTargetTop, prefersReducedMotion } from '../lib/pluginWorkbenches';
+} from '../lib/pluginWorkbenches';
 import {
   extractApiErrorCode,
   formatDeveloperModeExpiry,
