@@ -851,6 +851,7 @@ export class NvrMock implements DemoEndpointHandler {
     }
     if (p === '/api/snapshots/prepare-download' && req.method === 'POST') {
       const rawName = (req.searchParams.get('filename') || 'nvr-snapshot.png')
+        // eslint-disable-next-line no-control-regex -- sanitize ASCII control characters in filenames
         .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
         .trim();
       const base = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName || 'nvr-snapshot'}.png`;

@@ -2209,6 +2209,7 @@ class MiCloudBackupService:
                 target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
 
             private_pending = False
+            has_hist_priv_here = False
             if next_priv_eff and not _start_rebuild:
                 need_priv_empty = (
                     is_new
@@ -2231,6 +2232,7 @@ class MiCloudBackupService:
                 else:
                     private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
 
+            reset_cursors = False
             if is_new:
                 task_id = f"task_{uuid.uuid4().hex[:10]}"
             elif target_changed:
@@ -2242,11 +2244,19 @@ class MiCloudBackupService:
                 except Exception:
                     pass
             elif task_type == "gallery" and filter_expands:
-                try:
-                    self._get_ledger(account_id).reset_task_cursors(task_id)
-                    cursor_reset = True
-                except Exception:
-                    pass
+                reset_cursors = True
+                cursor_reset = True
+            reset_private = (
+                task_type == "gallery"
+                and not is_new
+                and not target_changed
+                and not _start_rebuild
+                and next_priv_on
+                and priv_changed
+                and not has_hist_priv_here
+            )
+            if reset_private:
+                cursor_reset = True
             next_task = {
                 "id": task_id,
                 "name": name,
@@ -2296,7 +2306,12 @@ class MiCloudBackupService:
                     raise MiCloudError("REBUILD_PRIVATE_SCOPE_CHANGED",
                         "私密目录中有已保留的原位重建文件。请同时选择新的独立目录，或删除任务后重新原位重建。", 409)
             self._persist_task_locked(
-                task_id, next_task, reset_target=not is_new and target_changed, start_rebuild=_start_rebuild,
+                task_id,
+                next_task,
+                reset_target=not is_new and target_changed,
+                reset_private=reset_private,
+                reset_cursors=reset_cursors,
+                start_rebuild=_start_rebuild,
             )
             if (
                 not is_new
@@ -2305,9 +2320,12 @@ class MiCloudBackupService:
                 and task_type == "gallery"
                 and not filter_expands
             ):
-                added_personal = sorted(
+                added_personal_ids = (
                     _gallery_personal_scope_ids(next_task) - _gallery_personal_scope_ids(prev)
                 )
+                if has_hist_priv_here:
+                    added_personal_ids.discard(PRIVATE_ALBUM_ID)
+                added_personal = sorted(added_personal_ids)
                 if added_personal:
                     try:
                         if self._get_ledger(account_id).reset_album_cursors(task_id, added_personal) > 0:
@@ -2465,6 +2483,8 @@ class MiCloudBackupService:
         next_task: dict[str, Any],
         *,
         reset_target: bool,
+        reset_private: bool = False,
+        reset_cursors: bool = False,
         start_rebuild: bool = False,
     ) -> None:
         """Publish a task; roll back its ledger changes if config cannot be saved."""
@@ -2490,6 +2510,21 @@ class MiCloudBackupService:
                 self._get_ledger(str(next_task["accountId"])).reset_task_target_state(
                     task_id, before_commit=publish_config,
                 )
+            elif reset_private:
+                # Hold the SQLite transaction open until the atomic JSON config
+                # write succeeds. A config write error rolls the ledger back.
+                self._get_ledger(str(next_task["accountId"])).reset_task_album_state(
+                    task_id,
+                    PRIVATE_ALBUM_ID,
+                    reset_all_cursors=reset_cursors,
+                    before_commit=publish_config,
+                )
+            elif reset_cursors:
+                # Hold the SQLite transaction open until the atomic JSON config
+                # write succeeds. A config write error rolls the ledger back.
+                self._get_ledger(str(next_task["accountId"])).reset_task_cursors(
+                    task_id, before_commit=publish_config,
+                )
             else:
                 publish_config()
         except Exception as exc:
@@ -2510,7 +2545,7 @@ class MiCloudBackupService:
                         "目录迁移失败且无法恢复旧任务配置，请先检查存储状态和任务目录，避免继续备份",
                         500,
                     ) from restore_exc
-            if reset_target:
+            if reset_target or reset_private:
                 if save_started and not config_saved:
                     raise MiCloudError(
                         "TASK_TARGET_CONFIG_SAVE_FAILED",

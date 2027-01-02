@@ -100,6 +100,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     setAlertStorageQuota(next.storageQuota);
     setAlertCooldown(String(next.cooldownMinutes || 5));
     setAlertWebhookUrl(next.webhookUrl || '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on individual alert scalar fields so unchanged polls do not clobber local form state.
   }, [
     state.alerts?.enabled,
     state.alerts?.engineExit,
