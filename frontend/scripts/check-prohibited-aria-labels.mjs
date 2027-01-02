@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..', '..');
-const frontendSrcDir = path.join(repoRoot, 'frontend', 'src');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const repoRoot = path.resolve(__dirname, '..', '..');
 
 const PROHIBITED_ARIA_LABEL_TAGS = new Set([
   'div',
@@ -42,7 +42,28 @@ function getJsxAttributeName(attr, sourceFile) {
   return attr.name.getText(sourceFile);
 }
 
-function findProhibitedAriaLabelViolations(sourceText, fileName = 'input.tsx') {
+export function discoverAriaScanRoots(baseDir = repoRoot) {
+  const roots = [];
+  const frontendSrcDir = path.join(baseDir, 'frontend', 'src');
+  if (fs.existsSync(frontendSrcDir) && fs.statSync(frontendSrcDir).isDirectory()) {
+    roots.push(frontendSrcDir);
+  }
+  const adaptersDir = path.join(baseDir, 'adapters');
+  if (fs.existsSync(adaptersDir) && fs.statSync(adaptersDir).isDirectory()) {
+    for (const entry of fs.readdirSync(adaptersDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const adapterFrontendDir = path.join(adaptersDir, entry.name, 'frontend');
+      if (fs.existsSync(adapterFrontendDir) && fs.statSync(adapterFrontendDir).isDirectory()) {
+        roots.push(adapterFrontendDir);
+      }
+    }
+  }
+  return roots.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function findProhibitedAriaLabelViolations(sourceText, fileName = 'input.tsx') {
   const sourceFile = ts.createSourceFile(
     fileName,
     sourceText,
@@ -83,6 +104,24 @@ function findProhibitedAriaLabelViolations(sourceText, fileName = 'input.tsx') {
   return violations;
 }
 
+export function scanProhibitedAriaLabels(baseDir = repoRoot) {
+  const tsxFiles = [];
+  for (const rootDir of discoverAriaScanRoots(baseDir)) {
+    collectTsxFiles(rootDir, tsxFiles);
+  }
+  tsxFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const allViolations = [];
+  for (const fullPath of tsxFiles) {
+    const rel = path.relative(baseDir, fullPath).split(path.sep).join('/');
+    const sourceText = fs.readFileSync(fullPath, 'utf8');
+    for (const violation of findProhibitedAriaLabelViolations(sourceText, rel)) {
+      allViolations.push({ file: rel, ...violation });
+    }
+  }
+  return allViolations;
+}
+
 function main() {
   const args = process.argv.slice(2);
   if (args.includes('--stdin')) {
@@ -92,18 +131,9 @@ function main() {
     return;
   }
 
-  const tsxFiles = fs.existsSync(frontendSrcDir)
-    ? collectTsxFiles(frontendSrcDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    : [];
-  const allViolations = [];
-  for (const fullPath of tsxFiles) {
-    const rel = path.relative(repoRoot, fullPath).split(path.sep).join('/');
-    const sourceText = fs.readFileSync(fullPath, 'utf8');
-    for (const violation of findProhibitedAriaLabelViolations(sourceText, rel)) {
-      allViolations.push({ file: rel, ...violation });
-    }
-  }
-  process.stdout.write(JSON.stringify(allViolations));
+  process.stdout.write(JSON.stringify(scanProhibitedAriaLabels(repoRoot)));
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main();
+}

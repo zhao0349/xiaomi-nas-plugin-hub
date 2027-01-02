@@ -8,24 +8,53 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const repoRoot = path.resolve(__dirname, '..', '..');
 
-function collectTestFiles(dir, results = []) {
+function collectTestFiles(dir, baseDir, results = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      collectTestFiles(fullPath, results);
+      collectTestFiles(fullPath, baseDir, results);
     } else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
-      const posixRelPath = path.relative(repoRoot, fullPath).split(path.sep).join('/');
+      const posixRelPath = path.relative(baseDir, fullPath).split(path.sep).join('/');
       results.push(posixRelPath);
     }
   }
   return results;
 }
 
-export function discoverTestFiles(rootDir) {
-  if (!fs.existsSync(rootDir)) {
+export function discoverAdapterFrontendDirs(baseDir = repoRoot) {
+  const adaptersDir = path.join(baseDir, 'adapters');
+  if (!fs.existsSync(adaptersDir)) {
     return [];
   }
-  return collectTestFiles(rootDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const dirs = [];
+  for (const entry of fs.readdirSync(adaptersDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const frontendDir = path.join(adaptersDir, entry.name, 'frontend');
+    if (fs.existsSync(frontendDir) && fs.statSync(frontendDir).isDirectory()) {
+      dirs.push(frontendDir);
+    }
+  }
+  return dirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function discoverFrontendUnitTestRoots(baseDir = repoRoot) {
+  return [path.join(baseDir, 'frontend', 'src'), ...discoverAdapterFrontendDirs(baseDir)];
+}
+
+export function discoverTestFiles(rootDirs, baseDir = repoRoot) {
+  const roots = Array.isArray(rootDirs) ? rootDirs : [rootDirs];
+  const discovered = new Set();
+  for (const rootDir of roots) {
+    if (!rootDir || !fs.existsSync(rootDir)) {
+      continue;
+    }
+    for (const relPath of collectTestFiles(rootDir, baseDir)) {
+      discovered.add(relPath);
+    }
+  }
+  return [...discovered].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 function resolveTsxCli() {
@@ -33,8 +62,15 @@ function resolveTsxCli() {
   return require.resolve('tsx/cli');
 }
 
-export function runDiscoveredTsxTests({ rootDir, emptyMessage, signalLabel, rawArgs = process.argv.slice(2) }) {
-  const testFiles = discoverTestFiles(rootDir);
+export function runDiscoveredTsxTests({
+  rootDir,
+  rootDirs,
+  baseDir = repoRoot,
+  emptyMessage,
+  signalLabel,
+  rawArgs = process.argv.slice(2),
+}) {
+  const testFiles = discoverTestFiles(rootDirs ?? rootDir, baseDir);
 
   if (testFiles.length === 0) {
     console.error(emptyMessage);
@@ -59,7 +95,7 @@ export function runDiscoveredTsxTests({ rootDir, emptyMessage, signalLabel, rawA
     process.execPath,
     [tsxCliPath, '--import', cssLoaderPath, '--test', ...rawArgs, ...testFiles],
     {
-      cwd: repoRoot,
+      cwd: baseDir,
       stdio: 'inherit',
     },
   );
@@ -77,8 +113,8 @@ export function runDiscoveredTsxTests({ rootDir, emptyMessage, signalLabel, rawA
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runDiscoveredTsxTests({
-    rootDir: path.join(repoRoot, 'frontend', 'src'),
-    emptyMessage: 'No frontend unit test files (*.test.ts) found under frontend/src.',
+    rootDirs: discoverFrontendUnitTestRoots(repoRoot),
+    emptyMessage: 'No frontend unit test files (*.test.ts) found under frontend/src or adapters/*/frontend.',
     signalLabel: 'Frontend unit test runner',
   });
 }
