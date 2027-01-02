@@ -21,21 +21,7 @@ import type {
   WebAppScheme,
 } from '../../../frontend/src/lib/webApps';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-import {
-  isNotificationActive,
-  normalizeNotificationItem,
-  sortNotifications,
-  type NotificationItem,
-} from '../../../frontend/src/lib/notificationCenter';
-
-const NOTIF_ID_REGEX = /^[A-Za-z0-9:._-]{1,96}$/;
-const NOTIF_OWNER_REGEX = /^(?:hub|[a-z0-9][a-z0-9-]{0,63})$/;
-const NOTIF_TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000;
-
-type DemoStoredNotification = NotificationItem & {
-  dismissed: boolean;
-  lastHeartbeatAtMs: number;
-};
+import { DemoNotificationStore } from './hubStore/notifications';
 
 interface DemoSourceItem {
   id: string;
@@ -679,8 +665,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private webAppIcons = new Map<string, string>();
   private nextWebAppId = 12003;
   private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
-  private notifications = new Map<string, DemoStoredNotification>();
-  private notificationSeq = 0;
+  private readonly notificationStore = new DemoNotificationStore();
 
   constructor() {
     this.reset();
@@ -732,102 +717,15 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.webApps = buildInitialWebApps(nowMs);
     this.webAppIcons.clear();
     this.nextWebAppId = 12003;
-    this.notifications.clear();
-    this.notificationSeq = 0;
-  }
-
-  private pruneExpiredNotifications(nowMs = Date.now()): void {
-    for (const [id, rec] of this.notifications.entries()) {
-      if (isNotificationActive(rec) || rec.status === 'interrupted' || rec.status === 'notice') {
-        continue;
-      }
-      if (rec.finishedAtMs !== null && nowMs - rec.finishedAtMs > NOTIF_TERMINAL_RETENTION_MS) {
-        this.notifications.delete(id);
-      }
-    }
-  }
-
-  private listVisibleNotifications(nowMs = Date.now()): NotificationItem[] {
-    this.pruneExpiredNotifications(nowMs);
-    const visible: NotificationItem[] = [];
-    for (const rec of this.notifications.values()) {
-      if (rec.dismissed) {
-        continue;
-      }
-      const { dismissed: _dismissed, lastHeartbeatAtMs: _hb, ...pub } = rec;
-      visible.push(pub);
-    }
-    return sortNotifications(visible);
-  }
-
-  private evictNotificationsByOwner(ownerPluginId: string): void {
-    for (const [id, rec] of this.notifications.entries()) {
-      if (rec.ownerPluginId === ownerPluginId) {
-        this.notifications.delete(id);
-      }
-    }
-  }
-
-  private upsertDemoNotification(
-    raw: Record<string, unknown>,
-    nowMs = Date.now(),
-  ): { ok: true; item: NotificationItem } | { ok: false; error: string; status: number } {
-    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-    if (!NOTIF_ID_REGEX.test(id)) {
-      return { ok: false, error: '通知 id 格式无效', status: 400 };
-    }
-    const ownerPluginId = typeof raw.ownerPluginId === 'string' ? raw.ownerPluginId.trim() : '';
-    if (!NOTIF_OWNER_REGEX.test(ownerPluginId)) {
-      return { ok: false, error: 'ownerPluginId 格式无效', status: 400 };
-    }
-    const existing = this.notifications.get(id);
-    if (existing && existing.ownerPluginId !== ownerPluginId) {
-      return { ok: false, error: '通知归属发布者不匹配', status: 400 };
-    }
-    const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
-    const isActive = rawStatus === 'queued' || rawStatus === 'running';
-    const isNotice = rawStatus === 'notice';
-    const createdAtMs = existing?.createdAtMs ?? nowMs;
-    const finishedAtMs =
-      isActive || isNotice
-        ? null
-        : existing && existing.finishedAtMs !== null && existing.status === rawStatus
-          ? existing.finishedAtMs
-          : nowMs;
-    const normalized = normalizeNotificationItem({
-      ...raw,
-      id,
-      ownerPluginId,
-      ownerLabel:
-        typeof raw.ownerLabel === 'string' && raw.ownerLabel.trim()
-          ? raw.ownerLabel.trim()
-          : ownerPluginId === 'hub'
-            ? '插件中心'
-            : ownerPluginId,
-      createdAtMs,
-      updatedAtMs: nowMs,
-      finishedAtMs,
-    });
-    if (!normalized) {
-      return { ok: false, error: '通知内容格式无效', status: 400 };
-    }
-    const dismissed = Boolean(existing?.dismissed && !isNotificationActive(normalized));
-    const stored: DemoStoredNotification = {
-      ...normalized,
-      dismissed,
-      lastHeartbeatAtMs: nowMs,
-    };
-    this.notifications.set(id, stored);
-    this.pruneExpiredNotifications(nowMs);
-    return { ok: true, item: normalized };
+    this.notificationStore.clear();
   }
 
   publishPluginNotification(payload: Record<string, unknown>): void {
-    this.upsertDemoNotification(payload, Date.now());
+    this.notificationStore.upsert(payload, Date.now());
   }
 
   removePluginNotification(id: string, owner: string): boolean {
-    return this.notifications.get(id)?.ownerPluginId === owner && this.notifications.delete(id);
+    return this.notificationStore.remove(id, owner);
   }
 
   setAuthConfigCorrupted(corrupted: boolean): void {
@@ -1149,7 +1047,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     const active = batch.status === 'running' || batch.status === 'waiting_hub_restart';
     if (active) {
       const cur = batch.items.find((it) => it.status === 'running') ?? batch.items[0];
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1164,7 +1062,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         testId: 'hub-batch-update-notification',
       });
     } else if (batch.status === 'cancelled') {
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1177,7 +1075,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         testId: 'hub-batch-update-notification',
       });
     } else {
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1678,107 +1576,8 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/operations' && req.method === 'GET') {
       return jsonResponse({ ok: true, operations: [] });
     }
-    if (p === '/api/notifications' && req.method === 'GET') {
-      const nowMs = Date.now();
-      return jsonResponse({
-        ok: true,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-        csrfToken: 'demo-hub-csrf',
-      });
-    }
-    if (p === '/api/notifications/upsert' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<Record<string, unknown>>();
-      const result = this.upsertDemoNotification(body, nowMs);
-      if (!result.ok) {
-        return errorResponse(result.error, result.status);
-      }
-      return jsonResponse({
-        ok: true,
-        notification: result.item,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
-    if (p === '/api/notifications/heartbeat' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
-      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : null;
-      const existing = this.notifications.get(id);
-      if (
-        !existing ||
-        !isNotificationActive(existing) ||
-        existing.dismissed ||
-        (ownerFilter && existing.ownerPluginId !== ownerFilter)
-      ) {
-        return jsonResponse({ ok: true, alive: false });
-      }
-      existing.lastHeartbeatAtMs = nowMs;
-      return jsonResponse({ ok: true, alive: true });
-    }
-    if (p === '/api/notifications/remove' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
-      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : '';
-      if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
-        return errorResponse('ownerPluginId 格式无效', 400);
-      }
-      const removed = this.removePluginNotification(id, ownerFilter);
-      return jsonResponse({
-        ok: true,
-        removed,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
-    if (p === '/api/notifications/dismiss' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; clearFinished?: boolean }>();
-      let dismissedCount = 0;
-      if (body.clearFinished === true) {
-        for (const rec of this.notifications.values()) {
-          if (!rec.dismissed && !isNotificationActive(rec)) {
-            rec.dismissed = true;
-            dismissedCount += 1;
-          }
-        }
-      } else {
-        const id = typeof body.id === 'string' ? body.id.trim() : '';
-        if (!id) {
-          return errorResponse('必须指定 id 或 clearFinished=true', 400);
-        }
-        if (!NOTIF_ID_REGEX.test(id)) {
-          return errorResponse('id 格式无效', 400);
-        }
-        const rec = this.notifications.get(id);
-        if (rec) {
-          if (isNotificationActive(rec)) {
-            return errorResponse('进行中的通知暂不可清除', 409, {
-              errorCode: 'NOTIFICATION_ACTIVE',
-            });
-          }
-          if (!rec.dismissed) {
-            rec.dismissed = true;
-            dismissedCount = 1;
-          }
-        }
-      }
-      return jsonResponse({
-        ok: true,
-        dismissedCount,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
+    const notificationResponse = this.notificationStore.handle(req);
+    if (notificationResponse) return notificationResponse;
     if (p === '/api/install' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; pluginId?: string }>();
       const id = String(body.id ?? body.pluginId ?? '');
@@ -1802,17 +1601,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (rule && rule.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) >= 0) {
         this.updateIgnores.delete(`plugin:${pkg.id}`);
       }
-      this.upsertDemoNotification({
-        id: `hub:op:install-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `安装插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} (${pkg.version}) 部署`,
-      });
+      this.notificationStore.recordHubOperation(
+        'install',
+        `安装插件：${pkg.name}`,
+        `已完成 ${pkg.name} (${pkg.version}) 部署`,
+      );
       return jsonResponse({ ok: true, package: pkg });
     }
     if (p === '/api/uninstall' && req.method === 'POST') {
@@ -1882,19 +1675,13 @@ export class HubStoreMock implements DemoEndpointHandler {
       } else {
         this.finalizeClearedPackage(pkg);
       }
-      this.evictNotificationsByOwner(pkg.id);
+      this.notificationStore.evictByOwner(pkg.id);
       this.updateIgnores.delete(`plugin:${pkg.id}`);
-      this.upsertDemoNotification({
-        id: `hub:op:uninstall-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `卸载插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} 卸载`,
-      });
+      this.notificationStore.recordHubOperation(
+        'uninstall',
+        `卸载插件：${pkg.name}`,
+        `已完成 ${pkg.name} 卸载`,
+      );
       return jsonResponse({ ok: true });
     }
     if (p === '/api/plugin/clean-data' && req.method === 'POST') {
@@ -1932,17 +1719,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       } else {
         this.finalizeClearedPackage(pkg);
       }
-      this.upsertDemoNotification({
-        id: `hub:op:clean-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理残留数据：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已清理 ${pkg.name} 残留数据`,
-      });
+      this.notificationStore.recordHubOperation(
+        'clean',
+        `清理残留数据：${pkg.name}`,
+        `已清理 ${pkg.name} 残留数据`,
+      );
       return jsonResponse({
         ok: true,
         id: pkg.id,
@@ -1995,17 +1776,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法清理缓存`, 400);
       }
       this.cacheClearedByPlugin.add(pkg.id);
-      this.upsertDemoNotification({
-        id: `hub:op:cache-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理插件缓存：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已释放 ${pkg.name} 缓存空间`,
-      });
+      this.notificationStore.recordHubOperation(
+        'cache',
+        `清理插件缓存：${pkg.name}`,
+        `已释放 ${pkg.name} 缓存空间`,
+      );
       return jsonResponse({
         ok: true,
         freedBytes: 38_400_000,
@@ -2561,17 +2336,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         pkg.retainedOnly = false;
         pkg.residualData = null;
         this.cacheClearedByPlugin.delete(pkg.id);
-        this.upsertDemoNotification({
-          id: `hub:op:manual-${++this.notificationSeq}`,
-          ownerPluginId: 'hub',
-          ownerLabel: '插件中心',
-          title: `手动安装插件：${pkg.name}`,
-          status: 'succeeded',
-          stage: '已完成',
-          progressMode: 'determinate',
-          percent: 100,
-          detail: `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
-        });
+        this.notificationStore.recordHubOperation(
+          'manual',
+          `手动安装插件：${pkg.name}`,
+          `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
+        );
       }
       this.manualUploadPreview = null;
       return jsonResponse({ ok: true });

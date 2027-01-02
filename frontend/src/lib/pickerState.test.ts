@@ -18,6 +18,7 @@ import {
 import {
   cancelMobilePickerDraft,
   computeDesktopPopoverLayout,
+  prefersReducedMotion,
   confirmMobilePickerDraft,
   findEnabledPickerIndex,
   measureDesktopPopoverContainerCoords,
@@ -274,4 +275,63 @@ test('computeDesktopPopoverLayout clamps edges, flips upward, handles modal back
     scaleX: 2,
     scaleY: 2,
   });
+});
+
+test('prefersReducedMotion handles SSR, missing matchMedia, matches, and thrown errors', () => {
+  const originalWindow = globalThis.window;
+  try {
+    Object.defineProperty(globalThis, 'window', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(prefersReducedMotion(), false);
+
+    Object.defineProperty(globalThis, 'window', {
+      value: {},
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(prefersReducedMotion(), false);
+
+    let lastQuery = '';
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        matchMedia: (query: string) => {
+          lastQuery = query;
+          return { matches: true };
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(prefersReducedMotion(), true);
+    assert.equal(lastQuery, '(prefers-reduced-motion: reduce)');
+
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        matchMedia: () => ({ matches: false }),
+      },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(prefersReducedMotion(), false);
+
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        matchMedia: () => {
+          throw new Error('unsupported');
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(prefersReducedMotion(), false);
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      value: originalWindow,
+      configurable: true,
+      writable: true,
+    });
+  }
 });
