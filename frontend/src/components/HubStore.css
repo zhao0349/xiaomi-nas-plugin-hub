@@ -485,23 +485,10 @@
   color: var(--status-standby-text);
 }
 
-.hg-state-panel {
-  padding: 36px 24px;
-  border-radius: 18px;
-  background: var(--surface-glass-1);
-  border: 1px solid var(--border-hairline);
-  text-align: center;
-  color: var(--text-secondary);
-}
-
 :root.no-backdrop-blur .hg-plugin-card,
 :root[data-glass-capability="fallback"] .hg-plugin-card,
 :host-context(.no-backdrop-blur) .hg-plugin-card,
-:host-context([data-glass-capability="fallback"]) .hg-plugin-card,
-:root.no-backdrop-blur .hg-state-panel,
-:root[data-glass-capability="fallback"] .hg-state-panel,
-:host-context(.no-backdrop-blur) .hg-state-panel,
-:host-context([data-glass-capability="fallback"]) .hg-state-panel {
+:host-context([data-glass-capability="fallback"]) .hg-plugin-card {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background: var(--surface-glass-1-fallback);
@@ -711,8 +698,7 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .hg-plugin-card,
-  .hg-state-panel {
+  .hg-plugin-card {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--surface-glass-1-fallback);

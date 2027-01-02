@@ -1844,6 +1844,16 @@ from {
   flex: 0 0 auto;
   margin-left: auto;
 }
+
+.hg-state-panel {
+  padding: 36px 24px;
+  border-radius: 18px;
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-hairline);
+  text-align: center;
+  color: var(--text-secondary);
+}
+
 .hg-toast-host {
   position: fixed;
   left: 0;
@@ -3035,7 +3045,11 @@ from {
 :root.no-backdrop-blur .hg-dm-panel,
 :root[data-glass-capability="fallback"] .hg-dm-panel,
 :host-context(.no-backdrop-blur) .hg-dm-panel,
-:host-context([data-glass-capability="fallback"]) .hg-dm-panel {
+:host-context([data-glass-capability="fallback"]) .hg-dm-panel,
+:root.no-backdrop-blur .hg-state-panel,
+:root[data-glass-capability="fallback"] .hg-state-panel,
+:host-context(.no-backdrop-blur) .hg-state-panel,
+:host-context([data-glass-capability="fallback"]) .hg-state-panel {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background: var(--surface-glass-1-fallback);
@@ -4825,7 +4839,8 @@ html {
 
   .hg-coexistence-bar:not(.is-alert),
   .hg-dm-metric-card,
-  .hg-dm-panel {
+  .hg-dm-panel,
+  .hg-state-panel {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--surface-glass-1-fallback);
