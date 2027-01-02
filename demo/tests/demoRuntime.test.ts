@@ -1231,10 +1231,12 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const mcbRetry = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/retry-failed', {
       method: 'POST',
-      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+      bodyText: JSON.stringify({ taskId: 'task_demo_1', retryFailedOnly: true }),
     })
-  ).json()) as { ok: boolean; queued: boolean };
+  ).json()) as { ok: boolean; queued: boolean; mode?: string };
   assert.equal(mcbRetry.ok, true);
+  assert.equal(mcbRetry.queued, true);
+  assert.equal(mcbRetry.mode, 'retry_failed');
   // New dirPreset, mediaFilter cursor reset, xmpSidecar, verify & repair flows
   const mcbSaveFiltered = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
@@ -2195,8 +2197,41 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
       method: 'POST',
       bodyText: JSON.stringify({ provider: 'onedrive', name: '家庭 OneDrive', credential: '{}' }),
     })
-  ).json()) as { ok: boolean; connection: { url: string } };
+  ).json()) as { ok: boolean; connection: { id: string; url: string } };
   assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
+
+  // Deleting a connection referenced by an active task must return 409 CONNECTION_IN_USE with 0 changes
+  const deleteInUseRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'conn-home' }),
+  });
+  assert.equal(deleteInUseRes.status, 409);
+  const deleteInUseBody = (await deleteInUseRes.json()) as {
+    ok: boolean;
+    errorCode?: string;
+    error?: string;
+  };
+  assert.equal(deleteInUseBody.ok, false);
+  assert.equal(deleteInUseBody.errorCode, 'CONNECTION_IN_USE');
+  assert.match(deleteInUseBody.error ?? '', /先删除关联任务/);
+
+  // Deleting an unreferenced connection succeeds and removes it
+  const deleteFreeRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: oneDriveConn.connection.id }),
+  });
+  assert.equal(deleteFreeRes.status, 200);
+  const wdConnsAfterDelete = (await (
+    await router.handleFetch('/demo/webdav/api/connections')
+  ).json()) as { ok: boolean; connections: Array<{ id: string }> };
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === 'conn-home'),
+    true,
+  );
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === oneDriveConn.connection.id),
+    false,
+  );
 
   const wdTasksGet = await router.handleFetch('/demo/webdav/api/tasks');
   assert.equal(wdTasksGet.status, 200);
@@ -2438,6 +2473,50 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(staleResend.status, 200);
   const staleResendBody = (await staleResend.json()) as { notifications: unknown[] };
   assert.equal(staleResendBody.notifications.length, 0);
+
+  // Stateless plain-text notice: no task status/progress/finishedAtMs, heartbeat false, independently dismissible
+  const noticeUpsert = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'hub:notice:plain-1',
+      ownerPluginId: 'hub',
+      ownerLabel: '插件中心',
+      title: '系统提醒',
+      status: 'notice',
+      detail: '这是一条不依赖任务状态的普通文本通知',
+      percent: 80,
+      progressMode: 'determinate',
+    }),
+  });
+  assert.equal(noticeUpsert.status, 200);
+  const noticeBody = (await noticeUpsert.json()) as {
+    notification: { status: string; percent: number | null; finishedAtMs: number | null };
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(noticeBody.notification.status, 'notice');
+  assert.equal(noticeBody.notification.percent, null);
+  assert.equal(noticeBody.notification.finishedAtMs, null);
+  assert.ok(noticeBody.notifications.some((n) => n.id === 'hub:notice:plain-1'));
+
+  const noticeHb = (await (
+    await router.handleFetch('./api/notifications/heartbeat', {
+      method: 'POST',
+      bodyText: JSON.stringify({ id: 'hub:notice:plain-1', ownerPluginId: 'hub' }),
+    })
+  ).json()) as { ok: boolean; alive: boolean };
+  assert.equal(noticeHb.alive, false);
+
+  const dismissNotice = await router.handleFetch('./api/notifications/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'hub:notice:plain-1' }),
+  });
+  assert.equal(dismissNotice.status, 200);
+  const dismissNoticeBody = (await dismissNotice.json()) as {
+    dismissedCount: number;
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(dismissNoticeBody.dismissedCount, 1);
+  assert.equal(dismissNoticeBody.notifications.length, 0);
 
   // Hub install & uninstall: uninstalling nvr evicts nvr-owned notifications & emits hub notification
   await router.handleFetch('./api/notifications/upsert', {

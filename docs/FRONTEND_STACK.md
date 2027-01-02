@@ -42,7 +42,8 @@
    - 服务端启用严格 `Content-Security-Policy`（`script-src 'self'; style-src 'self'`），禁止页面内联脚本；因此主题预初始化逻辑放进外部 `./theme-init.js` 在首次绘制前同步执行。
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
-   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；`tests/test_frontend_build_gate.py` 会依次执行 `npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
+   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；根目录 `eslint.config.mjs` 通过 ESLint 9 与 `eslint-plugin-react-hooks` 覆盖 `frontend/src`、`demo/src`、`demo/tests`、`vite.config.mts` 及构建/测试脚本，本地运行 `npm run lint`（`eslint . --max-warnings=0`）即可复现 CI 静态检查。
+   - `tests/test_frontend_build_gate.py` 会依次执行 `npm run lint`、`npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
    - 设备管家 `2s` 实时快照（`/api/live`）与 `15s` 详情轮询（`/api/details`）分别维护递增请求序号（Request Sequence ID），只丢弃各通道内已被新请求超越的旧回包，不用易受 NTP 校时回拨影响的墙上时钟（`sampledAtMs`）做丢包依据。
@@ -64,4 +65,4 @@
 1. **新增样式表与静态资源**：新增独立 `.css`（尤其仅由插件市场引入的样式文件）须同步在 `demo/src/main.tsx` 导入；新增图标或静态图片须同步核对 `demo/src/shims/demoAssets.ts` 与 `resolveDemoImageDataUrl` 映射，确认在线站与离线单文件包均无样式丢失或裂图。
 2. **接口契约、字段与元数据**：前端新增或变更的 API 路由、返回字段、错误状态、版本号与原生入口键（`xmhub<id>`），须同步更新 `demo/src/mocks/` 中对应的内存 Mock，并补充或更新 `demo/tests/demoRuntime.test.ts` 的回归校验。
 3. **外链、下载与新窗口跳转**：新增或改动的 `<a href>`、文件下载、`window.open`、自定义 URI 协议或局域网端口跳转，须逐项确认在 GitHub Pages 在线站与本地 `file://` 离线体验包中的可达性——公开可达资源（如仓库地址、真实已发布附件、`data:` / `blob:` 导出）保持直达；依赖真实 NAS 本地端口、容器服务、宿主机协议或模拟账号的入口须在 `demo/src/runtime/installDemoRuntime.ts` 中合理拦截，提供清晰说明或站内模拟预览，避免 404 与超时死链。
-4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。
+4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run lint && npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。

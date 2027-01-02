@@ -1,3 +1,5 @@
+import { formatByteSize, type FormatByteSizeOptions } from './byteFormat';
+
 export type StandaloneWorkbenchPluginId =
   | 'songloft'
   | 'nvr'
@@ -2181,21 +2183,13 @@ export interface DownloadTaskCardModel {
   canCopyLink: boolean;
 }
 
-function formatCompactBytes(bytes: number): string {
-  const safe = Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0));
-  if (safe < 1024) {
-    return `${safe} B`;
-  }
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let val = safe;
-  for (const unit of units) {
-    val /= 1024;
-    if (val < 1024 || unit === units[units.length - 1]) {
-      return `${val.toFixed(1)} ${unit}`;
-    }
-  }
-  return `${safe} B`;
-}
+const COMPACT_BYTE_FORMAT_OPTIONS: FormatByteSizeOptions = {
+  units: ['B', 'KiB', 'MiB', 'GiB', 'TiB'],
+  invalidFallback: '0 B',
+  negativeHandling: 'clamp',
+  roundInput: true,
+  decimals: 1,
+};
 
 function isSeedingDownloadTask(
   task: DownloadTaskItem,
@@ -2286,16 +2280,19 @@ export function resolveDownloadTaskCardModel(
     if (task.serverConfirmedCompleted === true && totalText !== '待解析') {
       downloadedText = totalText;
     } else if (rawDlBytes !== undefined && rawDlBytes > 0) {
-      downloadedText = formatCompactBytes(rawDlBytes);
+      downloadedText = formatByteSize(rawDlBytes, COMPACT_BYTE_FORMAT_OPTIONS);
     } else if (rawTotalBytes !== undefined && rawTotalBytes > 0 && progress.percent > 0) {
-      downloadedText = formatCompactBytes(Math.round((progress.percent / 100) * rawTotalBytes));
+      downloadedText = formatByteSize(
+        Math.round((progress.percent / 100) * rawTotalBytes),
+        COMPACT_BYTE_FORMAT_OPTIONS,
+      );
     } else {
       downloadedText = '0 B';
     }
   }
   const resolvedTotalText =
     totalText === '待解析' && rawTotalBytes !== undefined && rawTotalBytes > 0
-      ? formatCompactBytes(rawTotalBytes)
+      ? formatByteSize(rawTotalBytes, COMPACT_BYTE_FORMAT_OPTIONS)
       : totalText;
 
   const sizeProgressText = `${downloadedText} / ${resolvedTotalText}`;
@@ -4026,6 +4023,7 @@ const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
 
 const WINDOWS_FORBIDDEN_NAME_CHARS_RE = /[<>:"|?*]/;
 const FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE =
+  // eslint-disable-next-line no-control-regex -- reject ASCII control and invisible characters in names
   /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
 const SUBFOLDER_UTF8_ENCODER = new TextEncoder();
 

@@ -1,3 +1,4 @@
+import { formatByteSize } from './byteFormat';
 import type { FrontendHostChannel } from './navigation';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
@@ -488,6 +489,7 @@ function cleanSafeRelativeMediaPath(rawPath: string): string {
   const trimmed = String(rawPath || '').trim();
   if (
     !trimmed ||
+    // eslint-disable-next-line no-control-regex -- reject ASCII control characters in media paths
     /[\x00-\x1f\x7f\\]/.test(trimmed) ||
     /^\/\//.test(trimmed) ||
     /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)
@@ -895,20 +897,12 @@ export function formatDurationHms(rawSec: number): string {
 }
 
 export function formatStorageCapacity(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
-    return '—';
-  }
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let val = bytes / 1024;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val.toFixed(val >= 10 ? 1 : 2)} ${units[idx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB', 'TiB'],
+    invalidFallback: '—',
+    roundBytes: false,
+    decimals: (value) => (value >= 100 ? 0 : value >= 10 ? 1 : 2),
+  });
 }
 
 export function formatAudioCodecLabel(codec: string | null | undefined): string {
@@ -1247,6 +1241,43 @@ export function selectVisibleNvrPageItems(
     chosen = candidate;
   }
   return { compact: false, items: chosen };
+}
+
+export const NVR_LIVE_GRID_PAGE_SIZE = 4;
+
+export interface NvrLiveGridPage<T> {
+  items: T[];
+  page: number;
+  totalPages: number;
+  totalEnabled: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function paginateEnabledNvrGridCameras<T extends Pick<NvrCameraItem, 'enabled'>>(
+  cameras: readonly T[],
+  requestedPage: number,
+  pageSize: number = NVR_LIVE_GRID_PAGE_SIZE,
+): NvrLiveGridPage<T> {
+  const safePageSize = Math.max(
+    1,
+    Math.floor(Number.isFinite(pageSize) ? pageSize : NVR_LIVE_GRID_PAGE_SIZE),
+  );
+  const enabled = cameras.filter((cam) => cam.enabled);
+  const totalEnabled = enabled.length;
+  const totalPages = Math.max(1, Math.ceil(totalEnabled / safePageSize));
+  const normalizedRequested = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  const page = Math.max(1, Math.min(totalPages, normalizedRequested));
+  const offset = (page - 1) * safePageSize;
+  const items = enabled.slice(offset, offset + safePageSize);
+  return {
+    items,
+    page,
+    totalPages,
+    totalEnabled,
+    startIndex: items.length > 0 ? offset + 1 : 0,
+    endIndex: items.length > 0 ? offset + items.length : 0,
+  };
 }
 
 /** Shared Chinese notification stage labels published by NVR tasks. */
