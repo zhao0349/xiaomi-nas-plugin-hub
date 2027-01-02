@@ -21,8 +21,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from collections.abc import Callable, Sequence
 
-from .fs_primitives import HubError
-from .installer import HubInstaller
+from .installer import HubError, HubInstaller
 from .manifest import MANIFEST_FORMAT_DECLARATIVE, MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
 from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG as RAW_CATALOG, Source, open_static_url
 from .mirror_transport import (
@@ -32,11 +31,11 @@ from .mirror_transport import (
     _call_opener,
     download_with_auto_source,
     is_official_mirror_url,
-    open_release_url as _open_url,
     race_verified_metadata,
 )
 from .security import SecurityBoundaryError, ensure_private_dir
 from .signing import MAX_BUNDLE_BYTES, SignatureError, sha256_digest, validated_bundle_entries
+from .updater import _open_url
 
 
 CHUNK = 256 * 1024

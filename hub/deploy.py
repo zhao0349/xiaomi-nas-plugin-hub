@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,34 +21,42 @@ import time
 import warnings
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
-from . import fs_primitives, log_utils, native_entry, native_paths
-from .deploy_helpers import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers, _sync_clean_catalog_dir
-from .deploy_lock import DeployError, _deploy_lock, _safe_target, _verify_anchor_permissions
-from .fs_primitives import (
-    HUB_BASE_POSIX,
-    HubError,
-    TRUST_ANCHOR_PATH,
-    _atomic_write_file_bytes,
-    _mkdir_traversable,
-    _remove_path,
-    _replace_tree_or_file,
-)
-from .installer import HubInstaller
-from .manifest import copy_catalog_index, verify_signed_catalog_dir
-from .native_paths import SOCKET, UnixConnection, hub_log_dir, hub_log_settings_path
-from .registry import RegistryError
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows local test fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+from . import log_utils, native_entry, native_paths
+from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
+from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
+from .registry import RegistryError, atomic_write_json
 from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
 LIST_FILENAME_RE = re.compile(r"^u([0-9]{1,20})\.list$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# The signed bootstrap carries the release key's SPKI fingerprint. Source builds leave it empty.
+EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
+    Path(__file__).with_name("official-release-key.sha256").read_text(encoding="ascii").strip() or None
+)
 
+HUB_BASE_POSIX = "/data/plugin/plugin-hub"
+TRUST_ANCHOR_FILENAME = "trusted-repository-public.pem"
+TRUST_ANCHOR_PATH = f"{HUB_BASE_POSIX}/{TRUST_ANCHOR_FILENAME}"
+TRUSTED_PUBLIC_KEY_POSIX = TRUST_ANCHOR_PATH
+SOURCE_PUBLISHER_FILE = "initial-publisher.sha256"
 CATALOG_POSIX = f"{HUB_BASE_POSIX}/catalog"
 CURRENT_POSIX = f"{HUB_BASE_POSIX}/current"
 NGINX_CONF_POSIX = "/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"
+DEPLOY_LOCK_POSIX = "/run/lock/xiaomi-plugin-hub-deploy.lock"
 
 MIN_DISK_FREE_BYTES = 128 * 1024 * 1024
 RECOMMENDED_DISK_FREE_BYTES = 256 * 1024 * 1024
@@ -84,6 +93,25 @@ def _nginx_bin() -> str:
 
 def _systemctl_bin() -> str:
     return find_systemctl() or "/usr/bin/systemctl"
+
+
+class DeployError(RuntimeError):
+    """Structured fail-closed deployment error with stable machine code and exit code."""
+
+    def __init__(self, code: str, message: str, *, exit_code: int = 1, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+        self.details = details or {}
+
+
+def _deploy_logger(root: Path) -> logging.Logger:
+    return log_utils.configure_service_logger(
+        "hub-deploy",
+        root=root,
+        default_log_dir=native_paths.hub_log_dir(root),
+        settings_path=native_paths.hub_log_settings_path(root),
+    )
 
 
 def _normalize_user_id(user_id: str) -> tuple[str, str]:
@@ -142,6 +170,24 @@ def _validate_root(root: Path) -> tuple[Path, bool]:
     return resolved_root, isolated
 
 
+def _safe_target(resolved_root: Path, abs_posix: str) -> Path:
+    if not abs_posix.startswith("/"):
+        raise DeployError("INVALID_PATH", f"Expected absolute POSIX path, got {abs_posix!r}")
+    parts = [p for p in abs_posix.lstrip("/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise DeployError("INVALID_PATH", f"Traversal segment not allowed in {abs_posix!r}")
+    cur = resolved_root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink along managed path: {cur}")
+    try:
+        cur.resolve(strict=False).relative_to(resolved_root)
+    except ValueError as exc:
+        raise DeployError("PATH_ESCAPE", f"Path escaped managed root: {abs_posix}") from exc
+    return cur
+
+
 def _safe_hub_current_target(resolved_root: Path) -> Path:
     """Resolve /data/plugin/plugin-hub/current allowing only regular dir or internal releases/ symlink."""
     hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
@@ -161,6 +207,94 @@ def _repair_runtime(resolved_root: Path) -> Path:
     if not current.is_dir():
         raise DeployError("HUB_RUNTIME_MISSING", f"Repair requires an installed runtime directory: {current}")
     return current.resolve(strict=True)
+
+
+def _verify_anchor_permissions(anchor_path: Path, *, isolated_root: bool) -> None:
+    if os.name == "nt":
+        return
+    try:
+        parent_st = os.lstat(anchor_path.parent)
+        file_st = os.lstat(anchor_path)
+    except OSError as exc:
+        raise DeployError("TRUST_ANCHOR_UNREADABLE", f"Cannot stat trust anchor: {exc}") from exc
+    if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+        raise DeployError("UNSAFE_SYMLINK", f"Trust anchor must be a regular file: {anchor_path}")
+    if (parent_st.st_mode & 0o022) != 0:
+        raise DeployError(
+            "UNSAFE_TRUST_ANCHOR_PERMISSIONS",
+            f"Trust anchor parent directory {anchor_path.parent} must not be group/world-writable",
+        )
+    if (file_st.st_mode & 0o022) != 0:
+        raise DeployError(
+            "UNSAFE_TRUST_ANCHOR_PERMISSIONS",
+            f"Trust anchor file {anchor_path} must not be group/world-writable",
+        )
+    if not isolated_root and os.geteuid() == 0:
+        if parent_st.st_uid != 0 or file_st.st_uid != 0:
+            raise DeployError(
+                "UNSAFE_TRUST_ANCHOR_OWNER",
+                f"Trust anchor and {anchor_path.parent} must be owned by root (uid=0)",
+            )
+
+
+@contextlib.contextmanager
+def _deploy_lock(resolved_root: Path) -> Iterator[None]:
+    lock_path = _safe_target(resolved_root, DEPLOY_LOCK_POSIX)
+    _mkdir_traversable(lock_path.parent, 0o755)
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise DeployError("DEPLOY_LOCK_ERROR", f"Unable to open deploy lock file: {exc}", exit_code=2) from exc
+
+    locked = False
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise DeployError(
+                    "DEPLOY_LOCKED",
+                    "Another deployment or maintenance operation is currently in progress",
+                    exit_code=2,
+                ) from exc
+        elif msvcrt is not None:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError as exc:
+                raise DeployError(
+                    "DEPLOY_LOCKED",
+                    "Another deployment or maintenance operation is currently in progress",
+                    exit_code=2,
+                ) from exc
+        yield
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _normalize_sha256_arg(value: str | None) -> str | None:
@@ -292,12 +426,12 @@ def resolve_and_verify_trust_anchor(
                 "Rotating the trust anchor requires --trusted-public-key, --public-key-sha256 or --trust-catalog-key",
             )
     elif provided_pem_bytes is None and expected_sha256 is None:
-        if not fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
+        if not EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
             raise DeployError(
                 "TRUST_SOURCE_REQUIRED",
                 "For a self-built catalog use --trust-catalog-key, or supply --trusted-public-key or --public-key-sha256",
             )
-        expected_sha256 = fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256.lower()
+        expected_sha256 = EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256.lower()
         source = "embedded_official"
 
     if provided_pem_bytes is None:
@@ -462,7 +596,7 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
                     "status": "info",
                     "summary": (
                         "First install uses the embedded official public key fingerprint by default"
-                        if fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+                        if EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
                         else "First install requires --trust-catalog-key for a self-built catalog, "
                         "or --trusted-public-key or --public-key-sha256"
                     ),
@@ -546,12 +680,12 @@ def _hub_was_active(systemctl: str) -> bool:
 
 
 def _probe_hub_health(resolved_root: Path, *, timeout_sec: float = 5.0) -> None:
-    sock_path = _safe_target(resolved_root, SOCKET)
+    sock_path = _safe_target(resolved_root, native_entry.SOCKET)
     deadline = time.monotonic() + timeout_sec
     last_err = "socket not ready"
     while time.monotonic() < deadline:
         if sock_path.exists():
-            conn = UnixConnection("localhost", timeout=2, socket_path=str(sock_path))
+            conn = native_entry.UnixConnection("localhost", timeout=2, socket_path=str(sock_path))
             try:
                 conn.request("GET", "/healthz")
                 resp = conn.getresponse()
@@ -565,6 +699,91 @@ def _probe_hub_health(resolved_root: Path, *, timeout_sec: float = 5.0) -> None:
                 conn.close()
         time.sleep(0.2)
     raise DeployError("HEALTHCHECK_FAILED", f"Hub healthz probe failed after deploy: {last_err}")
+
+
+def _list_valid_managed_plugin_ids(resolved_root: Path, user_id: str | None = None) -> list[str]:
+    state_dir = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/state")
+    if not state_dir.is_dir():
+        return []
+    out: list[str] = []
+    for state_file in sorted(state_dir.glob("*.json")):
+        if state_file.is_symlink() or not state_file.is_file():
+            continue
+        try:
+            raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
+            state = json.loads(raw.decode("utf-8"))
+            if not isinstance(state, dict) or state.get("managed") is not True:
+                continue
+            raw_uid = str(state.get("userId") or "").strip()
+            norm_uid = raw_uid if raw_uid.startswith("u") else (f"u{raw_uid}" if raw_uid else "")
+            if user_id is not None and norm_uid != user_id:
+                continue
+            manifest = validate_manifest(state.get("manifest"))
+            if manifest["id"] == state_file.stem:
+                out.append(manifest["id"])
+        except Exception:
+            continue
+    return out
+
+
+def _record_legacy_plugin_signers(root: Path, managed_ids: list[str], fingerprint: str) -> None:
+    publisher = EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+    if not publisher:
+        # A source deployment initially uses the owner's first pinned key as its publisher.
+        # Keep its identity when root changes or withdraws the active market key.
+        origin = _safe_target(root, f"{HUB_BASE_POSIX}/{SOURCE_PUBLISHER_FILE}")
+        if origin.exists():
+            publisher = read_regular_file_bytes(origin, max_bytes=128).decode("ascii").strip()
+        else:
+            _atomic_write_file_bytes(origin, (fingerprint + "\n").encode("ascii"))
+            publisher = fingerprint
+    # Older Hub versions recorded the verified manifest but omitted the signer's
+    # fingerprint. Preserve that identity before replacing or removing its only key.
+    for plugin_id in managed_ids:
+        path = _safe_target(root, f"{HUB_BASE_POSIX}/state/{plugin_id}.json")
+        state = HubInstaller._read_state_file(path)
+        if "signerFingerprint" not in state:
+            state.update(signatureStatus="official" if fingerprint == publisher else "thirdParty",
+                         signerFingerprint=fingerprint)
+            atomic_write_json(path, state, mode=0o600)
+
+
+def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
+    if source_catalog.resolve() == dest_catalog.resolve():
+        return
+    if dest_catalog.is_symlink():
+        raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink catalog directory: {dest_catalog}")
+    _mkdir_traversable(dest_catalog.parent, 0o755)
+    staging = Path(tempfile.mkdtemp(prefix=".catalog.stage-", dir=dest_catalog.parent))
+    stage_dir = staging / "new"
+    backup = staging / "previous"
+    keep_backup = False
+    try:
+        copy_catalog_index(source_catalog, stage_dir)
+        for item in (stage_dir, *stage_dir.rglob("*")):
+            if not item.is_symlink():
+                os.chmod(item, 0o755 if item.is_dir() else 0o644)
+        if dest_catalog.exists():
+            os.replace(dest_catalog, backup)
+            keep_backup = True
+        try:
+            os.replace(stage_dir, dest_catalog)
+        except OSError:
+            if keep_backup:
+                try:
+                    os.replace(backup, dest_catalog)
+                    keep_backup = False
+                except OSError as exc:
+                    raise DeployError(
+                        "CATALOG_RESTORE_FAILED",
+                        f"Could not restore previous catalog; backup retained at {backup}",
+                    ) from exc
+            raise
+        keep_backup = False
+    finally:
+        # A normal failed publish restores the old catalog. If the restore
+        # itself failed, do not destroy the only remaining previous copy.
+        _remove_path(stage_dir if keep_backup else staging)
 
 
 def _ensure_hub_installed(resolved_root: Path) -> None:
@@ -683,12 +902,7 @@ def _execute_hub_deploy(
     if dry_run:
         return result_base
 
-    deploy_logger = log_utils.configure_service_logger(
-        "hub-deploy",
-        root=resolved_root,
-        default_log_dir=hub_log_dir(resolved_root),
-        settings_path=hub_log_settings_path(resolved_root),
-    )
+    deploy_logger = _deploy_logger(resolved_root)
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -799,7 +1013,7 @@ def _execute_hub_deploy(
                     _replace_tree_or_file(target, backup_dir / k, snapshot=True)
             backup_ready = True
 
-            if tracked_targets["current"].resolve() != native_paths.SOURCE.resolve():
+            if tracked_targets["current"].resolve() != native_entry.SOURCE.resolve():
                 _remove_path(tracked_targets["current"])
             _sync_clean_catalog_dir(staged_catalog, tracked_targets["catalog"])
             native_entry.install(uid, resolved_root, tracked_targets["catalog"])
@@ -1053,12 +1267,7 @@ def deploy_repair(
         _repair_runtime(resolved_root)
         return result
 
-    deploy_logger = log_utils.configure_service_logger(
-        "hub-deploy",
-        root=resolved_root,
-        default_log_dir=hub_log_dir(resolved_root),
-        settings_path=hub_log_settings_path(resolved_root),
-    )
+    deploy_logger = _deploy_logger(resolved_root)
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1188,12 +1397,7 @@ def deploy_uninstall(
         check_withdrawal(managed_ids)
         return result
 
-    deploy_logger = log_utils.configure_service_logger(
-        "hub-deploy",
-        root=resolved_root,
-        default_log_dir=hub_log_dir(resolved_root),
-        settings_path=hub_log_settings_path(resolved_root),
-    )
+    deploy_logger = _deploy_logger(resolved_root)
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1406,7 +1610,7 @@ def _resolve_cli_user_id(
 def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
     if explicit_catalog is not None:
         return explicit_catalog
-    default_catalog = native_paths.SOURCE / "catalog"
+    default_catalog = native_entry.SOURCE / "catalog"
     manifest = default_catalog / "catalog.json"
     if (
         not default_catalog.is_symlink()
@@ -1666,12 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
     except DeployError as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = log_utils.configure_service_logger(
-                    "hub-deploy",
-                    root=args.root,
-                    default_log_dir=hub_log_dir(args.root),
-                    settings_path=hub_log_settings_path(args.root),
-                )
+                err_logger = _deploy_logger(args.root)
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,
@@ -1693,12 +1892,7 @@ def main(argv: list[str] | None = None) -> int:
     except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = log_utils.configure_service_logger(
-                    "hub-deploy",
-                    root=args.root,
-                    default_log_dir=hub_log_dir(args.root),
-                    settings_path=hub_log_settings_path(args.root),
-                )
+                err_logger = _deploy_logger(args.root)
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,

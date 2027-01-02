@@ -28,7 +28,7 @@ from hub.operations import HubOperationCoordinator
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.server import HubRequestHandler, HubWebServer
 from hub.updater import HubUpdater, _unpack, HubUpdateError
-from hub.deploy_lock import DeployError
+from hub.deploy import DeployError
 from hub.web_apps import _resolve_same_loopback_redirect
 from hub.webapp_proxy import WebAppProxyServer, _rewrite_location_header, rewrite_html_base_href, _rewrite_upstream_set_cookie, _filter_upstream_cookies
 from hub import mirror_transport as mt

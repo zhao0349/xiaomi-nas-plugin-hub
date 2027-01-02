@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 import zipfile
 
-from hub.fs_primitives import HubError
+from hub.installer import HubError
 from hub.market_sources import CATALOG_ARCHIVE_LIMIT, MarketSources, open_static_url
 from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
 

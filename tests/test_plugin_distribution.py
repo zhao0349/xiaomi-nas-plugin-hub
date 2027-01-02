@@ -322,7 +322,7 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(self.api("install/discard", token)[0], 200)
         self.assertEqual(self.api("install/manual", token)[0], 404)
         # The owner may explicitly trust a private market on a release with a different embedded author.
-        publisher = patch("hub.fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", "0" * 64)
+        publisher = patch("hub.deploy.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", "0" * 64)
         publisher.start()
         self.addCleanup(publisher.stop)
         _, response = self.upload(self.asset)

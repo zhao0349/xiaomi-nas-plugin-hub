@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import sys
 from html.parser import HTMLParser
@@ -18,10 +19,6 @@ from typing import Any, BinaryIO, NamedTuple
 from collections.abc import Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from . import native_paths
-from .deploy_helpers import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers, _sync_clean_catalog_dir
-from .fs_primitives import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE, _atomic_write_file_bytes, _mkdir_traversable
-from .installer import HubInstaller
 from .log_utils import HUB_CORE_LOG_FILENAMES, HUB_OWN_LOG_SERVICES, cleanup_service_logs
 from .manifest import (
     LEGACY_V16_MANIFEST_FALLBACKS,
@@ -33,18 +30,12 @@ from .manifest import (
     resolve_manifest_lan_routing,
 )
 from .native_paths import (
-    ACCESS_FILE,
     BASE,
     EXTERNAL_PROJECTION_PATTERN,
-    HUB_CLEAN_SECURITY_FILES,
-    HUB_SESSION_SIGNING_KEY_FILE,
     PROJECTION_KEY_TO_APP_ID,
-    PROXY_TOKEN_FILE,
-    SOCKET,
     TRUSTED_PUBLIC_KEY_FILE,
     WEBAPP_PROXY_SOCKET,
     WEB_APP_PROJECTION_PATTERN,
-    UnixConnection,
     _norm_uid,
     build_plugin_projection_descriptor,
     plugin_projection_key,
@@ -54,9 +45,23 @@ from .native_paths import (
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
 from .version import HUB_VERSION
-from .web_apps import build_web_app_projection_descriptor, load_web_apps_document
 
+ACCESS_FILE = Path(BASE / 'native-access.json')
+
+PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
+TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
+HUB_CLEAN_SECURITY_FILES = (
+    'developer-mode.json',
+    'lan-auth.json',
+    'revoked-sessions.json',
+    'trusted-login-sources.json',
+    'log-settings.json',
+    'risk-freeze.json',
+)
+HUB_SESSION_SIGNING_KEY_FILE = 'session-signing.key'
+SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
+SOURCE = Path(__file__).resolve().parents[1]
 
 DEFAULT_MAX_BODY_BYTES = 65536
 ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
@@ -114,7 +119,6 @@ def _sanitize_forwarded_query(
         allowed = ALLOWED_BRIDGE_QUERY_KEYS | extra_keys
         pairs = [(k, v) for k, v in pairs if k in allowed]
     return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
-
 
 def _resolve_plugin_proxy_token_file(
     state_dir: Path,
@@ -372,6 +376,17 @@ location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
     blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/api/recordings/prepare-download$', 1830))
     blocks.append(page_location(f'^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$', 90))
     return '\n\n'.join(blocks) + '\n'
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, timeout: float = 60, socket_path: str = SOCKET):
+        super().__init__(host, timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
 
 
 def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
@@ -636,6 +651,8 @@ def page_request(
     if is_web_app:
         if subpath == '/app' or subpath.startswith('/app/'):
             return 403, [], b'WebApp proxy gateway required'
+        from .web_apps import build_web_app_projection_descriptor, load_web_apps_document
+
         try:
             web_apps_doc = load_web_apps_document(state_dir.parent)
         except Exception:
@@ -967,6 +984,22 @@ def cgi_main() -> None:
         sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
+def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+
 def _chmod_public_tree(tree_root: Path) -> None:
     for item in (tree_root, *(p for p in tree_root.rglob('*'))):
         if item.is_symlink():
@@ -990,7 +1023,7 @@ def _managed_target(root: Path, name: str | PurePosixPath) -> Path:
 
 
 def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None = None) -> None:
-    source_root = native_paths.SOURCE if source_root is None else source_root
+    source_root = SOURCE if source_root is None else source_root
     nginx = render_nginx(user_id)
     base = _managed_target(root, BASE)
     runtime = base / 'current'
@@ -1015,6 +1048,8 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             os.chmod(runtime / 'adapters', 0o755)
         except OSError:
             pass
+    from .installer import _atomic_write_file_bytes
+
     deploy_sh_src = source_root / 'scripts' / 'deploy.sh'
     deploy_sh_dst = runtime / 'scripts' / 'deploy.sh'
     if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink() and deploy_sh_src.resolve() != deploy_sh_dst.resolve():
@@ -1026,6 +1061,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         )
     catalog_dst = base / 'catalog'
     if catalog.resolve() != catalog_dst.resolve():
+        from .deploy import _sync_clean_catalog_dir
         _sync_clean_catalog_dir(catalog, catalog_dst)
     _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
@@ -1059,6 +1095,8 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     if web_apps_file.is_symlink():
         raise RuntimeError(f'Refusing symlink web-apps file: {web_apps_file}')
     if state_dir.is_dir() or web_apps_file.is_file():
+        from .installer import HubInstaller
+
         anchor_file = base / TRUSTED_PUBLIC_KEY_FILE
         eff_public_key = (
             anchor_file
@@ -1120,10 +1158,12 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     boot_script = (source_root / 'adapters/hub-restore/boot-restore.sh').read_text(encoding='utf-8')
     pool_hotplug_src = source_root / 'adapters/hub-restore/50.xiaomi-plugin-hub'
     if not pool_hotplug_src.is_file():
-        pool_hotplug_src = native_paths.SOURCE / 'adapters/hub-restore/50.xiaomi-plugin-hub'
+        pool_hotplug_src = SOURCE / 'adapters/hub-restore/50.xiaomi-plugin-hub'
     if pool_hotplug_src.is_file():
         pool_hotplug = pool_hotplug_src.read_text(encoding='utf-8')
     else:
+        from .installer import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
+
         pool_hotplug = DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
     resources = [
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service, 0o644),
@@ -1282,6 +1322,7 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         root, clean_security=clean_security, remove_trust_anchor=remove_trust_anchor,
     )
     if trust_anchor_target is not None and trust_anchor_target.is_file():
+        from .deploy import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers
         from .signing import SignatureError, public_key_der_sha256
 
         managed_ids = _list_valid_managed_plugin_ids(root)

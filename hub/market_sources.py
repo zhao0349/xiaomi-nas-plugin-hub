@@ -22,7 +22,7 @@ import zipfile
 import zlib
 
 from .developer_mode import DeveloperModeStore
-from .fs_primitives import HubError
+from .installer import HubError
 from .manifest import MANIFEST_FORMAT_DECLARATIVE, load_verified_catalog
 from .mirror_transport import (
     COMPAT_CATALOG_BRANCH,

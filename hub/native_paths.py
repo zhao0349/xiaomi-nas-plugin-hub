@@ -1,10 +1,8 @@
-"""Shared Hub native entry paths, Unix socket transport, and projection helpers (leaf module)."""
+"""Pure Hub native path, log directory, UID normalization, and projection formatting helpers."""
 
 from __future__ import annotations
 
-import http.client
 import re
-import socket
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,7 +15,17 @@ from .manifest import (
 )
 
 BASE = PurePosixPath("/data/plugin/plugin-hub")
-ACCESS_FILE = Path(BASE / "native-access.json")
+TRUSTED_PUBLIC_KEY_FILE = "trusted-repository-public.pem"
+
+# RP05's plugin_control HTTP handler accepts only alphanumeric plugin keys.
+NATIVE_PROJECTION_PREFIX = "xmhub"
+NATIVE_PROJECTION_FILE = Path(BASE / "native-projections.json")
+PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
+    proj_key: app_id for app_id, proj_key in RESERVED_FIRST_PARTY_PROJECTION_KEYS.items()
+}
+EXTERNAL_PROJECTION_PATTERN = r"xmhubapp[0-9]+"
+WEB_APP_PROJECTION_PATTERN = r"xmhubweb[0-9]+"
+WEBAPP_PROXY_SOCKET = "/run/xiaomi-plugin-hub/webapp-proxy.sock"
 
 
 def hub_log_dir(root: Path = Path("/")) -> Path:
@@ -30,33 +38,6 @@ def hub_log_dir(root: Path = Path("/")) -> Path:
 def hub_log_settings_path(root: Path = Path("/")) -> Path:
     """One Hub-owned setting, passed explicitly to managed loggers."""
     return hub_log_dir(root).parent / "security" / "log-settings.json"
-
-
-PROXY_TOKEN_FILE = Path(BASE / "gateway-proxy-token")
-TRUSTED_PUBLIC_KEY_FILE = "trusted-repository-public.pem"
-TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
-HUB_CLEAN_SECURITY_FILES = (
-    "developer-mode.json",
-    "lan-auth.json",
-    "revoked-sessions.json",
-    "trusted-login-sources.json",
-    "log-settings.json",
-    "risk-freeze.json",
-)
-HUB_SESSION_SIGNING_KEY_FILE = "session-signing.key"
-SOCKET = "/run/xiaomi-plugin-hub/http.sock"
-SOURCE = Path(__file__).resolve().parents[1]
-
-# RP05's plugin_control HTTP handler accepts only alphanumeric plugin keys.
-NATIVE_PROJECTION_PREFIX = "xmhub"
-NATIVE_PROJECTION_FILE = Path(BASE / "native-projections.json")
-PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
-    proj_key: app_id for app_id, proj_key in RESERVED_FIRST_PARTY_PROJECTION_KEYS.items()
-}
-
-EXTERNAL_PROJECTION_PATTERN = r"xmhubapp[0-9]+"
-WEB_APP_PROJECTION_PATTERN = r"xmhubweb[0-9]+"
-WEBAPP_PROXY_SOCKET = "/run/xiaomi-plugin-hub/webapp-proxy.sock"
 
 
 def socket_bridge_enabled(manifest: Mapping[str, Any]) -> bool:
@@ -137,17 +118,6 @@ def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str,
             "ext": {"admin": True, **({"packageId": app_id} if manifest.get("entry") else {})},
         },
     }
-
-
-class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, timeout: float = 60, socket_path: str = SOCKET):
-        super().__init__(host, timeout=timeout)
-        self.socket_path = socket_path
-
-    def connect(self) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.socket_path)
 
 
 def _norm_uid(value: str | None) -> str:

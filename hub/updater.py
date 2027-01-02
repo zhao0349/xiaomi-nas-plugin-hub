@@ -19,11 +19,9 @@ import urllib.request
 from pathlib import Path
 from collections.abc import Callable, Sequence
 
-from . import log_utils, stable_release
-from .deploy_lock import DeployError, _verify_anchor_permissions
-from .fs_primitives import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX
+from . import log_utils, native_paths, stable_release
+from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
 from .market_sources import load_verified_official_github_mirrors
-from .native_paths import hub_log_dir, hub_log_settings_path
 from .mirror_transport import (
     CNB_RAW_STABLE,
     CNB_REPOSITORY_URL,
@@ -276,8 +274,8 @@ def _verified_archive(
         return archive
     except HubUpdateError as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update", default_log_dir=hub_log_dir(),
-                                         settings_path=hub_log_settings_path()),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_paths.hub_log_dir(),
+                                         settings_path=native_paths.hub_log_settings_path()),
             logging.WARNING,
             "hub_update_download_or_verify_failed",
             error_code=exc.code,
@@ -286,8 +284,8 @@ def _verified_archive(
         raise
     except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update", default_log_dir=hub_log_dir(),
-                                         settings_path=hub_log_settings_path()),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_paths.hub_log_dir(),
+                                         settings_path=native_paths.hub_log_settings_path()),
             logging.ERROR,
             "hub_update_assets_unavailable",
             exc_type=type(exc).__name__,
@@ -364,8 +362,8 @@ def _apply_release(
         update_logger = log_utils.get_service_logger(
             "hub-update",
             root=root,
-            default_log_dir=hub_log_dir(root),
-            settings_path=hub_log_settings_path(root),
+            default_log_dir=native_paths.hub_log_dir(root),
+            settings_path=native_paths.hub_log_settings_path(root),
         )
         try:
             failure = json.loads(proc.stdout)
@@ -790,8 +788,8 @@ def run_update(root: Path, user_id: str) -> bool:
     update_logger = log_utils.configure_service_logger(
         "hub-update",
         root=root,
-        default_log_dir=hub_log_dir(root),
-        settings_path=hub_log_settings_path(root),
+        default_log_dir=native_paths.hub_log_dir(root),
+        settings_path=native_paths.hub_log_settings_path(root),
     )
     update_dir = root / HUB_BASE_POSIX.lstrip("/") / "update"
     state_file = update_dir / "status.json"

@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from collections.abc import Callable
 
 try:
@@ -26,7 +26,8 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback (e.g. Windows dev tests)
     grp = None  # type: ignore[assignment]
 
-from . import deploy as deploy_mod, fs_primitives, native_paths as native_entry
+from . import deploy as deploy_mod
+from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
 from .log_utils import (HUB_CORE_LOG_FILENAMES,
@@ -39,6 +40,9 @@ from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_N
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 from .version import HUB_VERSION
+
+if TYPE_CHECKING:
+    from .installer import HubInstaller
 
 DIAGNOSTICS_SCHEMA_VERSION = 2
 MAX_DIAGNOSTICS_BYTES = 512 * 1024
@@ -881,9 +885,9 @@ def _read_retained_watermarks_readonly(hub_base: Path, user_id: str) -> dict[str
 
 
 def _resolve_publisher_fingerprint(hub_base: Path, trust_sha256: str | None) -> str | None:
-    if fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
-        return fs_primitives.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
-    pub_file = hub_base / fs_primitives.SOURCE_PUBLISHER_FILE
+    if deploy_mod.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
+        return deploy_mod.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+    pub_file = hub_base / deploy_mod.SOURCE_PUBLISHER_FILE
     if not hub_base.is_symlink() and not pub_file.is_symlink() and pub_file.is_file():
         try:
             stored = read_regular_file_bytes(pub_file, max_bytes=128).decode("ascii").strip()
@@ -1762,7 +1766,7 @@ class DiagnosticPluginNotFound(ValueError):
 
 def collect_diagnostics(
     *,
-    installer: Any = None,
+    installer: HubInstaller | None = None,
     root: Path = Path("/"),
     catalog_dir: Path | None = None,
     public_key: Path | None = None,
