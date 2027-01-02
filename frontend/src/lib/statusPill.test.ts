@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { InteractiveChart, type InteractiveChartProps } from '../components/InteractiveChart.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import { StatusPill, type AccessibleTooltipProps, type StatusPillProps } from '../components/StatusPill.tsx';
+import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import {
   formatChartSliderValueText,
   INITIAL_STATUS_PILL_TOOLTIP_STATE,
@@ -279,6 +280,28 @@ test('OfficialAppsMonitor renders abnormal app pills as keyboard-focusable discl
   assert.doesNotMatch(html, /\stitle=/);
 });
 
+test('DockerWorkbench renders visible StatusPill badges for protected, hub-managed, and Compose containers without title attributes', () => {
+  const base = {
+    image: 'example/app:1.0.0', state: 'running', statusText: '运行中',
+    ports: '8080/tcp', cpuPercent: 1.2, memoryText: '64 MB', restartPolicy: 'unless-stopped',
+  } as const;
+  const cases = [
+    [{ ...base, id: 'c-sys', name: 'miot_central', protectedSystem: true }, 'docker-miot-protected-badge', '系统核心', 'title="小米 NAS 系统核心容器，禁止停止或删除"'],
+    [{ ...base, id: 'c-hub', name: 'alist_hub', managedByHub: true }, 'docker-managed-badge-alist_hub', '插件托管', 'title="由 Plugin Hub 托管的容器"'],
+    [{ ...base, id: 'c-compose', name: 'jellyfin_app', composeProject: 'media-stack' }, 'docker-compose-badge-jellyfin_app', 'Compose · media-stack', 'title="属于 Compose 编排栈 media-stack"'],
+  ] as const;
+
+  for (const [container, testId, visibleLabel, forbiddenTitle] of cases) {
+    const html = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [container] } }));
+    const badgeMatch = html.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>([^<]+)</button>`));
+    assert.ok(badgeMatch, `DockerWorkbench must render StatusPill button[data-testid="${testId}"]`);
+    assert.equal(badgeMatch[1], visibleLabel);
+    assert.match(badgeMatch[0], /\btype="button"/);
+    assert.doesNotMatch(badgeMatch[0], /\stitle=/);
+    assert.equal(html.includes(forbiddenTitle), false, `DockerWorkbench must not render ${forbiddenTitle}`);
+  }
+});
+
 test('formatChartSliderValueText appends locked indicator only when pinned', () => {
   const unlocked = formatChartSliderValueText({
     position: 4,
@@ -395,36 +418,9 @@ function mountInteractiveChartHarness(props: InteractiveChartProps) {
 test('InteractiveChart locked state renders non-color SVG ring, visible 已锁定 StatusPill text, and zero title attributes', () => {
   const harness = mountInteractiveChartHarness({
     points: [
-      {
-        at: 1_700_000_000_000,
-        cpuPercent: 18,
-        memoryPercent: 42,
-        storagePercent: 50,
-        storageUsedBytes: 100_000_000_000,
-        maxTempCelsius: 39,
-        networkBps: 1024,
-        diskIoBps: 2048,
-      },
-      {
-        at: 1_700_000_060_000,
-        cpuPercent: 28,
-        memoryPercent: 44,
-        storagePercent: 51,
-        storageUsedBytes: 100_500_000_000,
-        maxTempCelsius: 41,
-        networkBps: 2048,
-        diskIoBps: 4096,
-      },
-      {
-        at: 1_700_000_120_000,
-        cpuPercent: 35,
-        memoryPercent: 45,
-        storagePercent: 52,
-        storageUsedBytes: 101_000_000_000,
-        maxTempCelsius: 42,
-        networkBps: 4096,
-        diskIoBps: 8192,
-      },
+      { at: 1_700_000_000_000, cpuPercent: 18, memoryPercent: 42, storagePercent: 50, storageUsedBytes: 100_000_000_000, maxTempCelsius: 39, networkBps: 1024, diskIoBps: 2048 },
+      { at: 1_700_000_060_000, cpuPercent: 28, memoryPercent: 44, storagePercent: 51, storageUsedBytes: 100_500_000_000, maxTempCelsius: 41, networkBps: 2048, diskIoBps: 4096 },
+      { at: 1_700_000_120_000, cpuPercent: 35, memoryPercent: 45, storagePercent: 52, storageUsedBytes: 101_000_000_000, maxTempCelsius: 42, networkBps: 4096, diskIoBps: 8192 },
     ],
     activeMetric: 'cpuPercent',
     onMetricChange: () => {},
