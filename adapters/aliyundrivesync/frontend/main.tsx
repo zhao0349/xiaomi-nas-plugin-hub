@@ -1,5 +1,5 @@
-import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench';
-import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import { CloudSyncWorkbench } from '../../../frontend/src/workbenches/CloudSyncWorkbench';
+import { mountStandaloneWorkbench } from '../../../frontend/src/workbenches/WorkbenchShell';
 
 mountStandaloneWorkbench(
   {

@@ -58,6 +58,8 @@ SHARED_PLUGIN_FAMILY_DIRS = (
 # backends under hub/ and future shared runtime / family roots. Only modules
 # outside its runtime import closure are excluded below.
 UI_SMOKE_DIRS = (
+    "adapters/115sync/runtime/",
+    "adapters/aliyundrivesync/runtime/",
     "adapters/nvr/runtime/xmhub_nvr/",
     "frontend/",
     "assets/icons/",
