@@ -26,7 +26,16 @@ from adapters.dockerctl.runtime.xmhub_dockerctl import (
     images as dk_images,
     upgrade as dk_upgrade,
 )
-from hub.services import cloudsync_service as cloud
+from shared.plugin_families.cloudsync import (
+    backend as cs_backend,
+    files as cs_files,
+    gateway as cs_gateway,
+    io_guard as cs_io,
+    policy as cs_policy,
+    transport as cs_transport,
+)
+from shared.plugin_runtime.errors import SecurityBoundaryError as RuntimeSecurityBoundaryError
+from tests.helpers.cloudsync_fixtures import StubCloudGateway, _connect_stub, make_real_gateway
 from hub.services import download_service as download
 from hub.services.download_service import _container_path_to_host_path
 from hub.root_approval import RootApprovalStore
@@ -154,14 +163,14 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
             part = root / "file.part"
             dest.write_bytes(b"existing")
             part.write_bytes(b"prev")
-            with patch.object(cloud, "_urlopen_transfer", return_value=Resp(b"data")):
-                with self.assertRaises(cloud.CloudProviderError):
-                    cloud._stream_download_with_range_and_verify(
+            with patch.object(cs_transport, "_urlopen_transfer", return_value=Resp(b"data")):
+                with self.assertRaises(cs_policy.CloudProviderError):
+                    cs_transport._stream_download_with_range_and_verify(
                         dl_url="https://example.invalid/file.bin", dl_headers={}, save_root=root,
                         rel_posix="file.bin", dest_file=dest, part_path=part,
                         expected_size=8, expected_sha1_lower="", local_start=4, global_cursor=0,
                         total_bytes=8, timeout_sec=1., progress_callback=lambda *_: True,
-                        map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+                        map_http_error=cs_gateway.RealHttpCloudProviderGateway._map_http_error,
                     )
             self.assertEqual(dest.read_bytes(), b"existing")
             self.assertEqual(part.read_bytes(), b"prev")
@@ -195,11 +204,11 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         backend._active_io_handles = {"a": 1}
         backend.wall_clock.return_value = 1.
         backend._reclaim_deferred_partials_locked.return_value = False
-        self.assertEqual(cloud.CloudSyncBackend.tick_scheduler(backend), [])
+        self.assertEqual(cs_backend.CloudSyncBackend.tick_scheduler(backend), [])
         backend._reclaim_deferred_partials_locked.assert_not_called()
         backend._active_job = None
         backend._active_io_handles = {}
-        self.assertEqual(cloud.CloudSyncBackend.tick_scheduler(backend), [])
+        self.assertEqual(cs_backend.CloudSyncBackend.tick_scheduler(backend), [])
         backend._reclaim_deferred_partials_locked.assert_called_once()
 
     def test_legacy_journal_budget_discards_only_the_partial_record(self):
@@ -252,14 +261,14 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
             root = Path(tmp)
             p = root / "f.part"
             p.write_bytes(b"prev")
-            guard = cloud.TransferIoGuard()
+            guard = cs_io.TransferIoGuard()
             guard.ensure_download_space = Mock(side_effect=OSError(errno.ENOSPC,"full"))
-            with patch.object(cloud, "_urlopen_transfer", return_value=Resp(b"more")), self.assertRaises(SecurityBoundaryError) as ctx:
-                cloud._stream_download_with_range_and_verify(
+            with patch.object(cs_transport, "_urlopen_transfer", return_value=Resp(b"more")), self.assertRaises(RuntimeSecurityBoundaryError) as ctx:
+                cs_transport._stream_download_with_range_and_verify(
                     dl_url="https://example.invalid/f", dl_headers={}, save_root=root, rel_posix="f",
                     dest_file=root/"f", part_path=p, expected_size=8, expected_sha1_lower="", local_start=4,
                     global_cursor=0,total_bytes=8,timeout_sec=1, progress_callback=lambda *_:True,
-                    map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error, io_guard=guard)
+                    map_http_error=cs_gateway.RealHttpCloudProviderGateway._map_http_error, io_guard=guard)
             guard.ensure_download_space.assert_called_once_with(4)
             self.assertEqual(ctx.exception.code, "INSUFFICIENT_POOL_STORAGE")
             self.assertEqual(p.read_bytes(), b"prev")
@@ -267,15 +276,15 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
     def test_upload_cancels_between_hash_and_part_chunks(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "file"
-            p.write_bytes(b"x" * (cloud.TRANSFER_CHUNK_BYTES + 1))
-            guard = cloud.TransferIoGuard()
+            p.write_bytes(b"x" * (cs_policy.TRANSFER_CHUNK_BYTES + 1))
+            guard = cs_io.TransferIoGuard()
             guard.is_live = Mock(side_effect=[True, False])
-            with self.assertRaises(cloud._TransferJobAborted):
-                cloud._compute_file_sha1_and_pre128k_upper(p, guard)
-            with cloud._BoundedFileSliceReader(p, 0, p.stat().st_size, guard) as reader:
+            with self.assertRaises(cs_policy._TransferJobAborted):
+                cs_files._compute_file_sha1_and_pre128k_upper(p, guard)
+            with cs_files._BoundedFileSliceReader(p, 0, p.stat().st_size, guard) as reader:
                 guard.is_live.side_effect = [True,False]
-                self.assertEqual(len(reader.read()), cloud.TRANSFER_CHUNK_BYTES)
-                with self.assertRaises(cloud._TransferJobAborted):
+                self.assertEqual(len(reader.read()), cs_policy.TRANSFER_CHUNK_BYTES)
+                with self.assertRaises(cs_policy._TransferJobAborted):
                     reader.read()
 
     def test_scheduler_recovers_from_wall_clock_rollback(self):
@@ -287,17 +296,16 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         backend._active_job, backend._active_io_handles = None, {}
         backend.wall_clock.return_value = 1000
         backend._reclaim_deferred_partials_locked.return_value=False
-        self.assertEqual(cloud.CloudSyncBackend.tick_scheduler(backend), [])
+        self.assertEqual(cs_backend.CloudSyncBackend.tick_scheduler(backend), [])
         self.assertEqual(task["nextRunAt"], 4600)
         backend._persist_locked.assert_called_once_with()
 
     def test_late_verification_cannot_replace_new_app_selection(self):
-        from tests.test_cloudsync_backend import StubCloudGateway
         import concurrent.futures
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gw = StubCloudGateway()
-            backend = cloud.CloudSyncBackend(provider_id="115sync",state_dir=root/"state",pool_mount=root/"pool",
+            backend = cs_backend.CloudSyncBackend(provider_id="115sync",state_dir=root/"state",pool_mount=root/"pool",
                     owner_id="u10001",gateway=gw,start_workers=False)
             entered, release = threading.Event(), threading.Event()
             original = gw.verify_and_start_device_auth
@@ -314,7 +322,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
                     self.assertTrue(entered.wait(2))
                     backend.verify_and_save_app_id("115-open-999111")
                     release.set()
-                    with self.assertRaises(SecurityBoundaryError) as ctx:
+                    with self.assertRaises(RuntimeSecurityBoundaryError) as ctx:
                         older.result(timeout=2)
                     self.assertEqual(ctx.exception.code, "stale_request")
                 self.assertEqual(backend.get_status()["savedAppId"], "115-open-999111")
@@ -323,13 +331,14 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
 
     def test_app_verification_distinguishes_temporary_errors(self):
         import urllib.error
-        gw = cloud.RealHttpCloudProviderGateway(timeout_sec=1)
+        from xmhub_115sync import envelope as u115_envelope
+        gw = make_real_gateway(timeout_sec=1)
         for code,body,reason in ((429,b'{"error":"rate_limited"}',"network_error"),
                                  (503,b'{"error":"invalid_client"}',"network_error"),
                                  (400,b'{"error":"invalid_client"}',"invalid_app_id"),
                                  (400,b'{"error":"temporarily_unavailable"}',"network_error")):
             err = urllib.error.HTTPError("https://example.invalid/",code,"test",{},io.BytesIO(body))
-            with self.subTest(code=code, reason=reason), patch.object(cloud, "_urlopen_transfer", side_effect=err), self.assertRaises(cloud.CloudProviderError) as ctx:
+            with self.subTest(code=code, reason=reason), patch.object(u115_envelope, "_urlopen_transfer", side_effect=err), self.assertRaises(cs_policy.CloudProviderError) as ctx:
                 gw.verify_and_start_device_auth("115sync", "sample")
             self.assertEqual(ctx.exception.reason, reason)
 
@@ -383,7 +392,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
     def test_redirect_does_not_read_unneeded_body(self):
         from email.message import Message
         import urllib.request
-        h = cloud._HttpHttpsOnlyRedirectHandler()
+        h = cs_transport._HttpHttpsOnlyRedirectHandler()
         h.parent = Mock()
         body = Mock()
         request = urllib.request.Request("https://example.org/a")
@@ -438,7 +447,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         b._lock=threading.RLock(); b._lifecycle_lock=threading.RLock()
         b._worker_thread=b._scheduler_thread=None
         b._state={"accounts":{"a":{"tokenPersistPending":True}}}
-        cloud.CloudSyncBackend.close(b)
+        cs_backend.CloudSyncBackend.close(b)
         b._persist_locked.assert_called_once_with()
 
     def test_resource_risk_checks_include_same_resolved_path_as_admission(self):
@@ -465,10 +474,9 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
 
     def test_refresh_and_qr_expiry_wait_for_lifecycle_transaction(self):
         import concurrent.futures
-        from tests.test_cloudsync_backend import StubCloudGateway, _connect_stub
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp); gw=StubCloudGateway()
-            b=cloud.CloudSyncBackend(provider_id="115sync",state_dir=p/"st",pool_mount=p/"pool",
+            b=cs_backend.CloudSyncBackend(provider_id="115sync",state_dir=p/"st",pool_mount=p/"pool",
                                      owner_id="u10001",gateway=gw,start_workers=False)
             try:
                 _connect_stub(b,gw)
