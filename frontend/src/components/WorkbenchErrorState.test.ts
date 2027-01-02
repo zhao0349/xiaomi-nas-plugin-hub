@@ -18,7 +18,7 @@ import {
   resolveDownloadEngineHeaderText,
   resolveDownloadSummaryError,
 } from '../workbenches/download/model.ts';
-import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
+import { DockerWorkbench } from '../../../adapters/dockerctl/frontend/DockerWorkbench.tsx';
 import {
   applyMiCloudReadFailure,
   applyMiCloudReadSuccess,

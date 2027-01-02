@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.chromium_cdp import find_chromium_binary, launch_chromium, serve_fixture_dir
+from scripts.ui_smoke_session import BrowserWalkthroughSession as BrowserWalkthroughSession
 from scripts.ui_smoke.checks import (
     AUDIT_PROBE_JS as AUDIT_PROBE_JS,
     PLUGIN_BRAND_SCREENS,

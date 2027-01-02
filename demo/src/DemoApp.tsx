@@ -12,11 +12,11 @@ import {
 } from '../../frontend/src/lib/notificationCenter';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
-import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
+import { DockerWorkbench } from '../../adapters/dockerctl/frontend/DockerWorkbench';
 import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbench';
 import { MiCloudBackupWorkbench } from '../../frontend/src/workbenches/MiCloudBackupWorkbench';
 import { NvrWorkbench } from '../../frontend/src/workbenches/NvrWorkbench';
-import { PcBackupWorkbench } from '../../frontend/src/workbenches/PcBackupWorkbench';
+import { PcBackupWorkbench } from '../../adapters/pcbackup/frontend/PcBackupWorkbench';
 import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
 import { WebdavWorkbench } from '../../frontend/src/workbenches/WebdavWorkbench';
 import { WorkbenchShell, type StandaloneWorkbenchMeta } from '../../frontend/src/workbenches/WorkbenchShell';

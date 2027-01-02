@@ -4,12 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
-import os
-import socket
-import stat
 import tempfile
-import threading
-import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -17,12 +12,10 @@ from unittest.mock import patch
 
 from hub import notifications as notif_mod
 from hub.installer import HubInstaller
-from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import (
     DEFAULT_LEASE_MS,
     MAX_LEASE_MS,
     MIN_LEASE_MS,
-    InternalNotificationServer,
     NotificationActiveError,
     NotificationCenter,
     NotificationValidationError,
@@ -552,5 +545,227 @@ class NotificationCenterTests(unittest.TestCase):
         self.assertFalse(any(i["id"] == "hub:op:hub-op-cancelled" for i in center.list_visible()))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class NotificationServerIntegrationTests(unittest.TestCase):
+    def test_http_lifecycle_auto_session_idle_bypass_and_uninstall_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            catalog_dir, pub_key, _ = build_sample_catalog(
+                work / "repo",
+                plugin_id="devicemanager",
+                version="1.0.1",
+                first_party_socket_bridge=True,
+            )
+            nas_root = work / "nas-root"
+            inst = HubInstaller(
+                catalog_dir,
+                pub_key,
+                "u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            inst.install("devicemanager")
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_users={"u10001"},
+                trusted_proxy=True,
+                cgi_proxy_token="hub-cgi-tok",
+            )
+            start_test_server(srv)
+            try:
+                base = f"http://127.0.0.1:{srv.server_port}/plugin/10001/pluginhub"
+                proxy_headers = {
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                    "X-Xiaomi-Proxy-Token": "hub-cgi-tok",
+                }
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+
+                # Passive GET auto-mints session + returns csrfToken without resetting auto-updater idle timer
+                assert srv.auto_updater is not None
+                srv.auto_updater._last_hub_activity_at = 12345.0
+                status, get_data, resp_hdrs = json_request(
+                    opener.open,
+                    f"{base}/api/notifications",
+                    headers=proxy_headers,
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(get_data["ok"])
+                self.assertTrue(get_data.get("sessionToken"))
+                self.assertTrue(get_data.get("csrfToken"))
+                self.assertIn("Set-Cookie", resp_hdrs)
+                self.assertEqual(srv.auto_updater._last_hub_activity_at, 12345.0)
+
+                csrf = str(get_data["csrfToken"])
+                sess_tok = str(get_data["sessionToken"])
+                authed_headers = {
+                    **proxy_headers,
+                    "X-Hub-Session": sess_tok,
+                    "X-CSRF-Token": csrf,
+                }
+
+                # CSRF enforcement on POST upsert
+                no_csrf_status, _, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/upsert",
+                    {
+                        "id": "devicemanager:task-1",
+                        "ownerPluginId": "devicemanager",
+                        "title": "测试通知",
+                        "status": "running",
+                    },
+                    headers={**proxy_headers, "X-Hub-Session": sess_tok},
+                )
+                self.assertEqual(no_csrf_status, 403)
+
+                # Reject unsafe linkAction
+                bad_link_status, _, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/upsert",
+                    {
+                        "id": "devicemanager:bad",
+                        "ownerPluginId": "devicemanager",
+                        "title": "坏链接",
+                        "status": "succeeded",
+                        "linkAction": {"label": "外链", "href": "https://evil.example/a"},
+                    },
+                    headers=authed_headers,
+                )
+                self.assertEqual(bad_link_status, 400)
+
+                # Create active notification -> heartbeat -> 409 dismiss -> complete -> dismiss
+                up_status, up_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/upsert",
+                    {
+                        "id": "devicemanager:task-1",
+                        "ownerPluginId": "devicemanager",
+                        "ownerLabel": "设备管家",
+                        "title": "UPS 校核",
+                        "status": "running",
+                        "leaseMs": 30_000,
+                    },
+                    headers=authed_headers,
+                )
+                self.assertEqual(up_status, 200)
+                self.assertEqual(up_data["notification"]["status"], "running")
+
+                srv.auto_updater._last_hub_activity_at = 12345.0
+                hb_status, hb_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/heartbeat",
+                    {"id": "devicemanager:task-1", "ownerPluginId": "devicemanager"},
+                    headers=authed_headers,
+                )
+                self.assertEqual((hb_status, hb_data["alive"]), (200, True))
+                self.assertEqual(srv.auto_updater._last_hub_activity_at, 12345.0)
+
+                missing_owner_rm_status, _, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/remove",
+                    {"id": "devicemanager:task-1"},
+                    headers=authed_headers,
+                )
+                self.assertEqual(missing_owner_rm_status, 400)
+
+                wrong_owner_rm_status, wrong_owner_rm_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/remove",
+                    {"id": "devicemanager:task-1", "ownerPluginId": "nvr"},
+                    headers=authed_headers,
+                )
+                self.assertEqual((wrong_owner_rm_status, wrong_owner_rm_data["removed"]), (200, False))
+
+                conflict_status, conflict_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/dismiss",
+                    {"id": "devicemanager:task-1"},
+                    headers=authed_headers,
+                )
+                self.assertEqual(conflict_status, 409)
+                self.assertEqual(conflict_data["errorCode"], "NOTIFICATION_ACTIVE")
+
+                # Finish and dismiss
+                json_request(
+                    opener.open,
+                    f"{base}/api/notifications/upsert",
+                    {
+                        "id": "devicemanager:task-1",
+                        "ownerPluginId": "devicemanager",
+                        "ownerLabel": "设备管家",
+                        "title": "UPS 校核",
+                        "status": "succeeded",
+                        "percent": 100,
+                    },
+                    headers=authed_headers,
+                )
+                dis_status, dis_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/dismiss",
+                    {"id": "devicemanager:task-1"},
+                    headers=authed_headers,
+                )
+                self.assertEqual((dis_status, dis_data["dismissedCount"]), (200, 1))
+                self.assertEqual(dis_data["notifications"], [])
+
+                # Create another devicemanager notification and uninstall devicemanager -> immediate eviction
+                json_request(
+                    opener.open,
+                    f"{base}/api/notifications/upsert",
+                    {
+                        "id": "devicemanager:task-2",
+                        "ownerPluginId": "devicemanager",
+                        "ownerLabel": "设备管家",
+                        "title": "等待卸载清理",
+                        "status": "succeeded",
+                    },
+                    headers=authed_headers,
+                )
+                inst.uninstall("devicemanager", clean_mode="none")
+                _, after_uninstall, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications",
+                    headers=proxy_headers,
+                )
+                self.assertFalse(
+                    any(n["ownerPluginId"] == "devicemanager" for n in after_uninstall["notifications"])
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_health_only_server_rejects_notifications_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            catalog_dir, pub_key, _ = build_sample_catalog(
+                work / "repo",
+                plugin_id="devicemanager",
+                version="1.0.1",
+                first_party_socket_bridge=True,
+            )
+            inst = HubInstaller(
+                catalog_dir,
+                pub_key,
+                "u10001",
+                root=work / "nas",
+                execute_system=False,
+            )
+            health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, health_only=True)
+            start_test_server(health_hub)
+            try:
+                port = health_hub.server_port
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/api/notifications")
+                    self.assertEqual(conn.getresponse().status, 403)
+                    conn.request(
+                        "POST",
+                        "/api/notifications/upsert",
+                        body=json.dumps({"id": "hub:1", "ownerPluginId": "hub", "title": "t", "status": "running"}),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(conn.getresponse().status, 403)
+                finally:
+                    conn.close()
+            finally:
+                health_hub.shutdown()
+                health_hub.server_close()

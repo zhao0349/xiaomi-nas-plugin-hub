@@ -24,7 +24,7 @@ PLUGIN_BACKEND_REGISTRY: dict[str, tuple[str, str]] = {
     "dockerctl": ("module", "adapters.dockerctl.runtime.xmhub_dockerctl"),
     "download": ("module", "hub.services.download_service"),
     "nvr": ("module", "hub.services.nvr_service"),
-    "pcbackup": ("module", "hub.services.pcbackup_service"),
+    "pcbackup": ("module", "adapters.pcbackup.runtime.xmhub_pcbackup"),
     "webdav": ("module", "hub.services.webdav_service"),
 }
 
