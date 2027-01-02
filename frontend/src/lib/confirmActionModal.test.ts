@@ -560,7 +560,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
       triggerIds: ['cloudsync-task-delete-${task.id}'],
     },
     {
-      file: 'WebdavWorkbench.tsx',
+      file: '../../../adapters/webdav/frontend/WebdavWorkbench.tsx',
       modalIds: [
         'webdav-confirm-delete-conn-modal',
         'webdav-confirm-delete-task-modal',
@@ -571,12 +571,12 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
       ],
     },
     {
-      file: 'WebdavSharePanel.tsx',
+      file: '../../../adapters/webdav/frontend/WebdavSharePanel.tsx',
       modalIds: ['webdav-confirm-stop-share-modal'],
       triggerIds: ['webdav-share-stop-btn'],
     },
     {
-      file: 'PcBackupWorkbench.tsx',
+      file: '../../../adapters/pcbackup/frontend/PcBackupWorkbench.tsx',
       modalIds: ['pcbackup-confirm-delete-job-modal'],
       triggerIds: ['pcbackup-delete-${job.id}'],
     },

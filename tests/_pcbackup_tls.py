@@ -15,7 +15,7 @@ from unittest import mock
 
 from hub.installer import HubInstaller
 from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from adapters.pcbackup.runtime.xmhub_pcbackup import PcBackupBackend, PcBackupHTTPServer
 from tests._helpers import build_sample_catalog, start_test_server
 
 
