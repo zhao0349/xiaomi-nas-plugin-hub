@@ -21,6 +21,7 @@ import {
   SegmentedTabPanel,
 } from '../components/SegmentedControl';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -31,14 +32,12 @@ import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
+import type { AdaptivePickerOption } from '../lib/pickerState';
+import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import {
-  type AdaptivePickerOption,
   canSaveWebdavTask,
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
-  EMPTY_NAS_DIRECTORIES,
-  formatBackendUnavailableMessage,
-  mergeDirectoryOptions,
   resolveWebdavEditPasswordPolicy,
   setWebdavConnection,
   setWebdavDirection,

@@ -4,6 +4,7 @@ import {
 } from './DeviceManagerApp';
 import { detectFrontendHostChannel } from './lib/navigation';
 import { normalizeSafeAssetBase, readMicroAppPublicPath } from './lib/workbenchClient';
+import './DeviceManagerApp.css';
 import './components/UpsMonitorConnection.css';
 
 registerGlobalDeviceManagerMount();

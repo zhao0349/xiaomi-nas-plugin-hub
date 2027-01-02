@@ -1,3 +1,5 @@
+import { normalizeSafeAssetBase } from './workbenchClient';
+
 export type NotificationStatus =
   | 'queued'
   | 'running'
@@ -434,22 +436,6 @@ export function getNotificationClearActionCopy(
   }
   const desc = `清空所有已结束任务通知${keepActiveSuffix}`;
   return { label: '清空已结束', title: desc, ariaLabel: desc };
-}
-
-function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
-  const trimmed = (rawAssetBase ?? '').trim();
-  if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) {
-    return '';
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return '';
-    }
-    return parsed.href;
-  } catch {
-    return '';
-  }
 }
 
 export function resolveHubNotificationsBase(
