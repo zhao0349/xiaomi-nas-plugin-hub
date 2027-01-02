@@ -1,0 +1,242 @@
+.hg-toast-host {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 260;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.hg-toast-host[hidden] {
+  display: none;
+}
+
+.hg-toast-banner,
+.toast-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 260;
+  max-width: min(520px, calc(100vw - 32px));
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 18px;
+  border-radius: 18px;
+  background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
+  color: var(--hg-toast-text, var(--text-primary));
+  border: 1px solid var(--hg-toast-border, var(--border-hairline));
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.hg-toast-banner.hg-toast-tone-info {
+  --hg-toast-bg: var(--hg-toast-info-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-info-bg-fallback);
+  --hg-toast-border: var(--status-system-border);
+  --hg-toast-text: var(--status-system-text);
+  --hg-toast-icon: var(--status-system-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-success {
+  --hg-toast-bg: var(--hg-toast-success-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-success-bg-fallback);
+  --hg-toast-border: var(--status-ok-border);
+  --hg-toast-text: var(--status-ok-text);
+  --hg-toast-icon: var(--status-ok-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-warn {
+  --hg-toast-bg: var(--hg-toast-warn-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-warn-bg-fallback);
+  --hg-toast-border: var(--status-warn-border);
+  --hg-toast-text: var(--status-warn-text);
+  --hg-toast-icon: var(--status-warn-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-error {
+  --hg-toast-bg: var(--hg-toast-error-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-error-bg-fallback);
+  --hg-toast-border: var(--status-danger-border);
+  --hg-toast-text: var(--status-danger-text);
+  --hg-toast-icon: var(--status-danger-icon);
+}
+
+.hg-toast-icon {
+  color: var(--hg-toast-icon, currentColor);
+  flex-shrink: 0;
+}
+
+.hg-toast-host > .hg-toast-banner,
+.hg-toast-host > .toast-banner {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  transform: none;
+  max-width: min(520px, 100%);
+}
+
+.hg-toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.hg-toast-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin-right: -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.hg-toast-dismiss-btn:hover {
+  background: var(--surface-glass-2);
+  color: var(--text-primary);
+}
+
+.hg-toast-dismiss-btn:focus-visible {
+  outline: 2px solid var(--accent-primary, #3b82f6);
+  outline-offset: 2px;
+  color: var(--text-primary);
+}
+
+@supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  .hg-toast-banner,
+  .toast-banner {
+    background: var(--hg-toast-bg, var(--surface-glass-3));
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+  }
+}
+
+@keyframes hg-toast-in {
+0% {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.9);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 0) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hg-toast-out {
+0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.92);
+  }
+}
+
+.hg-toast-banner.is-entering {
+  animation: hg-toast-in 280ms cubic-bezier(0.22, 1.28, 0.36, 1) forwards;
+}
+
+.hg-toast-banner.is-exiting {
+  pointer-events: none;
+  animation: hg-toast-out 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-banner,
+.hg-app-shell[data-host-channel="desktop_micro_app"] .toast-banner {
+  max-width: min(520px, calc(100% - 32px));
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-host > .hg-toast-banner,
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-host > .toast-banner {
+  max-width: min(520px, 100%);
+}
+
+.toast-banner {
+  display: none;
+}
+
+.toast-banner.visible {
+  display: inline-flex;
+}
+
+.toast-banner[hidden] {
+  display: none;
+}
+
+:root.no-backdrop-blur .hg-toast-banner,
+:root[data-glass-capability="fallback"] .hg-toast-banner,
+:host-context(.no-backdrop-blur) .hg-toast-banner,
+:host-context([data-glass-capability="fallback"]) .hg-toast-banner,
+:root.no-backdrop-blur .toast-banner,
+:root[data-glass-capability="fallback"] .toast-banner,
+:host-context(.no-backdrop-blur) .toast-banner,
+:host-context([data-glass-capability="fallback"]) .toast-banner {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
+}
+
+@media (max-width: 640px) {
+  .hg-toast-host {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .hg-app-shell:has(.hg-modal-backdrop) .hg-toast-host,
+  .hg-app-shell:has(.hg-modal-overlay) .hg-toast-host,
+  body:has(.hg-modal-backdrop) .hg-toast-host,
+  body:has(.hg-modal-overlay) .hg-toast-host {
+    top: calc(16px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+  }
+
+  .hg-toast-banner,
+  .toast-banner {
+    max-width: calc(100vw - 32px);
+    justify-content: center;
+  }
+
+  .hg-toast-host > .hg-toast-banner,
+  .hg-toast-host > .toast-banner {
+    max-width: min(520px, 100%);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .hg-toast-banner,
+  .toast-banner {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hg-toast-banner.is-entering,
+  .hg-toast-banner.is-exiting {
+    animation: none !important;
+  }
+}

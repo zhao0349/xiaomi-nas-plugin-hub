@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef,
 import { useSlidingThumb } from '../lib/useSlidingThumb';
 import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import './SegmentedControl.css';
 
 const COMPACT_STACK_QUERY = '(max-width: 480px)';
 

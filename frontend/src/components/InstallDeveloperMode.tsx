@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { computeScrollTargetTop, prefersReducedMotion, scrollElementToTop } from '../lib/pickerState';
 import {
   HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
@@ -11,9 +12,7 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
-  computeScrollTargetTop,
   normalizeDockerHostPrivilegeChallenge,
-  prefersReducedMotion,
   type DockerHostPrivilegeChallenge,
 } from '../lib/pluginWorkbenches';
 import {
@@ -361,15 +360,7 @@ export function useInstallDeveloperMode(request: Request) {
           stickyHeaderHeight: 0,
           gapPx: 12,
         });
-        if (typeof scrollContainer.scrollTo === 'function') {
-          try {
-            scrollContainer.scrollTo({ top: targetTop, behavior });
-          } catch {
-            scrollContainer.scrollTop = targetTop;
-          }
-        } else {
-          scrollContainer.scrollTop = targetTop;
-        }
+        scrollElementToTop(scrollContainer, targetTop, behavior);
       }
       if (!reducedMotion) {
         setBannerHighlighted(true);
