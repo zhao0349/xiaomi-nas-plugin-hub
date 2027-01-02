@@ -30,19 +30,19 @@ import {
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
+import { formatByteSize } from '../lib/byteFormat';
+import type { AdaptivePickerOption } from '../lib/pickerState';
+import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import {
   buildDefaultLanHttpsNasUrl,
   buildPcBackupDeviceDisplayLabels,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
-  EMPTY_NAS_DIRECTORIES,
   formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getSelectableDevices,
   getSelectableSourcesForDevice,
-  mergeDirectoryOptions,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   PCBACKUP_RETENTION_MODE_OPTIONS,
-  type AdaptivePickerOption,
   type PcBackupBrowseEntry,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
@@ -109,15 +109,7 @@ function formatUnixTime(ts: number): string {
 }
 
 function formatBytesHuman(bytes: number): string {
-  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let val = safe;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+  return formatByteSize(bytes, { units: ['B', 'KB', 'MB', 'GB', 'TB'], decimals: 2 });
 }
 
 function formatVersionReason(reason: string): string {

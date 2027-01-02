@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
-import { computeScrollTargetTop, prefersReducedMotion } from './pluginWorkbenches';
+import { computeScrollTargetTop, prefersReducedMotion } from './pickerState';
 
 export const WARNING_BANNER_ARRIVE_ANIMATION_NAME = 'hg-warn-banner-arrive';
 export const WARNING_BANNER_HIGHLIGHT_FALLBACK_MS = 1350;

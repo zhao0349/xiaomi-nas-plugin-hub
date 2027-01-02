@@ -83,6 +83,7 @@ import {
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -111,7 +112,6 @@ import {
   type DockerRestartPolicy,
   type DockerVolumeItem,
   filterSelectedContainerIds,
-  formatBackendUnavailableMessage,
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
