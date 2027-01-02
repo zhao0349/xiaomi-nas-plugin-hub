@@ -135,13 +135,17 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ]
             )
         nvr_chunks_dir = REPO_ROOT / "adapters" / "nvr" / "ui" / "assets" / "chunks"
+        hub_chunks_dir = REPO_ROOT / "hub" / "web" / "assets" / "chunks"
 
-        def _collect_nvr_chunks() -> list[Path]:
-            return sorted(nvr_chunks_dir.glob("*.js")) if nvr_chunks_dir.is_dir() else []
+        def _collect_chunks(chunks_dir: Path) -> list[Path]:
+            return sorted(chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
 
-        nvr_chunks_before = _collect_nvr_chunks()
+        nvr_chunks_before = _collect_chunks(nvr_chunks_dir)
         self.assertTrue(nvr_chunks_before, f"Expected code-split NVR chunks in {nvr_chunks_dir}")
+        hub_chunks_before = _collect_chunks(hub_chunks_dir)
+        self.assertTrue(hub_chunks_before, f"Expected code-split Hub chunks in {hub_chunks_dir}")
         tracked_bundles.extend(nvr_chunks_before)
+        tracked_bundles.extend(hub_chunks_before)
 
         for path in tracked_bundles:
             self.assertTrue(path.is_file(), f"Required static closure file missing: {path}")
@@ -152,11 +156,17 @@ class FrontendBuildGateTest(unittest.TestCase):
         for task in ("lint", "test:unit", "build"):
             subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
 
-        nvr_chunks_after = _collect_nvr_chunks()
+        nvr_chunks_after = _collect_chunks(nvr_chunks_dir)
         self.assertEqual(
             [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
             [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
             "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        )
+        hub_chunks_after = _collect_chunks(hub_chunks_dir)
+        self.assertEqual(
+            [p.relative_to(REPO_ROOT).as_posix() for p in hub_chunks_after],
+            [p.relative_to(REPO_ROOT).as_posix() for p in hub_chunks_before],
+            "hub/web/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
         )
 
         for path, digest_before in hashes_before.items():
@@ -392,6 +402,44 @@ class FrontendBuildGateTest(unittest.TestCase):
                 marker,
                 hub_store_js,
                 f"Hub Store production bundle leaked demo/preview marker {marker!r}",
+            )
+
+        hub_lazy_markers = (
+            "hub-about",
+            "hg-update-center-header",
+            "hub-developer-mode-banner",
+            "hg-diagnostics-modal",
+            "webapp-submit-btn",
+            "hg-lan-auth-card",
+            "api/diagnostics/prepare-download",
+            "android_normal_download",
+        )
+        for marker in hub_lazy_markers:
+            self.assertNotIn(
+                marker,
+                hub_store_js,
+                f"hub-store.js entry bundle should not inline lazy symbol {marker!r}",
+            )
+        hub_chunks_dir = REPO_ROOT / "hub" / "web" / "assets" / "chunks"
+        hub_chunk_files = sorted(hub_chunks_dir.glob("*.js")) if hub_chunks_dir.is_dir() else []
+        self.assertTrue(hub_chunk_files, f"Expected split Hub chunks under {hub_chunks_dir}")
+        for chunk_file in hub_chunk_files:
+            self.assertRegex(
+                chunk_file.name,
+                r"^[A-Za-z0-9._-]+-[A-Za-z0-9_-]{6,}\.js$",
+                f"Hub lazy chunk filename must include a content hash: {chunk_file.name}",
+            )
+            self.assertNotIn(
+                "../hub-store.js",
+                chunk_file.read_text(encoding="utf-8"),
+                f"Hub lazy chunk {chunk_file.name} must not import ../hub-store.js without ?v=hash",
+            )
+        hub_chunks_combined = "\n".join(p.read_text(encoding="utf-8") for p in hub_chunk_files)
+        for marker in hub_lazy_markers:
+            self.assertIn(
+                marker,
+                hub_chunks_combined,
+                f"Expected split Hub chunks to contain lazy symbol {marker!r}",
             )
 
         hub_index_html = (REPO_ROOT / "hub" / "web" / "index.html").read_text(encoding="utf-8")

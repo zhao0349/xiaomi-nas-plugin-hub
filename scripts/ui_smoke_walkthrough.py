@@ -246,6 +246,17 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
             pub, pid, sub, port, bk = m_app.group(1), m_app.group(2) or m_app.group(3), m_app.group(4) or "/", self.server.plugin_ports[m_app.group(2) or m_app.group(3)], f"/plugin/u10001/{m_app.group(2) or m_app.group(3)}"  # type: ignore[attr-defined]
         elif m_hub:
             pub, sub, port, bk = m_hub.group(1), m_hub.group(2) or "/", self.server.hub_port, "/plugin/u10001/pluginhub"  # type: ignore[attr-defined]
+            hook = self.server.hub_chunk_hook  # type: ignore[attr-defined]
+            if hook is not None and "/assets/chunks/" in sub:
+                override_status = hook(sub)
+                if override_status is not None:
+                    self.send_response(override_status)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.write(b"Not found")
+                    return
         else:
             self.send_response(404); self.end_headers(); self.wfile.write(b"Not found"); return
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -286,6 +297,7 @@ class AppGatewayServer(ThreadingHTTPServer):
 
     def __init__(self, hub_port: int, plugin_ports: dict[str, int], proxy_token: str) -> None:
         self.hub_port, self.plugin_ports, self.proxy_token = hub_port, dict(plugin_ports), proxy_token
+        self.hub_chunk_hook: Callable[[str], int | None] | None = None
         super().__init__(("127.0.0.1", 0), AppGatewayHandler)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -748,6 +760,127 @@ def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
     cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
 
 
+def verify_lazy_modal_resilience(
+    cdp: CDPClient,
+    gw_srv: AppGatewayServer,
+    gw_p: int,
+    nav: Callable[[str, str], None],
+    wait_u: Callable[[str, float], bool],
+    press: Callable[[str, int], None],
+    esc: Callable[[], None],
+) -> tuple[bool, bool]:
+    """Verify delayed-chunk Escape cancellation/Tab trap and 404 chunk recovery at 390px."""
+    cdp.call("Network.enable")
+    cdp.call("Network.setCacheDisabled", {"cacheDisabled": True})
+    try:
+        return _verify_lazy_modal_resilience_inner(cdp, gw_srv, gw_p, nav, wait_u, press, esc)
+    finally:
+        cdp.call("Network.setCacheDisabled", {"cacheDisabled": False})
+
+
+def _verify_lazy_modal_resilience_inner(
+    cdp: CDPClient,
+    gw_srv: AppGatewayServer,
+    gw_p: int,
+    nav: Callable[[str, str], None],
+    wait_u: Callable[[str, float], bool],
+    press: Callable[[str, int], None],
+    esc: Callable[[], None],
+) -> tuple[bool, bool]:
+    # 1. Delayed UpdateCenterDialog chunk: Tab stays trapped, Esc cancels, late arrival never pops up.
+    chunk_requested = threading.Event()
+    release_chunk = threading.Event()
+
+    def delay_hook(sub: str) -> int | None:
+        if "UpdateCenterDialog-" in sub:
+            chunk_requested.set()
+            release_chunk.wait(timeout=10.0)
+        return None
+
+    delayed_cancel_ok = False
+    gw_srv.hub_chunk_hook = delay_hook
+    try:
+        nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/index.html?smoke=lazy-delay", "#pluginGrid")
+        wait_u("document.querySelectorAll('#pluginGrid [data-plugin-id]').length === 9", 10.0)
+        cdp.eval_js("document.getElementById('updateCenterBtn')?.click()")
+        assert chunk_requested.wait(timeout=5.0), "Expected delayed UpdateCenterDialog chunk request"
+        wait_u("Boolean(document.querySelector('[data-testid=\"hg-view-load-pending\"]'))", 5.0)
+        tab_trapped = True
+        for _ in range(3):
+            press("Tab", 9)
+            time.sleep(0.05)
+            in_modal = bool(cdp.eval_js(
+                "Boolean(document.querySelector('[data-testid=\"hg-view-load-pending\"]')?.contains(document.activeElement))"
+            ))
+            tab_trapped = tab_trapped and in_modal
+        esc()
+        wait_u(
+            "!document.querySelector('[data-testid=\"hg-view-load-pending\"]') && document.activeElement?.id === 'updateCenterBtn'",
+            5.0,
+        )
+        release_chunk.set()
+        time.sleep(0.45)
+        no_late_popup = bool(cdp.eval_js(
+            "!document.querySelector('[role=\"dialog\"]') && document.querySelectorAll('#pluginGrid [data-plugin-id]').length === 9"
+        ))
+        delayed_cancel_ok = tab_trapped and no_late_popup
+    finally:
+        release_chunk.set()
+        gw_srv.hub_chunk_hook = None
+
+    # 2. 404 UpdateCenterDialog chunk: boundary catches locally, offers Close/Reload, market remains usable.
+    chunk_404_hit = threading.Event()
+
+    def not_found_hook(sub: str) -> int | None:
+        if "UpdateCenterDialog-" in sub:
+            chunk_404_hit.set()
+            return 404
+        return None
+
+    chunk_404_ok = False
+    console_before = len(cdp.console_errors)
+    page_before = len(cdp.page_errors)
+    gw_srv.hub_chunk_hook = not_found_hook
+    try:
+        nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/index.html?smoke=lazy-404", "#pluginGrid")
+        wait_u("document.querySelectorAll('#pluginGrid [data-plugin-id]').length === 9", 10.0)
+        cdp.eval_js("document.getElementById('updateCenterBtn')?.click()")
+        assert chunk_404_hit.wait(timeout=5.0), "Expected 404 UpdateCenterDialog chunk request"
+        wait_u("Boolean(document.querySelector('[data-testid=\"hg-view-load-error\"]'))", 5.0)
+        error_ui_ok = bool(cdp.eval_js("""(() => {
+            const dlg = document.querySelector('[data-testid="hg-view-load-error"]');
+            const dismiss = document.querySelector('[data-testid="hg-view-load-error-dismiss"]');
+            const reload = document.querySelector('[data-testid="hg-view-load-error-reload"]');
+            const cards = document.querySelectorAll('#pluginGrid [data-plugin-id]').length;
+            return Boolean(dlg && dismiss && reload && cards === 9 && location.search === '?smoke=lazy-404');
+        })()"""))
+        cdp.eval_js("document.querySelector('[data-testid=\"hg-view-load-error-dismiss\"]')?.click()")
+        wait_u(
+            "!document.querySelector('[data-testid=\"hg-view-load-error\"]') && document.activeElement?.id === 'updateCenterBtn'",
+            5.0,
+        )
+        # Verify the market underneath is still interactive after dismissing the 404 error modal.
+        cdp.eval_js("document.querySelector('.hg-search-input')?.focus()")
+        cdp.call("Input.insertText", {"text": "Docker"})
+        wait_u("document.querySelectorAll('#pluginGrid [data-plugin-id]').length === 1", 5.0)
+        cdp.eval_js("document.querySelector('.hg-search-clear')?.click()")
+        wait_u("document.querySelectorAll('#pluginGrid [data-plugin-id]').length === 9", 5.0)
+        no_page_errors = len(cdp.page_errors) == page_before
+        chunk_404_ok = error_ui_ok and no_page_errors
+    finally:
+        gw_srv.hub_chunk_hook = None
+        # Keep any unexpected console errors, trimming only expected intentional 404/boundary logs.
+        expected_tokens = ("UpdateCenterDialog-", "Failed to fetch dynamically imported module", "ViewLoadBoundary", "404")
+        del_indices = [
+            idx for idx in range(console_before, len(cdp.console_errors))
+            if any(tok in cdp.console_errors[idx] for tok in expected_tokens)
+        ]
+        for idx in reversed(del_indices):
+            cdp.console_errors.pop(idx)
+
+    return delayed_cancel_ok, chunk_404_ok
+
+
 STRICT_FLAG_KEYS: tuple[str, ...] = (
     "iframeSingleTopbarVerified",
     "iframeWorkbenchReturnClosed",
@@ -779,6 +912,8 @@ STRICT_FLAG_KEYS: tuple[str, ...] = (
     "mobileDownloadWrapVerified",
     "mobileModalToastAvoidanceVerified",
     "mobilePickerFullscreenVerified",
+    "lazyDelayedEscCancelVerified",
+    "lazy404MarketUsableVerified",
 )
 
 
@@ -1455,6 +1590,9 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             snap("06_mobile_app_360_hub_light", "mobile_xiaomi_app", full=True)
 
             set_env(390, 844, 3.0, True, "dark")
+            lazy_delayed_cancel_ok, lazy_404_market_ok = verify_lazy_modal_resilience(
+                cdp, gw_srv, gw_p, nav, wait_u, press, esc
+            )
             nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark")
             wait_u("Boolean(document.querySelector('.hg-ups-countdown-box'))", 5.0)
             wait_for_brand_logo()
@@ -1923,6 +2061,8 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
                 "mobileDownloadWrapVerified": mobile_download_wrap_ok,
                 "mobileModalToastAvoidanceVerified": mobile_modal_toast_avoidance_ok,
                 "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
+                "lazyDelayedEscCancelVerified": lazy_delayed_cancel_ok,
+                "lazy404MarketUsableVerified": lazy_404_market_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
                 "innerCheckFailures": inner_failures,
@@ -1998,6 +2138,8 @@ def main() -> int:
         "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
         "mobileModalToastAvoidanceVerified": summary["mobileModalToastAvoidanceVerified"],
         "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
+        "lazyDelayedEscCancelVerified": summary["lazyDelayedEscCancelVerified"],
+        "lazy404MarketUsableVerified": summary["lazy404MarketUsableVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
         "overflowScreens": ov,

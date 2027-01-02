@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { buildSync } from "esbuild";
+import { buildSync, transformSync } from "esbuild";
 import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -103,11 +103,22 @@ export default defineConfig({
     react(),
     {
       name: "build-independent-plugin-closures",
+      buildStart() {
+        fs.rmSync(path.resolve(__dirname, "hub/web/assets/chunks"), { recursive: true, force: true });
+      },
       closeBundle() {
         const hubOutDir = path.resolve(__dirname, "hub/web");
         writeReactNotices(hubOutDir);
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js", "webapp-shell.css", "webapp-shell.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
+        }
+        const hubChunksDir = path.join(hubOutDir, "assets", "chunks");
+        if (fs.existsSync(hubChunksDir)) {
+          for (const entry of fs.readdirSync(hubChunksDir)) {
+            if (entry.endsWith(".js")) {
+              stripTrailingWhitespace(path.join(hubChunksDir, entry));
+            }
+          }
         }
 
         // Each workbench gets the shared HyperGlass styles and its own component CSS.
@@ -178,7 +189,10 @@ export default defineConfig({
         // Add market-only styles after copying shared styles to each workbench.
         for (const file of ["HubAboutDialog.css", "UpdateCenterDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
-          fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
+          const minified = transformSync(css, { loader: "css", minify: true }).code.trimEnd();
+          if (minified) {
+            fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified + "\n");
+          }
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
         versionDirectAssets(hubOutDir, ["theme-init.js", "navigation.js", "app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
@@ -197,13 +211,35 @@ export default defineConfig({
     outDir: path.resolve(__dirname, "hub/web"),
     emptyOutDir: false,
     cssCodeSplit: false,
-    cssMinify: false,
+    cssMinify: true,
     minify: "esbuild",
     rollupOptions: {
       input: path.resolve(__dirname, "frontend/src/main.tsx"),
       output: {
         entryFileNames: "assets/hub-store.js",
-        chunkFileNames: "assets/[name].js",
+        chunkFileNames: "assets/chunks/[name]-[hash].js",
+        // Keep shared modules out of assets/hub-store.js because index.html loads it with ?v=<hash>;
+        // lazy chunks importing ../hub-store.js without ?v= would execute a duplicate entry module.
+        manualChunks(id, { getModuleInfo }) {
+          const seen = new Set<string>();
+          const stack = [id];
+          let fromEntry = false;
+          let fromDynamic = false;
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (seen.has(cur)) continue;
+            seen.add(cur);
+            const info = getModuleInfo(cur);
+            if (!info) continue;
+            if (info.isEntry) fromEntry = true;
+            if (info.dynamicImporters.length > 0) fromDynamic = true;
+            if (fromEntry && fromDynamic) return "hub-shared";
+            for (const imp of info.importers) {
+              if (!seen.has(imp)) stack.push(imp);
+            }
+          }
+          return undefined;
+        },
         assetFileNames: (assetInfo) => {
           if (assetInfo.name && assetInfo.name.endsWith(".css")) {
             return "styles.css";

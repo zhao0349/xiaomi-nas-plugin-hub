@@ -1,6 +1,6 @@
 import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CountBadge } from './components/CountBadge';
 import { SrOnly } from './components/SrOnly';
 import {
@@ -52,11 +52,9 @@ import {
 import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
-import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
+import { ViewLoadBoundary } from './components/ViewLoadBoundary';
 import { SkipLink } from './components/SkipLink';
-import { UpdateCenterDialog } from './components/UpdateCenterDialog';
-import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
 import {
   formatBatchTerminalToast,
@@ -69,8 +67,6 @@ import {
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
 } from './lib/updateCenterState';
-import { DiagnosticsModal } from './components/DiagnosticsModal';
-import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
 import {
   filterWebAppCards,
@@ -78,7 +74,7 @@ import {
   type WebAppCardItem,
 } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
-import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
+import type { LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { AdaptivePicker } from './components/AdaptivePicker';
 import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
@@ -105,14 +101,49 @@ import {
   normalizeOperationList,
   type OperationSnapshot,
 } from './lib/operationState';
-import {
-  DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT,
-  buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, newDiagnosticsQuery, serializeScopedDiagnosticsSnapshot,
-  type DiagnosticsQuery, type ScopedDiagnosticsApiResponse, type ScopedDiagnosticsSnapshot,
-  type LogSettings, type LogSettingsResponse,
+import type {
+  DiagnosticsQuery,
+  LogSettings,
+  LogSettingsResponse,
+  ScopedDiagnosticsApiResponse,
+  ScopedDiagnosticsSnapshot,
 } from './lib/diagnosticsClient';
-import { dispatchNasDownload, type NasPreparedNativeFile } from './lib/nasDownload';
+import type { NasPreparedNativeFile } from './lib/nasDownload';
 import { readMicroAppPublicPath } from './lib/workbenchClient';
+
+const HubAboutDialog = lazy(() =>
+  import('./components/HubAboutDialog').then((m) => ({ default: m.HubAboutDialog })),
+);
+const UpdateCenterDialog = lazy(() =>
+  import('./components/UpdateCenterDialog').then((m) => ({ default: m.UpdateCenterDialog })),
+);
+const CustomInstallDialog = lazy(() =>
+  import('./components/CustomInstallDialog').then((m) => ({ default: m.CustomInstallDialog })),
+);
+const DiagnosticsModal = lazy(() =>
+  import('./components/DiagnosticsModal').then((m) => ({ default: m.DiagnosticsModal })),
+);
+const WebAppCardDialog = lazy(() =>
+  import('./components/WebAppCardDialog').then((m) => ({ default: m.WebAppCardDialog })),
+);
+const LanPasswordPage = lazy(() =>
+  import('./components/LanPasswordPage').then((m) => ({ default: m.LanPasswordPage })),
+);
+
+function createInitialDiagnosticsQuery(pluginId?: string): DiagnosticsQuery {
+  return {
+    page: 1,
+    cursorHistory: [],
+    level: 'all',
+    keyword: '',
+    source: '',
+    from: '',
+    to: '',
+    scope: pluginId ? 'plugins' : 'overview',
+    pluginIds: pluginId ? [pluginId] : [],
+    windowMinutes: 60,
+  };
+}
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
@@ -230,7 +261,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [pluginServiceError, setPluginServiceError] = useState<{ pluginId: string; message: string } | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
-  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
+  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => createInitialDiagnosticsQuery());
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
   const diagnosticsAbortRef = useRef<AbortController | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
@@ -1880,6 +1911,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return;
       }
       try {
+        const { buildScopedDiagnosticsEndpoint, serializeScopedDiagnosticsSnapshot } = await import(
+          './lib/diagnosticsClient'
+        );
+        if (controller.signal.aborted) {
+          return;
+        }
         const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query)), {
           cache: 'no-store',
           credentials: 'same-origin',
@@ -1922,7 +1959,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const handleOpenDiagnostics = useCallback(
     (triggerId: string, pkg?: CatalogPackage) => {
-      const query = newDiagnosticsQuery(pkg?.id);
+      const query = createInitialDiagnosticsQuery(pkg?.id);
       setDiagnosticsQuery(query);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
@@ -2000,6 +2037,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       leaseMs: 90_000,
     });
     try {
+      const [
+        { dispatchNasDownload },
+        { DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT, buildScopedDiagnosticsEndpoint, diagnosticsExportOptions },
+      ] = await Promise.all([import('./lib/nasDownload'), import('./lib/diagnosticsClient')]);
       const assetBase = readMicroAppPublicPath() || undefined;
       const dispatched = await dispatchNasDownload({
         filename,
@@ -2663,14 +2704,29 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         )}
 
         {view === 'login' || view === 'reset' || view === 'setup' ? (
-          <LanPasswordPage
+          <ViewLoadBoundary
             key={view}
-            view={view}
-            busy={authBusy}
-            error={authError}
-            onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
-            onCancel={() => { setAuthError(null); setView('market'); }}
-          />
+            mode="inline"
+            title={view === 'login' ? '局域网登录' : '重置密码'}
+            loadingText="正在加载验证界面…"
+            onClose={
+              view === 'reset'
+                ? () => {
+                    setAuthError(null);
+                    setView('market');
+                  }
+                : undefined
+            }
+          >
+            <LanPasswordPage
+              key={view}
+              view={view}
+              busy={authBusy}
+              error={authError}
+              onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
+              onCancel={() => { setAuthError(null); setView('market'); }}
+            />
+          </ViewLoadBoundary>
         ) : (
           <>
             {/* Filter & Search Toolbar */}
@@ -2922,115 +2978,147 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       )}
 
       {marketVisible && webAppDialogOpen && (
-        <WebAppCardDialog
-          isOpen={webAppDialogOpen}
-          editingCard={editingWebApp}
-          reservedPorts={webAppReservedPorts}
+        <ViewLoadBoundary
+          modalId={editingWebApp ? `webapp-edit-${editingWebApp.key}` : 'webapp-create-wizard'}
+          title={editingWebApp ? '编辑 Web 应用卡片' : '添加 Web 应用卡片'}
           triggerElementId={webAppTriggerId}
-          hubUrl={hubUrl}
-          buildHeaders={buildAuthedHeaders}
-          onAuthExpired={clearAuthSession}
-          onSaved={(nextApps, saved, wasEdit) => {
-            setWebApps(nextApps.length > 0 ? nextApps : [saved]);
-            setWebAppDialogOpen(false);
-            setEditingWebApp(null);
-            showToast(
-              wasEdit
-                ? `已更新「${saved.name}」卡片配置`
-                : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
-            );
-            void fetchWebApps();
-          }}
           onClose={() => {
             setWebAppDialogOpen(false);
             setEditingWebApp(null);
           }}
-        />
+        >
+          <WebAppCardDialog
+            isOpen={webAppDialogOpen}
+            editingCard={editingWebApp}
+            reservedPorts={webAppReservedPorts}
+            triggerElementId={webAppTriggerId}
+            hubUrl={hubUrl}
+            buildHeaders={buildAuthedHeaders}
+            onAuthExpired={clearAuthSession}
+            onSaved={(nextApps, saved, wasEdit) => {
+              setWebApps(nextApps.length > 0 ? nextApps : [saved]);
+              setWebAppDialogOpen(false);
+              setEditingWebApp(null);
+              showToast(
+                wasEdit
+                  ? `已更新「${saved.name}」卡片配置`
+                  : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
+              );
+              void fetchWebApps();
+            }}
+            onClose={() => {
+              setWebAppDialogOpen(false);
+              setEditingWebApp(null);
+            }}
+          />
+        </ViewLoadBoundary>
       )}
 
       {marketVisible && customInstallOpen && (
-        <CustomInstallDialog
-          hubUrl={hubUrl}
-          buildHeaders={buildAuthedHeaders}
-          operations={hubOperations}
-          observe={recordIncomingHubOperation}
-          refresh={() => {
-            void fetchCatalog('refresh');
-            void refreshNotifications();
-            void fetchUpdates();
-          }}
-          onAuthExpired={clearAuthSession}
-          hostBusy={hasActiveHostLifecycleOp}
+        <ViewLoadBoundary
+          modalId="custom-install"
+          title="自定义安装"
+          triggerElementId="hubMoreMenuBtn"
           onClose={() => {
             setCustomInstallOpen(false);
             hubMenuWrapRef.current?.querySelector('button')?.focus();
           }}
-        />
+        >
+          <CustomInstallDialog
+            hubUrl={hubUrl}
+            buildHeaders={buildAuthedHeaders}
+            operations={hubOperations}
+            observe={recordIncomingHubOperation}
+            refresh={() => {
+              void fetchCatalog('refresh');
+              void refreshNotifications();
+              void fetchUpdates();
+            }}
+            onAuthExpired={clearAuthSession}
+            hostBusy={hasActiveHostLifecycleOp}
+            onClose={() => {
+              setCustomInstallOpen(false);
+              hubMenuWrapRef.current?.querySelector('button')?.focus();
+            }}
+          />
+        </ViewLoadBoundary>
       )}
       {marketVisible && updateCenterOpen && (
-        <UpdateCenterDialog
-          snapshot={updateSnapshot}
-          checkingAll={checkingUpdatesAll}
-          checkingTargetKey={checkingTargetKey}
-          ignoringTargetKey={ignoringTargetKey}
-          batchBusy={batchUpdateBusy}
-          reconnectingHub={reconnectingHub}
-          focusedBatchId={updateCenterFocusBatchId}
-          focusedBatchState={updateCenterFocusState}
-          onRetryVerifyFocusedBatch={() => {
-            if (!updateCenterFocusBatchId) {
-              return;
-            }
-            const checkSeq = ++focusBatchCheckSeqRef.current;
-            setUpdateCenterFocusState('checking');
-            void fetchUpdates().then((snap) => {
-              if (focusBatchCheckSeqRef.current === checkSeq) {
-                setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
-              }
-            });
-          }}
-          onClearFocusedBatch={() => {
-            if (updateCenterFocusState === 'verified') {
-              focusBatchCheckSeqRef.current += 1;
-              setUpdateCenterFocusBatchId(null);
-              setUpdateCenterFocusState('idle');
-              return;
-            }
-            const checkSeq = ++focusBatchCheckSeqRef.current;
-            setUpdateCenterFocusState('checking');
-            void fetchUpdates().then((snap) => {
-              if (snap) {
-                setUpdateCenterFocusBatchId(null);
-                setUpdateCenterFocusState('idle');
-              } else if (focusBatchCheckSeqRef.current === checkSeq) {
-                setUpdateCenterFocusState('unverified');
-              }
-            });
-          }}
-          coveredByNestedModal={Boolean(confirmCheckIgnored)}
-          iconUrl={safeHubIconUrl}
-          onCheckAll={handleCheckAllUpdates}
-          onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
-            requestSingleUpdateCheck(
-              entry.item.targetKey,
-              entry.item.name,
-              entry.item.ignoreRule?.mode ?? null,
-              triggerElementId,
-            );
-          }}
-          onSetIgnore={handleSetUpdateIgnore}
-          onStartBatch={handleStartBatchUpdate}
-          onCancelBatch={handleCancelBatchUpdate}
-          onUpdateAutoConfig={handleUpdateAutoConfig}
-          autoSaving={autoUpdateSaving}
-          autoError={autoUpdateError}
+        <ViewLoadBoundary
+          modalId="update-center"
+          title="更新中心"
+          triggerElementId="updateCenterBtn"
           onClose={() => {
             focusBatchCheckSeqRef.current += 1;
             setUpdateCenterOpen(false);
             setUpdateCenterFocusBatchId(null);
             setUpdateCenterFocusState('idle');
           }}
-        />
+        >
+          <UpdateCenterDialog
+            snapshot={updateSnapshot}
+            checkingAll={checkingUpdatesAll}
+            checkingTargetKey={checkingTargetKey}
+            ignoringTargetKey={ignoringTargetKey}
+            batchBusy={batchUpdateBusy}
+            reconnectingHub={reconnectingHub}
+            focusedBatchId={updateCenterFocusBatchId}
+            focusedBatchState={updateCenterFocusState}
+            onRetryVerifyFocusedBatch={() => {
+              if (!updateCenterFocusBatchId) {
+                return;
+              }
+              const checkSeq = ++focusBatchCheckSeqRef.current;
+              setUpdateCenterFocusState('checking');
+              void fetchUpdates().then((snap) => {
+                if (focusBatchCheckSeqRef.current === checkSeq) {
+                  setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+                }
+              });
+            }}
+            onClearFocusedBatch={() => {
+              if (updateCenterFocusState === 'verified') {
+                focusBatchCheckSeqRef.current += 1;
+                setUpdateCenterFocusBatchId(null);
+                setUpdateCenterFocusState('idle');
+                return;
+              }
+              const checkSeq = ++focusBatchCheckSeqRef.current;
+              setUpdateCenterFocusState('checking');
+              void fetchUpdates().then((snap) => {
+                if (snap) {
+                  setUpdateCenterFocusBatchId(null);
+                  setUpdateCenterFocusState('idle');
+                } else if (focusBatchCheckSeqRef.current === checkSeq) {
+                  setUpdateCenterFocusState('unverified');
+                }
+              });
+            }}
+            coveredByNestedModal={Boolean(confirmCheckIgnored)}
+            iconUrl={safeHubIconUrl}
+            onCheckAll={handleCheckAllUpdates}
+            onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
+              requestSingleUpdateCheck(
+                entry.item.targetKey,
+                entry.item.name,
+                entry.item.ignoreRule?.mode ?? null,
+                triggerElementId,
+              );
+            }}
+            onSetIgnore={handleSetUpdateIgnore}
+            onStartBatch={handleStartBatchUpdate}
+            onCancelBatch={handleCancelBatchUpdate}
+            onUpdateAutoConfig={handleUpdateAutoConfig}
+            autoSaving={autoUpdateSaving}
+            autoError={autoUpdateError}
+            onClose={() => {
+              focusBatchCheckSeqRef.current += 1;
+              setUpdateCenterOpen(false);
+              setUpdateCenterFocusBatchId(null);
+              setUpdateCenterFocusState('idle');
+            }}
+          />
+        </ViewLoadBoundary>
       )}
       {marketVisible && confirmCheckIgnored && (
         <HyperGlassModal
@@ -3075,13 +3163,20 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </HyperGlassModal>
       )}
       {marketVisible && aboutOpen && (
-        <HubAboutDialog
-          apiUrl={hubUrl('api/hub-update')}
-          currentVersion={updateSnapshot?.hub.currentVersion}
-          buildHeaders={buildAuthedHeaders}
-          onAuthExpired={clearAuthSession}
+        <ViewLoadBoundary
+          modalId="about-view"
+          title="关于插件中心"
+          triggerElementId="hubMoreMenuBtn"
           onClose={() => setAboutOpen(false)}
-        />
+        >
+          <HubAboutDialog
+            apiUrl={hubUrl('api/hub-update')}
+            currentVersion={updateSnapshot?.hub.currentVersion}
+            buildHeaders={buildAuthedHeaders}
+            onAuthExpired={clearAuthSession}
+            onClose={() => setAboutOpen(false)}
+          />
+        </ViewLoadBoundary>
       )}
       {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
       <ModalStackHost
@@ -3096,17 +3191,24 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }
           if (payload.kind === 'diagnostics') {
             return (
-              <DiagnosticsModal
-                query={diagnosticsQuery}
-                packages={catalog.packages}
-                loading={diagnosticsLoading || diagnosticsDownloading}
-                error={diagnosticsError}
-                downloadNotice={diagnosticsDownloadNotice}
-                snapshot={diagnosticsSnapshot}
-                onQueryChange={changeDiagnosticsQuery}
-                requestLogSettings={requestLogSettings}
-                onCopyJson={() => void handleCopyDiagnostics()}
-              />
+              <ViewLoadBoundary
+                mode="inline"
+                title="日志与诊断"
+                loadingText="正在加载诊断面板…"
+                onClose={handlePopTopModal}
+              >
+                <DiagnosticsModal
+                  query={diagnosticsQuery}
+                  packages={catalog.packages}
+                  loading={diagnosticsLoading || diagnosticsDownloading}
+                  error={diagnosticsError}
+                  downloadNotice={diagnosticsDownloadNotice}
+                  snapshot={diagnosticsSnapshot}
+                  onQueryChange={changeDiagnosticsQuery}
+                  requestLogSettings={requestLogSettings}
+                  onCopyJson={() => void handleCopyDiagnostics()}
+                />
+              </ViewLoadBoundary>
             );
           }
           const pkg = payload.pkg;

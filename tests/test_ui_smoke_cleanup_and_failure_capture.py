@@ -400,7 +400,7 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
         return summary
 
     def test_strict_flag_count_is_preserved(self) -> None:
-        self.assertEqual(len(smoke_mod.STRICT_FLAG_KEYS), 30)
+        self.assertEqual(len(smoke_mod.STRICT_FLAG_KEYS), 32)
 
     def test_strict_flag_false_with_clean_audits_captures_single_diagnostic_png(self) -> None:
         summary = self._clean_summary()
