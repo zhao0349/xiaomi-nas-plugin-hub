@@ -10,6 +10,9 @@ import {
   trapModalTabKey,
   isFocusLost,
   resolveModalFocusFallback,
+  pushTransientModalLayer,
+  removeTransientModalLayer,
+  isTopTransientModalLayer,
 } from './modalStack';
 import {
   resolvePoppedTriggerId,
@@ -662,4 +665,12 @@ test('trapModalTabKey reverse wrap from first control in a long scrollable list 
     lastBtn.top >= scrollTop && lastBtn.bottom <= scrollTop + listViewportHeight,
     `expected last item [${lastBtn.top}, ${lastBtn.bottom}] to be within visible viewport [${scrollTop}, ${scrollTop + listViewportHeight}]`,
   );
+});
+
+test('transient modal layer stack tracks push, remove, and topmost layer', () => {
+  let stack = pushTransientModalLayer([], 'webdav-task-modal');
+  stack = pushTransientModalLayer(stack, 'webdav-nested');
+  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), false);
+  stack = removeTransientModalLayer(stack, 'webdav-nested');
+  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
 });

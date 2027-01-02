@@ -1,3 +1,6 @@
+import { isPlainObject } from './commonUtils';
+import { formatUnixTimestamp } from './timeFormat';
+
 export interface AutoUpdateConfig {
   autoUpdateHub: boolean;
   autoUpdatePlugins: boolean;
@@ -46,10 +49,6 @@ export interface AutoUpdateStatusPayload {
   };
   pausedTargets: AutoUpdatePausedTarget[];
   history: AutoUpdateHistoryItem[];
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function normalizePausedTarget(raw: unknown): AutoUpdatePausedTarget | null {
@@ -160,16 +159,10 @@ export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPa
 }
 
 export function formatAutoUpdateTimestamp(epochSec: number | null | undefined): string {
-  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
-    return '暂无记录';
-  }
-  const date = new Date(epochSec * 1000);
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
-  const hh = String(date.getHours()).padStart(2, '0');
-  const mi = String(date.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  return formatUnixTimestamp(epochSec, {
+    style: 'ymdhm',
+    invalidFallback: '暂无记录',
+  });
 }
 
 export function formatVersionTransition(fromVersion: string, toVersion: string): string {

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { focusIfLost } from '../../components/useModalKeyboardFocus';
+import { navigateRadioCards } from '../../lib/pickerState';
 import { focusFirstInvalidField } from '../../lib/useFormValidation';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
@@ -13,7 +14,7 @@ import {
   MAX_SUBFOLDER_NAME_CHARS,
   MAX_SUBFOLDER_NAME_UTF8_BYTES,
   validateCreateSubfolderInput,
-} from '../../lib/pluginWorkbenches';
+} from '../../lib/folderBrowserState';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import { RebuildModal } from './RebuildModal';
 import {
@@ -161,22 +162,6 @@ const SAVE_ERROR_FIELDS: Readonly<Record<string, TaskErrorField>> = {
   TASK_INVALID_MEDIA_FILTER: 'media',
   TASK_INVALID_SCHEDULE: 'schedule',
 };
-
-function navigateRadioCards(event: KeyboardEvent<HTMLDivElement>) {
-  if (event.altKey || event.ctrlKey || event.metaKey) return;
-  const cards = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'));
-  const current = cards.indexOf(event.target as HTMLButtonElement);
-  if (current < 0) return;
-  const next = event.key === 'Home' ? 0
-    : event.key === 'End' ? cards.length - 1
-    : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? (current + 1) % cards.length
-    : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? (current - 1 + cards.length) % cards.length
-    : -1;
-  if (next < 0) return;
-  event.preventDefault();
-  cards[next].focus();
-  cards[next].click();
-}
 
 export function TaskModal({
   isOpen,

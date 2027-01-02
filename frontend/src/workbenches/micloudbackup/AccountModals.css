@@ -1,0 +1,8 @@
+@import "../../components/XiaomiAccountLoginModal.css";
+
+.mcb-code-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.25em;
+  text-align: center;
+  font-size: 18px;
+}

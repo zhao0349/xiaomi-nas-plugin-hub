@@ -1,5 +1,6 @@
-import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import React, { useImperativeHandle, useRef, useState } from 'react';
 import type { HTMLAttributes, ReactNode } from 'react';
+import { useIsomorphicLayoutEffect } from '../lib/useIsomorphicLayoutEffect';
 
 export type ScrollableRegionTag = 'div' | 'p' | 'code';
 
@@ -24,8 +25,6 @@ export interface ResizeObserverLike {
 }
 
 export type ResizeObserverCtorLike = new (callback: () => void) => ResizeObserverLike;
-
-const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export function isElementOverflowing(el: OverflowMetrics | null | undefined): boolean {
   if (!el) return false;
