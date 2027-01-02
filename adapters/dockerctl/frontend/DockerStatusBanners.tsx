@@ -1,5 +1,5 @@
 import React from 'react';
-import type { DockerHostPrivilegeStatus } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { DockerHostPrivilegeStatus } from './hostPrivilegeModel';
 import type {
   DockerPendingContainerUpgradeItem,
   DockerUnconfirmedComposeDeploymentItem,

@@ -16,12 +16,14 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
+  normalizeDockerHostPrivilegeChallenge,
+} from '../../../frontend/src/lib/hostPrivilegeChallenge';
+import {
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
-  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   type DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from './hostPrivilegeModel';
 import {
   formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,

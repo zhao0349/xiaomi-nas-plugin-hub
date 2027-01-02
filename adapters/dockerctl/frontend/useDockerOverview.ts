@@ -13,7 +13,7 @@ import {
   needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from './hostPrivilegeModel';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,

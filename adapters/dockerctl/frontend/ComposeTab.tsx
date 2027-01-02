@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
 import { HyperGlassTextarea } from '../../../frontend/src/components/HyperGlassTextarea';
-import type { DockerHostPrivilegeStatus } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { DockerHostPrivilegeStatus } from './hostPrivilegeModel';
 import {
   buildDockerComposeStackRows,
   formatComposeStackUpdatedAt,

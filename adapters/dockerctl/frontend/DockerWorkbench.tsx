@@ -13,7 +13,7 @@ import {
   type WorkbenchLoadStatus,
 } from '../../../frontend/src/components/WorkbenchErrorState';
 import type { OperationSnapshot } from '../../../frontend/src/lib/operationState';
-import type { DockerHostPrivilegeStatus } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { DockerHostPrivilegeStatus } from './hostPrivilegeModel';
 import {
   createEmptyComposeDraft,
   updateComposeDraftStackName,

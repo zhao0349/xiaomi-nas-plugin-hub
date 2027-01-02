@@ -1,11 +1,10 @@
 import { diagnosticZip } from './diagnosticZip';
 import { buildScopedDiagnosticsEndpoint, DEFAULT_VIEW_FILTERS, type DiagnosticsScope, type DiagnosticsQuery, type LogSettings, buildDiagnosticsDownloadEndpoint } from '../../../frontend/src/lib/diagnosticsClient';
-import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
-import {
-  DEVELOPER_MODE_CLI_BASE,
-  type DeveloperModeState,
-  type DeveloperModeStatus,
+import type {
+  DeveloperModeState,
+  DeveloperModeStatus,
 } from '../../../frontend/src/lib/developerModeState';
+import { DemoDeveloperModeStore } from './hubStore/developerMode';
 import type {
   CatalogPackage,
   OfficialAppItem,
@@ -104,21 +103,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       reason: '小爱音箱正在播放音乐',
     },
   ];
-  private developerMode: DeveloperModeStatus = {
-    state: 'DISABLED',
-    enabled: false,
-    pendingCode: '',
-    pendingExpiresAtMs: null,
-    pendingRemainingSec: 0,
-    enabledAtMs: null,
-    expiresAtMs: null,
-    enabledVia: null,
-    updatedAtMs: 0,
-    sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-    sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-    sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-  };
-  private developerModeListeners = new Set<(state: DeveloperModeState) => void>();
+  private readonly developerModeStore = new DemoDeveloperModeStore();
   private sources: DemoSourceItem[] = [];
   private pendingPreviewCandidate: DemoSourceItem | null = null;
   private manualUploadPreview: {
@@ -162,7 +147,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       autoUpdatePlugins: false,
       includeThirdPartySources: false,
     };
-    this.setDeveloperMode(this.createDisabledDeveloperMode(nowMs));
+    this.developerModeStore.reset(nowMs);
     this.sources = buildInitialSources();
     this.pendingPreviewCandidate = null;
     this.manualUploadPreview = null;
@@ -574,109 +559,16 @@ export class HubStoreMock implements DemoEndpointHandler {
     };
   }
 
-  private createDisabledDeveloperMode(nowMs = Date.now()): DeveloperModeStatus {
-    return {
-      state: 'DISABLED',
-      enabled: false,
-      pendingCode: '',
-      pendingExpiresAtMs: null,
-      pendingRemainingSec: 0,
-      enabledAtMs: null,
-      expiresAtMs: null,
-      enabledVia: null,
-      updatedAtMs: nowMs,
-      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-    };
-  }
-
-  private emitDeveloperModeState(): void {
-    const current = this.developerMode.state;
-    for (const listener of this.developerModeListeners) {
-      listener(current);
-    }
-  }
-
-  private setDeveloperMode(next: DeveloperModeStatus): void {
-    const prevState = this.developerMode.state;
-    this.developerMode = next;
-    if (prevState !== next.state) {
-      this.emitDeveloperModeState();
-    }
-  }
-
-  private liveDeveloperMode(): DeveloperModeStatus {
-    if (this.developerMode.state === 'PENDING') {
-      const expMs = this.developerMode.pendingExpiresAtMs;
-      const nowMs = Date.now();
-      if (expMs !== null && nowMs < expMs) {
-        return {
-          ...this.developerMode,
-          pendingRemainingSec: Math.max(1, Math.ceil((expMs - nowMs) / 1000)),
-        };
-      }
-      this.setDeveloperMode(this.createDisabledDeveloperMode(nowMs));
-    }
-    return { ...this.developerMode };
-  }
-
   getDeveloperModeState(): DeveloperModeState {
-    return this.liveDeveloperMode().state;
+    return this.developerModeStore.getState();
   }
 
   subscribeDeveloperMode(listener: (state: DeveloperModeState) => void): () => void {
-    this.developerModeListeners.add(listener);
-    return () => {
-      this.developerModeListeners.delete(listener);
-    };
+    return this.developerModeStore.subscribe(listener);
   }
 
   approveDeveloperModeForDemo(): DeveloperModeStatus {
-    const current = this.liveDeveloperMode();
-    if (current.state !== 'PENDING') {
-      return current;
-    }
-    const nowMs = Date.now();
-    this.setDeveloperMode({
-      state: 'ENABLED',
-      enabled: true,
-      pendingCode: '',
-      pendingExpiresAtMs: null,
-      pendingRemainingSec: 0,
-      enabledAtMs: nowMs,
-      expiresAtMs: null,
-      enabledVia: 'ssh_approve',
-      updatedAtMs: nowMs,
-      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-    });
-    return { ...this.developerMode };
-  }
-
-  private developerModePayload(): DeveloperModeStatus {
-    return this.liveDeveloperMode();
-  }
-
-  private developerModeConflictResponse(kind: 'request' | 'revoke'): Response | null {
-    const state = this.liveDeveloperMode().state;
-    if (kind === 'request' && state === 'ENABLED') {
-      return errorResponse('开发者模式已开启', 409, {
-        errorCode: 'DEVELOPER_MODE_ALREADY_ENABLED',
-      });
-    }
-    if (kind === 'request' && state === 'PENDING') {
-      return errorResponse('已有开发者模式申请等待批准', 409, {
-        errorCode: 'DEVELOPER_MODE_ALREADY_PENDING',
-      });
-    }
-    if (kind === 'revoke' && state !== 'ENABLED') {
-      return errorResponse('开发者模式尚未开启', 409, {
-        errorCode: 'DEVELOPER_MODE_NOT_ENABLED',
-      });
-    }
-    return null;
+    return this.developerModeStore.approveForDemo();
   }
 
   private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean, pluginId?: string) {
@@ -778,7 +670,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           proxyRunning: true,
         },
         developerMode: (() => {
-          const liveDev = this.liveDeveloperMode();
+          const liveDev = this.developerModeStore.liveStatus();
           return {
             state: liveDev.state,
             enabled: liveDev.enabled,
@@ -1646,83 +1538,9 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/sources/refresh' && req.method === 'POST') {
       return jsonResponse({ ok: true, sources: this.sources });
     }
-    if (p === '/api/developer-mode' && req.method === 'GET') {
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (
-      (p === '/api/developer-mode/request/init' || p === '/api/developer-mode/revoke/init') &&
-      req.method === 'POST'
-    ) {
-      const kind = p.includes('/request/') ? ('request' as const) : ('revoke' as const);
-      const conflict = this.developerModeConflictResponse(kind);
-      if (conflict) return conflict;
-      const triplet = buildHostPrivilegeChallengeTriplet({
-        challengeId: `dev-${Date.now()}`,
-        kind,
-        nonce: `dev-nonce-${Date.now()}`,
-        issuedAtMs: Date.now(),
-        expiresAtMs: Date.now() + 300_000,
-        ttlSec: 300,
-        minDelaySec: kind === 'request' ? 3 : 1,
-      });
-      return jsonResponse({
-        ok: true,
-        challenge: {
-          ...triplet,
-          kind,
-          expiresAtMs: Date.now() + 300_000,
-          ttlSec: 300,
-          minDelaySec: kind === 'request' ? 3 : 1,
-        },
-      });
-    }
-    if (p === '/api/developer-mode/request/confirm' && req.method === 'POST') {
-      return jsonResponse({ ok: true, confirmed: true });
-    }
-    if (p === '/api/developer-mode/request' && req.method === 'POST') {
-      const conflict = this.developerModeConflictResponse('request');
-      if (conflict) return conflict;
-      const nowMs = Date.now();
-      const pendingCode = 'XMHUBDEV9';
-      this.setDeveloperMode({
-        state: 'PENDING',
-        enabled: false,
-        pendingCode,
-        pendingExpiresAtMs: nowMs + 600_000,
-        pendingRemainingSec: 600,
-        enabledAtMs: null,
-        expiresAtMs: null,
-        enabledVia: null,
-        updatedAtMs: nowMs,
-        sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code ${pendingCode}`,
-        sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-        sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-      });
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (p === '/api/developer-mode/revoke' && req.method === 'POST') {
-      const conflict = this.developerModeConflictResponse('revoke');
-      if (conflict) return conflict;
-      this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (p === '/api/developer-mode/pending/cancel' && req.method === 'POST') {
-      const current = this.liveDeveloperMode();
-      if (current.state === 'ENABLED') {
-        return errorResponse('开发者模式已开启，请使用关闭确认弹窗', 409, {
-          errorCode: 'DEVELOPER_MODE_ENABLED_REQUIRES_REVOKE',
-        });
-      }
-      if (current.state === 'PENDING') {
-        this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
-      }
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (
-      (p === '/api/developer-mode/request/cancel' || p === '/api/developer-mode/revoke/cancel') &&
-      req.method === 'POST'
-    ) {
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    const devModeResp = this.developerModeStore.handleRequest(p, req.method);
+    if (devModeResp) {
+      return devModeResp;
     }
     if (p === '/api/install/preview' && req.method === 'POST') {
       const token = `prev-${Date.now()}`;
