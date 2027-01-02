@@ -560,11 +560,13 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
 
   const curDir = path.dirname(fileURLToPath(import.meta.url));
   const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
+  const hubTopbarSrc = fs.readFileSync(path.resolve(curDir, '../hub/HubTopbar.tsx'), 'utf8');
+  const hubAuthSrc = fs.readFileSync(path.resolve(curDir, '../hub/useHubAuth.ts'), 'utf8');
   const mainSrc = fs.readFileSync(path.resolve(curDir, '../main.tsx'), 'utf8');
   for (const src of [mainSrc, appSrc]) {
     assert.ok(!src.includes('DeviceManagerApp') && !src.includes('/workbenches/'));
   }
-  assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
+  assert.ok(hubTopbarSrc.includes('id="lanLogoutBtn"') && hubAuthSrc.includes("hubUrl('api/auth/logout')"));
 
   for (const [pluginId, expectedIcon] of [
     ['webdav', 'icon.svg'],
