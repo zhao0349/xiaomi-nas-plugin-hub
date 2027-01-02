@@ -1,16 +1,15 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/clipboard';
+import './FolderBrowserModal.css';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
   inferStorageRootPath,
   normalizeDirectoryPath,
   parseDirectoryBreadcrumbs,
-} from '../lib/folderBrowserState';
-import {
-  formatBackendUnavailableMessage,
   validateCreateSubfolderInput,
-} from '../lib/pluginWorkbenches';
+} from '../lib/folderBrowserState';
+import { formatBackendUnavailableMessage } from '../lib/workbenchClient';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import './AccountModals.css';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
 import { buildFieldAriaProps } from '../../lib/useFormValidation';

@@ -8,7 +8,7 @@ import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { getParentDirectoryPath } from '../lib/folderBrowserState';
-import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../lib/pickerState';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 
 type CertificateMode = 'selfSigned' | 'custom';

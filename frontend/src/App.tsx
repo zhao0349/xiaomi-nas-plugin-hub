@@ -81,7 +81,7 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { AdaptivePicker } from './components/AdaptivePicker';
-import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from './lib/pickerState';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './components/LiveStatusRegion';
@@ -767,7 +767,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }, 5000);
     return () => window.clearTimeout(timer);
   }, [catalog, marketVisible, loading, refreshing, fetchCatalog]);
-
 
   const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();

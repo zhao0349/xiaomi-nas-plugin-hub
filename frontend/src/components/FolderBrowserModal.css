@@ -1,0 +1,206 @@
+.hg-folder-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.hg-folder-breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hg-folder-crumb-sep {
+  color: var(--text-muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.hg-folder-crumb {
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-folder-crumb:hover {
+  background: var(--surface-recessed);
+  color: var(--text-primary);
+}
+
+.hg-folder-crumb.is-current {
+  background: var(--surface-recessed);
+  border-color: var(--border-hairline);
+  color: var(--accent-primary-text);
+  font-weight: 600;
+}
+
+.hg-folder-empty-path {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+.hg-folder-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  margin-bottom: 12px;
+}
+
+.hg-btn.hg-folder-copy-btn.is-copied,
+.hg-btn.hg-folder-copy-btn.is-copied:hover:not(:disabled),
+.hg-btn.hg-folder-copy-btn.is-copied:active:not(:disabled) {
+  background-color: var(--status-ok-bg);
+  background-image: none;
+  border-color: var(--status-ok-border);
+  color: var(--status-ok-text);
+  box-shadow: none;
+  transform: none;
+  cursor: default;
+}
+
+.hg-btn.hg-folder-copy-btn.is-copied > svg {
+  color: var(--status-ok-icon);
+}
+
+.hg-folder-load-error {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+
+.hg-folder-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+.hg-folder-tree-item {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.hg-folder-tree-item.is-selected {
+  border-color: var(--accent-primary);
+  background: rgba(22, 100, 255, 0.12);
+}
+
+.hg-folder-tree-item:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
+
+.hg-folder-tree-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hg-folder-tree-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.hg-folder-tree-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-folder-tree-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-primary-text);
+}
+
+.hg-folder-new-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hg-folder-new-row > .hg-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hg-folder-new-row > .hg-btn {
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn {
+    min-height: 38px;
+    height: 38px;
+    padding: 0 10px;
+  }
+
+  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+    padding: 0 12px;
+  }
+}
+
+@media (max-width: 359px) {
+  .hg-folder-action-bar .hg-folder-btn-label,
+  .hg-folder-create-btn .hg-folder-btn-label {
+    display: none;
+  }
+
+  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn {
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    min-height: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+}

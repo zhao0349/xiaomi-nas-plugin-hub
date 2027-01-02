@@ -2,7 +2,10 @@ export type UnixTimestampStyle = 'zh-locale' | 'ymdhm' | 'compact';
 
 export interface FormatUnixTimestampOptions {
   style?: UnixTimestampStyle;
+  /** Allow finite negative (pre-epoch) Unix timestamps instead of treating <= 0 as invalid. */
+  allowNegative?: boolean;
   invalidFallback?: string;
+  /** When provided, return this fallback if `new Date(epochSec * 1000)` produces an Invalid Date (`NaN`). */
   nanFallback?: string;
   nowMs?: number;
 }
@@ -17,18 +20,23 @@ export function formatUnixTimestamp(
 ): string {
   const {
     style = 'zh-locale',
+    allowNegative = false,
     invalidFallback = '—',
-    nanFallback = invalidFallback,
+    nanFallback,
     nowMs = Date.now(),
   } = options;
 
-  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
+  if (
+    typeof epochSec !== 'number' ||
+    !Number.isFinite(epochSec) ||
+    (allowNegative ? epochSec === 0 : epochSec <= 0)
+  ) {
     return invalidFallback;
   }
 
   try {
     const date = new Date(epochSec * 1000);
-    if (Number.isNaN(date.getTime())) {
+    if (nanFallback !== undefined && Number.isNaN(date.getTime())) {
       return nanFallback;
     }
     if (style === 'ymdhm') {
@@ -47,15 +55,15 @@ export function formatUnixTimestamp(
     }
     return date.toLocaleString('zh-CN', { hour12: false });
   } catch {
-    return nanFallback;
+    return nanFallback ?? invalidFallback;
   }
 }
 
 export function formatClockDuration(rawSec: number | null | undefined): string {
-  if (rawSec === null || rawSec === undefined || !Number.isFinite(Number(rawSec))) {
-    return '00:00';
-  }
-  const clean = Math.max(0, Math.floor(Number(rawSec)));
+  const clean =
+    typeof rawSec === 'number' && Number.isFinite(rawSec) && rawSec > 0
+      ? Math.floor(rawSec)
+      : 0;
   const h = Math.floor(clean / 3600);
   const m = Math.floor((clean % 3600) / 60);
   const s = clean % 60;

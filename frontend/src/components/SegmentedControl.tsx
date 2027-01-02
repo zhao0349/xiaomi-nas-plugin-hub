@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { prefersReducedMotion } from '../lib/commonUtils';
+import { prefersReducedMotion } from '../lib/pickerState';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
 import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import './SegmentedControl.css';
 
 const COMPACT_STACK_QUERY = '(max-width: 480px)';
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { prefersReducedMotion } from './commonUtils';
+import { prefersReducedMotion } from './pickerState';
 import {
   SLIDER_POSITION_SPRING,
   SLIDER_WIDTH_SPRING,

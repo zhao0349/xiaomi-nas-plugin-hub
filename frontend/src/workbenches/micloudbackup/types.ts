@@ -261,7 +261,7 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {
-  return formatUnixTimestamp(ts, { invalidFallback: '从未', nanFallback: '—' });
+  return formatUnixTimestamp(ts, { allowNegative: true, invalidFallback: '从未', nanFallback: '—' });
 }
 
 export function formatIsoTimestamp(ts: number | null | undefined): string | null {
@@ -275,6 +275,7 @@ export function formatIsoTimestamp(ts: number | null | undefined): string | null
 export function formatCompactTimestamp(ts: number | null | undefined, nowMs: number = Date.now()): string {
   return formatUnixTimestamp(ts, {
     style: 'compact',
+    allowNegative: true,
     invalidFallback: '从未',
     nanFallback: '—',
     nowMs,
