@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { isFocusLost } from '../../lib/modalStack';
 
 export interface Move {
   songId: number;
@@ -26,17 +27,40 @@ export function resolveReorderFocusTarget(
   return 'grip';
 }
 
-export function formatReorderAnnouncement(title: string, toIndex: number, total: number): string {
+export function formatReorderAnnouncement(
+  title: string,
+  toIndex: number,
+  total: number,
+  filtered = false,
+): string {
   if (total <= 0 || toIndex < 0 || toIndex >= total) {
     return '';
   }
+  if (filtered) {
+    return `《${title}》已移至当前搜索结果第 ${toIndex + 1} 位，共 ${total} 条结果`;
+  }
   return `已将《${title}》移至第 ${toIndex + 1} 位，共 ${total} 首`;
+}
+
+export function shouldRestoreReorderFocus(target: HTMLElement): boolean {
+  const doc = target.ownerDocument;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  if (isFocusLost(root, doc)) {
+    return true;
+  }
+  const active = ('activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  return Boolean(
+    active
+    && 'disabled' in active
+    && Boolean((active as HTMLButtonElement).disabled),
+  );
 }
 
 interface Props<T extends { id: number; title: string }> {
   items: T[];
   editing: boolean;
   disabled: boolean;
+  filtered?: boolean;
   isActive?: (item: T) => boolean;
   render: (item: T, index: number) => ReactNode;
   onMove: (move: Move) => void;
@@ -52,7 +76,7 @@ function scrollParent(node: HTMLElement): HTMLElement {
   return document.scrollingElement as HTMLElement;
 }
 
-export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, isActive, render, onMove }: Props<T>) {
+export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, filtered = false, isActive, render, onMove }: Props<T>) {
   const list = useRef<HTMLUListElement>(null);
   const drag = useRef<{ pointer: number; move: (y: number) => void; finish: (save: boolean) => void } | null>(null);
   const pendingFocus = useRef<{ songId: number; control: ReorderControl } | null>(null);
@@ -74,7 +98,7 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
       pendingAnnouncement.current = null;
       const currentIndex = items.findIndex(item => item.id === pending.songId);
       if (currentIndex === pending.to) {
-        setAnnouncement(formatReorderAnnouncement(pending.title, currentIndex, items.length));
+        setAnnouncement(formatReorderAnnouncement(pending.title, currentIndex, items.length, filtered));
       } else {
         setAnnouncement('');
       }
@@ -91,12 +115,10 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
     const target = row?.querySelector<HTMLButtonElement>(`button[data-reorder-control="${targetControl}"]`)
       ?? row?.querySelector<HTMLButtonElement>('button[data-reorder-control="grip"]');
     if (!target || !target.isConnected || target.disabled) return;
-    const root = target.getRootNode() as Document | ShadowRoot;
-    const active = root.activeElement;
-    if (!active || active === document.body || (active instanceof HTMLButtonElement && active.disabled)) {
+    if (shouldRestoreReorderFocus(target)) {
       target.focus();
     }
-  }, [disabled, editing, items]);
+  }, [disabled, editing, filtered, items]);
 
   function move(from: number, to: number, focusControl?: ReorderControl) {
     if (disabled || to === from || !items[from] || !items[to]) return;
