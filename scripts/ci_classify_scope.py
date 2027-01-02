@@ -28,17 +28,12 @@ except ImportError:  # pragma: no cover - direct script execution
 UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
-        ".nvmrc",
         "adapters/devicemanager/runtime/server.py",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
-        "package.json",
-        "package-lock.json",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "scripts/ui_smoke_walkthrough.py",
         "tests/webapp_shell_copy.html",
-        "tsconfig.json",
-        "vite.config.mts",
     }
 )
 
@@ -46,7 +41,6 @@ UI_SMOKE_FILES = frozenset(
 # backends under hub/. Only modules outside its runtime import closure are
 # excluded below.
 UI_SMOKE_DIRS = (
-    "frontend/",
     "assets/icons/",
     "hub/",
 )
@@ -98,6 +92,69 @@ FRONTEND_DIRS = (
     "assets/icons/",
 )
 
+# Positive trigger rules for verify-python (Ruff + 4-shard unittest discovery).
+# Pure frontend source, Node/Vite/ESLint configs, committed UI bundles
+# (hub/web/, adapters/*/ui/), assets/icons/, and non-CI workflows skip
+# verify-python; when verify-python is skipped, verify-frontend runs the three
+# Chromium browser-UI regression test modules directly.
+PYTHON_FILES = frozenset(
+    {
+        ".gitattributes",
+        ".github/release-signing.pub",
+        ".github/requirements-lint.txt",
+        ".github/workflows/ci.yml",
+        "COPYING.md",
+        "LICENSE",
+        "install.sh",
+        "ruff.toml",
+        "upstreams.lock.json",
+    }
+)
+
+PYTHON_DIRS = (
+    "companion/",
+    "plugin_sdk/",
+    "scripts/",
+    "tests/",
+)
+
+# Positive trigger rules for verify-e2e (root-to-www-data Unix socket proxy
+# isolation, Plugin SDK archive build/verify, offline catalog build/verify,
+# deploy.sh install/repair, and installed pcbackup E2E).
+# Committed UI bundles (hub/web/ and adapters/*/ui/) stay inside E2E scope so
+# catalog and bundle packaging checks continue to run without refactoring.
+E2E_FILES = frozenset(
+    {
+        ".gitattributes",
+        ".github/release-signing.pub",
+        ".github/workflows/ci.yml",
+        "COPYING.md",
+        "LICENSE",
+        "scripts/build_catalog.py",
+        "scripts/build_nvr_engine.py",
+        "scripts/build_plugin_sdk.py",
+        "scripts/ci_classify_scope.py",
+        "scripts/deploy.sh",
+        "scripts/e2e_installed_pcbackup.py",
+        "scripts/prepare_catalog_branch.py",
+        "scripts/stage_songloft.py",
+        "scripts/verify_release.py",
+        "tests/_helpers.py",
+        "tests/_pcbackup_tls.py",
+        "tests/test_devicemanager_backend.py",
+        "tests/test_hub_server.py",
+        "upstreams.lock.json",
+    }
+)
+
+E2E_DIRS = (
+    "hub/",
+    "adapters/",
+    "companion/",
+    "plugin_sdk/",
+    "assets/icons/",
+)
+
 
 def _matches_adapter_subdir(path: str, subdirs: tuple[str, ...]) -> bool:
     parts = path.split("/")
@@ -126,6 +183,24 @@ def needs_frontend(path: str) -> bool:
     return _matches_adapter_subdir(path, ("ui",))
 
 
+def needs_python(path: str) -> bool:
+    if path in PYTHON_FILES:
+        return True
+    if path.startswith(PYTHON_DIRS):
+        return True
+    if path.startswith("hub/"):
+        return not path.startswith("hub/web/")
+    if path.startswith("adapters/"):
+        return not _matches_adapter_subdir(path, ("ui",))
+    return False
+
+
+def needs_e2e(path: str) -> bool:
+    if path in E2E_FILES:
+        return True
+    return path.startswith(E2E_DIRS)
+
+
 def classify_validation_scope(
     *,
     event_name: str,
@@ -145,24 +220,36 @@ def classify_validation_scope(
     is_main_push = event_name == "push" and ref_name == "refs/heads/main"
 
     if force_full:
+        python_needed = True
+        e2e_needed = True
         ui_smoke_needed = True
         frontend_needed = True
     elif docs_only:
+        python_needed = False
+        e2e_needed = False
         ui_smoke_needed = False
         frontend_needed = False
     elif path_list is None or not path_list:
+        python_needed = True
+        e2e_needed = True
         ui_smoke_needed = True
         frontend_needed = True
     else:
+        python_needed = any(needs_python(path) for path in path_list)
+        e2e_needed = any(needs_e2e(path) for path in path_list)
         ui_smoke_needed = any(needs_ui_smoke(path) for path in path_list)
         frontend_needed = any(needs_frontend(path) for path in path_list)
 
     if is_main_push:
+        python_needed = True
+        e2e_needed = True
         ui_smoke_needed = True
         frontend_needed = True
 
     return {
         "windows_needed": windows_needed,
+        "python_needed": python_needed,
+        "e2e_needed": e2e_needed,
         "ui_smoke_needed": ui_smoke_needed,
         "frontend_needed": frontend_needed,
         "force_full": force_full,
@@ -193,11 +280,20 @@ def main() -> int:
     )
 
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        for key in ("windows_needed", "ui_smoke_needed", "frontend_needed", "force_full"):
+        for key in (
+            "windows_needed",
+            "python_needed",
+            "e2e_needed",
+            "ui_smoke_needed",
+            "frontend_needed",
+            "force_full",
+        ):
             output.write(f"{key}={str(result[key]).lower()}\n")
 
     print(
         f"Windows required: {result['windows_needed']}; "
+        f"Python required: {result['python_needed']}; "
+        f"E2E required: {result['e2e_needed']}; "
         f"UI smoke required: {result['ui_smoke_needed']}; "
         f"Frontend required: {result['frontend_needed']}; "
         f"force full: {result['force_full']}"

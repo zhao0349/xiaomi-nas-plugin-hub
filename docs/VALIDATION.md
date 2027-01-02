@@ -10,29 +10,31 @@
 
 在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下。同时，改动命中 `frontend/**`、`demo/**` 或演示站图标资源时，会一并触发 [Demo Pages 工作流](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段执行 `npm run typecheck:demo`、`npm run build:demo` 与 `npm run test:demo`，并在合入 `main` 后自动构建发布在线演示站与离线体验包：
 
-| 触发与变更范围 | Linux Python 单测与离线目录 E2E | Linux 前端构建门禁（Node / npm） | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
-| --- | --- | --- | --- | --- |
-| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 | 跳过 |
-| PR，改动仅涉及非 UI 路径（如 `hub/cli.py`、`hub/services/xiaomi_*.py`、`adapters/songloft/`、`adapters/micloudbackup/`（不含 `styles.css`）、`adapters/*/spec.json`、`adapters/hub-restore/`、`companion/`、`plugin_sdk/`、非走查脚本或纯 Python 单测） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
-| PR，改动涉及离线走查依赖的业务后端或适配器资产（`hub/` 除 `cli.py` / `xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、`adapters/*/assets/`、走查脚本等） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
-| PR，改动涉及前端源码/构建产物/配置或 Vite 图标源（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`adapters/motrix/assets/motrix.png`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行（全部 7 项） | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
-| 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
-| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
+| 触发与变更范围 | Linux Python 分片单测与 Ruff | Linux 离线目录与 Socket E2E | Linux 前端构建门禁（Node / npm） | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
+| --- | --- | --- | --- | --- | --- |
+| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过（`changes` 运行源码隐私扫描） | 跳过 | 跳过 | 跳过 |
+| PR，仅涉及纯前端源码（`frontend/`）或 Node / Vite / ESLint 配置（`.nvmrc`、`package.json`、`package-lock.json`、`tsconfig.json`、`vite.config.mts`、`eslint.config.*`） | 跳过 | 跳过（`changes` 运行源码隐私扫描） | 完整运行（含 3 项 Chromium 浏览器 UI 回归测试） | 跳过 | 跳过 |
+| PR，仅涉及非 CI 工作流（如 `.github/workflows/release.yml`、`windows-companion.yml`、`dependabot.yml`） | 跳过 | 跳过（`changes` 运行源码隐私扫描） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
+| PR，改动涉及已提交 UI 构建产物（`hub/web/`、`adapters/*/ui/`） | 跳过 | 完整运行（校验目录与产物打包） | 完整运行（含 3 项 Chromium 浏览器 UI 回归测试） | 命中已接入走查的插件时运行 | 跳过 |
+| PR，改动仅涉及独立单测、Ruff 配置或非 E2E 脚本 | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过（`changes` 运行源码隐私扫描） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
+| PR，改动涉及后端 Python、`plugin_sdk/`、`companion/`、E2E 脚本或 `.github/workflows/ci.yml` | 完整运行（未跑前端门禁时分片 1 补跑纯 Python 前端静态检查） | 完整运行 | 命中前端范围时运行 | 命中 UI 走查范围时运行 | 按 Windows 路径规则判定 |
+| 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
+| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含 `adapters/pcbackup/ui/`）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/micloudbackup/ui/styles.css`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
+[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、Python 分片单测（`python_needed`）、离线目录 E2E（`e2e_needed`）、前端构建门禁（`frontend_needed`）与四环境浏览器走查（`ui_smoke_needed`，跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含 `adapters/pcbackup/ui/`）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端与已提交产物（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`assets/icons/`、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查（纯 `frontend/` 源码与 Node 配置文件不再重复触发 `verify-ui-smoke`）；仅当变更命中后端 Python（不含 `hub/web/` 与 `adapters/*/ui/`）、`companion/`、`plugin_sdk/`、`scripts/`、`tests/` 或 CI/Lint 元数据时才触发 `verify-python`；仅当变更命中 `hub/`（含 `hub/web/`）、`adapters/`（含 `adapters/*/ui/`）、`companion/`、`plugin_sdk/`、`assets/icons/` 或 E2E 打包/验签脚本与测试时才触发 `verify-e2e`。非纯文档的 `main` 推送及 `force_full` 事件或缺失差异元数据时始终回退为全量运行。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
-Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
+Linux 端在 `changes` 路径分类与文档检查通过后（凡 `docs_only=true` 或 `e2e_needed=false` 时均在 `changes` 内运行 `scripts/verify_release.py --scan-source-only` 保持全仓隐私扫描不断档），并行启动按路径门控的四类验证作业并汇总到轻量门禁作业 `verify`：
 
-- `verify-python`：保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`；当 `frontend_needed=false` 且非强制全量导致 `verify-frontend` 跳过时，分片 1 会以 `SKIP_FRONTEND_BUILD_GATE=1` 单独运行 `tests.test_frontend_build_gate`，确保 5 项纯 Python 静态闭包、CSP、样式与走查断言检查常驻执行而不重复运行。
-- `verify-frontend`：仅在变更命中前端构建门禁范围（或非纯文档的 `main` 推送、强制全量运行）时触发，独立安装前端依赖并运行 `tests/test_frontend_build_gate.py` 全部 7 项用例，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验。
-- `verify-ui-smoke`：仅在变更命中 UI 巡检范围（或非纯文档的 `main` 推送、强制全量运行）时触发，安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
-- `verify-e2e`：以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
+- `verify-python`：仅在 `python_needed` 为真（或非纯文档的 `main` 推送、强制全量运行）时触发，保留 `unittest.TestLoader().discover("tests")` 发现语义（不含独立运行的前端构建门禁）并按耗时权重均衡拆分为 4 个并行分片执行，同时在首个分片执行 Ruff 静态检查，提供 `.nvmrc` 对应 Node 运行时但不安装 `node_modules`；当 `frontend_needed=false` 且非强制全量导致 `verify-frontend` 跳过时，分片 1 会以 `SKIP_FRONTEND_BUILD_GATE=1` 单独运行 `tests.test_frontend_build_gate`，确保 5 项纯 Python 静态闭包、CSP、样式与走查断言检查常驻执行而不重复运行。
+- `verify-frontend`：仅在变更命中前端构建门禁范围（或非纯文档的 `main` 推送、强制全量运行）时触发，独立安装前端依赖并运行 `tests/test_frontend_build_gate.py` 全部 7 项用例与 `scripts/check_picker_interactions.py`，覆盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；当 `python_needed=false` 且非强制全量导致 `verify-python` 跳过时，额外执行 `tests.test_micloudbackup_load_error_recovery`、`tests.test_download_load_errors` 与 `tests.test_download_channel_errors` 三组无头 Chromium 浏览器 UI 回归测试。
+- `verify-ui-smoke`：仅在变更命中 UI 巡检范围（或非纯文档的 `main` 推送、强制全量运行）时触发，准备中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
+- `verify-e2e`：仅在 `e2e_needed` 为真（或非纯文档的 `main` 推送、强制全量运行）时触发，以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，随后完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
 
 Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 如果本地容器禁止创建 Unix Socket，代理、安装后的跨进程通信以及部分测试启动器将无法运行。应在支持套接字的 Linux CI 中补验，不必因此占用 NAS；反过来，Linux 用例和 Windows 测试替身也不能代替 Windows 原生伴侣验证。
 
-并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E`（由轻量汇总门禁作业 `verify` 承担）与 `Windows Companion PyInstaller Build & .exe E2E` 原名；`verify` 以 `always()` 监听 `changes` 与四个并行 Linux 子作业结果，在路径分类失败、任一必跑子作业未成功或运行被取消时都会失败阻断（仅在文档类变更被范围判断明确许可时才跳过整组验证；非前端或非 UI 变更按路径规则跳过 `verify-frontend` / `verify-ui-smoke` 时，其余必跑子作业全部成功即通过）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
+并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E`（由轻量汇总门禁作业 `verify` 承担）与 `Windows Companion PyInstaller Build & .exe E2E` 原名；`verify` 以 `always()` 监听 `changes` 与四个并行 Linux 子作业结果，分别按 `python_needed`、`frontend_needed`、`ui_smoke_needed`、`e2e_needed` 与 `force_full` 实行失败关闭（fail-closed）校验，在路径分类失败、任一必跑子作业未成功或运行被取消时都会失败阻断（仅在文档类变更被范围判断明确许可时才跳过整组验证；按路径规则跳过任一非必跑子作业时，其余必跑子作业全部成功即通过）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 
 缓存方面，`verify-frontend` 与 `verify-ui-smoke` 的 npm 下载缓存以 `package-lock.json` 定位，`verify-ui-smoke` 另缓存 Noto CJK 字体并在缓存命中失败时回退至系统安装；`verify-python` 分片 1 的 pip 缓存以 `companion/pcbackup/requirements-build.txt` 与 `.github/requirements-lint.txt` 定位（仅分片 1 安装并运行 Ruff，其余分片仅安装 Pillow），`verify-e2e` 与 `windows-companion-e2e` 的 pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。
 
