@@ -49,8 +49,8 @@
 | `test_devicemanager_smart_scheduler.py` | `devicemanager` | SMART 定时自检持久化、去重与休眠前预检控制 |
 | `test_devicemanager_hardware_alerts.py` | `devicemanager` | 硬件告警迟滞/冷却/Webhook 升级与后台磁盘采样隔离 |
 | `test_dockerctl_backend.py` | `dockerctl` | 存储拓扑、`miot_central` 保护、Compose AST 沙箱、受管二进制下载验签、宿主授权挑战与环境变量清洗 |
-| `test_pcbackup_backend.py` | `pcbackup` | NAS 端分块增量同步、流式内存与校验、掉电与磁盘满恢复、幽灵会话清理及伴侣端作用域路由 |
-| `test_pcbackup_companion.py` | `pcbackup`（伴侣） | Windows 伴侣配对包校验、严格 TLS 钉扎、DPAPI 凭据存储、本地 CLI、P-256 验签与端到端 TLS 同步 |
+| `pcbackup/test_backend_*.py` | `pcbackup` | NAS 端分块增量同步、流式内存与校验、掉电与磁盘满恢复、幽灵会话清理及伴侣端作用域路由 |
+| `pcbackup/test_companion_*.py` | `pcbackup`（伴侣） | Windows 伴侣配对包校验、严格 TLS 钉扎、DPAPI 凭据存储、本地 CLI、P-256 验签与端到端 TLS 同步 |
 | `test_webdav_backend.py` | `webdav` | SSRF / NAT64 / DNS 重绑定防护、源绑定凭据零回显、`rclone` 停滞看门狗、定时调度与目标目录隔离 |
 | `test_download_backend.py` | `qbittorrent` / `motrix` | RPC 鉴权与端口冲突、SSRF 防护、核验指纹与并发删除保护、受管引擎容器生命周期与 bridge NAT |
 | `test_cloudsync_backend.py` | `115sync` / `aliyundrivesync` | 二维码登录与 PKCE、双账号隔离、分段进度落盘、分片账本、CDN 断点续传、DNS 钉扎与 SSRF 防护 |

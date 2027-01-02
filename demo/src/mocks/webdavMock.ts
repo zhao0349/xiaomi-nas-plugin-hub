@@ -1,5 +1,5 @@
 import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
-import type { WebdavConnection, WebdavDirection } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { WebdavConnection, WebdavDirection } from '../../../adapters/webdav/frontend/webdavModels';
 import {
   errorResponse,
   jsonResponse,
