@@ -3719,8 +3719,9 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
                 self.assertEqual(norm_file.read_bytes(), p_norm)
 
-                # Scenario B: re-enabling private album at the SAME path preserves historical p1 for repair,
-                # while switching to a NEW folder name resets private state and syncs into .NewSecret.
+                # Scenario B: re-enabling private album at the SAME path resets the private cursor (#346)
+                # while preserving historical p1 in synced_items for repair (#348), whereas switching to
+                # a NEW folder name resets private state and syncs into .NewSecret.
                 res_same = svc.save_task({
                     "id": tid,
                     "name": "私密变更补拉",
@@ -3735,7 +3736,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "dirPreset": "album_flat",
                     "schedule": "manual",
                 })
-                self.assertFalse(res_same["cursorReset"])
+                self.assertTrue(res_same["cursorReset"])
+                self.assertIsNotNone(svc._get_ledger(aid).get_synced_item(tid, "p1"))
                 (old_priv_dir / "secret.jpg").unlink()
                 old_priv_dir.rmdir()
                 svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
@@ -3976,7 +3978,9 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     p_priv,
                 )
 
-                # 4. Toggle includePrivateAlbum off and back on at the SAME path -> preserves private state.
+                # 4. Toggle includePrivateAlbum off and back on at the SAME path -> #346 resets the re-enabled
+                # private cursor so pruned failures can recover, while #348 preserves private synced_items so p1
+                # is not re-downloaded.
                 res_off = svc.save_task({
                     **base_payload,
                     "includePrivateAlbum": False,
@@ -3991,9 +3995,17 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "privateFolderName": "VaultB",
                     "privateHideDot": False,
                 })
-                self.assertFalse(res_same_on["cursorReset"])
-                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertTrue(res_same_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
                 self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(clients[-1].storage_calls, [])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
 
                 # 5. Atomic rollback if config save fails during reset_private.
                 with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
