@@ -62,12 +62,12 @@ GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为�
 
 1. 将 SDK 的打包输入、脚手架模板、[可复用工作流](../.github/workflows/publish-extension.yml)和 `plugin_sdk/VERSION` 的递增一起合入 `main`。SDK 和 Hub 的版本独立。选择 `plugin-sdk` 先演练，检查版本查询和两个模板的 `init`、`check`，无需预先创建标签。
 2. 演练通过后在同一提交上执行正式发布。流程会核对远端 `sdk-vX.Y.Z` 标签指向当前提交，确认该标签下的工作流可复用，再公开并回读签名附件。若标签已指向其他提交，请递增版本，不能移动旧标签。
-3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.5 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
+3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.6 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
 
    ```sh
-   git fetch --no-tags origin refs/tags/sdk-v1.6.5
+   git fetch --no-tags origin refs/tags/sdk-v1.6.6
    git show FETCH_HEAD:.github/workflows/publish-extension.yml
-   python scripts/download_plugin_sdk.py 1.6.5 --output ../xmhub-plugin.pyz
+   python scripts/download_plugin_sdk.py 1.6.6 --output ../xmhub-plugin.pyz
    python ../xmhub-plugin.pyz --version
    ```
 
