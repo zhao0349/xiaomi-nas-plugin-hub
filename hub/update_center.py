@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import log_utils
-from .installer import HubError
+from .deploy_lock import _deploy_lock
+from .installer_primitives import HubError
 from .manifest import PLUGIN_ID_RE, compare_semver
 from .market_sources import OFFICIAL
 from .operations import OperationConflictError
@@ -166,8 +167,6 @@ class UpdateCenter:
     def _acquire_deploy_lock(self):
         if self._deploy_lock_factory is not None:
             return self._deploy_lock_factory(self.installer.root)
-        from .server import _deploy_lock
-
         return _deploy_lock(self.installer.root)
 
     # ------------------------------------------------------------------

@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping
 
 from . import log_utils
-from .installer import HubError
-from .native_entry import MANAGED_APP_PROJECTION_IDS, _norm_uid
+from .installer_primitives import HubError
+from .native_paths import MANAGED_APP_PROJECTION_IDS, _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 

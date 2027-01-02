@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import log_utils, native_entry
 from . import diagnostics_v2
-from .deploy import DeployError, _deploy_lock
+from .deploy_lock import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
     MAX_LOG_WINDOW_MINUTES,
@@ -28,7 +28,8 @@ def _parse_window_minutes(raw: str) -> int:
             "--window-minutes must be 0 or between 5 and 1440"
         )
     return val
-from .installer import HubError, HubInstaller, _atomic_write_file_bytes
+from .installer import HubInstaller
+from .installer_primitives import HubError, _atomic_write_file_bytes
 from .registry import RegistryError
 from .security import SecurityBoundaryError
 from .signing import SignatureError
@@ -235,10 +236,16 @@ def main(argv: list[str] | None = None) -> int:
             root=args.root,
             execute_system=not args.no_system and args.root == Path("/"),
             logger=cli_logger,
+            initial_install_failure_recorder=diagnostics_v2.record_initial_install_failure,
         )
         if args.command == "install":
             with _deploy_lock(installer.root):
-                result = installer.install(args.package_id, clean_mode=clean_mode)
+                if args.catalog_dir is None:
+                    from .distribution import PluginDistribution
+
+                    result = PluginDistribution(installer).install_online(args.package_id, clean_mode=clean_mode)
+                else:
+                    result = installer.install(args.package_id, clean_mode=clean_mode)
         elif args.command == "uninstall":
             with _deploy_lock(installer.root):
                 result = installer.uninstall(args.package_id, clean_mode=clean_mode)

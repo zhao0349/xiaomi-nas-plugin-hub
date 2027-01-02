@@ -22,7 +22,7 @@ import zipfile
 import zlib
 
 from .developer_mode import DeveloperModeStore
-from .installer import HubError
+from .installer_primitives import HubError
 from .manifest import load_verified_catalog
 from .mirror_transport import (
     CNB_RAW_CATALOG,

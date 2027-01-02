@@ -19,29 +19,44 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping, NamedTuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from .deploy_lock import (
+    _list_valid_managed_plugin_ids,
+    _record_legacy_plugin_signers,
+    _sync_clean_catalog_dir,
+)
+from .installer import HubInstaller
+from .installer_primitives import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE, _atomic_write_file_bytes
 from .log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES, cleanup_service_logs
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
+from .native_paths import (
+    BASE,
+    EXTERNAL_PROJECTION_PATTERN,
+    MANAGED_APP_BRIDGES,
+    MANAGED_APP_PROJECTION_IDS,
+    MANAGED_APP_PROJECTION_KEYS,
+    NATIVE_PROJECTION_FILE,
+    NATIVE_PROJECTION_PREFIX,
+    PROJECTION_KEY_TO_APP_ID,
+    TRUSTED_PUBLIC_KEY_FILE,
+    WEB_APP_PROJECTION_PATTERN,
+    WEBAPP_PROXY_SOCKET,
+    _norm_uid,
+    build_plugin_projection_descriptor,
+    hub_log_dir,
+    hub_log_settings_path,
+    plugin_projection_key,
+    plugin_socket_path,
+    socket_bridge_enabled,
+)
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
+from .signing import SignatureError, public_key_der_sha256
 from .version import HUB_VERSION
+from .web_apps import build_web_app_projection_descriptor, load_web_apps_document
 
-BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
 
-
-def hub_log_dir(root: Path = Path('/')) -> Path:
-    resolved = Path(root)
-    if resolved == Path('/'):
-        return Path(BASE / 'logs')
-    return resolved / 'data' / 'plugin' / 'plugin-hub' / 'logs'
-
-
-def hub_log_settings_path(root: Path = Path('/')) -> Path:
-    """One Hub-owned setting, passed explicitly to managed loggers."""
-    return hub_log_dir(root).parent / 'security' / 'log-settings.json'
-
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
-TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
 TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
 HUB_CLEAN_SECURITY_FILES = (
     'developer-mode.json',
@@ -128,58 +143,6 @@ def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> s
         pairs = [(k, v) for k, v in pairs if k in allowed]
     return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
 
-# Existing first-party packages retain their original socket, session and native identities.
-MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
-    'nvr': ('nvr', '/run/xiaomi-nvr/http.sock', ('HTTP_X_NVR_SESSION', 'X-Nvr-Session'), 'xiaomi_nvr_session'),
-    'devicemanager': (
-        'devicemanager',
-        '/run/xiaomi-device-manager/http.sock',
-        ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session'),
-        'xiaomi_devicemanager_session',
-    ),
-    'dockerctl': (
-        'dockerctl',
-        '/run/xiaomi-dockerctl/http.sock',
-        ('HTTP_X_DOCKERCTL_SESSION', 'X-Dockerctl-Session'),
-        'xiaomi_dockerctl_session',
-    ),
-    'pcbackup': (
-        'pcbackup',
-        '/run/xiaomi-pcbackup/http.sock',
-        ('HTTP_X_PCBACKUP_SESSION', 'X-Pcbackup-Session'),
-        'xiaomi_pcbackup_session',
-    ),
-    'motrix': (
-        'motrix',
-        '/run/xiaomi-motrix/http.sock',
-        ('HTTP_X_MOTRIX_SESSION', 'X-Motrix-Session'),
-        'xiaomi_motrix_session',
-    ),
-    'webdav': (
-        'webdav',
-        '/run/xiaomi-webdav/http.sock',
-        ('HTTP_X_WEBDAV_SESSION', 'X-Webdav-Session'),
-        'xiaomi_webdav_session',
-    ),
-    'qbittorrent': (
-        'qbittorrent',
-        '/run/xiaomi-qbittorrent/http.sock',
-        ('HTTP_X_QBITTORRENT_SESSION', 'X-Qbittorrent-Session'),
-        'xiaomi_qbittorrent_session',
-    ),
-    '115sync': (
-        '115sync',
-        '/run/xiaomi-115-sync/http.sock',
-        ('HTTP_X_115SYNC_SESSION', 'X-115sync-Session'),
-        'xiaomi_115sync_session',
-    ),
-    'aliyundrivesync': (
-        'aliyundrivesync',
-        '/run/xiaomi-aliyundrive-sync/http.sock',
-        ('HTTP_X_ALIYUNDRIVESYNC_SESSION', 'X-Aliyundrivesync-Session'),
-        'xiaomi_aliyundrivesync_session',
-    ),
-}
 
 MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
     'nvr': '/data/plugin/nvr',
@@ -192,112 +155,6 @@ MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
     '115sync': '/data/plugin/115-sync',
     'aliyundrivesync': '/data/plugin/aliyundrive-sync',
 }
-
-# RP05's plugin_control HTTP handler accepts only alphanumeric plugin keys.
-NATIVE_PROJECTION_PREFIX = 'xmhub'
-NATIVE_PROJECTION_FILE = Path(BASE / 'native-projections.json')
-MANAGED_APP_PROJECTION_KEYS: dict[str, str] = {
-    app_id: f'{NATIVE_PROJECTION_PREFIX}{app_id}' for app_id in MANAGED_APP_BRIDGES
-}
-PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
-    proj_key: app_id for app_id, proj_key in MANAGED_APP_PROJECTION_KEYS.items()
-}
-MANAGED_APP_PROJECTION_IDS: dict[str, int] = {
-    'nvr': 11109,
-    'devicemanager': 11101,
-    'dockerctl': 11102,
-    'pcbackup': 11103,
-    'motrix': 11104,
-    'webdav': 11105,
-    'qbittorrent': 11106,
-    '115sync': 11107,
-    'aliyundrivesync': 11108,
-}
-
-
-EXTERNAL_PROJECTION_PATTERN = r'xmhubapp[0-9]+'
-WEB_APP_PROJECTION_PATTERN = r'xmhubweb[0-9]+'
-WEBAPP_PROXY_SOCKET = '/run/xiaomi-plugin-hub/webapp-proxy.sock'
-
-
-def socket_bridge_enabled(manifest: Mapping[str, Any]) -> bool:
-    pid = manifest.get('id')
-    if not isinstance(pid, str) or not PLUGIN_ID_RE.fullmatch(pid):
-        return False
-    if pid in MANAGED_APP_BRIDGES:
-        return manifest.get('firstPartySocketBridge') is True
-    return manifest.get('entry') == {'type': 'unix-http'}
-
-
-def plugin_socket_path(app_id: str) -> str:
-    if app_id in MANAGED_APP_BRIDGES:
-        return MANAGED_APP_BRIDGES[app_id][1]
-    if not PLUGIN_ID_RE.fullmatch(app_id):
-        raise ValueError('Invalid plugin ID for Unix socket')
-    return f'/run/xmhub-{app_id}/http.sock'
-
-
-def plugin_projection_key(app_id: str, manifest: Mapping[str, Any] | None = None) -> str | None:
-    if manifest and manifest.get('entry') == {'type': 'unix-http'} and manifest.get('id') == app_id:
-        numeric_id = manifest.get('pluginId')
-        if type(numeric_id) is int and numeric_id > 0:
-            return f'xmhubapp{numeric_id}'
-    return MANAGED_APP_PROJECTION_KEYS.get(app_id)
-
-
-def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    app_id = str(manifest.get('id') or '').strip()
-    proj_key = plugin_projection_key(app_id, manifest)
-    proj_id = MANAGED_APP_PROJECTION_IDS.get(app_id, manifest.get('pluginId'))
-    if not proj_key or proj_id is None:
-        raise ValueError(f'Unsupported projection plugin id: {app_id!r}')
-    name = str(manifest.get('name') or app_id).strip()[:40] or app_id
-    version = str(manifest.get('version') or '1.0.0').strip()[:40] or '1.0.0'
-    paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), Mapping) else {}
-    icon_name = str(paths_obj.get('iconName') or f'{app_id}.icon').strip() or f'{app_id}.icon'
-    port_raw = manifest.get('port')
-    port_str = str(port_raw) if isinstance(port_raw, int) and not isinstance(port_raw, bool) else '0'
-    reg_obj = manifest.get('registry') if isinstance(manifest.get('registry'), Mapping) else {}
-    reg_info = reg_obj.get('info') if isinstance(reg_obj.get('info'), Mapping) else {}
-    reg_frontend = reg_obj.get('frontend') if isinstance(reg_obj.get('frontend'), Mapping) else {}
-    desc_text = str(
-        manifest.get('summary') or reg_info.get('desc') or reg_frontend.get('desc') or name
-    ).strip()
-    raw_tags = reg_info.get('tags') if isinstance(reg_info.get('tags'), list) else []
-    tags = [str(t).strip()[:32] for t in raw_tags if isinstance(t, str) and t.strip()]
-    if 'community' not in tags:
-        tags.append('community')
-    return {
-        'status': 'running',
-        'install': True,
-        'enable': True,
-        'upgrade': False,
-        'icon': f'/icon/{icon_name}?v={quote(version)}',
-        'frontend': {
-            'title': name,
-            'desc': desc_text[:120],
-            'type': 'url',
-            'permission': ['admin'],
-            'dev_type': [1, 2, 3, 4],
-            'url': [{'dev_type': [1, 2, 3, 4], 'url': '/index.html#/'}],
-            'sortid': proj_id,
-            'widget': [],
-        },
-        'info': {
-            'plugin': proj_key,
-            'name': name,
-            'id': proj_id,
-            'version': version,
-            'tags': tags,
-            'desc': desc_text[:200],
-            'developer': manifest.get('extension', {}).get('author', 'Xiaomi NAS Plugin Hub'),
-            'publisher': 'community',
-            'system': False,
-            'port': port_str,
-            'type': 'standard',
-            'ext': {'admin': True, **({'packageId': app_id} if manifest.get('entry') else {})},
-        },
-    }
 
 
 def _resolve_plugin_proxy_token_file(
@@ -569,13 +426,6 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def _norm_uid(value: str | None) -> str:
-    cleaned = (value or '').strip()
-    if re.fullmatch(r'u?[0-9]+', cleaned):
-        return f"u{cleaned.lstrip('u')}"
-    return cleaned
-
-
 def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
     if not raw_cookie or not cookie_name:
         return None
@@ -834,8 +684,6 @@ def page_request(
     if is_web_app:
         if subpath == '/app' or subpath.startswith('/app/'):
             return 403, [], b'WebApp proxy gateway required'
-        from .web_apps import build_web_app_projection_descriptor, load_web_apps_document
-
         try:
             web_apps_doc = load_web_apps_document(state_dir.parent)
         except Exception:
@@ -1203,8 +1051,6 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             os.chmod(runtime / 'adapters', 0o755)
         except OSError:
             pass
-    from .installer import _atomic_write_file_bytes
-
     deploy_sh_src = source_root / 'scripts' / 'deploy.sh'
     deploy_sh_dst = runtime / 'scripts' / 'deploy.sh'
     if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink() and deploy_sh_src.resolve() != deploy_sh_dst.resolve():
@@ -1216,7 +1062,6 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         )
     catalog_dst = base / 'catalog'
     if catalog.resolve() != catalog_dst.resolve():
-        from .deploy import _sync_clean_catalog_dir
         _sync_clean_catalog_dir(catalog, catalog_dst)
     _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
@@ -1250,8 +1095,6 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     if web_apps_file.is_symlink():
         raise RuntimeError(f'Refusing symlink web-apps file: {web_apps_file}')
     if state_dir.is_dir() or web_apps_file.is_file():
-        from .installer import HubInstaller
-
         anchor_file = base / TRUSTED_PUBLIC_KEY_FILE
         eff_public_key = (
             anchor_file
@@ -1317,8 +1160,6 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     if pool_hotplug_src.is_file():
         pool_hotplug = pool_hotplug_src.read_text(encoding='utf-8')
     else:
-        from .installer import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
-
         pool_hotplug = DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
     resources = [
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service, 0o644),
@@ -1477,9 +1318,6 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         root, clean_security=clean_security, remove_trust_anchor=remove_trust_anchor,
     )
     if trust_anchor_target is not None and trust_anchor_target.is_file():
-        from .deploy import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers
-        from .signing import SignatureError, public_key_der_sha256
-
         managed_ids = _list_valid_managed_plugin_ids(root)
         try:
             previous_fingerprint = public_key_der_sha256(trust_anchor_target)
