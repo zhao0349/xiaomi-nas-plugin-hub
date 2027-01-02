@@ -50,6 +50,77 @@ def _comma_pseudo_lines(css: str) -> list[int]:
     return sorted(lines)
 
 
+def _iter_frontend_source_files(pattern: str, repo_root: Path = REPO_ROOT) -> list[Path]:
+    roots = [p for p in (repo_root / "frontend" / "src",) if p.is_dir()]
+    adapters_dir = repo_root / "adapters"
+    if adapters_dir.is_dir():
+        roots.extend(
+            sorted(p / "frontend" for p in adapters_dir.iterdir() if p.is_dir() and (p / "frontend").is_dir())
+        )
+    return sorted(path for root in roots for path in root.rglob(pattern))
+
+
+def _find_native_form_control_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+    def iter_jsx_input_tags(text: str) -> list[tuple[int, str]]:
+        tags: list[tuple[int, str]] = []
+        length = len(text)
+        for match in re.finditer(r"<input(?=\s|/|>)", text):
+            start, i, brace_depth, quote = match.start(), match.end(), 0, None
+            while i < length:
+                ch = text[i]
+                if quote is not None:
+                    if ch == "\\" and i + 1 < length:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in ("'", '"', "`"):
+                    quote = ch
+                elif ch == "{":
+                    brace_depth += 1
+                elif ch == "}" and brace_depth > 0:
+                    brace_depth -= 1
+                elif ch == ">" and brace_depth == 0:
+                    tags.append((text.count("\n", 0, start) + 1, text[start : i + 1]))
+                    break
+                i += 1
+        return tags
+
+    def type_attr(kind: str) -> re.Pattern[str]:
+        return re.compile(rf"""\btype\s*=\s*(?:\{{\s*["']{kind}["']\s*\}}|["']{kind}["'])""")
+
+    switch_role = re.compile(r"""\brole\s*=\s*(?:\{\s*["']switch["']\s*\}|["']switch["'])""")
+    violations: list[str] = []
+    for path in _iter_frontend_source_files("*.tsx", repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.search(r"<select\b", line):
+                violations.append(f"{rel}:{lineno} use AdaptivePicker: {line.strip()}")
+            if rel != "frontend/src/components/HyperGlassTextarea.tsx" and re.search(r"<textarea\b", line):
+                violations.append(f"{rel}:{lineno} use HyperGlassTextarea: {line.strip()}")
+        for lineno, tag in iter_jsx_input_tags(text):
+            snippet = " ".join(tag.split())
+            if rel != "frontend/src/components/HyperGlassNumberInput.tsx" and type_attr("number").search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassNumberInput: {snippet}")
+            elif rel != "frontend/src/components/HyperGlassRadio.tsx" and type_attr("radio").search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassRadio: {snippet}")
+            elif rel != "frontend/src/components/HyperGlassCheckbox.tsx" and type_attr("checkbox").search(tag) and not switch_role.search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
+    return violations
+
+
+def _find_comma_pseudo_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+    violations: list[str] = []
+    for path in _iter_frontend_source_files("*.css", repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        css = path.read_text(encoding="utf-8")
+        lines = css.splitlines()
+        for lineno in _comma_pseudo_lines(css):
+            violations.append(f"{rel}:{lineno}: {lines[lineno - 1].strip()}")
+    return violations
+
+
 def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[dict[str, object]]:
     """Invoke the TypeScript AST JSX scanner for ARIA 1.2 naming-prohibited HTML tags."""
     script = REPO_ROOT / "frontend" / "scripts" / "check-prohibited-aria-labels.mjs"
@@ -208,74 +279,18 @@ class FrontendBuildGateTest(unittest.TestCase):
         discovered = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         expected = sorted(
             path.relative_to(REPO_ROOT).as_posix()
-            for path in (REPO_ROOT / "frontend" / "src").rglob("*.test.ts")
+            for path in _iter_frontend_source_files("*.test.ts", REPO_ROOT)
         )
-        self.assertTrue(expected, "Expected at least one frontend/src/**/*.test.ts file")
+        self.assertTrue(expected, "Expected at least one frontend/src or adapters/*/frontend *.test.ts file")
         self.assertEqual(
             discovered,
             expected,
-            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src/**/*.test.ts file",
+            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src and adapters/*/frontend *.test.ts file",
         )
 
     def test_form_controls_use_shared_primitives(self) -> None:
         """Native select/number/textarea/checkbox/radio break HyperGlass appearance (docs/UI_UX_DESIGN.md §2.3, §2.5)."""
-        src = REPO_ROOT / "frontend" / "src"
-
-        def iter_jsx_input_tags(text: str) -> list[tuple[int, str]]:
-            tags: list[tuple[int, str]] = []
-            length = len(text)
-            for match in re.finditer(r"<input(?=\s|/|>)", text):
-                start = match.start()
-                i = match.end()
-                brace_depth = 0
-                quote: str | None = None
-                while i < length:
-                    ch = text[i]
-                    if quote is not None:
-                        if ch == "\\" and i + 1 < length:
-                            i += 2
-                            continue
-                        if ch == quote:
-                            quote = None
-                    elif ch in ("'", '"', "`"):
-                        quote = ch
-                    elif ch == "{":
-                        brace_depth += 1
-                    elif ch == "}" and brace_depth > 0:
-                        brace_depth -= 1
-                    elif ch == ">" and brace_depth == 0:
-                        tags.append((text.count("\n", 0, start) + 1, text[start : i + 1]))
-                        break
-                    i += 1
-            return tags
-
-        def type_attr(kind: str) -> re.Pattern[str]:
-            return re.compile(rf"""\btype\s*=\s*(?:\{{\s*["']{kind}["']\s*\}}|["']{kind}["'])""")
-
-        switch_role = re.compile(r"""\brole\s*=\s*(?:\{\s*["']switch["']\s*\}|["']switch["'])""")
-
-        violations = []
-        for path in sorted(src.rglob("*.tsx")):
-            rel = path.relative_to(src).as_posix()
-            text = path.read_text(encoding="utf-8")
-            lines = text.splitlines()
-            for lineno, line in enumerate(lines, 1):
-                if re.search(r"<select\b", line):
-                    violations.append(f"frontend/src/{rel}:{lineno} use AdaptivePicker: {line.strip()}")
-                if rel != "components/HyperGlassTextarea.tsx" and re.search(r"<textarea\b", line):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassTextarea: {line.strip()}")
-            for lineno, tag in iter_jsx_input_tags(text):
-                snippet = " ".join(tag.split())
-                if rel != "components/HyperGlassNumberInput.tsx" and type_attr("number").search(tag):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassNumberInput: {snippet}")
-                elif rel != "components/HyperGlassRadio.tsx" and type_attr("radio").search(tag):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassRadio: {snippet}")
-                elif (
-                    rel != "components/HyperGlassCheckbox.tsx"
-                    and type_attr("checkbox").search(tag)
-                    and not switch_role.search(tag)
-                ):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
+        violations = _find_native_form_control_violations(REPO_ROOT)
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
 
     def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
@@ -323,14 +338,7 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
         """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
-        src = REPO_ROOT / "frontend" / "src"
-        violations = []
-        for path in sorted(src.rglob("*.css")):
-            rel = path.relative_to(src).as_posix()
-            css = path.read_text(encoding="utf-8")
-            lines = css.splitlines()
-            for lineno in _comma_pseudo_lines(css):
-                violations.append(f"frontend/src/{rel}:{lineno}: {lines[lineno - 1].strip()}")
+        violations = _find_comma_pseudo_violations(REPO_ROOT)
         self.assertEqual(
             violations,
             [],
