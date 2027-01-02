@@ -48,7 +48,7 @@ const ULAW_TABLE = new Float32Array(256);
 (function initG711Tables() {
   for (let i = 0; i < 256; i++) {
     // ITU-T G.711 A-law decode
-    let a = i ^ 0x55;
+    const a = i ^ 0x55;
     let t = (a & 0x0f) << 4;
     const aSeg = (a & 0x70) >> 4;
     switch (aSeg) {
