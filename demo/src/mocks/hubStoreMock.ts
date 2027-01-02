@@ -285,9 +285,9 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'aliyundrivesync',
       name: '阿里云盘备份',
-      version: '0.1.13',
+      version: '0.1.14',
       installedVersion: null,
-      dataVersion: 1,
+      dataVersion: 2,
       minDataVersion: 1,
       storedDataVersion: null,
       storedDataVersionExplicit: false,
@@ -314,11 +314,11 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: '115sync',
       name: '115 云备份',
-      version: '0.1.13',
-      installedVersion: '0.1.13',
-      dataVersion: 1,
+      version: '0.1.14',
+      installedVersion: '0.1.14',
+      dataVersion: 2,
       minDataVersion: 1,
-      storedDataVersion: 1,
+      storedDataVersion: 2,
       storedDataVersionExplicit: true,
       residualData: null,
       category: 'backup',
@@ -589,6 +589,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
+  private serviceStatusByPlugin = new Map<string, string>();
   private logSettings: LogSettings = { level: 'INFO', maxFileMiB: 1 };
   private hubVersion = '1.6.1';
   private hubLatestVersion = '1.6.2';
@@ -700,6 +701,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
     ];
     this.cacheClearedByPlugin.clear();
+    this.serviceStatusByPlugin.clear();
     if (this.batchTimer !== null) {
       clearTimeout(this.batchTimer);
       this.batchTimer = null;
@@ -736,7 +738,7 @@ export class HubStoreMock implements DemoEndpointHandler {
 
   private pruneExpiredNotifications(nowMs = Date.now()): void {
     for (const [id, rec] of this.notifications.entries()) {
-      if (isNotificationActive(rec) || rec.status === 'interrupted') {
+      if (isNotificationActive(rec) || rec.status === 'interrupted' || rec.status === 'notice') {
         continue;
       }
       if (rec.finishedAtMs !== null && nowMs - rec.finishedAtMs > NOTIF_TERMINAL_RETENTION_MS) {
@@ -784,12 +786,14 @@ export class HubStoreMock implements DemoEndpointHandler {
     }
     const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
     const isActive = rawStatus === 'queued' || rawStatus === 'running';
+    const isNotice = rawStatus === 'notice';
     const createdAtMs = existing?.createdAtMs ?? nowMs;
-    const finishedAtMs = isActive
-      ? null
-      : existing && existing.finishedAtMs !== null && existing.status === rawStatus
-        ? existing.finishedAtMs
-        : nowMs;
+    const finishedAtMs =
+      isActive || isNotice
+        ? null
+        : existing && existing.finishedAtMs !== null && existing.status === rawStatus
+          ? existing.finishedAtMs
+          : nowMs;
     const normalized = normalizeNotificationItem({
       ...raw,
       id,
@@ -820,6 +824,10 @@ export class HubStoreMock implements DemoEndpointHandler {
 
   publishPluginNotification(payload: Record<string, unknown>): void {
     this.upsertDemoNotification(payload, Date.now());
+  }
+
+  removePluginNotification(id: string, owner: string): boolean {
+    return this.notifications.get(id)?.ownerPluginId === owner && this.notifications.delete(id);
   }
 
   setAuthConfigCorrupted(corrupted: boolean): void {
@@ -959,9 +967,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         ? 'external'
         : pkg.status === 'not_installed'
           ? 'not_installed'
-          : pkg.status === 'entry_missing'
-            ? '部署文件缺失（待修复）'
-            : 'running (active)',
+          : this.getManagedServiceStatus(pkg.id),
       unixSocket:
         isManagedInstalled && (pkg.id === 'songloft' || pkg.id === 'webdav')
           ? `/run/xmhub/${pkg.id}.sock`
@@ -980,6 +986,10 @@ export class HubStoreMock implements DemoEndpointHandler {
       canClearCache: isManagedInstalled && !cacheCleared,
       storage,
     };
+  }
+
+  private getManagedServiceStatus(pkgId: string): string {
+    return this.serviceStatusByPlugin.get(pkgId) ?? 'active';
   }
 
   private compareSemver(a: string, b: string): number {
@@ -1650,7 +1660,16 @@ export class HubStoreMock implements DemoEndpointHandler {
         ok: true,
         catalog: {
           categories: CATEGORIES,
-          packages: this.packages.map((pkg) => this.applyIgnoreToPackage(pkg)),
+          packages: this.packages.map((pkg) => {
+            const next = this.applyIgnoreToPackage(pkg);
+            if (next.managed && next.installedVersion) {
+              return {
+                ...next,
+                serviceStatus: this.getManagedServiceStatus(next.id),
+              };
+            }
+            return next;
+          }),
           officialApps: this.officialApps,
         },
         operations: [],
@@ -1713,10 +1732,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
         return errorResponse('ownerPluginId 格式无效', 400);
       }
-      const existing = this.notifications.get(id);
-      const removed = Boolean(
-        existing && existing.ownerPluginId === ownerFilter && this.notifications.delete(id),
-      );
+      const removed = this.removePluginNotification(id, ownerFilter);
       return jsonResponse({
         ok: true,
         removed,
@@ -1950,6 +1966,26 @@ export class HubStoreMock implements DemoEndpointHandler {
       const pkg = this.packages.find((x) => x.id === id);
       if (!pkg) return errorResponse('未找到插件元信息', 404);
       return jsonResponse({ ok: true, plugin: this.buildPluginInfo(pkg) });
+    }
+    if ((p === '/api/plugin/start' || p === '/api/plugin/stop' || p === '/api/plugin/restart') && req.method === 'POST') {
+      const action = p.slice('/api/plugin/'.length) as 'start' | 'stop' | 'restart';
+      const body = req.bodyJson<{ id?: string }>();
+      const pkg = this.packages.find((x) => x.id === body.id);
+      if (!pkg) return errorResponse('未找到目标插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
+      if (!pkg.managed || pkg.status === 'not_installed' || pkg.status === 'external') {
+        return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法执行服务控制。`, 400, {
+          errorCode: 'PLUGIN_NOT_MANAGED',
+        });
+      }
+      const nextStatus = action === 'stop' ? 'inactive' : 'active';
+      this.serviceStatusByPlugin.set(pkg.id, nextStatus);
+      return jsonResponse({
+        ok: true,
+        id: pkg.id,
+        action,
+        service: `xmhub-${pkg.id}.service`,
+        serviceStatus: nextStatus,
+      });
     }
     if (p === '/api/plugin/clear-cache' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string }>();
@@ -2467,7 +2503,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         token,
         id: 'aliyundrivesync',
         name: '阿里云盘备份 (手动包预览)',
-        version: '0.1.13',
+        version: '0.1.14',
       };
       return jsonResponse({
         ok: true,
@@ -2475,8 +2511,8 @@ export class HubStoreMock implements DemoEndpointHandler {
           token,
           id: 'aliyundrivesync',
           name: '阿里云盘备份',
-          version: '0.1.13',
-          dataVersion: 1,
+          version: '0.1.14',
+          dataVersion: 2,
           minDataVersion: 1,
           compatibility: {
             status: 'compatible',
@@ -2485,7 +2521,7 @@ export class HubStoreMock implements DemoEndpointHandler {
             highestRecordedVersion: null,
             storedDataVersion: null,
             storedDataVersionExplicit: false,
-            targetDataVersion: 1,
+            targetDataVersion: 2,
             targetMinDataVersion: 1,
             requiredCleanMode: 'none',
             cleanTargetPaths: [],

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextlib
 import hashlib
 import io
 import json
@@ -13,14 +15,21 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
+from hub.manifest import (
+    CATEGORY_LABELS,
+    MANIFEST_FORMAT_COMPAT,
+    MANIFEST_FORMAT_DECLARATIVE,
+    load_verified_catalog,
+    validate_legacy_v16_manifest_keys,
+    validate_manifest,
+)
 from hub.signing import (
     extract_verified_bundle,
     find_openssl,
@@ -37,7 +46,7 @@ SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
     "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_.-]+/"),
     "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+\\"),
 }
-FORBIDDEN_NAMES = {
+HUB_CORE_FORBIDDEN_NAMES: frozenset[str] = frozenset({
     ".env",
     "admin-token",
     "session.key",
@@ -55,18 +64,7 @@ FORBIDDEN_NAMES = {
     "lan-auth.json",
     "revoked-sessions.json",
     "trusted-login-sources.json",
-    "webdav-secrets.json",
-    "nvr-secrets.json",
-    "mibee-nvr.yaml",
-    "nvr.db",
-    "qbittorrent-webui-credentials.json",
-    "webdav-frpc.token",
-    "songloft.db",
-    "cloudsync-state.json",
-    "micloudbackup-state.json",
-    "micloudbackup-secrets.json",
-    "micloudbackup.db",
-}
+})
 EXCLUDED_DIRS = {
     ".git",
     "__pycache__",
@@ -82,7 +80,46 @@ EXCLUDED_DIRS = {
 UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
 # Adjacent Go string constants in the pinned ARM64 executable, including the
 # platform names "android", "harmony", "windows" and the MIME type "image/*".
-SONGLOFT_RODATA = b"File.bundle/Users/" + b"androidharmonywindowsshufflesl_pat_writtenimage/*Unknown"
+_RODATA_SCRUBS: dict[str, tuple[bytes, bytes]] = {
+    "songloft": (
+        b"File.bundle/Users/" + b"androidharmonywindowsshufflesl_pat_writtenimage/*Unknown",
+        b"<upstream-string-table>",
+    ),
+}
+
+
+def _load_adapter_spec(source_root: Path | None, pkg_id: str) -> dict[str, Any]:
+    if source_root is None:
+        return {}
+    spec_path = source_root / "adapters" / pkg_id / "spec.json"
+    if not spec_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(spec_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _collect_forbidden_names(source_root: Path | None = REPO_ROOT) -> frozenset[str]:
+    names = set(HUB_CORE_FORBIDDEN_NAMES)
+    if source_root is not None:
+        adapters_dir = source_root / "adapters"
+        if adapters_dir.is_dir():
+            for spec_path in sorted(adapters_dir.glob("*/spec.json")):
+                try:
+                    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                verification = spec.get("verification") if isinstance(spec, dict) else None
+                if isinstance(verification, dict):
+                    for item in verification.get("forbiddenRuntimeFiles", ()):
+                        if isinstance(item, str) and item:
+                            names.add(item)
+    return frozenset(names)
+
+
+FORBIDDEN_NAMES: frozenset[str] = _collect_forbidden_names(REPO_ROOT)
 
 
 class VerificationError(RuntimeError):
@@ -93,11 +130,13 @@ def _smoke_verify_vendored_runtime(
     stage: Path,
     bundle_name: str,
     repo_root: Path | None,
+    *,
+    entry: str = "server.py",
 ) -> None:
     runtime_dir = stage / "runtime"
     vendor_dir = runtime_dir / "_vendor"
-    server_py = runtime_dir / "server.py"
-    if not (vendor_dir.is_dir() and server_py.is_file()):
+    entry_py = runtime_dir / entry
+    if not (vendor_dir.is_dir() and entry_py.is_file()):
         return
     repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
     smoke_script = (
@@ -105,11 +144,12 @@ def _smoke_verify_vendored_runtime(
         "rt = os.path.realpath(sys.argv[1]); "
         "rr = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else ''; "
         "cwd = os.path.realpath(os.getcwd()); "
-        "sys.path[:] = [rt] + ["
+        "entry = os.path.join(rt, sys.argv[3]); "
+        "sys.path[:] = [os.path.dirname(entry)] + ["
         "p for p in sys.path "
         "if p and os.path.realpath(p) != cwd and (not rr or not os.path.realpath(p).startswith(rr))"
         "]; "
-        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', os.path.join(rt, 'server.py')); "
+        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', entry); "
         "mod = importlib.util.module_from_spec(spec); "
         "assert spec and spec.loader; "
         "spec.loader.exec_module(mod); "
@@ -121,10 +161,11 @@ def _smoke_verify_vendored_runtime(
         "]; "
         "assert not bad_mod, f'modules imported from repo instead of _vendor: {bad_mod}'"
     )
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    # Import SDK backends without enabling their NAS-specific startup.
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "XMHUB_PLUGIN_ID"}}
     clean_env["PYTHONNOUSERSITE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-I", "-c", smoke_script, str(runtime_dir), repo_norm],
+        [sys.executable, "-I", "-c", smoke_script, str(runtime_dir), repo_norm, entry],
         cwd=str(stage),
         env=clean_env,
         capture_output=True,
@@ -313,9 +354,9 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     }
 
 
-def _private_path(parts) -> bool:
+def _private_path(parts, *, forbidden_names: frozenset[str] | set[str] = FORBIDDEN_NAMES) -> bool:
     return any(
-        part in FORBIDDEN_NAMES or part.lower().endswith(".dpapi")
+        part in forbidden_names or part.lower().endswith(".dpapi")
         or (part.startswith(".env.") and part not in {".env.example", ".env.sample", ".env.template"})
         for part in parts
     )
@@ -323,6 +364,7 @@ def _private_path(parts) -> bool:
 
 def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int, list[tuple[str, str]]]:
     repo_root = repo_root.resolve()
+    forbidden_names = _collect_forbidden_names(repo_root)
     issues: list[tuple[str, str]] = []
     source_files_scanned = 0
     for item in sorted(repo_root.rglob("*")):
@@ -333,7 +375,7 @@ def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int,
             continue
         if catalog_dir is not None and item.is_relative_to(catalog_dir):
             continue
-        if _private_path(rel.parts):
+        if _private_path(rel.parts, forbidden_names=forbidden_names):
             issues.append((rel.as_posix(), "forbidden file name"))
         issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
         source_files_scanned += 1
@@ -378,52 +420,144 @@ def verify_release_catalog(
             issues.extend(_scan_bytes(f"catalog/{rel_name}", target.read_bytes()))
 
     source_root = repo_root if repo_root is not None else REPO_ROOT
-    for pkg in packages:
-        pkg_id = pkg["id"]
-        # Only the known, hash-pinned vendored binary gets its narrowly scoped exception.
-        pinned = {}
-        if pkg_id == "webdav":
-            spec = json.loads((source_root / "adapters/webdav/spec.json").read_bytes())
-            pinned = {"runtime/" + spec[k]["path"]: spec[k]["sha256"] for k in ("rcloneBinary", "frpcBinary")}
-        bundle_file = catalog_dir / pkg["bundle"]
+    forbidden_names = _collect_forbidden_names(source_root)
+    optional_flags = {
+        "allow_missing_rclone": allow_missing_rclone,
+        "allow_missing_mibee_nvr": allow_missing_mibee_nvr,
+        "allow_missing_songloft": allow_missing_songloft,
+    }
+    upstreams_assets: dict[str, Any] = {}
+    upstreams_lock = source_root / "upstreams.lock.json"
+    if upstreams_lock.is_file():
+        try:
+            upstreams_assets = json.loads(upstreams_lock.read_bytes()).get("releaseAssets", {})
+        except (OSError, ValueError):
+            upstreams_assets = {}
 
-        with zipfile.ZipFile(bundle_file) as zf:
-            if zf.testzip() is not None:
-                raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
-            if not allow_missing_rclone and (missing := pinned.keys() - set(zf.namelist())):
-                raise VerificationError(f"Missing pinned WebDAV binary: {sorted(missing)}")
-            for entry in zf.infolist():
-                if entry.is_dir():
+    catalog_doc = integrity.get("catalog")
+    if not isinstance(catalog_doc, dict) and (catalog_dir / "catalog.json").is_file():
+        try:
+            catalog_doc = json.loads((catalog_dir / "catalog.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            catalog_doc = {}
+    catalog_manifest_format = (
+        (catalog_doc or {}).get("manifestFormat") if isinstance(catalog_doc, dict) else None
+    ) or MANIFEST_FORMAT_COMPAT
+
+    with contextlib.ExitStack() as stage_stack, contextlib.ExitStack() as pool_stack:
+        executor = (
+            pool_stack.enter_context(
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(packages), os.cpu_count() or 4, 8)
+                )
+            )
+            if len(packages) > 1
+            else None
+        )
+        smoke_futures: list[concurrent.futures.Future[None]] = []
+        for pkg in packages:
+            pkg_id = pkg["id"]
+            spec = _load_adapter_spec(source_root, pkg_id)
+            verification = spec.get("verification") if isinstance(spec.get("verification"), dict) else {}
+            # Resolve hash-pinned vendored binaries declaratively from spec.json.
+            pinned_entries: dict[str, dict[str, Any]] = {}
+            pinned_specs = verification.get("pinnedBinaries")
+            if not isinstance(pinned_specs, list) and any(k in spec for k in ("rcloneBinary", "frpcBinary")):
+                pinned_specs = [
+                    {
+                        "specKey": "rcloneBinary",
+                        "optionalFlag": "allow_missing_rclone",
+                        "missingLabel": "WebDAV",
+                        "allowPrivateKeyPattern": True,
+                        "allowHubPathPattern": True,
+                    },
+                    {
+                        "specKey": "frpcBinary",
+                        "optionalFlag": "allow_missing_rclone",
+                        "missingLabel": "WebDAV",
+                    },
+                ]
+            for bin_cfg in (pinned_specs or ()):
+                if not isinstance(bin_cfg, dict):
                     continue
-                rel_p = validate_rel_posix_path(entry.filename)
-                if _private_path(rel_p.parts):
-                    issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
-                entry_bytes = zf.read(entry)
-                if entry.filename in pinned and hashlib.sha256(entry_bytes).hexdigest() != pinned[entry.filename]:
-                    raise VerificationError(f"Vendored binary digest mismatch in {pkg_id}: {entry.filename}")
-                is_rclone = pkg_id == "webdav" and entry.filename == "runtime/bin/rclone" and entry.filename in pinned
-                if pkg_id == "songloft" and entry.filename == "runtime/bin/songloft":
-                    # The original executable is hash-verified after extraction below.
-                    entry_bytes = entry_bytes.replace(SONGLOFT_RODATA, b"<upstream-string-table>")
-                if not is_rclone and (
-                    re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
-                ):
-                    issues.append(
-                        (
+                spec_key = bin_cfg.get("specKey")
+                lock_asset = bin_cfg.get("lockAsset")
+                if isinstance(spec_key, str) and isinstance(spec.get(spec_key), dict):
+                    meta = spec[spec_key]
+                    rel_runtime = str(meta["path"])
+                    digest = str(meta["sha256"])
+                elif isinstance(lock_asset, str) and isinstance(upstreams_assets.get(lock_asset), dict):
+                    meta = upstreams_assets[lock_asset]
+                    rel_runtime = str(bin_cfg["path"])
+                    digest = str(meta[bin_cfg.get("digestKey", "sha256")])
+                else:
+                    continue
+                pinned_entries["runtime/" + rel_runtime] = {
+                    "relRuntime": rel_runtime,
+                    "sha256": digest,
+                    "meta": meta,
+                    "cfg": bin_cfg,
+                    "allowMissing": bool(optional_flags.get(str(bin_cfg.get("optionalFlag") or ""), False)),
+                }
+
+            bundle_file = catalog_dir / pkg["bundle"]
+
+            with zipfile.ZipFile(bundle_file) as zf:
+                if zf.testzip() is not None:
+                    raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
+                archive_names = set(zf.namelist())
+                if "manifest.json" in archive_names:
+                    manifest_data = validate_manifest(json.loads(zf.read("manifest.json")))
+                    if catalog_manifest_format != MANIFEST_FORMAT_DECLARATIVE:
+                        validate_legacy_v16_manifest_keys(manifest_data)
+                missing_pinned = sorted(
+                    member_name
+                    for member_name, pinfo in pinned_entries.items()
+                    if not pinfo["allowMissing"] and member_name not in archive_names
+                )
+                if missing_pinned:
+                    first_cfg = pinned_entries[missing_pinned[0]]["cfg"]
+                    label = str(first_cfg.get("missingLabel") or pkg_id)
+                    raise VerificationError(f"Missing pinned {label} binary: {missing_pinned}")
+                for entry in zf.infolist():
+                    if entry.is_dir():
+                        continue
+                    rel_p = validate_rel_posix_path(entry.filename)
+                    if _private_path(rel_p.parts, forbidden_names=forbidden_names):
+                        issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
+                    entry_bytes = zf.read(entry)
+                    pinfo = pinned_entries.get(entry.filename)
+                    if pinfo is not None and hashlib.sha256(entry_bytes).hexdigest() != pinfo["sha256"]:
+                        raise VerificationError(f"Vendored binary digest mismatch in {pkg_id}: {entry.filename}")
+                    bin_cfg = pinfo["cfg"] if pinfo is not None else {}
+                    allow_priv_key = bool(bin_cfg.get("allowPrivateKeyPattern", False))
+                    allow_hub_path = bool(bin_cfg.get("allowHubPathPattern", False))
+                    scrub_key = bin_cfg.get("rodataScrub")
+                    if isinstance(scrub_key, str) and scrub_key in _RODATA_SCRUBS:
+                        needle, repl = _RODATA_SCRUBS[scrub_key]
+                        entry_bytes = entry_bytes.replace(needle, repl)
+                    if not allow_hub_path and (
+                        re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
+                    ):
+                        issues.append(
+                            (
+                                f"{pkg['bundle']}!{entry.filename}",
+                                "forbidden hub coupling path (plugin-hub/)",
+                            )
+                        )
+                    issues.extend(
+                        _scan_bytes(
                             f"{pkg['bundle']}!{entry.filename}",
-                            "forbidden hub coupling path (plugin-hub/)",
+                            entry_bytes,
+                            is_rclone_binary=allow_priv_key,
                         )
                     )
-                issues.extend(
-                    _scan_bytes(
-                        f"{pkg['bundle']}!{entry.filename}",
-                        entry_bytes,
-                        is_rclone_binary=is_rclone,
-                    )
-                )
 
-        with tempfile.TemporaryDirectory(prefix=f"verify-bundle-{pkg_id}-") as tmp:
-            stage = Path(tmp)
+            stage = Path(
+                stage_stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=f"verify-bundle-{pkg_id}-")
+                )
+            )
             extract_verified_bundle(bundle_file, stage)
             manifest = validate_manifest(
                 json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
@@ -434,68 +568,70 @@ def verify_release_catalog(
                 raise VerificationError(f"Socket bridge flag mismatch in {pkg['bundle']}")
             if manifest.get("firstPartySocketBridge") is True:
                 required = ["runtime/server.py", "runtime/ui/index.html", "ui/index.html"]
-                if pkg_id != "devicemanager":
+                if verification.get("requireVendoredSecurity", True) is not False:
                     required.append("runtime/_vendor/hub/security.py")
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
-            if pkg_id == "micloudbackup":
-                for name in (
-                    "sdk_http.py",
-                    "backend/app.py",
-                    "backend/auth.py",
-                    "backend/crypto_openssl.py",
-                    "backend/e2ee.py",
-                    "backend/exif.py",
-                    "backend/gallery.py",
-                    "backend/ledger.py",
-                    "backend/paths.py",
-                    "backend/repair_verify.py",
-                    "backend/service.py",
-                    "backend/sync_runner.py",
-                    "backend/task_store.py",
-                ):
-                    if not (stage / "runtime" / name).is_file():
-                        raise VerificationError(f"MiCloudBackup runtime missing {name}")
-            if pkg_id == "songloft":
-                for name in ("sdk_http.py", "backend/app.py", "backend/engine.py", "backend/songloft_api.py"):
-                    if not (stage / "runtime" / name).is_file():
-                        raise VerificationError(f"Songloft runtime missing {name}")
-                assets = json.loads((source_root / "upstreams.lock.json").read_bytes())["releaseAssets"]
-                for name, digest in (("bin/songloft", assets["songloft"]["sha256"]),
-                                     ("miot.jsplugin.zip", assets["songloftMiot"]["hubSha256"])):
-                    file = stage / "runtime" / name
-                    if not file.exists() and allow_missing_songloft:
+            for rel_runtime in verification.get("requiredRuntimeFiles", ()):
+                if not (stage / "runtime" / rel_runtime).is_file():
+                    raise VerificationError(f"{pkg_id} runtime missing {rel_runtime}")
+            for member_name, pinfo in pinned_entries.items():
+                target_file = stage / member_name
+                if not target_file.exists():
+                    if pinfo["allowMissing"]:
                         continue
-                    if not file.is_file() or sha256_digest(file) != digest:
-                        raise VerificationError(f"Missing or incorrect pinned Songloft component {name}")
-            if pkg_id == "nvr":
-                spec = json.loads((source_root / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
-                binary = stage / "runtime" / spec["path"]
-                if binary.is_file():
-                    if sha256_digest(binary) != spec["sha256"]:
-                        raise VerificationError("MiBee NVR binary SHA-256 mismatch")
-                    profile = spec["sourceBuild"]
-                    marker = binary.with_name("mibee-nvr.capabilities.json")
+                    raise VerificationError(f"Missing pinned component {pinfo['relRuntime']} in {pkg_id}")
+                if not target_file.is_file() or sha256_digest(target_file) != pinfo["sha256"]:
+                    raise VerificationError(f"Pinned component digest mismatch in {pkg_id}: {pinfo['relRuntime']}")
+                bin_cfg = pinfo["cfg"]
+                meta = pinfo["meta"]
+                cap_cfg = bin_cfg.get("capabilitiesRecord")
+                if isinstance(cap_cfg, dict):
+                    profile = meta["sourceBuild"]
+                    marker = target_file.with_name(str(cap_cfg["filename"]))
                     try:
                         capabilities = json.loads(marker.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
-                        raise VerificationError("Missing MiBee NVR build capability record") from None
-                    expected_capabilities = {"humanArchive": 1, "wallClockSegments": 1, "sqlBridge": 1,
-                                             "version": spec["version"], "sourceCommit": profile["commit"],
-                                             "patchSha256": profile["patchSha256"]}
+                        raise VerificationError(f"Missing {pkg_id} build capability record") from None
+                    expected_capabilities = {
+                        **dict(cap_cfg.get("requiredFlags") or {}),
+                        "version": meta["version"],
+                        "sourceCommit": profile["commit"],
+                        "patchSha256": profile["patchSha256"],
+                    }
                     if capabilities != expected_capabilities:
-                        raise VerificationError("MiBee NVR capability record does not match the pinned build")
-                    bundled_patch = stage / "runtime/licenses/source" / profile["patch"]
+                        raise VerificationError(f"{pkg_id} capability record does not match the pinned build")
+                patch_dir = bin_cfg.get("sourcePatchDir")
+                if isinstance(patch_dir, str) and isinstance(meta.get("sourceBuild"), dict):
+                    profile = meta["sourceBuild"]
+                    bundled_patch = stage / "runtime" / patch_dir / profile["patch"]
                     if not bundled_patch.is_file() or sha256_digest(bundled_patch) != profile["patchSha256"]:
-                        raise VerificationError("Missing or inconsistent MiBee NVR corresponding source patch")
-                    if not (stage / "runtime/_vendor/hub/services/nvr_preparations.py").is_file():
-                        raise VerificationError("Missing NVR range preparation runtime")
-                    if not (stage / "runtime/_vendor/hub/services/nvr_sqlite.py").is_file():
-                        raise VerificationError("Missing NVR SQLite bridge runtime")
-                elif not allow_missing_mibee_nvr:
-                    raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
-            _smoke_verify_vendored_runtime(stage, pkg["bundle"], source_root)
+                        raise VerificationError(f"Missing or inconsistent {pkg_id} corresponding source patch")
+                for rel_runtime in bin_cfg.get("requiredRuntimeFilesWhenPresent", ()):
+                    if not (stage / "runtime" / rel_runtime).is_file():
+                        raise VerificationError(f"{pkg_id} runtime missing {rel_runtime}")
+            entrypoint = str(verification.get("entrypoint") or "server.py")
+            if executor is not None:
+                smoke_futures.append(
+                    executor.submit(
+                        _smoke_verify_vendored_runtime,
+                        stage,
+                        pkg["bundle"],
+                        source_root,
+                        entry=entrypoint,
+                    )
+                )
+            else:
+                _smoke_verify_vendored_runtime(
+                    stage,
+                    pkg["bundle"],
+                    source_root,
+                    entry=entrypoint,
+                )
+
+        for future in smoke_futures:
+            future.result()
 
     _raise_scan_issues(issues)
 

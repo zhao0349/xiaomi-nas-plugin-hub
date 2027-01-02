@@ -8,10 +8,16 @@ import { DemoBackendRouter } from '../src/mocks/router.ts';
 import {
   classifyDemoAnchorInterception,
   classifyDemoWindowOpen,
+  createDemoReservedPopup,
   resolveDemoImageDataUrl,
   syncDemoWorkbenchContexts,
   type DemoAssetIconMap,
 } from '../src/runtime/installDemoRuntime.ts';
+import {
+  closeReservedXiaomiAuthPopup,
+  navigateReservedXiaomiAuthPopup,
+  reserveXiaomiAuthPopup,
+} from '../../frontend/src/components/XiaomiAccountLoginModal.tsx';
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
 import { summarizeDiagnosticsReport, type DiagnosticsReport } from '../../frontend/src/lib/diagnosticsClient.ts';
@@ -223,6 +229,11 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     bodyText: JSON.stringify({ id: 'qbittorrent' }),
   });
   assert.equal(extClearCacheRes.status, 400);
+  const extStopRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'qbittorrent' }),
+  });
+  assert.equal(extStopRes.status, 400);
   const extInfoBody = (await (await router.handleFetch('./api/plugin/info?id=qbittorrent')).json()) as {
     ok: boolean;
     plugin: PluginInfoDetail;
@@ -236,6 +247,62 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(extInfoBody.plugin.installDir, null);
   assert.equal(extInfoBody.plugin.storage, null);
   assert.deepEqual(extInfoBody.plugin.dataDirs, []);
+
+  // Plugin service stop -> start -> restart transitions in demo mock
+  const stopDkRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(stopDkRes.status, 200);
+  const stopDkBody = (await stopDkRes.json()) as { ok: boolean; serviceStatus: string };
+  assert.equal(stopDkBody.serviceStatus, 'inactive');
+  const catStopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(catStopped.catalog.packages.find((p) => p.id === 'dockerctl')?.serviceStatus, 'inactive');
+
+  const startDkRes = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(startDkRes.status, 200);
+  assert.equal(((await startDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  const restartDkRes = await router.handleFetch('./api/plugin/restart', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(restartDkRes.status, 200);
+  assert.equal(((await restartDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  // entry_missing plugin (115sync) keeps deployment reason in status/statusLabel while syncing serviceStatus in catalog & info
+  const stop115Res = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(stop115Res.status, 200);
+  assert.equal(((await stop115Res.json()) as { serviceStatus: string }).serviceStatus, 'inactive');
+  const cat115Stopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const pkg115Stopped = cat115Stopped.catalog.packages.find((p) => p.id === '115sync');
+  assert.equal(pkg115Stopped?.status, 'entry_missing');
+  assert.equal(pkg115Stopped?.statusLabel, '部署文件缺失');
+  assert.equal(pkg115Stopped?.serviceStatus, 'inactive');
+  const info115Stopped = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Stopped.ok, true);
+  assert.equal(info115Stopped.plugin.status, 'entry_missing');
+  assert.equal(info115Stopped.plugin.statusLabel, '部署文件缺失');
+  assert.equal(info115Stopped.plugin.serviceStatus, 'inactive');
+  const start115Res = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(start115Res.status, 200);
+  const info115Started = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Started.plugin.serviceStatus, 'active');
 
   // Plugin info & clear cache
   const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
@@ -680,19 +747,83 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     const result = await router.handleFetch('/demo/songloft/api/auth/' + action, {
       method: 'POST', bodyText: JSON.stringify({ accountId }),
     });
-    return await result.json() as { accountId: string; state: string; ok: boolean };
+    return await result.json() as { accountId: string; loginUrl?: string; qrUrl?: string; state: string; ok: boolean };
   };
   const first = await login('qrcode');
   const second = await login('qrcode');
+  assert.notEqual(first.accountId, second.accountId);
+  assert.match(first.qrUrl || '', /^data:image\/png;base64,/);
+  assert.ok(classifyDemoAnchorInterception(first.loginUrl || '').intercepted);
   assert.equal((await login('poll', first.accountId)).state, 'waiting');
   assert.equal((await login('cancel', first.accountId)).ok, true);
   assert.equal((await login('poll', first.accountId)).state, 'error');
-  for (const expected of ['waiting', 'scanned', 'success']) {
+  for (const expected of ['waiting', 'waiting', 'success']) {
     assert.equal((await login('poll', second.accountId)).state, expected);
   }
   const accountResult = await router.handleFetch('/demo/songloft/api/accounts');
   const bound = (await accountResult.json() as { accounts: { id: string }[] }).accounts.map(a => a.id);
   assert.ok(!bound.includes(first.accountId) && bound.includes(second.accountId));
+
+  // Songloft password + 2FA push/verify + cancel + import mocks
+  const pwStart = await (await router.handleFetch('/demo/songloft/api/auth/password/start', {
+    method: 'POST', bodyText: JSON.stringify({ account: 'demo-user', password: 'fixture-password' }),
+  })).json() as { ok: boolean; status: string; flowId: string; availableChannels?: { channel: string }[] };
+  assert.equal(pwStart.ok, true);
+  assert.equal(pwStart.status, 'twofa_required');
+  assert.ok(pwStart.availableChannels?.some((c) => c.channel === 'device_push'));
+  const pwSelect = await (await router.handleFetch('/demo/songloft/api/auth/password/twofa-select', {
+    method: 'POST', bodyText: JSON.stringify({ flowId: pwStart.flowId, channel: 'device_push' }),
+  })).json() as { ok: boolean; challengeSent: boolean };
+  assert.equal(pwSelect.ok, true);
+  assert.equal(pwSelect.challengeSent, true);
+  const pwStatus1 = await (await router.handleFetch(`/demo/songloft/api/auth/password/twofa-status?flowId=${pwStart.flowId}`)).json() as { status: string };
+  assert.equal(pwStatus1.status, 'waiting');
+  const pwStatus2 = await (await router.handleFetch(`/demo/songloft/api/auth/password/twofa-status?flowId=${pwStart.flowId}`)).json() as { status: string; account?: { id: string } };
+  assert.equal(pwStatus2.status, 'completed');
+  assert.ok(pwStatus2.account?.id);
+
+  const pwCancelStart = await (await router.handleFetch('/demo/songloft/api/auth/password/start', {
+    method: 'POST', bodyText: JSON.stringify({ account: 'captcha-user', password: 'fixture-password' }),
+  })).json() as { status: string; flowId: string };
+  assert.equal(pwCancelStart.status, 'captcha_required');
+  const pwCancel = await (await router.handleFetch('/demo/songloft/api/auth/password/cancel', {
+    method: 'POST', bodyText: JSON.stringify({ flowId: pwCancelStart.flowId }),
+  })).json() as { ok: boolean; cancelled: boolean };
+  assert.equal(pwCancel.cancelled, true);
+
+  const badImport = await router.handleFetch('/demo/songloft/api/auth/import', {
+    method: 'POST', bodyText: JSON.stringify({ userId: '10099' }),
+  });
+  assert.equal(badImport.status, 400);
+  const okImport = await (await router.handleFetch('/demo/songloft/api/auth/import', {
+    method: 'POST', bodyText: JSON.stringify({ curlText: "curl 'https://i.mi.com' -H 'Cookie: userId=10099; passToken=demo-pt'" }),
+  })).json() as { ok: boolean; account: { id: string } };
+  assert.equal(okImport.ok, true);
+  assert.equal(okImport.account.id, '10099');
+  const boundAfterImport = ((await (await router.handleFetch('/demo/songloft/api/accounts')).json()) as { accounts: { id: string }[] }).accounts.map((a) => a.id);
+  assert.ok(boundAfterImport.includes('10099'));
+
+  // Songloft logout removes account & its speakers, and returns 404 on repeat logout
+  const devicesBeforeLogout = ((await (await router.handleFetch('/demo/songloft/api/devices')).json()) as { devices: { accountId: string }[] }).devices;
+  assert.ok(devicesBeforeLogout.some((d) => d.accountId === '10099'));
+  const logoutRes = await router.handleFetch('/demo/songloft/api/auth/logout', {
+    method: 'POST',
+    bodyText: JSON.stringify({ accountId: '10099' }),
+  });
+  assert.equal(logoutRes.status, 200);
+  const logoutJson = await logoutRes.json() as { ok: boolean; accountId: string; loggedOut: boolean };
+  assert.deepEqual(logoutJson, { ok: true, accountId: '10099', loggedOut: true });
+  const boundAfterLogout = ((await (await router.handleFetch('/demo/songloft/api/accounts')).json()) as { accounts: { id: string }[] }).accounts.map((a) => a.id);
+  assert.ok(!boundAfterLogout.includes('10099'));
+  const devicesAfterLogout = ((await (await router.handleFetch('/demo/songloft/api/devices')).json()) as { devices: { accountId: string }[] }).devices;
+  assert.ok(!devicesAfterLogout.some((d) => d.accountId === '10099'));
+  const repeatLogout = await router.handleFetch('/demo/songloft/api/auth/logout', {
+    method: 'POST',
+    bodyText: JSON.stringify({ accountId: '10099' }),
+  });
+  assert.equal(repeatLogout.status, 404);
+  const repeatLogoutJson = await repeatLogout.json() as { ok: boolean; errorCode?: string };
+  assert.equal(repeatLogoutJson.errorCode, 'ACCOUNT_NOT_FOUND');
 
   // 3. Docker: protected container guard & volume creation
   const dkOverview = (await (await router.handleFetch('/demo/dockerctl/api/overview')).json()) as { ok: boolean; containers: Array<{ name: string }> };
@@ -786,14 +917,131 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(dkEngineRes.ok, true);
   assert.equal(dkEngineRes.composeEngine.available, true);
 
+  const dkStackMasked = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack')
+  ).json()) as {
+    ok: boolean;
+    stack: { name: string };
+    yaml: string;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackMasked.ok, true);
+  assert.equal(dkStackMasked.stack.name, 'media-stack');
+  assert.ok(dkStackMasked.yaml.includes('${DB_PASSWORD}'));
+  const maskedPwd = dkStackMasked.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(maskedPwd?.secret && maskedPwd.masked && maskedPwd.value === '');
+
+  const dkStackRevealed = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack&reveal=1')
+  ).json()) as {
+    ok: boolean;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackRevealed.ok, true);
+  const revealedPwd = dkStackRevealed.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(revealedPwd && !revealedPwd.masked && revealedPwd.value.length > 0);
+
+  const dkStopStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'stop' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string; runningCount?: number }> };
+  assert.equal(dkStopStack.ok, true);
+  assert.equal(dkStopStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'stopped');
+
+  const dkPullStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/pull', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string }> };
+  assert.equal(dkPullStack.ok, true);
+  assert.equal(dkPullStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'running');
+
+  const dkDownKeepConfig = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', removeConfig: false }),
+    })
+  ).json()) as {
+    ok: boolean;
+    removedConfig: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkDownKeepConfig.ok, true);
+  assert.equal(dkDownKeepConfig.removedConfig, false);
+  const emptyMediaStack = dkDownKeepConfig.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(emptyMediaStack?.status, 'empty');
+  assert.equal(emptyMediaStack?.totalCount, 0);
+
+  // start action only operates on existing containers and must not recreate removed containers
+  const dkStartEmptyStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'start' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkStartEmptyStack.ok, true);
+  assert.equal(
+    dkStartEmptyStack.composeStacks.find((s) => s.name === 'media-stack')?.status,
+    'empty',
+  );
+
+  // redeploy via POST /api/compose/up recreates containers and preserves masked secrets
+  const dkRedeployStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/up', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        stackName: 'media-stack',
+        env: [
+          { key: 'IMMICH_PORT', value: '2283' },
+          { key: 'TZ', value: 'Asia/Shanghai' },
+          { key: 'DB_PASSWORD', value: '', keepExisting: true },
+        ],
+      }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkRedeployStack.ok, true);
+  const redeployedMedia = dkRedeployStack.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(redeployedMedia?.status, 'running');
+  assert.ok((redeployedMedia?.totalCount ?? 0) >= 1);
+
+  const dkDownStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'home-automation', removeConfig: true }),
+    })
+  ).json()) as { ok: boolean; removedConfig: boolean; composeStacks: Array<{ name: string }> };
+  assert.equal(dkDownStack.ok, true);
+  assert.equal(dkDownStack.removedConfig, true);
+  assert.ok(!dkDownStack.composeStacks.some((s) => s.name === 'home-automation'));
+
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
-  ).json()) as { ok: boolean; containerId: string; logs: string };
+  ).json()) as { ok: boolean; containerId: string; logs: string; truncated: boolean; fetchedAt: string };
   assert.equal(dkLogs100.ok, true);
   assert.equal(dkLogs100.containerId, 'c-jellyfin');
   assert.equal(dkLogs100.logs.split('\n').length, 100);
+  assert.equal(dkLogs100.truncated, false);
+  assert.match(dkLogs100.fetchedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(dkLogs100.logs.includes('jellyfin-hw'));
   assert.ok(dkLogs100.logs.includes('Healthcheck passing'));
+
+  const dkLogsTsSince = (await (
+    await router.handleFetch(
+      `/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100&timestamps=1&since=${encodeURIComponent(dkLogs100.fetchedAt)}`,
+    )
+  ).json()) as { ok: boolean; logs: string; truncated: boolean; fetchedAt: string };
+  assert.equal(dkLogsTsSince.ok, true);
+  assert.ok(dkLogsTsSince.logs.includes('Incremental follow tick'));
+  assert.match(dkLogsTsSince.logs, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z /);
 
   const dkLogs500 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=500')
@@ -804,6 +1052,14 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const dkLogsBad = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=abc');
   assert.equal(dkLogsBad.status, 400);
   assert.equal(((await dkLogsBad.json()) as { errorCode?: string }).errorCode, 'INVALID_TAIL');
+
+  const dkLogsBadTs = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&timestamps=maybe');
+  assert.equal(dkLogsBadTs.status, 400);
+  assert.equal(((await dkLogsBadTs.json()) as { errorCode?: string }).errorCode, 'INVALID_TIMESTAMPS');
+
+  const dkLogsBadSince = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&since=--follow');
+  assert.equal(dkLogsBadSince.status, 400);
+  assert.equal(((await dkLogsBadSince.json()) as { errorCode?: string }).errorCode, 'INVALID_SINCE');
 
   const dkRemoveImg = (await (
     await router.handleFetch('/demo/dockerctl/api/images/remove', {
@@ -975,10 +1231,12 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const mcbRetry = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/retry-failed', {
       method: 'POST',
-      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+      bodyText: JSON.stringify({ taskId: 'task_demo_1', retryFailedOnly: true }),
     })
-  ).json()) as { ok: boolean; queued: boolean };
+  ).json()) as { ok: boolean; queued: boolean; mode?: string };
   assert.equal(mcbRetry.ok, true);
+  assert.equal(mcbRetry.queued, true);
+  assert.equal(mcbRetry.mode, 'retry_failed');
   // New dirPreset, mediaFilter cursor reset, xmpSidecar, verify & repair flows
   const mcbSaveFiltered = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
@@ -1422,6 +1680,44 @@ test('Demo link and window.open interceptors handle unopenable links gracefully 
     const res = classifyDemoAnchorInterception(href);
     assert.equal(res.intercepted, false, `Expected real/local href to remain openable: ${href}`);
   }
+
+  // Reserved about:blank popups must stay intercepted when navigated to demo OAuth URLs,
+  // ignore post-close navigations, and still forward allowed public URLs.
+  const notices: string[] = [];
+  const forwarded: string[] = [];
+  const mockDispatch = (targetUrl: string) => {
+    const res = classifyDemoAnchorInterception(targetUrl);
+    if (res.intercepted && res.message) {
+      notices.push(res.message);
+      return;
+    }
+    forwarded.push(targetUrl);
+  };
+  const fakeWindow = {
+    open(url: string) {
+      assert.equal(url, 'about:blank');
+      return createDemoReservedPopup(mockDispatch);
+    },
+  };
+  const reserved = reserveXiaomiAuthPopup(fakeWindow);
+  assert.ok(reserved);
+  reserved.opener = fakeWindow;
+  assert.equal(
+    navigateReservedXiaomiAuthPopup(reserved, 'https://account.xiaomi.com/pass/serviceLogin?demo=demo_qr_1'),
+    true,
+  );
+  assert.equal(reserved.opener, null);
+  assert.equal(notices.length, 1);
+  assert.equal(forwarded.length, 0);
+
+  closeReservedXiaomiAuthPopup(reserved);
+  assert.equal(reserved.closed, true);
+  reserved.location?.replace('https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+  assert.equal(forwarded.length, 0);
+
+  const openPopup = createDemoReservedPopup(mockDispatch);
+  openPopup.location.replace('https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+  assert.deepEqual(forwarded, ['https://github.com/zhao0349/xiaomi-nas-plugin-hub']);
 });
 
 test('download mock validates deleteWithFiles boolean and returns deletedTaskId', async () => {
@@ -1901,8 +2197,41 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
       method: 'POST',
       bodyText: JSON.stringify({ provider: 'onedrive', name: '家庭 OneDrive', credential: '{}' }),
     })
-  ).json()) as { ok: boolean; connection: { url: string } };
+  ).json()) as { ok: boolean; connection: { id: string; url: string } };
   assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
+
+  // Deleting a connection referenced by an active task must return 409 CONNECTION_IN_USE with 0 changes
+  const deleteInUseRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'conn-home' }),
+  });
+  assert.equal(deleteInUseRes.status, 409);
+  const deleteInUseBody = (await deleteInUseRes.json()) as {
+    ok: boolean;
+    errorCode?: string;
+    error?: string;
+  };
+  assert.equal(deleteInUseBody.ok, false);
+  assert.equal(deleteInUseBody.errorCode, 'CONNECTION_IN_USE');
+  assert.match(deleteInUseBody.error ?? '', /先删除关联任务/);
+
+  // Deleting an unreferenced connection succeeds and removes it
+  const deleteFreeRes = await router.handleFetch('/demo/webdav/api/connections/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: oneDriveConn.connection.id }),
+  });
+  assert.equal(deleteFreeRes.status, 200);
+  const wdConnsAfterDelete = (await (
+    await router.handleFetch('/demo/webdav/api/connections')
+  ).json()) as { ok: boolean; connections: Array<{ id: string }> };
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === 'conn-home'),
+    true,
+  );
+  assert.equal(
+    wdConnsAfterDelete.connections.some((c) => c.id === oneDriveConn.connection.id),
+    false,
+  );
 
   const wdTasksGet = await router.handleFetch('/demo/webdav/api/tasks');
   assert.equal(wdTasksGet.status, 200);
@@ -1934,10 +2263,20 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
         schedule: '24h',
       }),
     })
-  ).json()) as { ok: boolean; job: { nasTargetPath: string; scheduleLabel: string } };
+  ).json()) as {
+    ok: boolean;
+    job: {
+      nasTargetPath: string;
+      scheduleLabel: string;
+      retentionPolicy?: { mode: string };
+      retentionLabel?: string;
+    };
+  };
   assert.equal(pcbJobRes.ok, true);
   assert.equal(pcbJobRes.job.nasTargetPath, '/nas/pool0/u10001/data/PCBackups/Workstation');
   assert.equal(pcbJobRes.job.scheduleLabel, '每 24 小时增量同步');
+  assert.equal(pcbJobRes.job.retentionPolicy?.mode, 'off');
+  assert.equal(pcbJobRes.job.retentionLabel, '未开启历史版本');
 
   const pcbJobsFull = await router.handleFetch('/demo/pcbackup/api/jobs');
   assert.equal(pcbJobsFull.status, 200);
@@ -2134,6 +2473,50 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(staleResend.status, 200);
   const staleResendBody = (await staleResend.json()) as { notifications: unknown[] };
   assert.equal(staleResendBody.notifications.length, 0);
+
+  // Stateless plain-text notice: no task status/progress/finishedAtMs, heartbeat false, independently dismissible
+  const noticeUpsert = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'hub:notice:plain-1',
+      ownerPluginId: 'hub',
+      ownerLabel: '插件中心',
+      title: '系统提醒',
+      status: 'notice',
+      detail: '这是一条不依赖任务状态的普通文本通知',
+      percent: 80,
+      progressMode: 'determinate',
+    }),
+  });
+  assert.equal(noticeUpsert.status, 200);
+  const noticeBody = (await noticeUpsert.json()) as {
+    notification: { status: string; percent: number | null; finishedAtMs: number | null };
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(noticeBody.notification.status, 'notice');
+  assert.equal(noticeBody.notification.percent, null);
+  assert.equal(noticeBody.notification.finishedAtMs, null);
+  assert.ok(noticeBody.notifications.some((n) => n.id === 'hub:notice:plain-1'));
+
+  const noticeHb = (await (
+    await router.handleFetch('./api/notifications/heartbeat', {
+      method: 'POST',
+      bodyText: JSON.stringify({ id: 'hub:notice:plain-1', ownerPluginId: 'hub' }),
+    })
+  ).json()) as { ok: boolean; alive: boolean };
+  assert.equal(noticeHb.alive, false);
+
+  const dismissNotice = await router.handleFetch('./api/notifications/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'hub:notice:plain-1' }),
+  });
+  assert.equal(dismissNotice.status, 200);
+  const dismissNoticeBody = (await dismissNotice.json()) as {
+    dismissedCount: number;
+    notifications: Array<{ id: string }>;
+  };
+  assert.equal(dismissNoticeBody.dismissedCount, 1);
+  assert.equal(dismissNoticeBody.notifications.length, 0);
 
   // Hub install & uninstall: uninstalling nvr evicts nvr-owned notifications & emits hub notification
   await router.handleFetch('./api/notifications/upsert', {
@@ -3200,7 +3583,7 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(afterCancel.status, 404);
 });
 
-test('MiCloudBackup rebuild previews nonempty directories without weakening ordinary task creation', async () => {
+test('MiCloudBackup rebuild immediately creates a queued task, reports progress, and preserves conflict choices', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
   const task = {
@@ -3210,95 +3593,155 @@ test('MiCloudBackup rebuild previews nonempty directories without weakening ordi
   const post = (path: string, body: unknown) => router.handleFetch(base + path, {
     method: 'POST', bodyText: JSON.stringify(body),
   });
-  const count = async () => {
-    const state = await (await router.handleFetch(base + 'state')).json() as {
-      inPlaceRebuildAvailable: boolean; tasks: unknown[];
-    };
-    assert.equal(state.inPlaceRebuildAvailable, true);
-    return state.tasks.length;
-  };
-  const initialCount = await count();
+  const state = async () => (await router.handleFetch(base + 'tasks')).json();
+  const failed = async (id: string) => (await router.handleFetch(base + 'tasks/failed?taskId=' + id)).json();
+  const initialCount = (await state()).tasks.length;
   const ordinary = await post('tasks/save', { ...task, allowRebuild: true });
   assert.equal(ordinary.status, 409);
-  assert.equal((await ordinary.json() as { errorCode: string }).errorCode, 'TASK_DIR_NOT_EMPTY');
+  assert.equal((await ordinary.json()).errorCode, 'TASK_DIR_NOT_EMPTY');
 
-  const start = async () => {
-    const response = await post('tasks/rebuild/preview', { task });
-    assert.equal(response.status, 200);
-    const snapshot = await response.json() as { previewId: string; state: string };
-    assert.equal(snapshot.state, 'scanning');
-    return snapshot.previewId;
-  };
-  const current = async (previewId: string) => await (await router.handleFetch(
-    base + 'tasks/rebuild/status?previewId=' + encodeURIComponent(previewId),
-  )).json() as import('../../frontend/src/workbenches/micloudbackup/rebuildState').RebuildSnapshot;
-  const { groupRebuildEntries, buildRebuildDecisions } = await import('../../frontend/src/workbenches/micloudbackup/rebuildState');
+  const started = await post('tasks/rebuild/start', task);
+  assert.equal(started.status, 200);
+  const { taskId, mode, queued, task: created } = await started.json();
+  assert.equal(mode, 'rebuild_sync');
+  assert.equal(queued, true);
+  assert.equal(created.rebuildPending, true);
+  assert.equal(created.runtimeState, 'queued');
+  assert.equal(created.enabled, true);
+  assert.equal(created.schedule, '1h');
+  assert.equal((await post('tasks/save', { ...task, name: '目录冲突', targetDir: task.targetDir + '/新目录' })).status, 409);
+  assert.equal((await post('tasks/rebuild/start', task)).status, 409);
 
-  let previewId = await start();
-  assert.equal(await count(), initialCount);
-  assert.equal((await post('tasks/rebuild/preview', { task })).status, 409);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: {} })).status, 409);
-  assert.equal((await current(previewId)).state, 'scanning');
-  const ready = await current(previewId);
-  assert.equal(ready.state, 'ready');
-  assert.equal(ready.complete, true);
-  assert.equal(ready.entries?.length, 6);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: { '*': 'keep_cloud' } })).status, 400);
-  assert.equal((await post('tasks/rebuild/cancel', { previewId })).status, 200);
-  assert.equal((await current(previewId)).state, 'cancelled');
-  assert.equal(await count(), initialCount);
+  const first = await state();
+  assert.equal(first.tasks.length, initialCount + 1);
+  assert.equal(first.queue.activeTaskId, taskId);
+  const running = first.tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(running.runtimeState, 'running');
+  assert.ok(running.progress.processed > 0);
+  const localOnlyProgress = (await state()).tasks.find((item: { id: string }) => item.id === taskId).progress;
+  assert.equal(localOnlyProgress.phase, 'local_only');
+  assert.equal(localOnlyProgress.percent, null);
+  const finished = (await state()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(finished.rebuildPending, false);
+  assert.equal(finished.syncedCount, 2);
+  assert.equal(finished.failedCount, 3);
+  assert.equal(finished.lastRunStatus, 'partial');
 
-  const { MiCloudBackupMock } = await import('../src/mocks/micloudBackupMock');
-  const mixed = Array.from({ length: 2400 }, (_,i) => ({
-    ...ready.entries!.find(entry => entry.status === (i % 2 ? 'different' : 'unknown'))!,
-    relPath: '相机/2025/11/IMG_20251103_122654_长名称_' + i + '.jpg',
-  }));
-  router.plugins.micloudbackup = new MiCloudBackupMock(mixed);
-  previewId = await start();
-  await current(previewId);
-  const refreshed = await current(previewId);
-  const selections: Record<string, import('../../frontend/src/workbenches/micloudbackup/rebuildState').RebuildDecision> = {};
-  for (const group of groupRebuildEntries(refreshed.entries ?? [])) {
-    if (group.choices.length) selections[group.id] = group.status === 'different' ? 'keep_both' : 'keep_local';
-  }
-  const large = Object.fromEntries(mixed.filter(entry => entry.status === 'unknown').map(entry => [entry.relPath, 'keep_local']));
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: {'*': 'keep_both', ...large} })).status, 413);
-  const choices = buildRebuildDecisions(refreshed, selections);
-  assert.ok(choices);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, ...choices })).status, 200);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, ...choices })).status, 409);
-  assert.equal((await current(previewId)).state, 'applying');
-  const completed = await current(previewId);
-  assert.equal(completed.state, 'completed');
-  assert.ok(completed.taskId);
-  assert.equal(await count(), initialCount + 1);
-  const state = await (await router.handleFetch(base + 'state')).json() as { tasks: Array<Record<string, unknown>> };
-  const sample = state.tasks.find(t => t.id === completed.taskId)!;
-  assert.equal(sample.enabled, true);
-  assert.equal(sample.schedule, '1h');
-  assert.equal(sample.blockedCode, '');
-  assert.equal((await post('tasks/save', { ...task, id: completed.taskId })).status, 200);
-  assert.equal((await post('tasks/run', { taskId: completed.taskId })).status, 200);
+  const rows = (await failed(taskId)).items as Array<{ itemId: string; errorCode: string; isRebuildConflict?: boolean }>;
+  assert.ok(rows.every(row => row.isRebuildConflict));
+  assert.deepEqual(rows.map(item => item.errorCode), ['REBUILD_CONFLICT', 'REBUILD_UNKNOWN_DIGEST', 'REBUILD_TYPE_CONFLICT']);
+  const runs = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs;
+  const run = runs.find((item: { triggerType: string }) => item.triggerType === 'rebuild');
+  assert.ok(run.localOnlyReportPath.startsWith(task.targetDir + '/_history/rebuild-local-only-'));
+  const reportUrl = base + 'tasks/rebuild-report?taskId=' + taskId + '&runId=' + run.runId;
+  const report = await router.handleFetch(reportUrl);
+  assert.match(report.headers.get('Content-Disposition') ?? '', /^attachment;/);
+  assert.equal(await report.text(), task.targetDir + '/演示目录/本地独有.txt\n');
+  assert.equal((await router.handleFetch(base + 'tasks/rebuild-report?taskId=task_demo_1&runId=' + run.runId)).status, 404);
+  const hasReportNotice = async () => (await (await router.handleFetch('/api/notifications')).json())
+    .notifications.some((item: { detail?: string }) => item.detail?.includes(run.localOnlyReportPath));
+  assert.ok(await hasReportNotice());
+
+  // A later successful run does not erase older conflicts or count them as new failures.
+  assert.equal((await post('tasks/run', { taskId })).status, 200);
+  const latest = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs[0];
+  assert.equal(latest.status, 'succeeded');
+  assert.equal(latest.failedCount, 0);
+  const pending = (await state()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(pending.failedCount, rows.length);
+  assert.equal(pending.lastRunStatus, latest.status);
+
+  // Choosing cloud for an item with no reliable digest must not remove it;
+  // default + per-item override supports mixed decisions.
+  assert.equal((await post('tasks/resolve-conflicts', { taskId, defaultAction: 'keep_cloud' })).status, 400);
+  assert.equal((await post('tasks/retry-failed', { taskId })).status, 200);
+  assert.equal((await (await post('tasks/clear-failed', { taskId })).json()).cleared, 0);
+  assert.equal((await failed(taskId)).items.length, 3);
+  const resolve = await post('tasks/resolve-conflicts', { taskId, defaultAction: 'keep_local',
+    actions: [{ itemId: rows[0].itemId, action: 'keep_both' }] });
+  assert.equal(resolve.status, 200);
+  assert.equal((await resolve.json()).mode, 'resolve_conflicts');
+  const duplicate = await (await post('tasks/resolve-conflicts', { taskId, defaultAction: 'keep_local' })).json();
+  assert.equal(duplicate.queued, false);
+  assert.equal(duplicate.alreadyQueued, true);
+  for (let i = 0; i < 3; i++) await state();
+  assert.equal((await failed(taskId)).items.length, 0);
+  assert.equal((await post('tasks/run', { taskId })).status, 200);
+  assert.equal((await failed(taskId)).items.length, 0);
+  await post('tasks/delete', { taskId });
+  assert.equal(await hasReportNotice(), false);
+  assert.equal((await router.handleFetch(reportUrl)).status, 404);
+  const recent = (await (await router.handleFetch(base + 'state')).json()).recentRuns;
+  assert.ok(recent.length > 0);
+  assert.ok(recent.every((item: { taskId: string }) => item.taskId !== taskId));
 });
 
-test('MiCloudBackup rebuild refuses a competing directory after preview', async () => {
+test('MiCloudBackup deleting an account clears rebuild and verification records even when retaining tasks', async () => {
+  for (const deleteTasks of [true, false]) {
+    const router = new DemoBackendRouter();
+    const base = '/demo/micloudbackup/api/';
+    const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
+    const { taskId } = await (await post('tasks/rebuild/start', {
+      accountId: 'mi_demo_main', name: '重建', taskType: 'drive', driveScope: 'all',
+      targetDir: '/nas/pool0/u10001/data/原位重建演示目录',
+    })).json();
+    for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+    const state = async () => (await (await router.handleFetch(base + 'state')).json());
+    const run = (await state()).recentRuns.find((item: { taskId: string }) => item.taskId === taskId);
+    const reportUrl = base + 'tasks/rebuild-report?taskId=' + taskId + '&runId=' + run.runId;
+    assert.equal((await router.handleFetch(reportUrl)).status, 200);
+    assert.equal((await post('tasks/verify', { taskId })).status, 200);
+    const verifyUrl = base + 'tasks/verify-report?taskId=' + taskId;
+    assert.ok((await (await router.handleFetch(verifyUrl)).json()).report);
+    assert.equal((await post('accounts/delete', { accountId: 'mi_demo_main', deleteTasks })).status, 200);
+    const after = await state();
+    assert.equal(after.recentRuns.length, 0);
+    assert.equal((await router.handleFetch(reportUrl)).status, 404);
+    assert.equal((await (await router.handleFetch(verifyUrl)).json()).report, null);
+    const task = after.tasks.find((item: { id: string }) => item.id === taskId);
+    if (deleteTasks) {
+      assert.equal(task, undefined);
+    } else {
+      assert.equal(task.enabled, false);
+      assert.equal(task.syncedCount, 0);
+      assert.equal(task.failedCount, 0);
+      assert.equal(task.lastVerifySummary, null);
+      assert.deepEqual((await (await router.handleFetch(base + 'tasks/failed?taskId=' + taskId)).json()).items, []);
+    }
+  }
+});
+
+test('MiCloudBackup cancelled rebuild remains a reserved task and ordinary Run can resume it', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
   const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
   const task = { accountId: 'mi_demo_main', name: '重建', taskType: 'drive',
     targetDir: '/nas/pool0/u10001/data/原位重建演示目录', driveScope: 'all' };
-  const response = await post('tasks/rebuild/preview', { task });
-  const snapshot = await response.json() as { previewId: string };
-  for (let i = 0; i < 2; i++) await router.handleFetch(base + 'tasks/rebuild/status?previewId=' + snapshot.previewId);
-  // A new independent ordinary task may invalidate the preview's directory reservation.
-  const competitor = await post('tasks/save', { ...task, name: '另一个任务', targetDir: task.targetDir + '/新目录' });
-  assert.equal(competitor.status, 200);
-  const result = await post('tasks/rebuild/confirm', { previewId: snapshot.previewId, decisions: { '*': 'keep_local' } });
-  assert.equal(result.status, 409);
-  assert.equal((await result.json() as { errorCode: string }).errorCode, 'REBUILD_CHANGED');
+  const { taskId } = await (await post('tasks/rebuild/start', task)).json();
+  await router.handleFetch(base + 'tasks');
+  assert.equal((await post('tasks/stop', { taskId })).status, 200);
+  const stopped = (await (await router.handleFetch(base + 'tasks')).json()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(stopped.runtimeState, 'idle');
+  assert.equal(stopped.rebuildPending, true);
+  assert.equal((await post('tasks/rebuild/start', task)).status, 409);
+  for (const change of [
+    { targetDir: '/nas/pool0/u10001/data/其他空目录' },
+    { driveSyncMode: 'append_only' },
+  ]) {
+    const rejected = await post('tasks/save', { ...task, ...change, id: taskId });
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).errorCode, 'REBUILD_PENDING');
+  }
+  const renamed = await post('tasks/save', { ...task, id: taskId, name: '重命名任务' });
+  assert.equal(renamed.status, 200);
+  assert.equal((await renamed.json()).task.rebuildPending, true);
+  assert.equal((await (await post('tasks/run', { taskId })).json()).mode, 'rebuild_sync');
+  for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+  const complete = (await (await router.handleFetch(base + 'tasks')).json()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(complete.rebuildPending, false);
 });
 
-test('MiCloudBackup structured and private-root rebuilds respect ordinary empty-directory and ownership checks', async () => {
+test('MiCloudBackup structured and private-root rebuilds preserve ordinary directory checks and report both roots', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
   const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
@@ -3307,19 +3750,285 @@ test('MiCloudBackup structured and private-root rebuilds respect ordinary empty-
     taskType: 'note', includePrivateNotes: true, privateNotesConfirmed: true,
     privateFolderName: '原位重建演示目录', privateParentPath: parent, privateHideDot: false };
   const normal = await post('tasks/save', config);
-  assert.equal((await normal.json() as { errorCode: string }).errorCode, 'TASK_DIR_NOT_EMPTY');
-  assert.equal((await post('tasks/rebuild/preview', { task: { ...config, privateNotesConfirmed: false } })).status, 400);
-  const preview = await post('tasks/rebuild/preview', { task: config });
-  assert.equal(preview.status, 200);
-  const { previewId } = await preview.json() as { previewId: string };
-  assert.equal((await post('tasks/rebuild/cancel', { previewId })).status, 200);
-  assert.equal((await post('tasks/rebuild/preview', { task: { ...config, includePrivateNotes: false } })).status, 409);
-
-  for (const taskType of ['contact', 'sms', 'calllog']) {
-    const next = await post('tasks/rebuild/preview', { task: { name: '已有记录', taskType, accountId: 'mi_demo_main',
-      targetDir: parent + '/原位重建演示目录' } });
+  assert.equal((await normal.json()).errorCode, 'TASK_DIR_NOT_EMPTY');
+  assert.equal((await post('tasks/rebuild/start', { ...config, privateNotesConfirmed: false })).status, 400);
+  assert.equal((await post('tasks/rebuild/start', { ...config, includePrivateNotes: false })).status, 409);
+  const { taskId, privateEffectivePath } = await (await post('tasks/rebuild/start', config)).json();
+  assert.ok(taskId);
+  for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+  const runs = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs;
+  const report = await router.handleFetch(base + 'tasks/rebuild-report?taskId=' + taskId + '&runId=' + runs[0].runId);
+  assert.deepEqual((await report.text()).trimEnd().split('\n'), [config.targetDir + '/演示目录/本地独有.txt', privateEffectivePath + '/演示目录/本地独有.txt']);
+  await post('tasks/delete', { taskId });
+  for (const taskType of ['contact', 'sms', 'calllog', 'recorder']) {
+    const next = await post('tasks/rebuild/start', { name: '已有记录', taskType, accountId: 'mi_demo_main',
+      targetDir: parent + '/原位重建演示目录' });
     assert.equal(next.status, 200, taskType);
-    const { previewId: id } = await next.json() as { previewId: string };
-    assert.equal((await post('tasks/rebuild/cancel', { previewId: id })).status, 200);
+    const { taskId: id } = await next.json();
+    await post('tasks/delete', { taskId: id });
   }
+});
+
+test('MiCloudBackup rebuild with no local-only items generates no report', async () => {
+  const router = new DemoBackendRouter();
+  const { MiCloudBackupMock } = await import('../src/mocks/micloudBackupMock');
+  router.plugins.micloudbackup = new MiCloudBackupMock(undefined, [{ relPath: '一致.txt', status: 'identical' }]);
+  const base = '/demo/micloudbackup/api/';
+  const result = await router.handleFetch(base + 'tasks/rebuild/start', { method: 'POST', bodyText: JSON.stringify({
+    accountId: 'mi_demo_main', name: '仅一致文件', taskType: 'drive', targetDir: '/nas/pool0/u10001/data/原位重建演示目录',
+  }) });
+  const { taskId } = await result.json();
+  for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+  const runs = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs;
+  assert.equal(runs[0].localOnlyReportPath, null);
+  assert.equal((await router.handleFetch(base + 'tasks/rebuild-report?taskId=' + taskId + '&runId=' + runs[0].runId)).status, 404);
+});
+
+
+test('MiCloudBackup failure pages expose all conflict IDs and allow a default plus an exception on the last page', async () => {
+  const router = new DemoBackendRouter();
+  const { MiCloudBackupMock } = await import('../src/mocks/micloudBackupMock');
+  router.plugins.micloudbackup = new MiCloudBackupMock(undefined, Array.from({ length: 201 }, (_, i) => ({
+    relPath: `示例/文件-${i}.txt`, status: 'different', allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'],
+  })));
+  const base = '/demo/micloudbackup/api/';
+  const result = await router.handleFetch(base + 'tasks/rebuild/start', { method: 'POST', bodyText: JSON.stringify({
+    accountId: 'mi_demo_main', name: '多页冲突', taskType: 'drive', targetDir: '/nas/pool0/u10001/data/原位重建演示目录',
+  }) });
+  const { taskId } = await result.json();
+  for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+  const url = base + 'tasks/failed?taskId=' + taskId;
+  const first = await (await router.handleFetch(url)).json();
+  const last = await (await router.handleFetch(url + '&offset=' + first.nextOffset)).json();
+  assert.deepEqual([first.offset, first.nextOffset, first.items.length, first.conflictCount], [0, 200, 200, 201]);
+  assert.deepEqual([last.offset, last.nextOffset, last.items.length, last.conflictCount], [200, null, 1, 201]);
+  assert.equal(new Set([...first.items, ...last.items].map((item: { itemId: string }) => item.itemId)).size, 201);
+  assert.equal((await router.handleFetch(url + '&offset=-1')).status, 400);
+  const resolved = await router.handleFetch(base + 'tasks/resolve-conflicts', {
+    method: 'POST', bodyText: JSON.stringify({ taskId, defaultAction: 'keep_local', actions: [{ itemId: last.items[0].itemId, action: 'keep_both' }] }),
+  });
+  assert.equal(resolved.status, 200);
+  for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+  const run = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs[0];
+  assert.equal(run.downloadedCount, 1);
+  assert.equal(run.skippedCount, 200);
+  assert.equal((await (await router.handleFetch(url)).json()).conflictCount, 0);
+});
+
+test('MiCloudBackup clear-failed clears ordinary failed items while preserving historical run summary', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/micloudbackup/api/';
+  const beforeState = await (await router.handleFetch(base + 'state')).json();
+  const beforeTask1 = beforeState.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
+  assert.ok(beforeTask1);
+  const originalLastRunStatus = beforeTask1.lastRunStatus;
+  const originalLastRunMessage = beforeTask1.lastRunMessage;
+
+  const beforeFailed = await (await router.handleFetch(base + 'tasks/failed?taskId=task_demo_1')).json();
+  assert.equal(beforeFailed.items.length, 1);
+  assert.equal(beforeFailed.items[0].errorCode, 'BLOCK_DOWNLOAD_FAILED');
+
+  const clearResp = await (
+    await router.handleFetch(base + 'tasks/clear-failed', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+    })
+  ).json();
+  assert.equal(clearResp.ok, true);
+  assert.equal(clearResp.cleared, 1);
+
+  const afterFailed = await (await router.handleFetch(base + 'tasks/failed?taskId=task_demo_1')).json();
+  assert.equal(afterFailed.items.length, 0);
+
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  const task1 = stateResp.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
+  assert.ok(task1);
+  assert.equal(task1.failedCount, 0);
+  assert.equal(task1.lastRunStatus, originalLastRunStatus);
+  assert.equal(task1.lastRunMessage, originalLastRunMessage);
+});
+
+test('CloudSync demo supports in-place task update, filters, throttling, bidirectional direction, and paginated history', async () => {
+  const router = new DemoBackendRouter();
+  for (const pluginId of ['115sync', 'aliyundrivesync'] as const) {
+    const base = `/demo/${pluginId}/api/`;
+    const status = await (await router.handleFetch(base + 'status')).json();
+    assert.equal(status.ok, true);
+    assert.ok(status.tasks.length >= 2);
+    const target = status.tasks[0];
+
+    // Paginated history
+    const histRes = await router.handleFetch(`${base}tasks/history?taskId=${encodeURIComponent(target.id)}&page=1&pageSize=2`);
+    assert.equal(histRes.status, 200);
+    const hist = await histRes.json();
+    assert.equal(hist.ok, true);
+    assert.equal(hist.entries.length, 2);
+    assert.ok(hist.total >= 3);
+    assert.ok(hist.totalPages >= 2);
+    assert.equal(hist.hasMore, true);
+    assert.equal(typeof hist.entries[0].timestamp, 'number');
+    assert.ok(hist.entries[0].timestamp > 1_700_000_000);
+
+    // Non-structural update preserves completion state
+    const upd1 = await (
+      await router.handleFetch(base + 'tasks/update', {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          taskId: target.id,
+          name: `${target.name}（已编辑）`,
+          uploadLimitKbps: 512,
+          downloadLimitKbps: 1024,
+          filters: { excludeGlobs: ['*.tmp'], excludeExtensions: ['.log'], maxFileSizeBytes: 1048576 },
+        }),
+      })
+    ).json();
+    assert.equal(upd1.ok, true);
+    assert.equal(upd1.task.percent, target.percent);
+    assert.equal(upd1.task.uploadLimitKbps, 512);
+    assert.equal(upd1.task.downloadLimitKbps, 1024);
+
+    // Structural update (changing direction) resets progress
+    const upd2 = await (
+      await router.handleFetch(base + 'tasks/update', {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          taskId: target.id,
+          direction: 'upload',
+        }),
+      })
+    ).json();
+    assert.equal(upd2.ok, true);
+    assert.equal(upd2.task.direction, 'upload');
+    assert.equal(upd2.task.percent, 0);
+  }
+});
+
+test('NVR demo mock supports ONVIF LAN discovery, bounded RFC1918 range validation, and Profile S resolution', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/cameras/';
+
+  // LAN auto-discovery marks already-added camera 192.168.31.120.
+  const lanRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'lan' }),
+  });
+  assert.equal(lanRes.status, 200);
+  const lanData = await lanRes.json();
+  assert.equal(lanData.ok, true);
+  assert.ok(Array.isArray(lanData.devices) && lanData.devices.length >= 2);
+  const existingCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.120');
+  const newCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.126');
+  assert.equal(existingCam?.alreadyAdded, true);
+  assert.equal(newCam?.alreadyAdded, false);
+
+  // Invalid, public, loopback, and oversized IP ranges return 400 or 403.
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '8.8.8.0/28' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '127.0.0.1-127.0.0.5' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.0.0/22' }) })).status,
+    400,
+  );
+
+  // Valid RFC1918 range succeeds.
+  const rangeRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.31.120-130' }),
+  });
+  assert.equal(rangeRes.status, 200);
+  assert.equal((await rangeRes.json()).scannedHosts, 11);
+
+  // Auth failure returns 401 ONVIF_AUTH_FAILED.
+  const authFailRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'wrong' }),
+  });
+  assert.equal(authFailRes.status, 401);
+  assert.equal((await authFailRes.json()).errorCode, 'ONVIF_AUTH_FAILED');
+
+  // Valid resolve returns clean main and sub RTSP URLs.
+  const resolveRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'secret' }),
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json();
+  assert.equal(resolved.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(resolved.subUrl, 'rtsp://192.168.31.126:554/stream2');
+});
+
+test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera retentionDays, and motionEvents', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/';
+
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  assert.equal(stateResp.ok, true);
+  assert.equal(stateResp.storage.maxArchiveGb, 500);
+  assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
+  const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
+  assert.equal(living.retentionDays, 14);
+
+  // Webhook validation rejects loopback and cloud metadata URLs.
+  const badLoopback = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://127.0.0.1:8080/hook' }),
+  });
+  assert.equal(badLoopback.status, 400);
+
+  const badMeta = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert.equal(badMeta.status, 400);
+
+  // Valid HTTPS webhook and cooldown persist.
+  const goodAlerts = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      engineExit: true,
+      cameraOffline: true,
+      motionDetected: true,
+      storageQuota: true,
+      cooldownMinutes: 10,
+      webhookUrl: 'https://hooks.example.com/nvr',
+    }),
+  });
+  assert.equal(goodAlerts.status, 200);
+  const goodBody = await goodAlerts.json();
+  assert.equal(goodBody.alerts.webhookUrl, 'https://hooks.example.com/nvr');
+  assert.equal(goodBody.alerts.cooldownMinutes, 10);
+
+  // Storage config updates maxArchiveGb.
+  const storageResp = await (
+    await router.handleFetch(base + 'storage/config', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        recordingDir: stateResp.storage.recordingDir,
+        retentionDays: 21,
+        diskThresholdPercent: 85,
+        maxArchiveGb: 300,
+      }),
+    })
+  ).json();
+  assert.equal(storageResp.storage.maxArchiveGb, 300);
+
+  // Coverage returns motionEvents for motion-mode camera cam-living.
+  const covResp = await (
+    await router.handleFetch(
+      `${base}recordings/coverage?cameraId=cam-living&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z`,
+    )
+  ).json();
+  assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
+  assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
 });

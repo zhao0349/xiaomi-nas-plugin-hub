@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import os
 import re
@@ -16,10 +17,11 @@ from typing import Any
 from hub.security import SecurityBoundaryError
 
 from auth import MiCloudError
-from drive import DRIVE_SYNC_CURSOR_KEY
+from drive import DRIVE_SYNC_CURSOR_KEY, resolve_drive_tree_rel_path
 from gallery import (
     PRIVATE_ALBUM_ID,
     cleanup_stale_staging_dirs,
+    item_matches_media_filter as _item_matches_media_filter,
     purge_staging_parts,
 )
 from ledger import rebuild_scope
@@ -63,6 +65,101 @@ def _media_filter_expands(old_filter: str, new_filter: str) -> bool:
     old_set = _MEDIA_FILTER_SETS.get(old_filter, _MEDIA_FILTER_SETS["all"])
     new_set = _MEDIA_FILTER_SETS.get(new_filter, _MEDIA_FILTER_SETS["all"])
     return bool(new_set - old_set)
+
+
+def _parse_failed_item_json(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_preserved_rebuild_failure_row(row: dict[str, Any], *, drive_item_missing: bool = False) -> bool:
+    if row.get("isRebuildConflict"):
+        return True
+    err_code = row.get("errorCode")
+    if err_code == "REBUILD_LOCAL_RETAINED":
+        return True
+    if err_code == "REBUILD_COPY_CHANGED":
+        if drive_item_missing or row.get("itemJson") in (None, "", "{}"):
+            return True
+    return False
+
+
+def _drive_top_folder_in_scope(task: dict[str, Any], top_fid: str) -> bool:
+    drive_scope = str(task.get("driveScope") or "all")
+    if drive_scope != "selected":
+        return True
+    clean_top = str(top_fid or "").strip()
+    if not clean_top:
+        return bool(task.get("includeDriveRootFiles", False))
+    selected_fids = {
+        str(fid).strip() for fid in (task.get("selectedDriveFolderIds") or []) if str(fid).strip()
+    }
+    return clean_top in selected_fids
+
+
+def _gallery_personal_scope_ids(task: dict[str, Any]) -> set[str]:
+    ids = {
+        str(aid).strip()
+        for aid in (task.get("selectedAlbumIds") or [])
+        if str(aid).strip()
+    }
+    ids.discard(PRIVATE_ALBUM_ID)
+    if bool(task.get("includePrivateAlbum", False)):
+        ids.add(PRIVATE_ALBUM_ID)
+    return ids
+
+
+def _failed_item_in_scope(
+    task: dict[str, Any],
+    row: dict[str, Any],
+    *,
+    parsed_item: dict[str, Any] | None = None,
+    drive_top_folder_id: str | None = None,
+) -> bool:
+    task_type = str(task.get("taskType") or "gallery")
+    if task_type == "gallery":
+        album_id = str(row.get("albumId") or "").strip()
+        is_shared = bool(row.get("isShared"))
+        if is_shared:
+            selected_shared = {
+                str(sid).strip() for sid in (task.get("selectedSharedAlbumIds") or []) if str(sid).strip()
+            }
+            if album_id not in selected_shared:
+                return False
+        elif album_id == PRIVATE_ALBUM_ID:
+            if not bool(task.get("includePrivateAlbum", False)):
+                return False
+        else:
+            selected_personal = {
+                str(aid).strip() for aid in (task.get("selectedAlbumIds") or []) if str(aid).strip()
+            }
+            selected_personal.discard(PRIVATE_ALBUM_ID)
+            if album_id not in selected_personal:
+                return False
+        media_filter = str(task.get("mediaFilter") or "all")
+        if media_filter != "all":
+            item = parsed_item if parsed_item is not None else _parse_failed_item_json(row.get("itemJson"))
+            if item:
+                return _item_matches_media_filter(item, media_filter)
+        return True
+    if task_type == "recorder":
+        selected_cats = set(task.get("selectedCategories") or VALID_RECORDER_CATEGORIES)
+        item = parsed_item if parsed_item is not None else _parse_failed_item_json(row.get("itemJson"))
+        raw_cat = (item.get("category") if isinstance(item, dict) else None) or row.get("albumId")
+        category = str(raw_cat or "").strip()
+        if not category:
+            return True
+        return category in selected_cats
+    if task_type == "drive":
+        if drive_top_folder_id is None:
+            return True
+        return _drive_top_folder_in_scope(task, drive_top_folder_id)
+    return True
 
 
 def _normalize_logical_dir(path: str) -> str:
@@ -252,6 +349,7 @@ class TaskStore:
             "calllogExportCsv": bool(t.get("calllogExportCsv", True)) if task_type == "calllog" else False,
             "calllogLookupContacts": bool(t.get("calllogLookupContacts", True)) if task_type == "calllog" else False,
             "enabled": bool(t.get("enabled", True)),
+            "rebuildPending": bool(t.get("rebuildPending")),
             "syncedCount": synced_count,
             "failedCount": failed_count,
             "lastVerifySummary": last_verify_summary,
@@ -264,10 +362,10 @@ class TaskStore:
             "progress": progress,
         }
 
-    def save_task(self, payload: dict[str, Any], *, _rebuild_draft_id: str | None = None) -> dict[str, Any]:
+    def save_task(self, payload: dict[str, Any], *, _start_rebuild: bool = False) -> dict[str, Any]:
         task_id = str(payload.get("id") or "").strip()
         is_new = not task_id
-        if _rebuild_draft_id is not None and not is_new:
+        if _start_rebuild and not is_new:
             raise MiCloudError("REBUILD_NEW_ONLY", "原位重建仅适用于新建任务", 400)
         if not is_new and not _SAFE_ID_RE.fullmatch(task_id):
             raise MiCloudError("TASK_INVALID_ID", "任务 ID 格式无效", 400)
@@ -622,7 +720,15 @@ class TaskStore:
             self.assert_no_cross_type_dir_conflict_locked(
                 task_id=task_id, task_type=task_type, target_dir=target_dir, private_eff=next_priv_eff,
             )
-            if _rebuild_draft_id is not None:
+            if prev.get("rebuildPending") and rebuild_scope(prev) != rebuild_scope({
+                    **prev, "accountId": account_id, "targetDir": target_dir, **type_options,
+                    "privateEffectivePath": next_priv_eff,
+            }):
+                raise MiCloudError("REBUILD_PENDING", "请先完成原位重建，再修改备份目录或范围", 409)
+            if _start_rebuild:
+                self.assert_rebuild_root_readable(target_dir, "目标目录")
+                if next_priv_eff:
+                    self.assert_rebuild_root_readable(next_priv_eff, "私密目录")
                 target_pending = False
             elif target_changed:
                 self.assert_dir_empty_or_missing(target_dir, "目标目录")
@@ -631,7 +737,8 @@ class TaskStore:
                 target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
 
             private_pending = False
-            if next_priv_eff and _rebuild_draft_id is None:
+            has_hist_priv_here = False
+            if next_priv_eff and not _start_rebuild:
                 need_priv_empty = (
                     is_new
                     or str(prev.get("accountId") or "") != account_id
@@ -653,8 +760,9 @@ class TaskStore:
                 else:
                     private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
 
+            reset_cursors = False
             if is_new:
-                task_id = _rebuild_draft_id or f"task_{uuid.uuid4().hex[:10]}"
+                task_id = f"task_{uuid.uuid4().hex[:10]}"
             elif target_changed:
                 cursor_reset = True
             elif task_type == "drive" and scope_changed:
@@ -664,11 +772,19 @@ class TaskStore:
                 except Exception:
                     pass
             elif task_type == "gallery" and filter_expands:
-                try:
-                    self._service._get_ledger(account_id).reset_task_cursors(task_id)
-                    cursor_reset = True
-                except Exception:
-                    pass
+                reset_cursors = True
+                cursor_reset = True
+            reset_private = (
+                task_type == "gallery"
+                and not is_new
+                and not target_changed
+                and not _start_rebuild
+                and next_priv_on
+                and priv_changed
+                and not has_hist_priv_here
+            )
+            if reset_private:
+                cursor_reset = True
             next_task = {
                 "id": task_id,
                 "name": name,
@@ -703,8 +819,11 @@ class TaskStore:
                 "updatedAt": _now_ts(),
                 **type_options,
             }
-            if _rebuild_draft_id is not None:
-                return next_task  # Internal read-only validated draft; never reachable via save HTTP.
+            if _start_rebuild:
+                next_task["rebuildCommittedTask"] = True
+                next_task["rebuildPending"] = True
+            elif prev.get("rebuildPending"):
+                next_task["rebuildPending"] = True
             if prev.get("rebuildCommittedTask") and prev.get("accountId") == account_id:
                 next_task["rebuildCommittedTask"] = True
                 old_private = str(prev.get("privateEffectivePath") or "")
@@ -713,14 +832,49 @@ class TaskStore:
                         and self._service._get_ledger(account_id).has_private_rebuild_choices(task_id)
                         and (not target_changed or new_private == old_private)):
                     raise MiCloudError("REBUILD_PRIVATE_SCOPE_CHANGED",
-                        "私密目录中有已保留的原位重建文件。请同时选择新的独立目录，或删除任务后重新预览。", 409)
-            self.persist_task_locked(task_id, next_task, reset_target=not is_new and target_changed)
+                        "私密目录中有已保留的原位重建文件。请同时选择新的独立目录，或删除任务后重新原位重建。", 409)
+            self.persist_task_locked(
+                task_id,
+                next_task,
+                reset_target=not is_new and target_changed,
+                reset_private=reset_private,
+                reset_cursors=reset_cursors,
+                start_rebuild=_start_rebuild,
+            )
+            if (
+                not is_new
+                and not target_changed
+                and not _start_rebuild
+                and task_type == "gallery"
+                and not filter_expands
+            ):
+                added_personal_ids = (
+                    _gallery_personal_scope_ids(next_task) - _gallery_personal_scope_ids(prev)
+                )
+                if has_hist_priv_here:
+                    added_personal_ids.discard(PRIVATE_ALBUM_ID)
+                added_personal = sorted(added_personal_ids)
+                if added_personal:
+                    try:
+                        if self._service._get_ledger(account_id).reset_album_cursors(task_id, added_personal) > 0:
+                            cursor_reset = True
+                    except Exception:
+                        pass
+            if (
+                not is_new
+                and not target_changed
+                and not _start_rebuild
+                and task_type in ("gallery", "recorder", "drive")
+                and (scope_changed or (task_type == "gallery" and priv_changed))
+            ):
+                self.prune_out_of_scope_failed_items_locked(next_task)
 
         self.clear_resolved_block_alerts()
         if not enabled or not next_task["realtimeEnabled"]:
             with self._service._queue_cond:
                 self._service._pending_realtime_tasks.discard(task_id)
-        self._service._reconcile_realtime()
+        if not _start_rebuild:
+            self._service._reconcile_realtime()
         with self._service._lock:
             view = self.public_task_view(task_id)
         return {"task": view, "privateEffectivePath": next_priv_eff, "cursorReset": cursor_reset}
@@ -788,14 +942,67 @@ class TaskStore:
             return False
         return False
 
+    def prune_out_of_scope_failed_items_locked(self, task: dict[str, Any]) -> int:
+        task_type = str(task.get("taskType") or "gallery")
+        if task_type not in ("gallery", "recorder", "drive"):
+            return 0
+        if task_type == "drive" and str(task.get("driveScope") or "all") != "selected":
+            return 0
+        task_id = str(task["id"])
+        account_id = str(task["accountId"])
+        ledger = self._service._get_ledger(account_id)
+        rows = ledger.list_non_conflict_failed_items(task_id, include_payload=True)
+        if not rows:
+            return 0
+        node_map: dict[str, dict[str, Any]] = {}
+        folder_map: dict[str, dict[str, Any]] = {}
+        if task_type == "drive":
+            all_nodes = ledger.list_drive_nodes(task_id)
+            node_map = {str(n["id"]): n for n in all_nodes}
+            folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
+        pruned_ids: list[str] = []
+        invalidate_albums: set[str] = set()
+        gallery_personal_scope = _gallery_personal_scope_ids(task) if task_type == "gallery" else set()
+        for row in rows:
+            if task_type == "drive":
+                item = node_map.get(str(row["itemId"]))
+                if _is_preserved_rebuild_failure_row(row, drive_item_missing=(item is None)):
+                    continue
+                if item is None:
+                    continue
+                rel_segs, top_fid = resolve_drive_tree_rel_path(item, folder_map, {})
+                if not rel_segs:
+                    continue
+                in_scope = _failed_item_in_scope(task, row, drive_top_folder_id=top_fid)
+            else:
+                if _is_preserved_rebuild_failure_row(row):
+                    continue
+                in_scope = _failed_item_in_scope(task, row)
+            if not in_scope:
+                pruned_ids.append(str(row["itemId"]))
+                if task_type == "gallery" and not row.get("isShared"):
+                    alb_id = str(row.get("albumId") or "").strip()
+                    if alb_id and alb_id not in gallery_personal_scope:
+                        invalidate_albums.add(alb_id)
+        if not pruned_ids:
+            return 0
+        return ledger.prune_failed_items(
+            task_id,
+            pruned_ids,
+            invalidate_cursor_albums=sorted(invalidate_albums),
+        )
+
     def persist_task_locked(
         self,
         task_id: str,
         next_task: dict[str, Any],
         *,
         reset_target: bool,
+        reset_private: bool = False,
+        reset_cursors: bool = False,
+        start_rebuild: bool = False,
     ) -> None:
-        """Publish a task; roll back its migration if the config cannot be saved."""
+        """Publish a task; roll back its ledger changes if config cannot be saved."""
         previous = self._service._tasks.get(task_id)
         save_started = False
         config_saved = False
@@ -808,10 +1015,29 @@ class TaskStore:
             config_saved = True
 
         try:
-            if reset_target:
+            if start_rebuild:
+                self._service._get_ledger(str(next_task["accountId"])).mark_rebuild_started(
+                    task_id, before_commit=publish_config,
+                )
+            elif reset_target:
                 # Hold the SQLite transaction open until the atomic JSON config
                 # write succeeds. A config write error rolls the ledger back.
                 self._service._get_ledger(str(next_task["accountId"])).reset_task_target_state(
+                    task_id, before_commit=publish_config,
+                )
+            elif reset_private:
+                # Hold the SQLite transaction open until the atomic JSON config
+                # write succeeds. A config write error rolls the ledger back.
+                self._service._get_ledger(str(next_task["accountId"])).reset_task_album_state(
+                    task_id,
+                    PRIVATE_ALBUM_ID,
+                    reset_all_cursors=reset_cursors,
+                    before_commit=publish_config,
+                )
+            elif reset_cursors:
+                # Hold the SQLite transaction open until the atomic JSON config
+                # write succeeds. A config write error rolls the ledger back.
+                self._service._get_ledger(str(next_task["accountId"])).reset_task_cursors(
                     task_id, before_commit=publish_config,
                 )
             else:
@@ -834,7 +1060,7 @@ class TaskStore:
                         "目录迁移失败且无法恢复旧任务配置，请先检查存储状态和任务目录，避免继续备份",
                         500,
                     ) from restore_exc
-            if reset_target:
+            if reset_target or reset_private:
                 if save_started and not config_saved:
                     raise MiCloudError(
                         "TASK_TARGET_CONFIG_SAVE_FAILED",
@@ -847,6 +1073,20 @@ class TaskStore:
                     500,
                 ) from exc
             raise
+
+    def assert_rebuild_root_readable(self, logical_path: str, label: str) -> None:
+        _, host_path = self._service.sandbox.normalize_logical_and_host_path(logical_path)
+        try:
+            st = os.lstat(host_path)
+            if not stat.S_ISDIR(st.st_mode):
+                raise MiCloudError("TASK_DIR_UNSAFE", f"{label}不是普通目录", 400)
+            with os.scandir(host_path):
+                pass
+        except FileNotFoundError:
+            # A private destination may not exist yet; the worker can create it.
+            return
+        except OSError as exc:
+            raise MiCloudError("TASK_DIR_UNSAFE", f"无法读取{label}，请检查目录状态与权限", 400) from exc
 
     def assert_dir_empty_or_missing(self, logical_path: str, label: str = "目标目录") -> None:
         """Require that a newly assigned or migrated destination is missing or strictly empty."""
@@ -1002,9 +1242,6 @@ class TaskStore:
         if not cand_roots:
             return None
         cand_keys = [self.resolve_path_keys(p) for p in cand_roots]
-        rebuild_conflict = self._service.rebuild.overlaps(task_id, cand_keys)
-        if rebuild_conflict is not None:
-            return rebuild_conflict
         for other_id, other in self._service._tasks.items():
             if task_id and other_id == task_id:
                 continue
@@ -1092,6 +1329,7 @@ class TaskStore:
                     or str(meta.get("status") or "ok") == "auth_expired"
                     or not bool(task.get("enabled", True))
                     or not bool(task.get("realtimeEnabled", False))
+                    or bool(task.get("rebuildPending", False))
                 ):
                     self._service._blocked_realtime_tasks.discard(tid)
                 bcode, _ = self.compute_task_block_locked(tid)
@@ -1309,8 +1547,10 @@ class TaskStore:
                             # Malformed pre-existing task configuration is not
                             # trustworthy rebuild evidence.
                             pass
-                    ledger.delete_task_records(task_id, retain_rebuild_scope=scope,
-                                               before_commit=publish_deletion)
+                    ledger.delete_task_records(
+                        task_id, retain_rebuild_scope=scope, keep_existing_source=bool(task.get("rebuildPending")),
+                        before_commit=publish_deletion,
+                    )
                 else:
                     publish_deletion()
             except Exception as exc:
@@ -1335,8 +1575,7 @@ class TaskStore:
             shared_private=shared_private,
             task=task,
         )
-        self._service._notify_remove(task_id, "sync")
-        self._service._notify_remove(task_id, "verify")
+        self._service._remove_task_notifications(task_id)
         self.clear_resolved_block_alerts()
         self._service._reconcile_realtime()
         return {"deleted": True}

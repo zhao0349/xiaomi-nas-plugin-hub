@@ -24,12 +24,12 @@
    - `InteractiveChart`：24 小时历史趋势交互图，桌面支持悬停读数，触屏支持横向滑动预览与松手锁定（保留 `touch-action: pan-y`），后台 2 秒轮询刷新时不冲掉用户当前选中的采样点。
 3. **跨端选择与目录浏览**：
    - `MobilePickerSheet` 与 `WheelPicker`：共享的移动端底部抽屉壳与原生 `scroll-snap` 平滑滚轮原语，统一提供带高斯模糊的遮罩、无边框纯文字「取消 / 标题 / 确定」顶栏、完整入场与退场动画、背景滚动锁定以及防抖滚轮轨道；`AdaptivePicker`、`TimePicker` 与 NVR 数字滚轮均基于这套原语实现。
-   - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端通过 `MobilePickerSheet` 渲染为平滑滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III）。它是唯一的下拉选择实现，业务代码不得直接使用原生 `<select>`。 触发器默认采用主题的较亮玻璃底色；玻璃面板或内凹区通过自身的 `--picker-trigger-surface` 标记相反层级，让嵌套表面自动获得合适的填充色。边界、文字和键盘焦点由公共组件保持对比度；业务选择器不应各自硬编码背景色。
+   - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端通过 `MobilePickerSheet` 渲染为平滑滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III）。它是唯一的下拉选择实现，业务代码不得直接使用原生 `<select>`。触发器通过 `--picker-trigger-surface`、`--picker-control-border` 与 `--picker-trigger-shadow` 与所在表面形成层级区分：玻璃面板或弹窗内退回凹槽底、细微描边且无阴影，内凹容器或画布上采用扁平抬升底、淡边框与单层轻短影（不叠加按钮式高光渐变或顶部内描边）；悬停时描边柔和提蓝，展开与键盘聚焦时切换为主题蓝。自定义选择器触发器（如 NVR 时区与滚轮入口）也统一复用 `.hg-picker-trigger`，不混用 `.hg-btn` 按钮样式，业务代码不应各自硬编码背景色。
    - `HyperGlassNumberInput` / `HyperGlassTextarea` / `HyperGlassCheckbox` / `HyperGlassRadio`：分别替代原生数字框、多行文本框、普通复选框（拨动开关 `role="switch"` 除外）和单选框，提供单位后缀、`- / +` 步进钮、代码等宽显示及统一的聚焦与热区样式（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.3、§2.5）。`tests/test_frontend_build_gate.py` 会扫描 `frontend/src` 下的 `.tsx` 文件，拦截上述五类原生控件。
    - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒，传入 `allowEndOfDay` 后支持结束时间 `24:00`（选到 24 时自动锁定分钟为 `00`）。桌面端保留分段键盘输入和时钟按钮，点击时钟按钮打开带下方「取消 / 确定」按钮的毛玻璃分列滚轮浮层；手机端则呈现整块可点按钮，点击后直接弹出统一底部多列滚轮，滑动并点击「确定」后写入新值。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
 4. **跨端智能下载**：
-   - `nasDownload.ts`：统一识别 `lan_browser`、`mobile_app_webview`（Android `normal_download`）与 `desktop_micro_app`（Windows `get_pool_info` + `microApp.dispatch`）三类下载通道；局域网浏览器优先触发同源流式直链或本地 `Blob` 下载，小米客户端则仅在校验原生桥接就绪后按需调用服务端暂存接口并拉起客户端原生下载队列，同时严格阻止回退到失效的直链导航（由 Hub 诊断导出与 NVR 录像/抓拍共用）。
+   - `nasDownload.ts`：统一识别 `lan_browser`、`mobile_app_webview`（Android `normal_download`）与 `desktop_micro_app`（Windows `get_pool_info` + `microApp.dispatch`）三类下载通道；局域网浏览器下载诊断 ZIP 时，由已登录的面板取得文件后交给浏览器保存，避免系统下载器需另行验证自签证书；NVR 录像仍走流式直链，抓拍可使用本地 `Blob`，小米客户端则仅在校验原生桥接就绪后按需调用服务端暂存接口并拉起客户端原生下载队列，同时严格阻止回退到失效的直链导航（由 Hub 诊断导出与 NVR 录像/抓拍共用）。
 
 ## 2. 关键工程纪律与构建门禁
 
@@ -42,7 +42,8 @@
    - 服务端启用严格 `Content-Security-Policy`（`script-src 'self'; style-src 'self'`），禁止页面内联脚本；因此主题预初始化逻辑放进外部 `./theme-init.js` 在首次绘制前同步执行。
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
-   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；`tests/test_frontend_build_gate.py` 会依次执行 `npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
+   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；根目录 `eslint.config.mjs` 通过 ESLint 9 与 `eslint-plugin-react-hooks` 覆盖 `frontend/src`、`demo/src`、`demo/tests`、`vite.config.mts` 及构建/测试脚本，本地运行 `npm run lint`（`eslint . --max-warnings=0`）即可复现 CI 静态检查。
+   - `tests/test_frontend_build_gate.py` 会依次执行 `npm run lint`、`npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
    - 设备管家 `2s` 实时快照（`/api/live`）与 `15s` 详情轮询（`/api/details`）分别维护递增请求序号（Request Sequence ID），只丢弃各通道内已被新请求超越的旧回包，不用易受 NTP 校时回拨影响的墙上时钟（`sampledAtMs`）做丢包依据。
@@ -64,4 +65,4 @@
 1. **新增样式表与静态资源**：新增独立 `.css`（尤其仅由插件市场引入的样式文件）须同步在 `demo/src/main.tsx` 导入；新增图标或静态图片须同步核对 `demo/src/shims/demoAssets.ts` 与 `resolveDemoImageDataUrl` 映射，确认在线站与离线单文件包均无样式丢失或裂图。
 2. **接口契约、字段与元数据**：前端新增或变更的 API 路由、返回字段、错误状态、版本号与原生入口键（`xmhub<id>`），须同步更新 `demo/src/mocks/` 中对应的内存 Mock，并补充或更新 `demo/tests/demoRuntime.test.ts` 的回归校验。
 3. **外链、下载与新窗口跳转**：新增或改动的 `<a href>`、文件下载、`window.open`、自定义 URI 协议或局域网端口跳转，须逐项确认在 GitHub Pages 在线站与本地 `file://` 离线体验包中的可达性——公开可达资源（如仓库地址、真实已发布附件、`data:` / `blob:` 导出）保持直达；依赖真实 NAS 本地端口、容器服务、宿主机协议或模拟账号的入口须在 `demo/src/runtime/installDemoRuntime.ts` 中合理拦截，提供清晰说明或站内模拟预览，避免 404 与超时死链。
-4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。
+4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run lint && npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。

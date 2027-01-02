@@ -205,6 +205,7 @@ export function WheelColumn<T extends string = string>({
     lastScrolledIndexRef.current = selectedIndex;
     setActiveIndex(selectedIndex);
     scrollToIndex(selectedIndex, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Only re-sync wheel scroll position when selectedIndex changes.
   }, [selectedIndex]);
 
   const commitIndex = (nextIndex: number, smoothScroll: boolean) => {

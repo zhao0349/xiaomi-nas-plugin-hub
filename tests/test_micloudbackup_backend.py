@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -23,10 +24,14 @@ import unicodedata
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 import importlib.util
+
+from hub.services import xiaomi_auth
+from hub.services import xiaomi_crypto as crypto_openssl
+from hub.services import xiaomi_e2ee as e2ee
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
@@ -34,8 +39,8 @@ BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    return_names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
-    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "task_store", "sync_runner", "repair_verify", "service", "app")
+    return_names = ("auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
+    names = ("auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "task_store", "sync_runner", "repair_verify", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -61,14 +66,63 @@ def _load_mcb_modules() -> tuple[Any, ...]:
                 sys.modules[name] = prev
 
 
-crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
+auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
+class _FastSqliteCursor(sqlite3.Cursor):
+    def execute(self, sql: str, *args: Any, **kwargs: Any):
+        if sql.strip().upper() == "PRAGMA SYNCHRONOUS=NORMAL;":
+            return super().execute("PRAGMA synchronous=OFF;", *args, **kwargs)
+        return super().execute(sql, *args, **kwargs)
+
+
+class _FastSqliteConnection(sqlite3.Connection):
+    def cursor(self, factory: Any = _FastSqliteCursor):
+        return super().cursor(factory)
+
+
+class _FastSqliteModuleProxy:
+    def __init__(self, real_mod: Any) -> None:
+        self._real = real_mod
+
+    def connect(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("factory", _FastSqliteConnection)
+        return self._real.connect(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 @contextlib.contextmanager
-def _isolated_micloud_fixture(client_factory, *, aid="fixture", user_id="100", **service_options):
+def _fast_sqlite_ledgers():
+    """Temporarily set PRAGMA synchronous=OFF on newly opened test ledgers and restore on exit."""
+    with mock.patch.object(ledger, "sqlite3", _FastSqliteModuleProxy(ledger.sqlite3)):
+        yield
+
+
+def _setup_fast_sqlite_ledgers(
+    test_case: unittest.TestCase,
+    *,
+    real_durability_tests: frozenset[str] = frozenset(),
+) -> None:
+    """Enable _fast_sqlite_ledgers() for test_case unless the current test requires real durability."""
+    if test_case._testMethodName not in real_durability_tests:
+        ctx = _fast_sqlite_ledgers()
+        ctx.__enter__()
+        test_case.addCleanup(ctx.__exit__, None, None, None)
+
+
+@contextlib.contextmanager
+def _isolated_micloud_fixture(
+    client_factory, *, aid="fixture", user_id="100", fast_sqlite: bool = True, **service_options
+):
     """Offline service, synthetic account, and data pool with deterministic cleanup."""
-    with tempfile.TemporaryDirectory() as tmp:
+    service_options.setdefault("retry_backoff_sec", 0.0)
+    with contextlib.ExitStack() as stack:
+        if fast_sqlite:
+            stack.enter_context(_fast_sqlite_ledgers())
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
         root = Path(tmp)
         pool = root / "pool0"
         data = pool / "u100" / "data"
@@ -349,8 +403,8 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
             try:
                 with mock.patch.dict(os.environ, {"TZ": "UTC-8"}):
                     time.tzset()
-                    self.assertEqual(auth._http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
-                    self.assertEqual(auth._response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
+                    self.assertEqual(xiaomi_auth.http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
+                    self.assertEqual(xiaomi_auth.response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
                     self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
             finally:
                 time.tzset()
@@ -645,6 +699,39 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         r_cd = c_net.silent_renew(force=False)
         self.assertEqual(r_cd["reason"], "cooldown")
 
+        # Distinguish expired passToken vs 2FA interception.
+        def expired_http(url: str, **_kw: Any):
+            if "api/user/login" in url:
+                return 200, email.message.Message(), b'{"code":0,"data":{"loginUrl":"https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com"}}'
+            h = email.message.Message()
+            h.add_header("Set-Cookie", "passToken=EXPIRED; Path=/pass")
+            return 200, h, b"{}"
+
+        c_exp = auth.MiCloudClient(
+            {"userId": "123456", "accountCookies": {"userId": "123456", "passToken": "stale_pt"}, "cloudCookies": {}},
+            http_fn=expired_http,
+        )
+        r_exp = c_exp.silent_renew(force=True)
+        self.assertFalse(r_exp["ok"])
+        self.assertEqual(r_exp["reason"], "pass_token_expired")
+
+        def twofa_http(url: str, **_kw: Any):
+            if "api/user/login" in url:
+                return 200, email.message.Message(), b'{"code":0,"data":{"loginUrl":"https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com"}}'
+            if "serviceLogin" in url:
+                h = email.message.Message()
+                h.add_header("Location", "https://account.xiaomi.com/fe/service/identity/authStart?context=1")
+                return 302, h, b""
+            return 200, email.message.Message(), b""
+
+        c_2fa = auth.MiCloudClient(
+            {"userId": "123456", "accountCookies": {"userId": "123456", "passToken": "pt"}, "cloudCookies": {}},
+            http_fn=twofa_http,
+        )
+        r_2fa = c_2fa.silent_renew(force=True)
+        self.assertFalse(r_2fa["ok"])
+        self.assertEqual(r_2fa["reason"], "twofa_required")
+
     def test_private_album_two_stage_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -712,9 +799,12 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
 
     def test_ledger_uses_delete_journal_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ledger.AccountLedger(Path(tmp) / "acct.db")
+            tmp_path = Path(tmp)
+            # Production default (no test patch active): DELETE + synchronous=NORMAL (1).
+            db = ledger.AccountLedger(tmp_path / "acct.db")
             try:
                 self.assertEqual(db.journal_mode(), "delete")
+                self.assertEqual(int(db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(db.get_cursor("t1", "1"), "0")
                 self.assertEqual(db.get_cursor("t1", "1000"), "0")
                 db.set_cursor("t1", "1", "42")
@@ -729,6 +819,31 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 self.assertTrue(db.is_item_synced("t1", "i1"))
             finally:
                 db.close()
+
+            # Scoped test-only fast SQLite patch sets synchronous=OFF (0) and restores NORMAL (1) on exit.
+            with _fast_sqlite_ledgers():
+                fast_db = ledger.AccountLedger(tmp_path / "fast.db")
+                try:
+                    self.assertEqual(fast_db.journal_mode(), "delete")
+                    self.assertEqual(int(fast_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 0)
+                finally:
+                    fast_db.close()
+
+            restored_db = ledger.AccountLedger(tmp_path / "restored.db")
+            try:
+                self.assertEqual(int(restored_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                restored_db.close()
+
+            # Also restores cleanly when an exception unwinds the context.
+            with self.assertRaises(RuntimeError):
+                with _fast_sqlite_ledgers():
+                    raise RuntimeError("boom")
+            after_exc_db = ledger.AccountLedger(tmp_path / "after_exc.db")
+            try:
+                self.assertEqual(int(after_exc_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                after_exc_db.close()
 
 
 class _FakeMiCloudClient(auth.MiCloudClient):
@@ -806,6 +921,46 @@ class _FakeMiCloudClient(auth.MiCloudClient):
 
 
 class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_restart_reconciles_only_stale_running_history_after_process_exit",
+        "test_cloud_probe_round_robin_survives_ledger_reopen",
+    })
+
+    def setUp(self) -> None:
+        super().setUp()
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
+
+    def test_pending_rebuild_primary_does_not_update_its_existing_companion(self):
+        for kind, side_name, option in (
+            ("gallery", "file.jpg.xmp", "xmpSidecar"),
+            ("recorder", "file.mp3.json", "metadataSidecar"),
+        ):
+            with self.subTest(kind=kind), _isolated_micloud_fixture(lambda *_: self.fail("unexpected cloud access")) as (svc, _, data, aid):
+                root = data / "fixture"
+                root.mkdir()
+                side = root / side_name
+                side.write_bytes(b"previous companion")
+                primary = root / side_name.rsplit(".", 1)[0]
+                primary.write_bytes(b"pending local original")
+                task = dict(id="t", accountId=aid, taskType=kind, targetDir="/nas/pool0/u100/data/fixture", **{option: True})
+                book = svc._get_ledger(aid)
+                book.mark_rebuild_started("t")
+                cloud_digest = hashlib.sha1(b"cloud version").hexdigest()
+                book.record_rebuild_conflict("t", "a", "album", False, primary.name, primary.name,
+                    "REBUILD_CONFLICT", "fixture", "{}", cloud_sha1=cloud_digest)
+                book.record_rebuild_sidecar("t", "sidecar:a", side_name, hashlib.sha1(side.read_bytes()).hexdigest())
+                item = dict(id="a", fileName=primary.name, sha1=cloud_digest, geoInfo={"address": "new"})
+                stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
+                args = dict(task=task, client=None, ledger=book, item=item, cancel_event=threading.Event(), stats=stats)
+                if kind == "gallery":
+                    svc._process_single_item(**args, gallery_keys={}, album_names={}, album_id="album", is_shared=False)
+                else:
+                    svc._process_single_recording(**args, micloud_keys={})
+                self.assertEqual(stats["failed"], 1)
+                self.assertEqual(primary.read_bytes(), b"pending local original")
+                self.assertEqual(side.read_bytes(), b"previous companion")
+                self.assertTrue(book.is_rebuild_conflict_pending("t", "a"))
+
     def test_sync_legacy_rc4_e2ee_ctr_private_album_retries_and_wsgi(self) -> None:
         app_key_b64 = e2ee.b64u_encode(os.urandom(32))
         block_size = 4 * 1024 * 1024
@@ -1012,8 +1167,18 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.close()
 
     def test_app_module_bootstrap_under_runtime_env(self) -> None:
+        from hub.signing import extract_verified_bundle
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            catalog = root / "catalog"
+            built = build_catalog(catalog, root / "fixture-signing.pem", create_key=True, plugin_ids=["micloudbackup"])
+            self.assertEqual(verify_release_catalog(catalog, repo_root=REPO_ROOT)["verifiedPackages"], ["micloudbackup"])
+            unpacked = root / "unpacked"
+            extract_verified_bundle(catalog / built["catalog"]["packages"][0]["bundle"], unpacked)
+            runtime = unpacked / "runtime"
             pool_mount = root / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
             state_dir = root / "state"
@@ -1025,12 +1190,21 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "XMHUB_POOL_MOUNT": str(pool_mount),
                 "XMHUB_REQUIRE_POOL_MOUNT": "0",
                 "XMHUB_LOG_DIR": str(root / "logs"),
+                "XMHUB_LOG_SETTINGS_FILE": "",
+                "XMHUB_NOTIFICATION_SOCKET": str(root / "notifications.sock"),
             }
             script = (
-                "import importlib, sys, time; "
-                f"sys.path.insert(0, {str(BACKEND_DIR)!r}); "
-                f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                "import importlib, json, pathlib, sys, time; "
+                "runtime = pathlib.Path(sys.argv[1]); "
+                "sys.path[:0] = [str(runtime / 'backend'), str(runtime)]; "
                 "mod = importlib.import_module('app'); "
+                "sdk = importlib.import_module('sdk_http'); "
+                "app = sdk.plugin_application('micloudbackup', 'u10001', 'fixture', runtime / 'ui', mod.application); "
+                "status = []; "
+                "payload = b''.join(app({'PATH_INFO': '/plugin/u10001/micloudbackup/api/state', "
+                "'REQUEST_METHOD': 'GET', 'QUERY_STRING': '', 'HTTP_X_XIAOMI_AUTHENTICATED_USER': 'u10001', "
+                "'HTTP_X_XIAOMI_PROXY_TOKEN': 'fixture'}, lambda s, h: status.append(s))); "
+                "assert status == ['200 OK'] and json.loads(payload)['ok']; "
                 "assert callable(mod.application); "
                 "assert callable(mod.defer_update); "
                 "assert mod.defer_update() == (False, ''); "
@@ -1047,7 +1221,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "print('BOOTSTRAP_OK')"
             )
             res = subprocess.run(
-                [sys.executable, "-X", "utf8", "-c", script],
+                [sys.executable, "-I", "-X", "utf8", "-c", script, str(runtime)],
+                cwd=unpacked,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -1236,6 +1411,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             svc = service.MiCloudBackupService(
                 root / "state", DataPoolSandbox(root / "pool", "u10001", require_mount=False),
                 client_factory=lambda s, cb: Client(s, cb, "", {}), start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             cleanup.callback(svc.close)
             creds = {"userId": "123456", "passToken": "fixture"}
@@ -1583,6 +1759,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             sandbox = DataPoolSandbox(root / "pool0", "u100", require_mount=False)
             svc = service.MiCloudBackupService(
                 root / "state", sandbox, client_factory=lambda *_: client, start_scheduler=False,
+                retry_backoff_sec=0.0,
             )
             def finish_check_after_shutdown() -> dict[str, int]:
                 self.assertTrue(svc.close())
@@ -1604,7 +1781,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             root = Path(tmp)
             sandbox = DataPoolSandbox(root / "pool0", "u100", require_mount=False)
             factory = mock.Mock()
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=factory, start_scheduler=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=factory, start_scheduler=False, retry_backoff_sec=0.0)
             svc._accounts_meta["acct"] = {"userId": "123", "status": "ok"}
             svc._sessions["acct"] = {"userId": "123"}
             svc._tasks["t"] = {"accountId": "acct", "realtimeEnabled": True}
@@ -1746,7 +1923,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     resumed.close()
 
     def test_restart_reconciles_only_stale_running_history_after_process_exit(self) -> None:
-        with _isolated_micloud_fixture(lambda *_: None) as (original, root, data, aid):
+        with _isolated_micloud_fixture(lambda *_: None, fast_sqlite=False) as (original, root, data, aid):
             original._tasks["fixture-task"] = {"lastRunAt": 123, "lastRunStatus": "succeeded"}
             original._save_config_locked()
             original.close()
@@ -1770,9 +1947,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             resumed = service.MiCloudBackupService(
                 root / "state", DataPoolSandbox(root / "pool0", "u100", require_mount=False),
                 client_factory=lambda *_: None, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 book = resumed._get_ledger(aid)
+                self.assertEqual(int(book._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 runs = book.list_runs(task_id="fixture-task")
                 self.assertEqual([r["runId"] for r in runs], ["unfinished", "completed"])
                 self.assertEqual(runs[0]["status"], "interrupted")
@@ -2444,7 +2623,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             pool = root / "pool0"
             (pool / "u10001" / "data" / "Mi").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, retry_backoff_sec=0.0)
             probes: list[str] = []
             fail_at = ""
             error_code = "NETWORK_ERROR"
@@ -2463,6 +2642,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             task = {"id": "synthetic", "targetDir": "/nas/pool0/u10001/data/Mi"}
             acc = ledger.AccountLedger(db)
             try:
+                self.assertEqual(int(acc._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 for i in range(51):
                     iid = f"item{i:03d}"
                     acc.record_synced_item(task_id="synthetic", item_id=iid, album_id="1", is_shared=False,
@@ -3540,8 +3720,30 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
                 self.assertEqual(norm_file.read_bytes(), p_norm)
 
-                # Scenario B: re-enable private album with a new folder name; historical p1 still restores to .OldSecret.
-                svc.save_task({
+                # Scenario B: re-enabling private album at the SAME path preserves historical p1 for repair,
+                # while switching to a NEW folder name resets private state and syncs into .NewSecret.
+                res_same = svc.save_task({
+                    "id": tid,
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "OldSecret",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertFalse(res_same["cursorReset"])
+                (old_priv_dir / "secret.jpg").unlink()
+                old_priv_dir.rmdir()
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+
+                res_new = svc.save_task({
                     "id": tid,
                     "name": "私密变更补拉",
                     "accountId": aid,
@@ -3555,12 +3757,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "dirPreset": "album_flat",
                     "schedule": "manual",
                 })
-                (old_priv_dir / "secret.jpg").unlink()
-                old_priv_dir.rmdir()
-                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(res_new["cursorReset"])
+                new_priv_dir = pool_mount / "u10001" / "data" / "Mi" / ".NewSecret"
+                svc.enqueue_task(tid)
                 self.assertTrue(svc.run_next_job_sync())
-                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
-                self.assertFalse((pool_mount / "u10001" / "data" / "Mi" / ".NewSecret").exists())
+                self.assertEqual((new_priv_dir / "secret.jpg").read_bytes(), p_priv)
 
                 # Scenario C: tampered historical private rel_path fails individually without aborting valid normal item.
                 ledger = svc._get_ledger(aid)
@@ -3582,6 +3783,473 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn("p1", rep_c_by_id)
                 self.assertNotIn("n1", rep_c_by_id)
                 self.assertTrue(rep_c_by_id["p1"].get("error"))
+            finally:
+                svc.close()
+
+    def test_gallery_private_path_change_resets_private_cursor_and_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            p_norm = b"normal-album-photo-v1"
+            p_priv = b"private-album-photo-v1"
+            media_store = {
+                "n1": {
+                    "item": {
+                        "id": "n1",
+                        "groupId": "1",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "norm.jpg",
+                        "size": len(p_norm),
+                        "sha1": hashlib.sha1(p_norm).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_norm],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_norm).hexdigest(), "urls": ["mock://n1/0"], "size": len(p_norm)}]}},
+                },
+                "p1": {
+                    "item": {
+                        "id": "p1",
+                        "groupId": "1000",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "secret.jpg",
+                        "size": len(p_priv),
+                        "sha1": hashlib.sha1(p_priv).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_priv],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_priv).hexdigest(), "urls": ["mock://p1/0"], "size": len(p_priv)}]}},
+                },
+            }
+
+            class _IncrementalFakeClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    if parsed.path == "/gallery/allitems":
+                        q = urllib.parse.parse_qs(parsed.query)
+                        group_id = q.get("groupId", [""])[0]
+                        tag = q.get("tag", ["0"])[0]
+                        self.allitems_calls.append((group_id, tag))
+                        next_tag = "99" if group_id == "1" else "7"
+                        if tag == next_tag:
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == group_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            clients: list[_IncrementalFakeClient] = []
+
+            def _factory(s: dict[str, Any], cb: Any) -> _IncrementalFakeClient:
+                c = _IncrementalFakeClient(s, cb, app_key_b64, media_store)
+                clients.append(c)
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                base_payload: dict[str, Any] = {
+                    "name": "私密路径切换",
+                    "accountId": aid,
+                    "taskType": "gallery",
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "VaultA",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "image",
+                    "schedule": "manual",
+                }
+                tid = svc.save_task(base_payload)["task"]["id"]
+                base_payload["id"] = tid
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "Mi" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # Seed one regular failed item and one private failed item to confirm only private rows clear.
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="n_fail",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="n_fail.jpg",
+                    error_code="ERR",
+                    error_message="regular fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="p_fail",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="p_fail.jpg",
+                    error_code="ERR",
+                    error_message="private fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+
+                # 1. Change privateParentPath -> resets private cursor & ledger, preserves regular album, populates new dir.
+                res_parent = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                })
+                self.assertTrue(res_parent["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                failed_ids = {it["itemId"] for it in svc.list_failed_items(tid)["items"]}
+                self.assertEqual(failed_ids, {"n_fail"})
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn(("1", "99"), clients[-1].allitems_calls)
+                self.assertIn(("1000", "0"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, ["p1"])
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+
+                # 2. Change privateFolderName -> resets private cursor & ledger, populates new folder.
+                res_folder = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                })
+                self.assertTrue(res_folder["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 3. Change privateHideDot (True -> False) -> resets private cursor & ledger, populates non-dot folder.
+                res_dot = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertTrue(res_dot["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 4. Toggle includePrivateAlbum off and back on at the SAME path -> preserves private state.
+                res_off = svc.save_task({
+                    **base_payload,
+                    "includePrivateAlbum": False,
+                })
+                self.assertFalse(res_off["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                res_same_on = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertFalse(res_same_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                # 5. Atomic rollback if config save fails during reset_private.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultRollback",
+                            "privateHideDot": False,
+                        })
+                self.assertEqual(ctx_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    svc._public_task_view(tid)["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+
+                # 6a. Atomic rollback if config save fails during simultaneous filter_expands ("image" -> "all") and priv_changed.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_both_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultCRollback",
+                            "privateHideDot": False,
+                            "mediaFilter": "all",
+                        })
+                self.assertEqual(ctx_both_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                view_after_fail = svc._public_task_view(tid)
+                self.assertEqual(
+                    view_after_fail["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+                self.assertEqual(view_after_fail["mediaFilter"], "image")
+
+                # 6b. Simultaneous filter_expands ("image" -> "all") and priv_changed resets both cursors & private ledger.
+                res_both = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultC",
+                    "privateHideDot": False,
+                    "mediaFilter": "all",
+                })
+                self.assertTrue(res_both["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "0")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultC" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+            finally:
+                svc.close()
+
+    def test_gallery_same_path_private_and_regular_album_reenable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "Mi").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "PrivateRoot").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            def _make_entry(iid: str, group_id: str, fname: str, payload: bytes) -> dict[str, Any]:
+                sha = hashlib.sha1(payload).hexdigest()
+                return {
+                    "item": {
+                        "id": iid,
+                        "groupId": group_id,
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": fname,
+                        "size": len(payload),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [payload],
+                    "storage": {
+                        "kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(payload)}]},
+                    },
+                }
+
+            p_norm1 = b"normal-album-1"
+            p_norm2 = b"normal-album-2"
+            p_priv = b"private-synced-item"
+            p_priv_fail = b"private-failed-item"
+            media_store = {
+                "n1": _make_entry("n1", "1", "cam.jpg", p_norm1),
+                "n2": _make_entry("n2", "2", "shot.jpg", p_norm2),
+                "p1": _make_entry("p1", gallery.PRIVATE_ALBUM_ID, "secret.jpg", p_priv),
+            }
+            album_tags = {"1": "99", "2": "55", gallery.PRIVATE_ALBUM_ID: "7"}
+
+            class _IncrementalFakeClient(_FakeMiCloudClient):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    self.allitems_calls: list[tuple[str, str]] = []
+
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list":
+                        if q.get("isShared", ["false"])[0] == "true":
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [
+                                    {"albumId": "1", "name": "相机", "mediaCount": 1},
+                                    {"albumId": "2", "name": "截图", "mediaCount": 1},
+                                    {"albumId": gallery.PRIVATE_ALBUM_ID, "name": "私密相册", "mediaCount": 2},
+                                ],
+                                "isLastPage": True,
+                            },
+                        }
+                    if parsed.path == "/gallery/allitems":
+                        group_id = q.get("groupId", ["1"])[0]
+                        tag = q.get("tag", ["0"])[0]
+                        self.allitems_calls.append((group_id, tag))
+                        next_tag = album_tags.get(group_id, "1")
+                        if tag == next_tag:
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == group_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            clients: list[_IncrementalFakeClient] = []
+
+            def _factory(s: dict[str, Any], cb: Any) -> _IncrementalFakeClient:
+                c = _IncrementalFakeClient(s, cb, app_key_b64, media_store)
+                clients.append(c)
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                base_payload: dict[str, Any] = {
+                    "name": "同路径与普通相册同时重启用",
+                    "accountId": aid,
+                    "taskType": "gallery",
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultSame",
+                    "privateHideDot": False,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "schedule": "manual",
+                }
+                tid = svc.save_task(base_payload)["task"]["id"]
+                base_payload["id"] = tid
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "55")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                # Disable regular album "2" and private album (no failed items -> cursors stay 99/55/7).
+                res_off = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                })
+                self.assertFalse(res_off["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "55")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+
+                # Re-enable regular album "2" AND private album at the SAME path together:
+                # regular album "2" resets per #346 (cursorReset=True), while same-path historical
+                # private album preserves its cursor ("7") and synced_items.
+                res_both_on = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                })
+                self.assertTrue(res_both_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "0")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn(("1", "99"), clients[-1].allitems_calls)
+                self.assertIn(("2", "0"), clients[-1].allitems_calls)
+                self.assertIn((gallery.PRIVATE_ALBUM_ID, "7"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, [])
+
+                # Scope-pruned private failure invalidates private cursor to "0"; re-enabling at
+                # the SAME path with historical p1 must NOT restore the old cursor and must recover p_fail.
+                media_store["p_fail"] = _make_entry("p_fail", gallery.PRIVATE_ALBUM_ID, "retry_secret.jpg", p_priv_fail)
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="p_fail",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="retry_secret.jpg",
+                    error_code="ERR",
+                    error_message="private transient fail",
+                    attempts=1,
+                    item_json=json.dumps(media_store["p_fail"]["item"]),
+                )
+                svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": False,
+                })
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+
+                res_same_after_prune = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                })
+                self.assertFalse(res_same_after_prune["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn((gallery.PRIVATE_ALBUM_ID, "0"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, ["p_fail"])
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultSame" / "retry_secret.jpg").read_bytes(),
+                    p_priv_fail,
+                )
             finally:
                 svc.close()
 
@@ -4093,6 +4761,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 realtime_debounce_sec=0.05,
                 realtime_listener_factory=_make_listener,
                 notification_reporter=notifier,
+                retry_backoff_sec=0.0,
             )
             try:
                 acct = svc.import_credentials({"userId": "100001234", "passToken": "pt", "serviceToken": "st"})["account"]
@@ -4472,6 +5141,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
 
 
 class MiCloudBackupRecorderTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_run_history_limit_validation_pruning_and_persistence",
+    })
+
+    def setUp(self) -> None:
+        super().setUp()
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
+
     def test_recorder_parser_paths_sidecar_whitelist_and_id3_guard(self) -> None:
         # 1. Official right-to-left parsing, xx@ stripping, contact/phone extraction, extraInfo whitelist
         raw_call = {
@@ -5157,7 +5834,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox,
-                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False)
+                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 aid = "acct_namespace"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -5293,7 +5970,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             target.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox,
-                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False)
+                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 aid = "acct_legacy"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -5465,7 +6142,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
                 svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: Client(),
-                                                   start_scheduler=False, start_realtime=False)
+                                                   start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
                 try:
                     aid = "acct_legacy"
                     svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -5753,6 +6430,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
                     start_scheduler=False,
                     start_realtime=False,
+                    retry_backoff_sec=0.0,
                 )
                 try:
                     aid = "acct_drv"
@@ -5824,6 +6502,375 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 finally:
                     svc.close()
 
+    def test_drive_in_place_update_preserves_live_file_on_cancel_or_io_error_after_archive(self) -> None:
+        for sync_mode in ("smart", "append_only"):
+            for interrupt_kind in ("cancel", "io_error", "transient_io_error"):
+                with self.subTest(sync_mode=sync_mode, interrupt_kind=interrupt_kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    pool_mount = root / "pool0"
+                    data_dir = pool_mount / "u100" / "data"
+                    data_dir.mkdir(parents=True)
+                    state_dir = root / "state"
+                    sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+                    v1_bytes = b"drive-live-v1-" * 20
+                    v2_bytes = b"drive-live-v2-updated-" * 20
+                    v1_sha1 = hashlib.sha1(v1_bytes).hexdigest()
+                    v2_sha1 = hashlib.sha1(v2_bytes).hexdigest()
+                    phase = {"step": 1}
+                    file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
+
+                    class _FakeDriveClient:
+                        def send_auto_renewal(self) -> bool:
+                            return True
+
+                        def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                            if "/drive/v2/user/records/sync" in path:
+                                if phase["step"] == 1:
+                                    return 200, {
+                                        "code": 0,
+                                        "data": {
+                                            "hasMore": False,
+                                            "syncToken": "tok_1",
+                                            "list": [
+                                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                            ],
+                                        },
+                                    }
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if "/drive/v2/user/files/download" in path:
+                                cur_sha = v2_sha1 if phase["step"] >= 2 else v1_sha1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "downLoads": [
+                                            {
+                                                "kss": {
+                                                    "secure_key": "",
+                                                    "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            return 404, {"code": 404}
+
+                        def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                            import io
+
+                            key = url.rsplit("/", 1)[-1]
+                            return io.BytesIO(file_blobs[key])
+
+                    svc = service.MiCloudBackupService(
+                        state_dir,
+                        sandbox,
+                        client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
+                        start_scheduler=False,
+                        start_realtime=False,
+                    )
+                    try:
+                        aid = "acct_drv"
+                        svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test", "status": "ok"}
+                        svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                        target_logical = "/nas/pool0/u100/data/drv"
+                        saved = svc.save_task(
+                            {
+                                "name": f"云盘-{sync_mode}-{interrupt_kind}",
+                                "accountId": aid,
+                                "taskType": "drive",
+                                "targetDir": target_logical,
+                                "driveScope": "all",
+                                "driveSyncMode": sync_mode,
+                                "schedule": "manual",
+                            }
+                        )
+                        tid = saved["task"]["id"]
+
+                        # Step 1: initial sync writes v1
+                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                        self.assertTrue(svc.run_next_job_sync())
+                        live_path = data_dir / "drv" / "工作" / "doc.txt"
+                        hist_dir = data_dir / "drv" / paths.DRIVE_HISTORY_DIR_NAME
+                        self.assertEqual(live_path.read_bytes(), v1_bytes)
+                        self.assertFalse(hist_dir.exists())
+
+                        # Seed a pre-existing history file from an earlier version to verify it stays untouched
+                        prior_hist_bytes = b"drive-content-v0-previous"
+                        prior_hist_path = hist_dir / "工作" / "doc.20250101_000000.txt"
+                        prior_hist_path.parent.mkdir(parents=True, exist_ok=True)
+                        prior_hist_path.write_bytes(prior_hist_bytes)
+
+                        # Step 2: interrupt right after _archive_before_commit, before _publish_verified_file
+                        phase["step"] = 2
+                        orig_archive = service.archive_drive_file_to_history
+                        orig_publish = gallery._publish_verified_file
+                        hook_state = {"archive_calls": 0, "publish_attempts": 0, "interrupted": False}
+
+                        def _archive_wrapper(*args: Any, **kwargs: Any) -> Path:
+                            dst = orig_archive(*args, **kwargs)
+                            hook_state["archive_calls"] += 1
+                            if interrupt_kind == "cancel" and not hook_state["interrupted"]:
+                                hook_state["interrupted"] = True
+                                ce = kwargs.get("cancel_event")
+                                if ce is not None:
+                                    ce.set()
+                            return dst
+
+                        def _publish_wrapper(source: Path, target: Path, *args: Any, **kwargs: Any) -> None:
+                            if target == live_path and hook_state["archive_calls"] > 0:
+                                hook_state["publish_attempts"] += 1
+                                if interrupt_kind == "io_error":
+                                    hook_state["interrupted"] = True
+                                    raise OSError(errno.EIO, "simulated publish I/O error")
+                                if interrupt_kind == "transient_io_error" and hook_state["publish_attempts"] == 1:
+                                    hook_state["interrupted"] = True
+                                    raise OSError(errno.EIO, "simulated transient publish I/O error")
+                            orig_publish(source, target, *args, **kwargs)
+
+                        with (
+                            mock.patch.object(service, "archive_drive_file_to_history", side_effect=_archive_wrapper),
+                            mock.patch.object(gallery, "_publish_verified_file", side_effect=_publish_wrapper),
+                        ):
+                            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                            self.assertTrue(svc.run_next_job_sync())
+
+                        self.assertEqual(hook_state["archive_calls"], 1)
+                        self.assertTrue(hook_state["interrupted"])
+
+                        if interrupt_kind == "transient_io_error":
+                            # Attempt 2 reused the verified v1 archive and atomically committed v2
+                            self.assertEqual(hook_state["publish_attempts"], 2)
+                            self.assertEqual(live_path.read_bytes(), v2_bytes)
+                            row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row_after)
+                            self.assertEqual(row_after.get("sha1"), v2_sha1)
+                            hist_files_after = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(len(hist_files_after), 2)
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            new_hist = [p for p in hist_files_after if p != prior_hist_path]
+                            self.assertEqual(len(new_hist), 1)
+                            self.assertEqual(new_hist[0].read_bytes(), v1_bytes)
+                        else:
+                            if interrupt_kind == "io_error":
+                                self.assertEqual(hook_state["publish_attempts"], service.MAX_ITEM_ATTEMPTS)
+                            # Live file must still exist with v1 bytes, consistent with ledger,
+                            # and the uncommitted v1 archive must be rolled back without touching prior history
+                            self.assertTrue(live_path.is_file())
+                            self.assertEqual(live_path.read_bytes(), v1_bytes)
+                            hist_files = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(hist_files, [prior_hist_path])
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            row = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row)
+                            self.assertEqual(row.get("sha1"), v1_sha1)
+
+                            # Step 3: recovery run succeeds and atomically replaces live file with v2,
+                            # leaving exactly one v1 archive plus the untouched prior history file
+                            svc._get_ledger(aid).set_cursor(tid, "__drive_sync__", "tok_1")
+                            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                            self.assertTrue(svc.run_next_job_sync())
+                            self.assertEqual(live_path.read_bytes(), v2_bytes)
+                            row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row_after)
+                            self.assertEqual(row_after.get("sha1"), v2_sha1)
+                            hist_files_after = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(len(hist_files_after), 2)
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            new_hist = [p for p in hist_files_after if p != prior_hist_path]
+                            self.assertEqual(len(new_hist), 1)
+                            self.assertEqual(new_hist[0].read_bytes(), v1_bytes)
+                    finally:
+                        svc.close()
+
+    def test_drive_in_place_update_preserves_local_edit_after_archive(self) -> None:
+        for sync_mode in ("smart", "append_only"):
+            for edit_window in ("after_archive", "during_exdev_copy"):
+                with self.subTest(sync_mode=sync_mode, edit_window=edit_window), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    pool_mount = root / "pool0"
+                    data_dir = pool_mount / "u100" / "data"
+                    data_dir.mkdir(parents=True)
+                    state_dir = root / "state"
+                    sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+                    v1_bytes = b"drive-live-v1-" * 20
+                    v2_bytes = b"drive-cloud-v2-updated-" * 20
+                    local_edit_bytes = b"drive-local-user-saved-newer-" * 20
+                    v1_sha1 = hashlib.sha1(v1_bytes).hexdigest()
+                    v2_sha1 = hashlib.sha1(v2_bytes).hexdigest()
+                    phase = {"step": 1}
+                    file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
+
+                    class _FakeDriveClient:
+                        def send_auto_renewal(self) -> bool:
+                            return True
+
+                        def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                            if "/drive/v2/user/records/sync" in path:
+                                if phase["step"] == 1:
+                                    return 200, {
+                                        "code": 0,
+                                        "data": {
+                                            "hasMore": False,
+                                            "syncToken": "tok_1",
+                                            "list": [
+                                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                            ],
+                                        },
+                                    }
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if "/drive/v2/user/files/download" in path:
+                                cur_sha = v2_sha1 if phase["step"] >= 2 else v1_sha1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "downLoads": [
+                                            {
+                                                "kss": {
+                                                    "secure_key": "",
+                                                    "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            return 404, {"code": 404}
+
+                        def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                            import io
+
+                            key = url.rsplit("/", 1)[-1]
+                            return io.BytesIO(file_blobs[key])
+
+                    svc = service.MiCloudBackupService(
+                        state_dir,
+                        sandbox,
+                        client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
+                        start_scheduler=False,
+                        start_realtime=False,
+                    )
+                    try:
+                        aid = "acct_drv"
+                        svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test", "status": "ok"}
+                        svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                        target_logical = "/nas/pool0/u100/data/drv"
+                        saved = svc.save_task(
+                            {
+                                "name": f"云盘-{sync_mode}-{edit_window}",
+                                "accountId": aid,
+                                "taskType": "drive",
+                                "targetDir": target_logical,
+                                "driveScope": "all",
+                                "driveSyncMode": sync_mode,
+                                "schedule": "manual",
+                            }
+                        )
+                        tid = saved["task"]["id"]
+
+                        # Step 1: initial sync writes v1
+                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                        self.assertTrue(svc.run_next_job_sync())
+                        live_path = data_dir / "drv" / "工作" / "doc.txt"
+                        hist_dir = data_dir / "drv" / paths.DRIVE_HISTORY_DIR_NAME
+                        self.assertEqual(live_path.read_bytes(), v1_bytes)
+
+                        # Seed a pre-existing v0 archive to verify prior history stays untouched
+                        prior_hist_bytes = b"drive-content-v0-previous"
+                        prior_hist_path = hist_dir / "工作" / "doc.20250101_000000.txt"
+                        prior_hist_path.parent.mkdir(parents=True, exist_ok=True)
+                        prior_hist_path.write_bytes(prior_hist_bytes)
+
+                        # Step 2: user saves a newer local version after archive finishes (either before
+                        # direct replace or during the EXDEV temp-file copy fallback).
+                        phase["step"] = 2
+                        orig_archive = service.archive_drive_file_to_history
+                        orig_replace = gallery.os.replace
+                        orig_copy = gallery._copy_file_cancellable
+                        hook_state = {"archive_calls": 0, "exdev_injected": False, "local_edited": False}
+
+                        def _archive_wrapper(*args: Any, **kwargs: Any) -> Path:
+                            dst = orig_archive(*args, **kwargs)
+                            hook_state["archive_calls"] += 1
+                            if edit_window == "after_archive" and not hook_state["local_edited"]:
+                                hook_state["local_edited"] = True
+                                live_path.write_bytes(local_edit_bytes)
+                            return dst
+
+                        def _replace_wrapper(src: Any, dst: Any) -> None:
+                            if (
+                                edit_window == "during_exdev_copy"
+                                and Path(dst) == live_path
+                                and not hook_state["exdev_injected"]
+                            ):
+                                hook_state["exdev_injected"] = True
+                                raise OSError(errno.EXDEV, "simulated cross-device link")
+                            orig_replace(src, dst)
+
+                        def _copy_wrapper(src: Path, dst: Path, cancel_ev: Any) -> None:
+                            orig_copy(src, dst, cancel_ev)
+                            if (
+                                edit_window == "during_exdev_copy"
+                                and hook_state["exdev_injected"]
+                                and dst.parent == live_path.parent
+                                and not hook_state["local_edited"]
+                            ):
+                                hook_state["local_edited"] = True
+                                live_path.write_bytes(local_edit_bytes)
+
+                        with (
+                            mock.patch.object(service, "archive_drive_file_to_history", side_effect=_archive_wrapper),
+                            mock.patch.object(gallery.os, "replace", side_effect=_replace_wrapper),
+                            mock.patch.object(gallery, "_copy_file_cancellable", side_effect=_copy_wrapper),
+                        ):
+                            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                            self.assertTrue(svc.run_next_job_sync())
+
+                        self.assertEqual(hook_state["archive_calls"], 1)
+                        self.assertTrue(hook_state["local_edited"])
+                        if edit_window == "during_exdev_copy":
+                            self.assertTrue(hook_state["exdev_injected"])
+
+                        # Sync must fail/defer with conflict without overwriting the user's new local file,
+                        # and must keep both the v1 archive snapshot and prior v0 archive intact.
+                        self.assertEqual(live_path.read_bytes(), local_edit_bytes)
+                        ledger = svc._get_ledger(aid)
+                        self.assertTrue(ledger.has_failed_item(tid, "f1", "REPAIR_TARGET_EXISTS"))
+                        row = ledger.get_synced_item(tid, "f1")
+                        self.assertIsNotNone(row)
+                        self.assertEqual(row.get("sha1"), v1_sha1)
+
+                        hist_files = sorted(hist_dir.rglob("*.txt"))
+                        self.assertEqual(len(hist_files), 2)
+                        self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                        new_hist = [p for p in hist_files if p != prior_hist_path]
+                        self.assertEqual(len(new_hist), 1)
+                        self.assertEqual(new_hist[0].read_bytes(), v1_bytes)
+
+                        leftover_tmps = list(live_path.parent.glob(".xmhub-micloud-*.tmp"))
+                        self.assertEqual(leftover_tmps, [])
+                    finally:
+                        svc.close()
+
     def test_drive_service_scope_filter_verify_cloud_deleted_and_repair(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -5878,6 +6925,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_drv2"
@@ -6059,6 +7107,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 sandbox,
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_rt"
@@ -6183,6 +7232,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     client_factory=lambda _s, _cb: _CollisionClient(),  # type: ignore[arg-type,return-value]
                     start_scheduler=False,
                     start_realtime=False,
+                    retry_backoff_sec=0.0,
                 )
                 try:
                     aid = "acct_col"
@@ -6335,6 +7385,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _MiscClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_misc"
@@ -6507,6 +7558,647 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_drive_delta_scoped_incremental_sync_and_conditional_ledger_updates(self) -> None:
+        import drive
+
+        a1_bytes = b"branch-a-sub-file"
+        a1_sha = hashlib.sha1(a1_bytes).hexdigest()
+        b1_bytes = b"branch-b-file"
+        b1_sha = hashlib.sha1(b1_bytes).hexdigest()
+        root_bytes = b"root-unchanged-file"
+        root_sha = hashlib.sha1(root_bytes).hexdigest()
+        col_bytes = b"colliding-cloud-file"
+        col_sha = hashlib.sha1(col_bytes).hexdigest()
+        blobs = {a1_sha: a1_bytes, b1_sha: b1_bytes, root_sha: root_bytes, col_sha: col_bytes}
+
+        def fnode(nid: str, parent: str, name: str, *, status: str = "normal") -> dict[str, Any]:
+            return {"id": nid, "parentId": parent, "type": "folder", "name": name,
+                    "status": status, "privacyStatus": "NORMAL"}
+
+        def file_node(nid: str, parent: str, name: str, data: bytes, *, status: str = "normal") -> dict[str, Any]:
+            return {"id": nid, "parentId": parent, "type": "file", "name": name,
+                    "size": len(data), "sha1": hashlib.sha1(data).hexdigest(),
+                    "status": status, "privacyStatus": "NORMAL"}
+
+        state: dict[str, Any] = {
+            "token": "tok_1",
+            "changes": [
+                fnode("d_a", "0", "BranchA"),
+                fnode("d_sub", "d_a", "Sub"),
+                fnode("d_b", "0", "BranchB"),
+                file_node("f_a1", "d_sub", "a1.txt", a1_bytes),
+                file_node("f_b1", "d_b", "b1.txt", b1_bytes),
+                file_node("f_root", "0", "root.txt", root_bytes),
+            ],
+        }
+        id_to_sha = {"f_a1": a1_sha, "f_b1": b1_sha, "f_root": root_sha, "f_col": col_sha}
+
+        class _DeltaClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": state["token"],
+                        "list": list(state["changes"]),
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            target = pool / "u100" / "data" / "delta_drv"
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _DeltaClient(),
+                start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = "acct_delta"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "delta", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task({
+                    "name": "delta",
+                    "accountId": aid,
+                    "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/delta_drv",
+                    "driveScope": "all",
+                    "driveSyncMode": "smart",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                # Initial full sync
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target / "BranchA" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+                self.assertEqual((target / "BranchB" / "b1.txt").read_bytes(), b1_bytes)
+                self.assertEqual((target / "root.txt").read_bytes(), root_bytes)
+
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.journal_mode().lower(), "delete")
+
+                # 1. Conditional mark_items_cloud_deleted skips unchanged rows
+                changes_before = book._conn.total_changes
+                self.assertEqual(book.mark_items_cloud_deleted(tid, ["f_a1", "f_b1", "f_root"], deleted=False), 0)
+                self.assertEqual(book._conn.total_changes, changes_before)
+
+                # 2. Zero-change incremental sync fast path: 0 synced_items SELECT/UPDATE, 0 drive_nodes SELECT
+                state["changes"] = []
+                state["token"] = "tok_1"
+                sql_log: list[str] = []
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                self.assertFalse([s for s in sql_log if "UPDATE synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "INSERT INTO task_cursors" in s], sql_log)
+
+                # Empty delta with advancing token updates cursor only
+                state["token"] = "tok_1b"
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertEqual(book.get_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY), "tok_1b")
+                self.assertFalse([s for s in sql_log if "UPDATE synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+
+                # 3. Folder rename updates descendants only (untouched f_b1 / f_root not processed)
+                processed_ids: list[str] = []
+                orig_process = svc._process_single_drive_file
+
+                def _spy_process(*args: Any, **kwargs: Any) -> None:
+                    processed_ids.append(str(kwargs["item"]["id"]))
+                    orig_process(*args, **kwargs)
+
+                state["token"] = "tok_2"
+                state["changes"] = [fnode("d_a", "0", "BranchA_Renamed")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(processed_ids, ["f_a1"])
+                self.assertFalse((target / "BranchA" / "Sub" / "a1.txt").exists())
+                self.assertEqual((target / "BranchA_Renamed" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+                self.assertEqual(book.get_synced_item(tid, "f_a1")["relPath"], "BranchA_Renamed/Sub/a1.txt")
+
+                # 4. Folder move updates descendants only
+                processed_ids.clear()
+                state["token"] = "tok_3"
+                state["changes"] = [fnode("d_sub", "d_b", "Sub")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(processed_ids, ["f_a1"])
+                self.assertFalse((target / "BranchA_Renamed" / "Sub" / "a1.txt").exists())
+                self.assertEqual((target / "BranchB" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+
+                # 5. Folder delete marks all descendant files cloud_deleted=True without touching root.txt
+                state["token"] = "tok_4"
+                state["changes"] = [fnode("d_b", "0", "BranchB", status="deleted")]
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(book.get_synced_item(tid, "f_b1")["cloudDeleted"])
+                self.assertTrue(book.get_synced_item(tid, "f_a1")["cloudDeleted"])
+                self.assertFalse(book.get_synced_item(tid, "f_root")["cloudDeleted"])
+
+                # 6. Folder restore clears cloud_deleted=False on all descendants
+                processed_ids.clear()
+                state["token"] = "tok_5"
+                state["changes"] = [fnode("d_b", "0", "BranchB", status="normal")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(sorted(processed_ids), ["f_a1", "f_b1"])
+                self.assertFalse(book.get_synced_item(tid, "f_b1")["cloudDeleted"])
+                self.assertFalse(book.get_synced_item(tid, "f_a1")["cloudDeleted"])
+
+                # 7. Colliding filename fallback reservation queries only its parent_id rows
+                (target / "BranchB" / "collide.txt").write_bytes(b"unrelated-local")
+                state["token"] = "tok_6"
+                state["changes"] = [file_node("f_col", "d_b", "collide.txt", col_bytes)]
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                col_row = book.get_synced_item(tid, "f_col")
+                self.assertIsNotNone(col_row)
+                self.assertNotEqual(col_row["relPath"], "BranchB/collide.txt")
+                self.assertEqual((target / col_row["relPath"]).read_bytes(), col_bytes)
+                self.assertEqual((target / "BranchB" / "collide.txt").read_bytes(), b"unrelated-local")
+                seg_selects = [s for s in sql_log if "FROM drive_path_segments" in s and "LIMIT 1" not in s]
+                self.assertTrue(seg_selects)
+                for q in seg_selects:
+                    self.assertIn("parent_id IN", q, q)
+
+                # 8. Unchanged file with preloaded_synced_rows skips get_synced_item, find_known_disk_sha1s, and path normalization
+                preloaded = book.get_synced_items_by_ids(tid, ["f_root"])
+                stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                with mock.patch.object(book, "get_synced_item", side_effect=AssertionError("should not query synced_items")), \
+                     mock.patch.object(book, "find_known_disk_sha1s", side_effect=AssertionError("should not query known_disk_sha1s")), \
+                     mock.patch.object(sandbox, "normalize_logical_and_host_path", side_effect=AssertionError("should not normalize unchanged path")):
+                    svc._process_single_drive_file(
+                        task=svc._tasks[tid],
+                        client=_DeltaClient(),  # type: ignore[arg-type]
+                        ledger=book,
+                        micloud_keys={},
+                        item=file_node("f_root", "0", "root.txt", root_bytes),
+                        rel_segs=("root.txt",),
+                        top_folder_id="",
+                        cancel_event=threading.Event(),
+                        stats=stats,
+                        total_items=1,
+                        preloaded_synced_rows=preloaded,
+                        has_rebuild_choices=False,
+                    )
+                self.assertEqual(stats["skipped"], 1)
+                self.assertEqual(stats["downloaded"], 0)
+            finally:
+                svc.close()
+
+    def test_drive_incremental_reconcile_edge_cases(self) -> None:
+        """Verify cleared failures, sparse folder deletes, legacy shared-path migration, and legacy padded parent_id."""
+        blobs: dict[str, bytes] = {}
+        id_to_sha: dict[str, str] = {}
+
+        def reg_file(fid: str, pid: str, name: str, data: bytes) -> dict[str, Any]:
+            sha = hashlib.sha1(data).hexdigest()
+            blobs[sha] = data
+            id_to_sha[fid] = sha
+            return {
+                "id": fid, "parentId": pid, "type": "file", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL",
+                "size": len(data), "sha1": sha, "modifyTime": 1_700_000_000_000,
+            }
+
+        def fnode(fid: str, pid: str, name: str, status: str = "normal") -> dict[str, Any]:
+            return {
+                "id": fid, "parentId": pid, "type": "folder", "name": name,
+                "status": status, "privacyStatus": "NORMAL", "modifyTime": 1_700_000_000_000,
+            }
+
+        f_ok = reg_file("f_ok", "0", "ok.txt", b"ok-content")
+        f_fail = reg_file("f_fail", "0", "retry_me.txt", b"retry-content")
+        f_sub = reg_file("f_sub", "d_sub", "nested.txt", b"nested-content")
+        f_up = reg_file("f_up", "0", "Report.txt", b"upper-report")
+        f_lo = reg_file("f_lo", "0", "report.txt", b"lower-report")
+        f_ws = reg_file("f_ws", "d_ws", "child.txt", b"ws-child")
+
+        state: dict[str, Any] = {
+            "token": "tok_1",
+            "changes": [
+                f_ok,
+                f_fail,
+                fnode("d_sparse", "0", "SparseDir"),
+                fnode("d_sub", "d_sparse", "SubDir"),
+                f_sub,
+            ],
+            "fail_ids": {"f_fail"},
+        }
+
+        class _EdgeClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": state["token"],
+                        "list": list(state["changes"]),
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid in state["fail_ids"]:
+                        if f'"{fid}"' in unquoted:
+                            return 502, {"code": 502, "description": "temporary"}
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _EdgeClient(),
+                start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = "acct_edge"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "edge", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+
+                # --- Case 1: Clearing ordinary failed items reconciles on next empty-delta sync ---
+                target1 = pool / "u100" / "data" / "edge_drv_1"
+                tid1 = svc.save_task({
+                    "name": "edge1", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_1",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.count_failed(tid1), 1)
+                self.assertIsNone(book.get_synced_item(tid1, "f_fail"))
+                self.assertFalse((target1 / "retry_me.txt").exists())
+
+                # User clears failed list; cloud cursor must remain untouched.
+                cleared = svc.clear_failed_items(tid1)
+                self.assertEqual(cleared["cleared"], 1)
+                self.assertEqual(book.count_failed(tid1), 0)
+                self.assertEqual(book.get_cursor(tid1, service.DRIVE_SYNC_CURSOR_KEY), "tok_1")
+
+                # Download recovers; cloud has zero changes.
+                state["fail_ids"].clear()
+                state["changes"] = []
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                run = book.list_runs(task_id=tid1, limit=1)[0]
+                self.assertEqual(run["status"], "succeeded")
+                self.assertEqual(run["downloadedCount"], 1)
+                self.assertEqual((target1 / "retry_me.txt").read_bytes(), b"retry-content")
+                self.assertIsNotNone(book.get_synced_item(tid1, "f_fail"))
+
+                # Next empty-delta sync must hit the O(1) fast path again.
+                sql_log: list[str] = []
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+                # --- Case 2: Sparse folder delete missing `type` marks descendants cloud_deleted ---
+                self.assertEqual((target1 / "SparseDir" / "SubDir" / "nested.txt").read_bytes(), b"nested-content")
+                self.assertFalse(book.get_synced_item(tid1, "f_sub")["cloudDeleted"])
+                state["token"] = "tok_2"
+                state["changes"] = [{"id": "d_sparse", "status": "deleted"}]  # sparse record without `type`
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(book.get_synced_item(tid1, "f_sub")["cloudDeleted"])
+                self.assertEqual((target1 / "SparseDir" / "SubDir" / "nested.txt").read_bytes(), b"nested-content")
+
+                # --- Case 3: Legacy ledger with unmigrated shared paths splits both files before early return ---
+                target2 = pool / "u100" / "data" / "edge_drv_2"
+                tid2 = svc.save_task({
+                    "name": "edge2", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_2",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+                svc._tasks[tid2].pop("targetDirPendingEmptyCheck", None)
+                target2.mkdir(parents=True, exist_ok=True)
+                (target2 / "Report.txt").write_bytes(b"upper-report")
+                book.upsert_drive_nodes(tid2, [f_up, f_lo])
+                book.set_cursor(tid2, service.DRIVE_SYNC_CURSOR_KEY, "tok_legacy")
+                for fid, fname, raw in (("f_up", "Report.txt", b"upper-report"), ("f_lo", "report.txt", b"lower-report")):
+                    sha = hashlib.sha1(raw).hexdigest()
+                    book.record_synced_item(
+                        task_id=tid2, item_id=fid, album_id="0", is_shared=False,
+                        file_name=fname, rel_path="Report.txt", size_bytes=len(raw),
+                        sha1=sha, disk_sha1=sha, media_type="file", mime_type="", date_taken_ms=0,
+                    )
+                self.assertFalse(book.has_drive_path_segments(tid2))
+
+                state["token"] = "tok_legacy"
+                state["changes"] = []
+                svc.enqueue_task(tid2, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                up_row = book.get_synced_item(tid2, "f_up")
+                lo_row = book.get_synced_item(tid2, "f_lo")
+                self.assertIsNotNone(up_row)
+                self.assertIsNotNone(lo_row)
+                self.assertNotEqual(up_row["relPath"].lower(), lo_row["relPath"].lower())
+                self.assertEqual((target2 / up_row["relPath"]).read_bytes(), b"upper-report")
+                self.assertEqual((target2 / lo_row["relPath"]).read_bytes(), b"lower-report")
+
+                # Subsequent empty-delta sync hits fast path.
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid2, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+                # --- Case 4: Legacy padded parent_id normalized once on schema open, then folder rename moves child ---
+                target3 = pool / "u100" / "data" / "edge_drv_3"
+                tid3 = svc.save_task({
+                    "name": "edge3", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_3",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+                state["token"] = "tok_ws_1"
+                state["changes"] = [fnode("d_ws", "0", "OldWS"), f_ws]
+                svc.enqueue_task(tid3, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target3 / "OldWS" / "child.txt").read_bytes(), b"ws-child")
+
+                # Simulate pre-migration legacy DB with whitespace-padded parent_id and user_version = 0
+                with book._lock:
+                    book._conn.execute(
+                        "UPDATE drive_nodes SET parent_id = ' d_ws ' WHERE task_id = ? AND node_id = 'f_ws'",
+                        (tid3,),
+                    )
+                    book._conn.execute("PRAGMA user_version = 0")
+                    book._conn.commit()
+                book.close()
+                svc._ledgers.pop(aid, None)
+
+                # Reopening ledger performs one-time normalization without per-query TRIM.
+                reopened = svc._get_ledger(aid)
+                with reopened._lock:
+                    row = reopened._conn.execute(
+                        "SELECT parent_id FROM drive_nodes WHERE task_id = ? AND node_id = 'f_ws'",
+                        (tid3,),
+                    ).fetchone()
+                    ver = int(reopened._conn.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(str(row["parent_id"]), "d_ws")
+                self.assertEqual(ver, 2)
+
+                state["token"] = "tok_ws_2"
+                state["changes"] = [fnode("d_ws", "0", "NewWS")]
+                svc.enqueue_task(tid3, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertFalse((target3 / "OldWS" / "child.txt").exists())
+                self.assertEqual((target3 / "NewWS" / "child.txt").read_bytes(), b"ws-child")
+                self.assertEqual(reopened.get_synced_item(tid3, "f_ws")["relPath"], "NewWS/child.txt")
+            finally:
+                svc.close()
+
+    def test_drive_legacy_shared_path_migration_via_repair_retry_and_upgrade(self) -> None:
+        """Legacy shared-path migration marks reconcile via repair, retry_failed, and pre-initialized DB upgrade."""
+        blobs: dict[str, bytes] = {}
+        id_to_sha: dict[str, str] = {}
+
+        def reg_file(fid: str, pid: str, name: str, data: bytes) -> dict[str, Any]:
+            sha = hashlib.sha1(data).hexdigest()
+            blobs[sha] = data
+            id_to_sha[fid] = sha
+            return {
+                "id": fid, "parentId": pid, "type": "file", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL",
+                "size": len(data), "sha1": sha, "modifyTime": 1_700_000_000_000,
+            }
+
+        def fnode(fid: str, pid: str, name: str) -> dict[str, Any]:
+            return {
+                "id": fid, "parentId": pid, "type": "folder", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1_700_000_000_000,
+            }
+
+        d_docs = fnode("d_docs", "0", "Docs")
+        f_note_a = reg_file("f_note_a", "d_docs", "note.txt", b"note-a-bytes")
+        f_note_b = reg_file("f_note_b", "d_docs", "Note.txt", b"note-b-bytes")
+        f_other = reg_file("f_other", "0", "other.txt", b"other-bytes")
+        f_fail = reg_file("f_fail", "0", "failed.txt", b"failed-bytes")
+
+        class _MigrationClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": "tok_legacy",
+                        "list": [],
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        def seed_legacy_shared_task(
+            svc: service.MiCloudBackupService,
+            pool: Path,
+            aid: str,
+            name: str,
+            extra_nodes: list[dict[str, Any]],
+        ) -> tuple[str, Path]:
+            target = pool / "u100" / "data" / name
+            tid = svc.save_task({
+                "name": name, "accountId": aid, "taskType": "drive",
+                "targetDir": f"/nas/pool0/u100/data/{name}",
+                "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+            })["task"]["id"]
+            svc._tasks[tid].pop("targetDirPendingEmptyCheck", None)
+            (target / "Docs").mkdir(parents=True, exist_ok=True)
+            (target / "Docs" / "note.txt").write_bytes(b"note-a-bytes")
+            book = svc._get_ledger(aid)
+            book.upsert_drive_nodes(tid, [d_docs, f_note_a, f_note_b, *extra_nodes])
+            book.set_cursor(tid, service.DRIVE_SYNC_CURSOR_KEY, "tok_legacy")
+            for fid, fname, raw in (
+                ("f_note_a", "note.txt", b"note-a-bytes"),
+                ("f_note_b", "Note.txt", b"note-b-bytes"),
+            ):
+                sha = hashlib.sha1(raw).hexdigest()
+                book.record_synced_item(
+                    task_id=tid, item_id=fid, album_id="d_docs", is_shared=False,
+                    file_name=fname, rel_path="Docs/note.txt", size_bytes=len(raw),
+                    sha1=sha, disk_sha1=sha, media_type="file", mime_type="", date_taken_ms=0,
+                )
+            return tid, target
+
+        def assert_split_and_fast_path(
+            svc: service.MiCloudBackupService,
+            book: service.AccountLedger,
+            tid: str,
+            target: Path,
+        ) -> None:
+            # First empty-delta normal sync splits the shared Docs/note.txt records.
+            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+            self.assertTrue(svc.run_next_job_sync())
+            row_a = book.get_synced_item(tid, "f_note_a")
+            row_b = book.get_synced_item(tid, "f_note_b")
+            self.assertIsNotNone(row_a)
+            self.assertIsNotNone(row_b)
+            self.assertNotEqual(row_a["relPath"].lower(), row_b["relPath"].lower())
+            self.assertEqual((target / row_a["relPath"]).read_bytes(), b"note-a-bytes")
+            self.assertEqual((target / row_b["relPath"]).read_bytes(), b"note-b-bytes")
+            self.assertEqual(book.get_drive_local_reconcile_token(tid), "")
+
+            # Subsequent empty-delta normal sync must hit the O(1) fast path.
+            sql_log: list[str] = []
+            book._conn.set_trace_callback(sql_log.append)
+            try:
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+            finally:
+                book._conn.set_trace_callback(None)
+            self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+            self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _MigrationClient(),
+                start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = "acct_mig"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "mig", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                book = svc._get_ledger(aid)
+
+                # --- Order A: repair unrelated file first, then empty-delta normal sync ---
+                tid_rep, target_rep = seed_legacy_shared_task(svc, pool, aid, "mig_repair", [f_other])
+                other_sha = hashlib.sha1(b"other-bytes").hexdigest()
+                book.record_synced_item(
+                    task_id=tid_rep, item_id="f_other", album_id="0", is_shared=False,
+                    file_name="other.txt", rel_path="other.txt", size_bytes=len(b"other-bytes"),
+                    sha1=other_sha, disk_sha1=other_sha, media_type="file", mime_type="", date_taken_ms=0,
+                )
+                self.assertFalse(book.has_drive_path_segments(tid_rep))
+
+                svc.enqueue_repair(tid_rep, [{"itemId": "f_other", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target_rep / "other.txt").read_bytes(), b"other-bytes")
+                self.assertTrue(book.has_drive_path_segments(tid_rep))
+                self.assertTrue(bool(book.get_drive_local_reconcile_token(tid_rep)))
+
+                assert_split_and_fast_path(svc, book, tid_rep, target_rep)
+
+                # --- Order B: retry_failed unrelated ordinary file first, then empty-delta normal sync ---
+                tid_ret, target_ret = seed_legacy_shared_task(svc, pool, aid, "mig_retry", [f_fail])
+                book.record_failed_item(
+                    task_id=tid_ret, item_id="f_fail", album_id="0", is_shared=False,
+                    file_name="failed.txt", error_code="HTTP_502", error_message="temporary",
+                    attempts=1, item_json=json.dumps(f_fail),
+                )
+                self.assertFalse(book.has_drive_path_segments(tid_ret))
+
+                svc.enqueue_task(tid_ret, mode="retry_failed", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target_ret / "failed.txt").read_bytes(), b"failed-bytes")
+                self.assertEqual(book.count_failed(tid_ret), 0)
+                self.assertTrue(book.has_drive_path_segments(tid_ret))
+                self.assertTrue(bool(book.get_drive_local_reconcile_token(tid_ret)))
+
+                assert_split_and_fast_path(svc, book, tid_ret, target_ret)
+
+                # --- Order C: pre-upgrade DB with already-initialized segments & unsplit shared paths ---
+                tid_upg, target_upg = seed_legacy_shared_task(svc, pool, aid, "mig_preinit", [])
+                # Initialize segments without reconcile mark and set user_version = 1 to simulate pre-fix DB.
+                book.reserve_drive_path_segments(
+                    tid_upg,
+                    [
+                        ("0", "d_docs", "docs", "Docs"),
+                        ("d_docs", "f_note_a", "note.txt", "note.txt"),
+                        ("d_docs", "f_note_b", "note.txt", "Note (f_note_b).txt"),
+                    ],
+                )
+                with book._lock:
+                    book._conn.execute("PRAGMA user_version = 1")
+                    book._conn.commit()
+                self.assertEqual(book.get_drive_local_reconcile_token(tid_upg), "")
+                book.close()
+                svc._ledgers.pop(aid, None)
+
+                reopened = svc._get_ledger(aid)
+                with reopened._lock:
+                    ver = int(reopened._conn.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(ver, 2)
+                self.assertTrue(bool(reopened.get_drive_local_reconcile_token(tid_upg)))
+
+                assert_split_and_fast_path(svc, reopened, tid_upg, target_upg)
+            finally:
+                svc.close()
+
     def _make_text_e2ee_payload(self, plaintext: str, app_key_bytes: bytes, app_key_ver: int = 100) -> tuple[str, dict[str, Any]]:
         import zlib
 
@@ -6647,7 +8339,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data_dir.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             client = _NoteClient()
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_note_shared"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
@@ -6882,6 +8574,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeNoteClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_note"
@@ -7172,6 +8865,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeContactClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_ct"
@@ -7394,6 +9088,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeSmsCallClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_sc"
@@ -7699,6 +9394,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 for aid in ("acct_a", "acct_b"):
@@ -8084,6 +9780,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_n2"
@@ -8308,6 +10005,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _CollClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_c5"
@@ -8647,6 +10345,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_sc2"
@@ -8752,7 +10451,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             (pool_mount / "u100" / "data").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool_mount, "u100", require_mount=False)
             svc = service.MiCloudBackupService(
-                root / "state", sandbox, start_scheduler=False, start_realtime=False
+                root / "state", sandbox, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_demo"
@@ -8870,6 +10570,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=_factory,  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_r4"
@@ -9110,7 +10811,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": []}}
                     return 404, {"code": 404}
 
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_sr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "sr4", "status": "ok"}
@@ -9277,7 +10978,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data_dir = pool / "u100" / "data"
             data_dir.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_nr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "nr4", "status": "ok"}
@@ -9386,7 +11087,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             pool = root / "pool0"
             (pool / "u100" / "data").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 self.assertEqual(svc.get_state()["runHistoryLimit"], 30)
                 for bad in (0, 20, 40, 200, "30", True, None):
@@ -9400,6 +11101,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._save_config_locked()
                 l1 = svc._get_ledger("acct_a1")
                 l2 = svc._get_ledger("acct_a2")
+                self.assertEqual(int(l1._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+                self.assertEqual(int(l2._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 base_ts = 1700000000
                 for idx in range(60):
                     aid = "acct_a1" if idx % 2 == 0 else "acct_a2"
@@ -9457,8 +11160,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
             # Persistence across service reload
-            svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
+                self.assertEqual(int(svc2._get_ledger("acct_a1")._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(svc2.get_state()["runHistoryLimit"], 30)
                 self.assertEqual(len(svc2.get_state()["recentRuns"]), 30)
 
@@ -9479,6 +11183,734 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(len(runs_resp["runs"]), 30)
             finally:
                 svc2.close()
+
+    def test_gallery_save_prunes_and_retry_failed_filters_scope_and_private_album(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            def _make_entry(iid: str, group_id: str, fname: str, mtype: str = "image", mime: str = "image/jpeg") -> dict[str, Any]:
+                payload = f"payload-{iid}".encode("utf-8")
+                sha = hashlib.sha1(payload).hexdigest()
+                return {
+                    "item": {
+                        "id": iid,
+                        "groupId": group_id,
+                        "type": mtype,
+                        "mimeType": mime,
+                        "fileName": fname,
+                        "size": len(payload),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [payload],
+                    "storage": {"kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(payload)}]}},
+                }
+
+            media_store = {
+                "keep_img": _make_entry("keep_img", "1", "keep.jpg"),
+                "keep_fail": _make_entry("keep_fail", "1", "keep_fail.jpg"),
+                "drop_album": _make_entry("drop_album", "2", "drop_album.jpg"),
+                "drop_shared": _make_entry("drop_shared", "sh_2", "drop_shared.jpg"),
+                "drop_video": _make_entry("drop_video", "1", "drop_video.mp4", mtype="video", mime="video/mp4"),
+                "drop_priv": _make_entry("drop_priv", "1000", "secret.jpg"),
+            }
+            client_holder: dict[str, _FakeMiCloudClient] = {}
+
+            class _ScopedGalleryClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list":
+                        if q.get("isShared", ["false"])[0] == "true":
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "albums": [{"albumId": "sh_1", "name": "共享一"}, {"albumId": "sh_2", "name": "共享二"}],
+                                    "isLastPage": True,
+                                },
+                            }
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [
+                                    {"albumId": "1", "name": "相机", "mediaCount": 3},
+                                    {"albumId": "2", "name": "截图", "mediaCount": 1},
+                                    {"albumId": "1000", "name": "私密相册", "mediaCount": 1},
+                                ],
+                                "isLastPage": True,
+                            },
+                        }
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            def _factory(s: dict[str, Any], cb: Any):
+                c = _ScopedGalleryClient(s, cb, app_key_b64, media_store)
+                c.fail_always.add("keep_fail")
+                client_holder["c"] = c
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "g_scope",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "selectedSharedAlbumIds": ["sh_1", "sh_2"],
+                    "includePrivateAlbum": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivRoot",
+                    "privateFolderName": "vault",
+                    "privateAlbumConfirmed": True,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                # Simulate an already-synced local file that must not be deleted on save pruning.
+                synced_local = pool_mount / "u10001" / "data" / "MiGallery" / "截图" / "existing.jpg"
+                synced_local.parent.mkdir(parents=True, exist_ok=True)
+                synced_local.write_bytes(b"already-synced")
+                svc._tasks[tid]["targetDirPendingEmptyCheck"] = False
+
+                book = svc._get_ledger(aid)
+
+                def _seed_failures(include_keep: bool = True) -> None:
+                    rows = [
+                        ("drop_album", "2", False, media_store["drop_album"]["item"]),
+                        ("drop_shared", "sh_2", True, media_store["drop_shared"]["item"]),
+                        ("drop_video", "1", False, media_store["drop_video"]["item"]),
+                        ("drop_priv", "1000", False, media_store["drop_priv"]["item"]),
+                    ]
+                    if include_keep:
+                        rows.append(("keep_img", "1", False, media_store["keep_img"]["item"]))
+                    for iid, alb, shared, item in rows:
+                        book.record_failed_item(
+                            task_id=tid,
+                            item_id=iid,
+                            album_id=alb,
+                            is_shared=shared,
+                            file_name=item["fileName"],
+                            error_code="DOWNLOAD_FAILED",
+                            error_message="transient",
+                            attempts=1,
+                            item_json=json.dumps(item, ensure_ascii=False),
+                        )
+
+                _seed_failures(include_keep=True)
+                # Add a pending_conflict row (in excluded album "2") and a REBUILD_LOCAL_RETAINED row; both must be preserved.
+                book.record_rebuild_conflict(
+                    task_id=tid,
+                    item_id="conflict_in_drop_album",
+                    album_id="2",
+                    is_shared=False,
+                    file_name="conflict.jpg",
+                    rel_path="截图/conflict.jpg",
+                    error_code="REBUILD_CONFLICT",
+                    error_message="conflict",
+                    item_json=json.dumps({"id": "conflict_in_drop_album", "fileName": "conflict.jpg"}),
+                    cloud_sha1="a" * 40,
+                )
+                book.record_failed_item(
+                    task_id=tid,
+                    item_id="retained_local",
+                    album_id="2",
+                    is_shared=False,
+                    file_name="retained.jpg",
+                    error_code="REBUILD_LOCAL_RETAINED",
+                    error_message="retained",
+                    attempts=0,
+                    item_json="{}",
+                )
+
+                # Narrow scope on save: drop album "2", drop shared "sh_2", image-only, disable private album.
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_scope",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1"],
+                    "selectedSharedAlbumIds": ["sh_1"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "image",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                remaining_after_save = {r["itemId"] for r in svc.list_failed_items(tid)["items"]}
+                self.assertEqual(remaining_after_save, {"keep_img", "conflict_in_drop_album", "retained_local"})
+                self.assertTrue(synced_local.is_file(), "pruning failures must not delete synced local files")
+
+                # Re-inject residual stale out-of-scope rows (simulating rows present before retry_failed).
+                _seed_failures(include_keep=False)
+                # Remove retained_local temporarily so we can verify clean "succeeded" on keep_img.
+                book.remove_failed_item(tid, "retained_local")
+
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+
+                c = client_holder["c"]
+                self.assertEqual(c.storage_calls, ["keep_img"])
+                runs = svc.list_runs(task_id=tid, limit=1)
+                self.assertEqual(runs[0]["status"], "succeeded")
+                self.assertEqual(runs[0]["downloadedCount"], 1)
+                self.assertEqual(runs[0]["skippedCount"], 0)
+                self.assertEqual(runs[0]["failedCount"], 0)
+                self.assertEqual({r["itemId"] for r in svc.list_failed_items(tid)["items"]}, {"conflict_in_drop_album"})
+
+                # Verify status when only stale out-of-scope rows + 1 failing in-scope row exist -> "failed" (not "partial").
+                c.storage_calls.clear()
+                _seed_failures(include_keep=False)
+                book.record_failed_item(
+                    task_id=tid,
+                    item_id="keep_fail",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="keep_fail.jpg",
+                    error_code="DOWNLOAD_FAILED",
+                    error_message="transient",
+                    attempts=1,
+                    item_json=json.dumps(media_store["keep_fail"]["item"], ensure_ascii=False),
+                )
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(set(c.storage_calls), {"keep_fail"})
+                runs = svc.list_runs(task_id=tid, limit=1)
+                self.assertEqual(runs[0]["status"], "failed")
+                self.assertEqual(runs[0]["downloadedCount"], 0)
+                self.assertEqual(runs[0]["skippedCount"], 0)
+                self.assertEqual(runs[0]["failedCount"], 1)
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"keep_fail", "conflict_in_drop_album"},
+                )
+
+                # Verify status when ONLY stale out-of-scope rows exist -> "succeeded" with zero counts.
+                book.remove_failed_item(tid, "keep_fail")
+                _seed_failures(include_keep=False)
+                c.storage_calls.clear()
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(c.storage_calls, [])
+                runs = svc.list_runs(task_id=tid, limit=1)
+                self.assertEqual(runs[0]["status"], "succeeded")
+                self.assertEqual(runs[0]["downloadedCount"], 0)
+                self.assertEqual(runs[0]["skippedCount"], 0)
+                self.assertEqual(runs[0]["failedCount"], 0)
+                self.assertEqual({r["itemId"] for r in svc.list_failed_items(tid)["items"]}, {"conflict_in_drop_album"})
+            finally:
+                svc.close()
+
+    def test_recorder_save_prunes_and_retry_failed_filters_categories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+
+            rec_bytes = b"recorder-audio-bytes"
+            rec_sha = hashlib.sha1(rec_bytes).hexdigest()
+            call_bytes = b"call-audio-bytes"
+            call_sha = hashlib.sha1(call_bytes).hexdigest()
+            requested_ids: list[str] = []
+
+            class _FakeRecClient:
+                def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                    self.session = session
+
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if "/sfs/ns/recorder/file/rec_keep/block/storage" in path:
+                        requested_ids.append("rec_keep")
+                        return 200, {
+                            "code": 0,
+                            "data": {"kss": {"blocks": [{"sha1": rec_sha, "size": len(rec_bytes), "urls": ["https://example.invalid/rec_keep"]}]}},
+                        }
+                    if "/sfs/ns/recorder/file/rec_call/block/storage" in path:
+                        requested_ids.append("rec_call")
+                        return 200, {
+                            "code": 0,
+                            "data": {"kss": {"blocks": [{"sha1": call_sha, "size": len(call_bytes), "urls": ["https://example.invalid/rec_call"]}]}},
+                        }
+                    raise AssertionError(f"unexpected path: {path}")
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    import io
+
+                    return io.BytesIO(rec_bytes if url.endswith("/rec_keep") else call_bytes)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_FakeRecClient,  # type: ignore[arg-type]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = "acct_rec_scope"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "RecTest", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task({
+                    "name": "r_scope",
+                    "accountId": aid,
+                    "taskType": "recorder",
+                    "targetDir": "/nas/pool0/u10001/data/MiRec",
+                    "selectedCategories": ["recorder", "phonecall"],
+                    "dirPreset": "category_ym",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                book = svc._get_ledger(aid)
+                rec_keep_item = {
+                    "id": "rec_keep",
+                    "category": "recorder",
+                    "fileName": "voice.m4a",
+                    "mimeType": "audio/mp4",
+                    "size": len(rec_bytes),
+                    "sha1": rec_sha,
+                    "recordedAtMs": 1700000000000,
+                }
+                rec_call_item = {
+                    "id": "rec_call",
+                    "category": "phonecall",
+                    "fileName": "call.m4a",
+                    "mimeType": "audio/mp4",
+                    "size": len(call_bytes),
+                    "sha1": call_sha,
+                    "recordedAtMs": 1700000000000,
+                }
+                for item in (rec_keep_item, rec_call_item):
+                    book.record_failed_item(
+                        task_id=tid,
+                        item_id=item["id"],
+                        album_id=item["category"],
+                        is_shared=False,
+                        file_name=item["fileName"],
+                        error_code="DOWNLOAD_FAILED",
+                        error_message="transient",
+                        attempts=1,
+                        item_json=json.dumps(item, ensure_ascii=False),
+                    )
+                book.record_rebuild_conflict(
+                    task_id=tid,
+                    item_id="rec_conflict",
+                    album_id="phonecall",
+                    is_shared=False,
+                    file_name="conflict.m4a",
+                    rel_path="通话录音/conflict.m4a",
+                    error_code="REBUILD_CONFLICT",
+                    error_message="conflict",
+                    item_json=json.dumps({"id": "rec_conflict", "category": "phonecall", "fileName": "conflict.m4a"}),
+                    cloud_sha1="b" * 40,
+                )
+
+                # Narrow to recorder only -> phonecall ordinary failure must be pruned immediately.
+                svc.save_task({
+                    "id": tid,
+                    "name": "r_scope",
+                    "accountId": aid,
+                    "taskType": "recorder",
+                    "targetDir": "/nas/pool0/u10001/data/MiRec",
+                    "selectedCategories": ["recorder"],
+                    "dirPreset": "category_ym",
+                    "schedule": "manual",
+                })
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"rec_keep", "rec_conflict"},
+                )
+
+                # Re-inject stale phonecall failure and run retry_failed.
+                book.record_failed_item(
+                    task_id=tid,
+                    item_id="rec_call",
+                    album_id="phonecall",
+                    is_shared=False,
+                    file_name="call.m4a",
+                    error_code="DOWNLOAD_FAILED",
+                    error_message="stale",
+                    attempts=1,
+                    item_json=json.dumps(rec_call_item, ensure_ascii=False),
+                )
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+
+                self.assertEqual(requested_ids, ["rec_keep"])
+                runs = svc.list_runs(task_id=tid, limit=1)
+                self.assertEqual(runs[0]["status"], "succeeded")
+                self.assertEqual(runs[0]["downloadedCount"], 1)
+                self.assertEqual(runs[0]["skippedCount"], 0)
+                self.assertEqual(runs[0]["failedCount"], 0)
+                self.assertEqual({r["itemId"] for r in svc.list_failed_items(tid)["items"]}, {"rec_conflict"})
+            finally:
+                svc.close()
+
+    def test_drive_save_prunes_and_retry_failed_filters_scope_and_preserves_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            keep_bytes = b"drive-keep-bytes"
+            keep_sha = hashlib.sha1(keep_bytes).hexdigest()
+            drop_bytes = b"drive-drop-bytes"
+            drop_sha = hashlib.sha1(drop_bytes).hexdigest()
+            root_bytes = b"drive-root-bytes"
+            root_sha = hashlib.sha1(root_bytes).hexdigest()
+            downloaded_ids: list[str] = []
+
+            class _FakeDriveScopeClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if "/drive/v2/user/files/download" in path:
+                        for fid, sha in (("f_keep", keep_sha), ("f_drop", drop_sha), ("f_root", root_sha)):
+                            if fid in path:
+                                downloaded_ids.append(fid)
+                                return 200, {
+                                    "code": 0,
+                                    "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{fid}"]}]}}]},
+                                }
+                    raise AssertionError(f"unexpected path: {path}")
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    import io
+
+                    if url.endswith("/f_keep"):
+                        return io.BytesIO(keep_bytes)
+                    if url.endswith("/f_drop"):
+                        return io.BytesIO(drop_bytes)
+                    return io.BytesIO(root_bytes)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeDriveScopeClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = "acct_drv_scope"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "DrvTest", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task({
+                    "name": "d_scope",
+                    "accountId": aid,
+                    "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/MiDrive",
+                    "driveScope": "all",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                book = svc._get_ledger(aid)
+                nodes = [
+                    {"id": "d_keep", "parentId": "0", "type": "folder", "name": "保留", "status": "normal", "privacyStatus": "NORMAL"},
+                    {"id": "d_drop", "parentId": "0", "type": "folder", "name": "排除", "status": "normal", "privacyStatus": "NORMAL"},
+                    {"id": "f_keep", "parentId": "d_keep", "type": "file", "name": "keep.txt", "size": len(keep_bytes), "sha1": keep_sha, "status": "normal", "privacyStatus": "NORMAL"},
+                    {"id": "f_drop", "parentId": "d_drop", "type": "file", "name": "drop.txt", "size": len(drop_bytes), "sha1": drop_sha, "status": "normal", "privacyStatus": "NORMAL"},
+                    {"id": "f_root", "parentId": "0", "type": "file", "name": "root.txt", "size": len(root_bytes), "sha1": root_sha, "status": "normal", "privacyStatus": "NORMAL"},
+                    {"id": "unknown_parent_file", "parentId": "absent_parent", "type": "file", "name": "orphan.txt", "size": 3, "sha1": hashlib.sha1(b"123").hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                ]
+                book.upsert_drive_nodes(tid, nodes)
+
+                def _seed_drive_failures(include_keep: bool = True, include_orphans: bool = True) -> None:
+                    ids = ["f_drop", "f_root"]
+                    if include_keep:
+                        ids.append("f_keep")
+                    if include_orphans:
+                        ids.extend(["unknown", "unknown_parent_file"])
+                    for fid in ids:
+                        book.record_failed_item(
+                            task_id=tid,
+                            item_id=fid,
+                            album_id="0",
+                            is_shared=False,
+                            file_name=f"{fid}.txt",
+                            error_code="DOWNLOAD_FAILED",
+                            error_message="transient",
+                            attempts=1,
+                            item_json=json.dumps({"id": fid}),
+                        )
+
+                _seed_drive_failures(include_keep=True, include_orphans=True)
+                book.record_rebuild_conflict(
+                    task_id=tid,
+                    item_id="drv_conflict",
+                    album_id="0",
+                    is_shared=False,
+                    file_name="conflict.txt",
+                    rel_path="排除/conflict.txt",
+                    error_code="REBUILD_CONFLICT",
+                    error_message="conflict",
+                    item_json=json.dumps({"id": "drv_conflict"}),
+                    cloud_sha1="c" * 40,
+                )
+
+                # Narrow to selected folder d_keep only (exclude d_drop and root files).
+                svc.save_task({
+                    "id": tid,
+                    "name": "d_scope",
+                    "accountId": aid,
+                    "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/MiDrive",
+                    "driveScope": "selected",
+                    "selectedDriveFolderIds": ["d_keep"],
+                    "includeDriveRootFiles": False,
+                    "schedule": "manual",
+                })
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"f_keep", "unknown", "unknown_parent_file", "drv_conflict"},
+                )
+
+                # Re-inject stale out-of-scope f_drop and f_root failures and run retry_failed.
+                _seed_drive_failures(include_keep=False, include_orphans=False)
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+
+                self.assertEqual(downloaded_ids, ["f_keep"])
+                runs = svc.list_runs(task_id=tid, limit=1)
+                self.assertEqual(runs[0]["status"], "succeeded")
+                self.assertEqual(runs[0]["downloadedCount"], 1)
+                self.assertEqual(runs[0]["failedCount"], 0)
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"unknown", "unknown_parent_file", "drv_conflict"},
+                )
+            finally:
+                svc.close()
+
+    def test_gallery_recheck_album_and_private_recovers_pruned_failures_incrementally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            def _make_entry(iid: str, group_id: str, fname: str) -> dict[str, Any]:
+                payload = f"payload-{iid}".encode("utf-8")
+                sha = hashlib.sha1(payload).hexdigest()
+                return {
+                    "item": {
+                        "id": iid,
+                        "groupId": group_id,
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": fname,
+                        "size": len(payload),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [payload],
+                    "storage": {"kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(payload)}]}},
+                }
+
+            media_store = {
+                "p1_ok": _make_entry("p1_ok", "1", "cam.jpg"),
+                "p2_ok": _make_entry("p2_ok", "2", "shot_ok.jpg"),
+                "p2_fail": _make_entry("p2_fail", "2", "shot_fail.jpg"),
+                "priv_fail": _make_entry("priv_fail", "1000", "vault_fail.jpg"),
+            }
+            album_tags = {"1": "5", "2": "7", "1000": "9"}
+            gallery_requests: list[tuple[str, str]] = []
+            client_holder: dict[str, _FakeMiCloudClient] = {}
+
+            class _IncrementalGalleryClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list":
+                        if q.get("isShared", ["false"])[0] == "true":
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [
+                                    {"albumId": "1", "name": "相机", "mediaCount": 1},
+                                    {"albumId": "2", "name": "截图", "mediaCount": 2},
+                                    {"albumId": "1000", "name": "私密相册", "mediaCount": 1},
+                                ],
+                                "isLastPage": True,
+                            },
+                        }
+                    if parsed.path == "/gallery/allitems":
+                        alb_id = q.get("groupId", ["1"])[0]
+                        sync_tag = q.get("tag", ["0"])[0]
+                        gallery_requests.append((alb_id, sync_tag))
+                        next_tag = album_tags.get(alb_id, "1")
+                        if sync_tag != "0":
+                            # Incremental-only cloud stub: no new events after cursor advances.
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == alb_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            def _factory(s: dict[str, Any], cb: Any):
+                c = _IncrementalGalleryClient(s, cb, app_key_b64, media_store)
+                c.fail_always.update({"p2_fail", "priv_fail"})
+                client_holder["c"] = c
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivRoot",
+                    "privateFolderName": "vault",
+                    "privateHideDot": False,
+                    "privateAlbumConfirmed": True,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                # Step 1: Initial sync succeeds for p1_ok & p2_ok, fails for p2_fail & priv_fail,
+                # while cursors advance to 5 / 7 / 9.
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "7")
+                self.assertEqual(book.get_cursor(tid, "1000"), "9")
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"p2_fail", "priv_fail"},
+                )
+                p1_path = pool_mount / "u10001" / "data" / "MiGallery" / "相机" / "cam.jpg"
+                p2_ok_path = pool_mount / "u10001" / "data" / "MiGallery" / "屏幕截图" / "shot_ok.jpg"
+                p2_fail_path = pool_mount / "u10001" / "data" / "MiGallery" / "屏幕截图" / "shot_fail.jpg"
+                priv_fail_path = pool_mount / "u10001" / "data" / "PrivRoot" / "vault" / "vault_fail.jpg"
+                self.assertTrue(p1_path.is_file())
+                self.assertTrue(p2_ok_path.is_file())
+                self.assertFalse(p2_fail_path.exists())
+                self.assertFalse(priv_fail_path.exists())
+
+                # Step 2: Uncheck album "2" and disable private album.
+                # Failures are pruned and only excluded albums' cursors are invalidated; album "1" stays at 5.
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "0")
+                self.assertEqual(book.get_cursor(tid, "1000"), "0")
+                self.assertTrue(p2_ok_path.is_file(), "synced files must remain untouched")
+
+                # Step 3: Restore download condition, re-check album "2" and private album, and run normal sync.
+                c = client_holder["c"]
+                c.fail_always.clear()
+                c.storage_calls.clear()
+                gallery_requests.clear()
+
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivRoot",
+                    "privateFolderName": "vault",
+                    "privateHideDot": False,
+                    "privateAlbumConfirmed": True,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                # Unchanged album "1" stays incremental (tag=5), re-enabled "2" and "1000" enumerate from tag=0.
+                self.assertIn(("1", "5"), gallery_requests)
+                self.assertIn(("2", "0"), gallery_requests)
+                self.assertIn(("1000", "0"), gallery_requests)
+                self.assertNotIn(("1", "0"), gallery_requests)
+                # Previously failed items are recovered without re-downloading already-synced items.
+                self.assertEqual(set(c.storage_calls), {"p2_fail", "priv_fail"})
+                self.assertTrue(p2_fail_path.is_file())
+                self.assertEqual(p2_fail_path.read_bytes(), b"payload-p2_fail")
+                self.assertTrue(priv_fail_path.is_file())
+                self.assertEqual(priv_fail_path.read_bytes(), b"payload-priv_fail")
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                run = svc.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(run["status"], "succeeded")
+                self.assertEqual(run["downloadedCount"], 2)
+                self.assertEqual(run["skippedCount"], 1)
+                self.assertEqual(run["failedCount"], 0)
+
+                # Step 4: Even when an unchecked album had no pruned failure (cursor stayed at "7"),
+                # re-checking it resets only that newly added album's cursor while preserving album "1".
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "7")
+
+                re_added = svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertTrue(re_added["cursorReset"])
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "0")
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":

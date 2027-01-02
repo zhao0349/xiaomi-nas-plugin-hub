@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import tempfile
@@ -17,7 +18,6 @@ import urllib.request
 import uuid
 from collections import namedtuple
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -39,7 +39,7 @@ from hub.services.download_service import (
     validate_engine_image_ref,
     validate_rfc1918_bridge_cidr,
 )
-from tests._helpers import start_test_server
+from tests._helpers import MockHTTPRequest, MockHTTPResponse, MockHTTPServer, start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -115,6 +115,7 @@ def _fake_container_command(argv, containers):
 class StubDownloadDriver:
     def __init__(self) -> None:
         self.added: list[tuple[str, Path, str]] = []
+        self.added_torrents: list[tuple[bytes, str, Path, str]] = []
         self.actions: list[tuple[str, str]] = []
         self.limits: list[tuple[int, int]] = []
         self.tasks_by_gid: dict[str, tuple[Path, str]] = {}
@@ -123,6 +124,12 @@ class StubDownloadDriver:
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         self.added.append((uri, host_save_dir, task_name))
         gid = f"gid-{len(self.added)}"
+        self.tasks_by_gid[gid] = (host_save_dir, task_name)
+        return gid
+
+    def add_torrent(self, torrent_bytes: bytes, filename: str, host_save_dir: Path, task_name: str) -> str:
+        self.added_torrents.append((torrent_bytes, filename, host_save_dir, task_name))
+        gid = f"tgid-{len(self.added_torrents)}"
         self.tasks_by_gid[gid] = (host_save_dir, task_name)
         return gid
 
@@ -142,6 +149,19 @@ class StubDownloadDriver:
 
 
 class DownloadBackendTest(unittest.TestCase):
+    def _make_backend(self, **kwargs: Any) -> DownloadBackend:
+        # Only the dedicated notification test supplies an active reporter.
+        provider_id = str(kwargs.get("provider_id") or "motrix")
+        owner_label = "qBittorrent" if provider_id == "qbittorrent" else "Motrix"
+        reporter = kwargs.get("notification_reporter")
+        if reporter is None:
+            reporter = HubNotificationReporter(provider_id, owner_label, enabled=False)
+            kwargs["notification_reporter"] = reporter
+        self.addCleanup(reporter.close, 2.0)
+        backend = DownloadBackend(**kwargs)
+        self.addCleanup(backend.close)
+        return backend
+
     def test_motrix_rpc_port_and_cli_collision_guard(self) -> None:
         self.assertEqual(getattr(build_default_download_driver("motrix"), "api_url"), "http://127.0.0.1:8080")
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,7 +175,7 @@ class DownloadBackendTest(unittest.TestCase):
                 root = Path(tmp)
                 pool_mount = root / "nas" / "pool0"
                 pool_mount.mkdir(parents=True, exist_ok=True)
-                backend = DownloadBackend(provider_id=provider_id, state_dir=root / "dl-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver())
+                backend = self._make_backend(provider_id=provider_id, state_dir=root / "dl-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver())
                 ui_dir = root / "dl-ui"
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -238,6 +258,7 @@ class DownloadBackendTest(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+                    backend.close()
 
     def test_real_motrix_and_qbittorrent_rpc_auth_correlation_and_rejection_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,7 +273,7 @@ class DownloadBackendTest(unittest.TestCase):
 
             with self.subTest("unreachable_driver_fails_closed"):
                 with self.assertRaises(SecurityBoundaryError) as ctx_down:
-                    DownloadBackend(provider_id="motrix", state_dir=root / "u-mx", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.3)).create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self._make_backend(provider_id="motrix", state_dir=root / "u-mx", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.3)).create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
                 self.assertEqual(ctx_down.exception.code, "ENGINE_UNAVAILABLE")
 
             motrix_calls: list[tuple[str, str, list[Any]]] = []
@@ -286,14 +307,23 @@ class DownloadBackendTest(unittest.TestCase):
                         h_q = (qs.get("hashes") or [""])[0]
                         if tag_q and tag_q in qb_state["tag_to_hash"]:
                             rows = [{"hash": qb_state["tag_to_hash"][tag_q], "tags": tag_q}]
-                        elif h_q == "3200" * 10:
-                            rows = [{"hash": h_q, "progress": 1.0, "amount_left": 0, "size": shard_count, "save_path": str(big_save), "state": "uploading"}]
-                        elif h_q == "beef" * 10:
-                            rows = [{"hash": h_q, "progress": 1.0, "amount_left": 0, "size": 12, "total_size": 1012, "save_path": str(sel_save), "state": qb_state["selective_state"]}]
-                        elif h_q == "cccc" * 10:
-                            rows = [{"hash": h_q, "name": "Delayed.iso", "tags": qb_state["tags"][-1] if qb_state["tags"] else "", "progress": 0.25, "size": 1000, "amount_left": 750, "state": "downloading"}]
-                        elif h_q == "bbbb" * 10:
-                            rows = [{"hash": h_q, "name": "Fedora.torrent", "tags": qb_state["tags"][0] if qb_state["tags"] else "", "progress": 0.5, "size": 1000, "amount_left": 500, "state": "downloading"}]
+                        elif h_q:
+                            rows = []
+                            for h_part in h_q.split("|"):
+                                if h_part == "3200" * 10:
+                                    rows.append({"hash": h_part, "progress": 1.0, "amount_left": 0, "size": shard_count, "save_path": str(big_save), "state": "uploading"})
+                                elif h_part == "beef" * 10:
+                                    rows.append({"hash": h_part, "progress": 1.0, "amount_left": 0, "size": 12, "total_size": 1012, "save_path": str(sel_save), "state": qb_state["selective_state"]})
+                                elif h_part == "cccc" * 10:
+                                    rows.append({"hash": h_part, "name": "Delayed.iso", "tags": qb_state["tags"][-1] if qb_state["tags"] else "", "progress": 0.25, "size": 1000, "amount_left": 750, "state": "downloading"})
+                                elif h_part == "bbbb" * 10:
+                                    rows.append({"hash": h_part, "name": "Fedora.torrent", "tags": qb_state["tags"][0] if qb_state["tags"] else "", "progress": 0.5, "size": 1000, "amount_left": 500, "state": "downloading"})
+                            if not rows and "|" not in h_q:
+                                rows = (
+                                    [{"hash": "aaaa" * 10, "name": "Foreign.iso", "tags": "ext"}]
+                                    if qb_state["polls"] == 1
+                                    else [{"hash": "aaaa" * 10, "name": "Foreign.iso", "tags": "ext"}, {"hash": "bbbb" * 10, "name": "Fedora.torrent", "tags": qb_state["tags"][0]}]
+                                )
                         elif len(qb_state["tags"]) >= 2 and tag_q == qb_state["tags"][1]:
                             rows = (
                                 [{"hash": "cccc" * 10, "name": "Delayed.iso", "tags": tag_q, "progress": 0.25, "size": 1000, "amount_left": 750, "state": "downloading"}]
@@ -394,7 +424,7 @@ class DownloadBackendTest(unittest.TestCase):
 
                 with self.subTest("motrix_rpc_lifecycle_auth_and_error_modes"):
                     mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
-                    mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, driver=mx_drv)
+                    mx = self._make_backend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, driver=mx_drv)
                     t_mx = mx.create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
                     mx.mutate_task(task_id=t_mx["id"], action="pause")
                     motrix_tasks["mtx-1"].update(status="error", downloadSpeed=1024)
@@ -412,7 +442,7 @@ class DownloadBackendTest(unittest.TestCase):
 
                     bad_tok = root / "bad.tok"; atomic_write_private_bytes(bad_tok, b"wrong")
                     with self.assertRaises(SecurityBoundaryError) as ctx_auth:
-                        DownloadBackend(provider_id="motrix", state_dir=root / "mx-b", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=bad_tok)).create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                        self._make_backend(provider_id="motrix", state_dir=root / "mx-b", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=bad_tok)).create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
                     self.assertEqual(ctx_auth.exception.code, "ENGINE_RPC_ERROR")
                     for fail_m in ("invalid_source", "http_500"):
                         mx_mode[0] = fail_m
@@ -429,7 +459,7 @@ class DownloadBackendTest(unittest.TestCase):
                         mock.patch.object(z_drv, "add_uri", return_value="mtx-z"),
                         mock.patch.object(z_drv, "_call_query", side_effect=lambda ch, _a: {"id": "mtx-z", "kind": "torrent", "status": "completed", "transitionPhase": "idle", "saveDir": str(z_save), "totalBytes": 8, "downloadedBytes": 8} if ch == "query:getTaskDetail" else [{"path": "pkg/payload.bin", "size": 8, "completedBytes": 8, "selected": True}, {"path": "pkg/EMPTY", "size": 0, "completedBytes": 0, "selected": True}]),
                     ):
-                        bz = DownloadBackend(provider_id="motrix", state_dir=root / "mx-z", pool_mount=pool_mount, driver=z_drv)
+                        bz = self._make_backend(provider_id="motrix", state_dir=root / "mx-z", pool_mount=pool_mount, driver=z_drv)
                         tz = bz.create_task(source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233&dn=Z", save_path="/nas/pool0/u10001/data/MediaLibrary/ZeroPack")
                         (z_save / "pkg" / "payload.bin").write_bytes(b"8BYTES!!")
                         with self.assertRaises(SecurityBoundaryError) as ctx_z:
@@ -449,7 +479,7 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(ctx_lg.exception.code, "ENGINE_RPC_ERROR")
 
                     qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=3, poll_interval_sec=0.01)
-                    qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-real", pool_mount=pool_mount, driver=qb_drv)
+                    qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-real", pool_mount=pool_mount, driver=qb_drv)
                     qb.create_task(source_uri="https://releases.example.com/Fedora-41.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
                     self.assertEqual(qb._state["tasks"][0]["engineGid"], "bbbb" * 10)
 
@@ -522,7 +552,7 @@ class DownloadBackendTest(unittest.TestCase):
             media_host = pool_mount / "u10001" / "data" / "MediaBox"
             (media_host / "sub").mkdir(parents=True)
             drv = WipeOnDelDriver()
-            b = DownloadBackend(provider_id="motrix", state_dir=root / "dl-guard", pool_mount=pool_mount, driver=drv)
+            b = self._make_backend(provider_id="motrix", state_dir=root / "dl-guard", pool_mount=pool_mount, driver=drv)
 
             with self.subTest("preexisting_stale_file_and_manifest_guards"):
                 stale_f = media_host / "SameName.iso"
@@ -575,9 +605,8 @@ class DownloadBackendTest(unittest.TestCase):
             save = pool / "u10001/data/downloads"
             save.mkdir(parents=True)
             driver = StubDownloadDriver()
-            backend = DownloadBackend(provider_id="qbittorrent", state_dir=Path(td) / "state",
+            backend = self._make_backend(provider_id="qbittorrent", state_dir=Path(td) / "state",
                                       pool_mount=pool, driver=driver)
-            self.addCleanup(backend.close)
             def add(name):
                 return backend.create_task(source_uri=f"https://93.184.216.34/{name}.torrent",
                                            save_path="/nas/pool0/u10001/data/downloads")["id"]
@@ -606,9 +635,8 @@ class DownloadBackendTest(unittest.TestCase):
             save = pool / "u10001/data/files"
             save.mkdir(parents=True)
             driver = StubDownloadDriver()
-            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state",
+            backend = self._make_backend(provider_id="motrix", state_dir=Path(tmp) / "state",
                                       pool_mount=pool, driver=driver)
-            self.addCleanup(backend.close)
             task = backend.create_task(source_uri="https://93.184.216.34/test.bin",
                                        save_path="/nas/pool0/u10001/data/files")
             gid = backend._state["tasks"][0]["engineGid"]
@@ -692,8 +720,7 @@ class DownloadBackendTest(unittest.TestCase):
             save = pool / "u10001/data/files"
             save.mkdir(parents=True)
             drv = FollowingDriver()
-            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
-            self.addCleanup(backend.close)
+            backend = self._make_backend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
             task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1" * 40 + "&dn=show",
                                        save_path="/nas/pool0/u10001/data/files")
             payload = save / "show.bin"
@@ -735,8 +762,7 @@ class DownloadBackendTest(unittest.TestCase):
                         self.late = False
 
             drv = Driver()
-            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool, driver=drv)
-            self.addCleanup(backend.close)
+            backend = self._make_backend(provider_id="motrix", state_dir=root / "state", pool_mount=pool, driver=drv)
             task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1"*40 + "&dn=show",
                                        save_path="/nas/pool0/u10001/data/files")
             payload = save / "show.bin"
@@ -771,8 +797,7 @@ class DownloadBackendTest(unittest.TestCase):
             save = pool / "u10001/data/files"
             save.mkdir(parents=True)
             drv = Driver()
-            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
-            self.addCleanup(backend.close)
+            backend = self._make_backend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
             task = backend.create_task(source_uri=f"magnet:?xt=urn:btih:{ih}&dn=show",
                                        save_path="/nas/pool0/u10001/data/files")
             # A preceding lookup can fail before reconcile reaches a stale watcher.
@@ -825,9 +850,8 @@ class DownloadBackendTest(unittest.TestCase):
                         raise OSError("simulated missing engine response")
 
                 drv.apply_action = act
-                backend = DownloadBackend(provider_id="motrix" if watch else "qbittorrent",
+                backend = self._make_backend(provider_id="motrix" if watch else "qbittorrent",
                     state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv, wall_clock=lambda: clock[0])
-                self.addCleanup(backend.close)
                 payload = save / "show"
                 payload.write_bytes(b"still writing")
                 drv.completion_by_gid["busy"] = {"status":"downloading", "files":[
@@ -859,8 +883,7 @@ class DownloadBackendTest(unittest.TestCase):
             save.mkdir(parents=True)
             driver = StubDownloadDriver()
             kwargs = {"provider_id": "qbittorrent", "state_dir": root / "state", "pool_mount": pool, "driver": driver}
-            backend = DownloadBackend(**kwargs)
-            self.addCleanup(backend.close)
+            backend = self._make_backend(**kwargs)
             task = backend.create_task(source_uri="https://93.184.216.34/show",
                                        save_path="/nas/pool0/u10001/data/files")
             gid = backend._state["tasks"][0]["engineGid"]
@@ -889,8 +912,7 @@ class DownloadBackendTest(unittest.TestCase):
                 os.utime(elsewhere, ns=(before.st_atime_ns, before.st_mtime_ns))
             (offline / late.relative_to(pool)).write_bytes(b"new")
             offline.rename(pool)
-            after_restart = DownloadBackend(**kwargs)
-            self.addCleanup(after_restart.close)
+            after_restart = self._make_backend(**kwargs)
             self.assertEqual(keep.read_bytes(), b"new")
             self.assertFalse(remove.exists())
             self.assertEqual(sidecar.read_bytes(), b"new")
@@ -909,7 +931,7 @@ class DownloadBackendTest(unittest.TestCase):
             (pool_mount / "u10001" / "data" / "MediaBox" / "sub").mkdir(parents=True)
             hex_h = "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
             b32_h = base64.b32encode(bytes.fromhex(hex_h)).decode("ascii")
-            b_ded = DownloadBackend(provider_id="qbittorrent", state_dir=root / "dl-dedup", pool_mount=pool_mount, driver=SameHashDrv())
+            b_ded = self._make_backend(provider_id="qbittorrent", state_dir=root / "dl-dedup", pool_mount=pool_mount, driver=SameHashDrv())
             b_ded.create_task(source_uri=f"magnet:?xt=urn:btih:{hex_h}&dn=First.iso", save_path="/nas/pool0/u10001/data/MediaBox")
             for dup_u in (f"magnet:?xt=urn:btih:{hex_h}&dn=Copy2", f"magnet:?xt=urn:btih:{b32_h}&dn=B32", "https://93.184.216.34/same.torrent"):
                 with self.assertRaises(SecurityBoundaryError) as ctx_d:
@@ -921,7 +943,7 @@ class DownloadBackendTest(unittest.TestCase):
             root = Path(tmp)
             unmounted_stub = root / "unmounted-pool0"
             unmounted_stub.mkdir()
-            b_unm = DownloadBackend(provider_id="motrix", state_dir=root / "unm-st", pool_mount=unmounted_stub, driver=StubDownloadDriver(), require_pool_mount=True, mount_checker=lambda _p: False)
+            b_unm = self._make_backend(provider_id="motrix", state_dir=root / "unm-st", pool_mount=unmounted_stub, driver=StubDownloadDriver(), require_pool_mount=True, mount_checker=lambda _p: False)
             self.assertFalse(b_unm.get_status()["poolReady"])
             with self.assertRaises(SecurityBoundaryError) as ctx_unm:
                 b_unm.create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
@@ -935,7 +957,7 @@ class DownloadBackendTest(unittest.TestCase):
             (media_dir / "shards").mkdir(parents=True)
             snap_st = root / "snap-st"
             drv = StubDownloadDriver()
-            b1 = DownloadBackend(provider_id="qbittorrent", state_dir=snap_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
+            b1 = self._make_backend(provider_id="qbittorrent", state_dir=snap_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             t1 = b1.create_task(source_uri="https://93.184.216.34/rel-1.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
             self.assertTrue((snap_st / "snapshots" / f"{t1['id']}.json").is_file())
             self.assertLess((snap_st / "qbittorrent-state.json").stat().st_size, 32 * 1024)
@@ -1001,7 +1023,7 @@ class DownloadBackendTest(unittest.TestCase):
             (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             p_drv, now_c = PendDrv(), [1_800_000_000.0]
             def open_backend():
-                return DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount,
+                return self._make_backend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount,
                                        driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True,
                                        reconcile_poll_sec=0.03)
 
@@ -1013,7 +1035,6 @@ class DownloadBackendTest(unittest.TestCase):
 
             target = "/nas/pool0/u10001/data/MediaLibrary"
             b_reap = open_backend()
-            self.addCleanup(b_reap.close)
             first = b_reap.create_task(source_uri="https://93.184.216.34/partial.torrent", save_path=target)
             b_reap.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
             marker = b_reap.cleanup_manifests_dir / f"{first['id']}.json"
@@ -1046,7 +1067,7 @@ class DownloadBackendTest(unittest.TestCase):
             off_dir = pool_mount / "u10001" / "data" / "OffPack"
             (off_dir / "shards").mkdir(parents=True)
             drv = StubDownloadDriver()
-            b_off = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
+            b_off = self._make_backend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             t_off = b_off.create_task(source_uri="https://93.184.216.34/big-pack", save_path="/nas/pool0/u10001/data/OffPack")
             files_off = [{"path": str(off_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
             files_off[0].update(size=32, completedBytes=1)
@@ -1061,7 +1082,7 @@ class DownloadBackendTest(unittest.TestCase):
             # No identity could be captured offline, even for an incomplete file.
             (pool_away / "u10001/data/OffPack/shards/part-0000.bin").write_bytes(b"replacement")
             pool_away.rename(pool_mount)
-            b_rem = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
+            b_rem = self._make_backend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             self.assertEqual(b_rem._state["pendingFileCleanup"], [])
             self.assertEqual((off_dir / "shards" / "part-0001.bin").read_bytes(), b"m")
             self.assertEqual((off_dir / "shards" / "part-0000.bin").read_bytes(), b"replacement")
@@ -1116,8 +1137,8 @@ class DownloadBackendTest(unittest.TestCase):
                 return 0, "", ""
 
             mx_cfg, qb_cfg, qb_state = root / "mx-cfg", root / "qb-cfg", root / "qb-st"
-            mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
-            qb = DownloadBackend(provider_id="qbittorrent", state_dir=qb_state, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
+            mx = self._make_backend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
+            qb = self._make_backend(provider_id="qbittorrent", state_dir=qb_state, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
             try:
                 with self.subTest("space_gate_and_motrix_qbittorrent_deploy_credentials"):
                     with self.assertRaises(SecurityBoundaryError) as ctx_sp:
@@ -1267,10 +1288,9 @@ class DownloadBackendTest(unittest.TestCase):
                 if argv[1] == "run" and fault[0] == "stdout_notice":
                     return result[0], "notice from wrapper\n" + result[1], result[2]
                 return result if result is not None else (0, "ok", "")
-            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool,
+            backend = self._make_backend(provider_id="motrix", state_dir=root / "state", pool_mount=pool,
                                       driver=StubDownloadDriver(), engine_config_dir=root / "config",
                                       data_partition_probe_path=root, cmd_runner=runner)
-            self.addCleanup(backend.close)
             with mock.patch.object(backend, "_probe_data_partition_space", return_value={"available":True, "sufficient":True}):
                 fault[0] = "exited"
                 with self.assertRaises(SecurityBoundaryError):
@@ -1355,7 +1375,7 @@ class DownloadBackendTest(unittest.TestCase):
                 return 0, "", ""
 
             qb_st = root / "qb-st"
-            qb = DownloadBackend(
+            qb = self._make_backend(
                 provider_id="qbittorrent",
                 state_dir=qb_st,
                 pool_mount=pool_mount,
@@ -1446,7 +1466,7 @@ class DownloadBackendTest(unittest.TestCase):
                 },
                 mode=0o600,
             )
-            qb_rec = DownloadBackend(provider_id="qbittorrent", state_dir=rec_st, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), cmd_runner=fake_cmd)
+            qb_rec = self._make_backend(provider_id="qbittorrent", state_dir=rec_st, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), cmd_runner=fake_cmd)
             try:
                 ops = qb_rec.list_engine_operations()
                 self.assertEqual(len(ops), 1)
@@ -1504,8 +1524,8 @@ class DownloadBackendTest(unittest.TestCase):
             }
             (mx_cfg / "settings.json").write_text(json.dumps(original_mx_settings), encoding="utf-8")
 
-            qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
-            mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
+            qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
+            mx = self._make_backend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
             try:
                 # Read-only status detects legacy containers without stopping/recreating them
                 cmd_log.clear()
@@ -1564,78 +1584,60 @@ class DownloadBackendTest(unittest.TestCase):
             rpc_actions: list[tuple[str, Any]] = []
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _bt_rpc(req: MockHTTPRequest) -> Any:
+                if req.headers.get("Authorization") != "Bearer mx-op-tok":
+                    return (401, {"error": "unauthorized"})
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    rpc_actions.append((ch, args[0] if args else None))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "magnet" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "status": "downloading",
+                            "transitionPhase": "following" if btih else "idle",
+                            "totalBytes": 0 if btih else 1024,
+                            "downloadedBytes": 0,
+                            "downloadSpeed": 0,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
-                        return self._send(401, b'{"error":"unauthorized"}')
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        rpc_actions.append((ch, args[0] if args else None))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mtx-{seq[0]}"
-                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
-                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
-                            btih = dl_mod._extract_btih_hex(uri) or ""
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "magnet" if btih else "direct",
-                                "kind": "bt" if btih else "direct",
-                                "infoHash": btih,
-                                "saveDir": sp["saveDir"],
-                                "status": "downloading",
-                                "transitionPhase": "following" if btih else "idle",
-                                "totalBytes": 0 if btih else 1024,
-                                "downloadedBytes": 0,
-                                "downloadSpeed": 0,
-                            }
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            srv = MockHTTPServer({("POST", "/rpc/command/*"): _bt_rpc, ("POST", "/rpc/query/*"): _bt_rpc}).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
             now = [1000]
             mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
-            mx = DownloadBackend(
+            mx = self._make_backend(
                 provider_id="motrix",
                 state_dir=root / "mx-st",
                 pool_mount=pool_mount,
                 driver=mx_drv,
                 wall_clock=lambda: now[0],
             )
-            self.addCleanup(mx.close)
 
             with self.subTest("direct_delete_removes_split_bt_task_and_partial_files"):
                 btih1 = "aa11" * 10
@@ -1795,76 +1797,58 @@ class DownloadBackendTest(unittest.TestCase):
             motrix_files: dict[str, list[dict[str, Any]]] = {}
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _http_rpc(req: MockHTTPRequest) -> Any:
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mx-http-{seq[0]}"
+                        dedup_name = f"file ({seq[0]}).iso"
+                        dedup_disk = Path(sp["saveDir"]) / f"{dedup_name}.motrix"
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "direct",
+                            "kind": "direct",
+                            "saveDir": sp["saveDir"],
+                            "diskPath": str(dedup_disk),
+                            "finalName": dedup_name,
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 4096,
+                            "downloadedBytes": 0,
+                            "downloadSpeed": 0,
+                        }
+                        # Motrix strips `.motrix` in query:getTaskFiles display paths.
+                        motrix_files[tid] = [
+                            {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
+                        ]
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mx-http-{seq[0]}"
-                            dedup_name = f"file ({seq[0]}).iso"
-                            dedup_disk = Path(sp["saveDir"]) / f"{dedup_name}.motrix"
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "direct",
-                                "kind": "direct",
-                                "saveDir": sp["saveDir"],
-                                "diskPath": str(dedup_disk),
-                                "finalName": dedup_name,
-                                "status": "downloading",
-                                "transitionPhase": "idle",
-                                "totalBytes": 4096,
-                                "downloadedBytes": 0,
-                                "downloadSpeed": 0,
-                            }
-                            # Motrix strips `.motrix` in query:getTaskFiles display paths.
-                            motrix_files[tid] = [
-                                {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
-                            ]
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
-            mx = DownloadBackend(
+            srv = MockHTTPServer({("POST", "/rpc/command/*"): _http_rpc, ("POST", "/rpc/query/*"): _http_rpc}).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
+            mx = self._make_backend(
                 provider_id="motrix",
                 state_dir=root / "mx-http",
                 pool_mount=pool_mount,
                 driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file),
             )
-            self.addCleanup(mx.close)
 
             temp_motrix = media_dir / "file (1).iso.motrix"
             temp_aria2 = media_dir / "file (1).iso.motrix.aria2"
@@ -1915,112 +1899,89 @@ class DownloadBackendTest(unittest.TestCase):
                 "deleted_hashes": [],
             }
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _qb_async_info(req: MockHTTPRequest) -> Any:
+                tag_q = req.query_first("tag")
+                h_q = req.query_first("hashes")
+                if tag_q:
+                    return [r for h, r in qb_state["torrents"].items()
+                            if h in qb_state["ready"] and tag_q == r.get("tags")]
+                if h_q:
+                    requested = [p.lower() for p in h_q.split("|") if p]
+                    if qb_state.get("unreachable_hash") in requested:
+                        req.handler.close_connection = True
+                        return None
+                    return [
+                        qb_state["torrents"][h_norm]
+                        for h_norm in requested
+                        if h_norm not in (qb_state["pending"] - qb_state["ready"]) and h_norm in qb_state["torrents"]
+                    ]
+                return list(qb_state["torrents"].values())
 
-                def _send(self, st: int, body: bytes, ctype: str = "application/json") -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def _qb_async_add(req: MockHTTPRequest) -> Any:
+                form = req.form()
+                urls = (form.get("urls") or [""])[0]
+                tag = (form.get("tags") or [""])[0]
+                pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
+                if pending:
+                    qb_state["torrents"][pending] = {
+                        "hash": pending,
+                        "name": "AsyncMagnet",
+                        "tags": tag,
+                        "progress": 0.0,
+                        "size": 1000,
+                        "amount_left": 1000,
+                        "save_path": str(media_dir),
+                        "state": "metaDL",
+                    }
+                    return (202, {
+                        "success_count": 0,
+                        "failure_count": 0,
+                        "pending_count": 1,
+                        "added_torrent_ids": [],
+                    })
+                return {
+                    "success_count": 1,
+                    "failure_count": 0,
+                    "pending_count": 0,
+                    "added_torrent_ids": [multi_btih],
+                }
 
-                def do_GET(self) -> None:
-                    parsed = urllib.parse.urlparse(self.path)
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    if parsed.path == "/api/v2/torrents/info":
-                        tag_q = (qs.get("tag") or [""])[0]
-                        h_q = (qs.get("hashes") or [""])[0]
-                        if tag_q:
-                            rows = [r for h, r in qb_state["torrents"].items()
-                                    if h in qb_state["ready"] and tag_q == r.get("tags")]
-                            return self._send(200, json.dumps(rows).encode("utf-8"))
-                        if h_q:
-                            h_norm = h_q.lower()
-                            if qb_state.get("unreachable_hash") == h_norm:
-                                self.close_connection = True
-                                return
-                            if h_norm in qb_state["pending"] - qb_state["ready"]:
-                                return self._send(200, b"[]")
-                            row = qb_state["torrents"].get(h_norm)
-                            return self._send(200, json.dumps([row] if row else []).encode("utf-8"))
-                        return self._send(200, json.dumps(list(qb_state["torrents"].values())).encode("utf-8"))
-                    if parsed.path == "/api/v2/torrents/files":
-                        h = (qs.get("hash") or [""])[0].lower()
-                        return self._send(200, json.dumps(qb_state["files"].get(h, [])).encode("utf-8"))
-                    self._send(404, b"")
+            def _qb_async_stop(req: MockHTTPRequest) -> Any:
+                for h in (req.form().get("hashes") or [""])[0].split("|"):
+                    if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
+                        qb_state["torrents"][h]["state"] = "stoppedDL"
+                        if "at_stop" in qb_state:
+                            qb_state["files"][h] = qb_state.pop("at_stop")
+                        if qb_state.pop("complete_at_stop", False):
+                            qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
+                        if qb_state.get("disconnect_after_stop"):
+                            qb_state["unreachable_hash"] = h
+                return MockHTTPResponse(200, b"Ok.", content_type="text/plain")
 
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    form = urllib.parse.parse_qs(raw_body.decode("utf-8"))
-                    if raw_p == "/api/v2/torrents/add":
-                        urls = (form.get("urls") or [""])[0]
-                        tag = (form.get("tags") or [""])[0]
-                        pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
-                        if pending:
-                            qb_state["torrents"][pending] = {
-                                "hash": pending,
-                                "name": "AsyncMagnet",
-                                "tags": tag,
-                                "progress": 0.0,
-                                "size": 1000,
-                                "amount_left": 1000,
-                                "save_path": str(media_dir),
-                                "state": "metaDL",
-                            }
-                            return self._send(
-                                202,
-                                json.dumps({
-                                    "success_count": 0,
-                                    "failure_count": 0,
-                                    "pending_count": 1,
-                                    "added_torrent_ids": [],
-                                }).encode("utf-8"),
-                            )
-                        return self._send(
-                            200,
-                            json.dumps({
-                                "success_count": 1,
-                                "failure_count": 0,
-                                "pending_count": 0,
-                                "added_torrent_ids": [multi_btih],
-                            }).encode("utf-8"),
-                        )
-                    if raw_p == "/api/v2/torrents/stop":
-                        for h in (form.get("hashes") or [""])[0].split("|"):
-                            if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
-                                qb_state["torrents"][h]["state"] = "stoppedDL"
-                                if "at_stop" in qb_state:
-                                    qb_state["files"][h] = qb_state.pop("at_stop")
-                                if qb_state.pop("complete_at_stop", False):
-                                    qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
-                                if qb_state.get("disconnect_after_stop"):
-                                    qb_state["unreachable_hash"] = h
-                        return self._send(200, b"Ok.", "text/plain")
-                    if raw_p == "/api/v2/torrents/delete":
-                        if qb_state.get("refuse_delete"):
-                            return self._send(503, b"busy")
-                        for h in (form.get("hashes") or [""])[0].split("|"):
-                            if h:
-                                qb_state["deleted_hashes"].append(h)
-                                qb_state["torrents"].pop(h.lower(), None)
-                                if qb_state.pop("lose_delete_ack", False):
-                                    qb_state["unreachable_hash"] = h
-                                    self.close_connection = True
-                                    return
-                        return self._send(200, b"Ok.", "text/plain")
-                    self._send(404, b"")
+            def _qb_async_delete(req: MockHTTPRequest) -> Any:
+                if qb_state.get("refuse_delete"):
+                    return (503, b"busy")
+                for h in (req.form().get("hashes") or [""])[0].split("|"):
+                    if h:
+                        qb_state["deleted_hashes"].append(h)
+                        qb_state["torrents"].pop(h.lower(), None)
+                        if qb_state.pop("lose_delete_ack", False):
+                            qb_state["unreachable_hash"] = h
+                            req.handler.close_connection = True
+                            return None
+                return MockHTTPResponse(200, b"Ok.", content_type="text/plain")
 
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            srv = MockHTTPServer({
+                ("GET", "/api/v2/torrents/info"): _qb_async_info,
+                ("GET", "/api/v2/torrents/files"): lambda req: qb_state["files"].get(req.query_first("hash").lower(), []),
+                ("POST", "/api/v2/torrents/add"): _qb_async_add,
+                ("POST", "/api/v2/torrents/stop"): _qb_async_stop,
+                ("POST", "/api/v2/torrents/delete"): _qb_async_delete,
+            }).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
             qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=1, poll_interval_sec=0.0)
-            qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
-            self.addCleanup(qb.close)
+            qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
 
             with self.subTest("async_magnet_returns_pending_tag_and_cancels_after_arrival"):
                 t_async = qb.create_task(
@@ -2145,8 +2106,7 @@ class DownloadBackendTest(unittest.TestCase):
                 qb_state["honor_stop"] = True
                 qb_state["disconnect_after_stop"] = True
                 qb.close()
-                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
-                self.addCleanup(qb.close)
+                qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
                 self.assertEqual(qb_state["torrents"][async_btih]["state"], "stoppedDL")
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "metaDL")
                 self.assertFalse(qb_state["deleted_hashes"])
@@ -2169,8 +2129,7 @@ class DownloadBackendTest(unittest.TestCase):
                 (media_dir / "later-sidecar.!qB").write_bytes(b"new")
                 qb_state["refuse_delete"] = False
                 qb.close()
-                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
-                self.addCleanup(qb.close)
+                qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
                 self.assertEqual(qb_state["deleted_hashes"], [async_btih])
                 self.assertEqual([(media_dir / "changed").read_bytes(), sidecar.read_bytes(),
                                   (media_dir / "later-sidecar.!qB").read_bytes()], [b"later", b"later", b"new"])
@@ -2214,9 +2173,8 @@ class DownloadBackendTest(unittest.TestCase):
                         qb.close()
                     del qb_state["unreachable_hash"]
                     if restart:
-                        qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st",
+                        qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st",
                                              pool_mount=pool_mount, driver=qb_drv)
-                        self.addCleanup(qb.close)
                     else:
                         qb.get_status()
                     self.assertFalse(qb._state["cancelledPending"])
@@ -2310,8 +2268,7 @@ class DownloadBackendTest(unittest.TestCase):
                     qb.get_status()
                 self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
                 qb.close()
-                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
-                self.addCleanup(qb.close)
+                qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
                 self.assertNotIn(async_btih, qb_state["torrents"])
                 self.assertEqual(part.read_bytes(), b"first")
 
@@ -2399,76 +2356,58 @@ class DownloadBackendTest(unittest.TestCase):
             motrix_files: dict[str, list[dict[str, Any]]] = {}
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _orphan_rpc(req: MockHTTPRequest) -> Any:
+                if req.headers.get("Authorization") != "Bearer mx-op-tok":
+                    return (401, {"error": "unauthorized"})
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-tracked-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "bt" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "finalName": "ActivePack",
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 2048,
+                            "downloadedBytes": 256,
+                            "downloadSpeed": 64,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            eng_srv = MockHTTPServer({("POST", "/rpc/command/*"): _orphan_rpc, ("POST", "/rpc/query/*"): _orphan_rpc}).start()
+            self.addCleanup(eng_srv.stop)
+            eng_url = eng_srv.url
 
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
-                        return self._send(401, b'{"error":"unauthorized"}')
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mtx-tracked-{seq[0]}"
-                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
-                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
-                            btih = dl_mod._extract_btih_hex(uri) or ""
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "bt" if btih else "direct",
-                                "kind": "bt" if btih else "direct",
-                                "infoHash": btih,
-                                "saveDir": sp["saveDir"],
-                                "finalName": "ActivePack",
-                                "status": "downloading",
-                                "transitionPhase": "idle",
-                                "totalBytes": 2048,
-                                "downloadedBytes": 256,
-                                "downloadSpeed": 64,
-                            }
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(eng_srv)
-            self.addCleanup(eng_srv.server_close)
-            self.addCleanup(eng_srv.shutdown)
-            eng_url = f"http://127.0.0.1:{eng_srv.server_address[1]}"
-
-            mx = DownloadBackend(
+            mx = self._make_backend(
                 provider_id="motrix",
                 state_dir=root / "mx-orphan-st",
                 pool_mount=pool_mount,
                 driver=MotrixServerRpcDriver(api_url=eng_url, operator_token_file=tok_file),
             )
-            self.addCleanup(mx.close)
 
             ui_dir = root / "mx-ui"
             ui_dir.mkdir(parents=True)
@@ -2623,13 +2562,12 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(any(c.get("pendingGid") == watch_gid for c in mx._state.get("cancelledPending") or []))
 
             # qBittorrent backend without list_engine_tasks reports empty orphanTasks
-            qb = DownloadBackend(
+            qb = self._make_backend(
                 provider_id="qbittorrent",
                 state_dir=root / "qb-st",
                 pool_mount=pool_mount,
                 driver=StubDownloadDriver(),
             )
-            self.addCleanup(qb.close)
             self.assertEqual(qb.get_status()["orphanTasks"], [])
 
             # Task API rejects Windows-illegal or case-conflicting new destination segments
@@ -2698,8 +2636,7 @@ class DownloadBackendTest(unittest.TestCase):
                 tcp_address=("127.0.0.1", port),
                 progress_min_interval_sec=0.0,
             )
-            self.addCleanup(rep.close, 2.0)
-            qb = DownloadBackend(
+            qb = self._make_backend(
                 provider_id="qbittorrent",
                 state_dir=state_dir,
                 pool_mount=pool_mount,
@@ -2707,7 +2644,6 @@ class DownloadBackendTest(unittest.TestCase):
                 notification_reporter=rep,
                 require_pool_ready=False,
             )
-            self.addCleanup(qb.close)
 
             self.assertTrue(rep.flush(timeout=2.0))
             boot = {i["id"]: i for i in center.list_visible()}
@@ -2730,6 +2666,1459 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(rep.flush(timeout=2.0))
             failed = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed[f"qbittorrent:op:{fail_op_id}"]["status"], "failed")
+
+    @staticmethod
+    def _make_valid_torrent(name: str = "ubuntu-24.04.iso") -> bytes:
+        ann = b"http://tracker.test/ann"
+        name_b = name.encode("utf-8")
+        info_dict = (
+            b"d6:lengthi1024e4:name"
+            + str(len(name_b)).encode("ascii")
+            + b":"
+            + name_b
+            + b"12:piece lengthi16384e6:pieces20:"
+            + (b"A" * 20)
+            + b"e"
+        )
+        return b"d8:announce" + str(len(ann)).encode("ascii") + b":" + ann + b"4:info" + info_dict + b"e"
+
+    def test_batch_uri_and_bulk_actions_and_partial_failures(self) -> None:
+        for provider_id in ("qbittorrent", "motrix"):
+            with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                pool_mount.mkdir(parents=True, exist_ok=True)
+                driver = StubDownloadDriver()
+                backend = self._make_backend(
+                    provider_id=provider_id,
+                    state_dir=root / "dl-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=driver,
+                )
+                ui_dir = root / "dl-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text(
+                    '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                    encoding="utf-8",
+                )
+                srv = DownloadHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    trusted_proxy=True,
+                )
+                start_test_server(srv)
+                try:
+                    base, _, post_h = _bootstrap_http_tokens(srv.server_address[1], provider_id)
+                    save_path = "/nas/pool0/u10001/data/Downloads"
+
+                    # Reject > 50 URIs
+                    too_many = [
+                        f"magnet:?xt=urn:btih:{i:040x}&dn=file-{i}.iso" for i in range(51)
+                    ]
+                    st_over, body_over = _http_req(
+                        f"{base}/api/tasks/batch",
+                        post_h,
+                        {"sourceUris": too_many, "savePath": save_path},
+                    )
+                    self.assertEqual(st_over, 400)
+                    self.assertEqual(body_over["errorCode"], "BATCH_LIMIT_EXCEEDED")
+
+                    # Partial failure: 2 valid magnets + 1 SSRF internal URI
+                    for gid in ("gid-1", "gid-2"):
+                        driver.completion_by_gid[gid] = {
+                            "engineCompleted": False,
+                            "status": "active",
+                            "totalBytes": 1000,
+                            "downloadedBytes": 100,
+                        }
+                    st_batch, body_batch = _http_req(
+                        f"{base}/api/tasks/batch",
+                        post_h,
+                        {
+                            "sourceUris": [
+                                "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=alpha.iso",
+                                "http://127.0.0.1:8080/internal-secret",
+                                "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=beta.iso",
+                            ],
+                            "savePath": save_path,
+                        },
+                    )
+                    self.assertEqual(st_batch, 200)
+                    self.assertEqual(body_batch["createdCount"], 2)
+                    self.assertEqual(body_batch["failedCount"], 1)
+                    self.assertEqual(len(body_batch["tasks"]), 2)
+                    self.assertFalse(body_batch["results"][1]["ok"])
+                    self.assertEqual(body_batch["results"][1]["errorCode"], "SSRF_INTERNAL_ADDRESS_DENIED")
+
+                    task_ids = [t["id"] for t in body_batch["tasks"]]
+                    # Bulk pause with one invalid ID -> partial success
+                    st_pause, body_pause = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": [*task_ids, "nonexistent-task"], "action": "pause"},
+                    )
+                    self.assertEqual(st_pause, 200)
+                    self.assertEqual(body_pause["succeededCount"], 2)
+                    self.assertEqual(body_pause["failedCount"], 1)
+                    self.assertTrue(all(t["status"] == "paused" for t in body_pause["tasks"]))
+
+                    # Bulk resume
+                    for gid in list(driver.tasks_by_gid):
+                        driver.completion_by_gid[gid]["status"] = "active"
+                    st_resume, body_resume = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": task_ids, "action": "resume"},
+                    )
+                    self.assertEqual(st_resume, 200)
+                    self.assertEqual(body_resume["succeededCount"], 2)
+                    self.assertEqual(body_resume["failedCount"], 0)
+                    self.assertTrue(all(t["status"] == "transferring" for t in body_resume["tasks"]))
+
+                    # Reject unsupported bulk action
+                    st_bad, _ = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": task_ids, "action": "delete"},
+                    )
+                    self.assertEqual(st_bad, 400)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    backend.close()
+
+    def test_torrent_upload_validation_and_drivers(self) -> None:
+        torrent_a = self._make_valid_torrent("debian-12.iso")
+        torrent_b = self._make_valid_torrent("alpine-3.20.iso")
+
+        # 1. Verify QbittorrentWebApiDriver multipart upload to /api/v2/torrents/add
+        qb_received: list[tuple[str, str, bytes]] = []
+
+        def _qb_post(req: MockHTTPRequest) -> bytes:
+            qb_received.append((req.raw_path, req.headers.get("Content-Type", ""), req.body))
+            return b"Ok."
+
+        with MockHTTPServer(fallback=_qb_post) as qb_srv:
+            qb_drv = QbittorrentWebApiDriver(
+                api_url=qb_srv.url,
+                poll_attempts=1,
+                poll_interval_sec=0.0,
+            )
+            info_hash, embedded = dl_mod._parse_torrent_metadata(torrent_a)
+            self.assertIsNotNone(info_hash)
+            self.assertEqual(embedded, "debian-12.iso")
+            gid = qb_drv.add_torrent(
+                torrent_a,
+                "debian-12.torrent",
+                Path("/tmp/dl"),
+                "debian-12.iso",
+                correlation_tag="xmhub-testtag",
+                info_hash=info_hash,
+            )
+            self.assertEqual(gid, info_hash)
+            self.assertEqual(len(qb_received), 1)
+            path, ctype, raw = qb_received[0]
+            self.assertEqual(path, "/api/v2/torrents/add")
+            self.assertIn("multipart/form-data; boundary=", ctype)
+            self.assertIn(b'name="torrents"; filename="debian-12.torrent"', raw)
+            self.assertIn(torrent_a, raw)
+            self.assertIn(b'name="tags"\r\n\r\nxmhub-testtag', raw)
+
+        # 2. Verify MotrixServerRpcDriver base64 BT payload creation
+        mx_received: list[dict[str, Any]] = []
+
+        def _mx_post(req: MockHTTPRequest) -> dict[str, Any]:
+            mx_received.append(req.json())
+            return {"outcome": "created", "taskId": "mx-bt-1"}
+
+        with MockHTTPServer(fallback=_mx_post) as mx_srv:
+            mx_drv = MotrixServerRpcDriver(api_url=mx_srv.url)
+            gid = mx_drv.add_torrent(torrent_b, "alpine.torrent", Path("/tmp/dl"), "alpine-3.20.iso")
+            self.assertEqual(gid, "mx-bt-1")
+            self.assertEqual(len(mx_received), 1)
+            req_arg = mx_received[0]["args"][0]
+            self.assertEqual(req_arg["type"], "bt")
+            self.assertEqual(req_arg["payload"]["kind"], "torrent")
+            self.assertEqual(base64.b64decode(req_arg["payload"]["torrentBase64"]), torrent_b)
+
+        # 3. End-to-end HTTP /api/tasks/torrent validation & partial failure
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            driver = StubDownloadDriver()
+            backend = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            ui_dir = root / "dl-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DownloadHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            try:
+                base, _, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
+                st, body = _http_req(
+                    f"{base}/api/tasks/torrent",
+                    post_h,
+                    {
+                        "savePath": "/nas/pool0/u10001/data/Downloads",
+                        "torrents": [
+                            {"filename": "debian-12.torrent", "contentBase64": base64.b64encode(torrent_a).decode("ascii")},
+                            {"filename": "corrupt.torrent", "contentBase64": base64.b64encode(b"not-bencode").decode("ascii")},
+                            {"filename": "dup-debian.torrent", "contentBase64": base64.b64encode(torrent_a).decode("ascii")},
+                        ],
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(body["createdCount"], 1)
+                self.assertEqual(body["failedCount"], 2)
+                self.assertEqual(body["tasks"][0]["name"], "debian-12.iso")
+                self.assertEqual(body["results"][1]["errorCode"], "INVALID_TORRENT_FILE")
+                self.assertEqual(body["results"][2]["errorCode"], "DUPLICATE_DOWNLOAD_TASK")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                backend.close()
+
+    def test_weekly_speed_schedule_transitions_and_restart_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            # Pick two deterministic local timestamps on Monday 02:00 and Monday 14:00
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))  # Monday 02:00 local
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))  # Monday 14:00 local
+            self.assertEqual(time.localtime(mon_alt_ts).tm_wday, 0)
+            self.assertEqual(time.localtime(mon_alt_ts).tm_hour, 2)
+            self.assertEqual(time.localtime(mon_def_ts).tm_hour, 14)
+
+            now_box = [mon_def_ts]
+            driver = StubDownloadDriver()
+            backend = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+                wall_clock=lambda: now_box[0],
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                # Out-of-bounds limits are rejected
+                with self.assertRaises(SecurityBoundaryError) as ctx_low:
+                    backend.update_speed_schedule(
+                        enabled=True,
+                        alt_download_limit_mib=2,
+                        alt_upload_limit_mib=5,
+                        windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                    )
+                self.assertEqual(ctx_low.exception.code, "LIMIT_OUT_OF_RANGE")
+
+                # Enable schedule while currently outside window (14:00) -> stays default (80, 20)
+                res = backend.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+                self.assertEqual(res["activeSpeedMode"], "default")
+                self.assertEqual(driver.limits[-1], (80, 20))
+
+                # Advance clock into alternative window (Monday 02:00) -> reconciler applies (25, 6)
+                now_box[0] = mon_alt_ts
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (25, 6) not in driver.limits:
+                    time.sleep(0.03)
+                self.assertEqual(driver.limits[-1], (25, 6))
+                status_alt = backend.get_status()
+                self.assertEqual(status_alt["activeSpeedMode"], "alternative")
+                self.assertEqual(status_alt["effectiveSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+
+                # Advance clock back out of window (Monday 14:00) -> reconciler restores (80, 20)
+                now_box[0] = mon_def_ts
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and driver.limits[-1] != (80, 20):
+                    time.sleep(0.03)
+                self.assertEqual(driver.limits[-1], (80, 20))
+            finally:
+                backend.close()
+
+            # Simulate service restart during alternative window (Monday 02:00) -> immediately reapplies (25, 6)
+            driver_restarted = StubDownloadDriver()
+            restarted = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver_restarted,
+                wall_clock=lambda: mon_alt_ts,
+                start_reconciler=False,
+            )
+            try:
+                self.assertEqual(driver_restarted.limits, [(25, 6)])
+                st_restart = restarted.get_status()
+                self.assertTrue(st_restart["speedSchedule"]["enabled"])
+                self.assertEqual(st_restart["activeSpeedMode"], "alternative")
+                self.assertEqual(st_restart["scheduledSpeedMode"], "alternative")
+                self.assertEqual(st_restart["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_restart["speedScheduleError"])
+            finally:
+                restarted.close()
+
+    def test_speed_schedule_boundary_apply_failure_reports_target_vs_confirmed(self) -> None:
+        class FlakyLimitDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_next = False
+
+            def apply_speed_limits(self, download_limit_mib: int, upload_limit_mib: int) -> None:
+                if self.fail_next:
+                    raise SecurityBoundaryError("ENGINE_RPC_ERROR", "engine unreachable", 502)
+                super().apply_speed_limits(download_limit_mib, upload_limit_mib)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))
+            now_box = [mon_def_ts]
+            driver = FlakyLimitDriver()
+            backend = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+                wall_clock=lambda: now_box[0],
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                res = backend.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+                self.assertEqual(res["activeSpeedMode"], "default")
+                self.assertEqual(res["speedScheduleSyncStatus"], "synced")
+
+                # Cross boundary into alternative window while engine rejects limit update
+                driver.fail_next = True
+                now_box[0] = mon_alt_ts
+                deadline = time.monotonic() + 2.0
+                st_err = backend.get_status()
+                while time.monotonic() < deadline and st_err["speedScheduleSyncStatus"] != "error":
+                    time.sleep(0.03)
+                    st_err = backend.get_status()
+                self.assertEqual(st_err["speedScheduleSyncStatus"], "error")
+                self.assertIn("engine unreachable", st_err["speedScheduleError"] or "")
+                # Confirmed engine state remains default (80, 20), NOT falsely claiming alternative!
+                self.assertEqual(st_err["activeSpeedMode"], "default")
+                self.assertEqual(st_err["effectiveSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+                # Planned target reflects the schedule window (25, 6)
+                self.assertEqual(st_err["scheduledSpeedMode"], "alternative")
+                self.assertEqual(st_err["scheduledSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+
+                # Once engine recovers, reconciler applies alternative limits and clears error
+                driver.fail_next = False
+                deadline = time.monotonic() + 2.0
+                st_ok = backend.get_status()
+                while time.monotonic() < deadline and st_ok["speedScheduleSyncStatus"] != "synced":
+                    time.sleep(0.03)
+                    st_ok = backend.get_status()
+                self.assertEqual(st_ok["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_ok["speedScheduleError"])
+                self.assertEqual(st_ok["activeSpeedMode"], "alternative")
+                self.assertEqual(st_ok["effectiveSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+            finally:
+                backend.close()
+
+    def test_speed_schedule_restart_first_apply_failure_reports_unknown_not_default(self) -> None:
+        class RestartFlakyDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.limits = [(25, 6)]
+                self.fail_apply = True
+
+            def apply_speed_limits(self, download_limit_mib: int, upload_limit_mib: int) -> None:
+                if self.fail_apply:
+                    raise SecurityBoundaryError("ENGINE_RPC_ERROR", "engine starting up", 502)
+                super().apply_speed_limits(download_limit_mib, upload_limit_mib)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))
+
+            # Persist an enabled schedule (default 80/20, alternative 25/6)
+            initial_driver = StubDownloadDriver()
+            initial = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=initial_driver,
+                wall_clock=lambda: mon_alt_ts,
+                start_reconciler=False,
+            )
+            try:
+                initial.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+            finally:
+                initial.close()
+
+            # Plugin restarts in default window while engine still holds old 25/6 and rejects first apply
+            restart_driver = RestartFlakyDriver()
+            restarted = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=restart_driver,
+                wall_clock=lambda: mon_def_ts,
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                st_err = restarted.get_status()
+                self.assertEqual(st_err["speedScheduleSyncStatus"], "error")
+                self.assertIn("engine starting up", st_err["speedScheduleError"] or "")
+                # Must NOT falsely report default 80/20 as engine-confirmed
+                self.assertEqual(st_err["activeSpeedMode"], "unknown")
+                self.assertIsNone(st_err["effectiveSpeedLimits"])
+                # Target still reflects the planned default window
+                self.assertEqual(st_err["scheduledSpeedMode"], "default")
+                self.assertEqual(st_err["scheduledSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+
+                # Once engine recovers, reconciler applies 80/20 and confirms it
+                restart_driver.fail_apply = False
+                deadline = time.monotonic() + 2.0
+                st_ok = restarted.get_status()
+                while time.monotonic() < deadline and st_ok["speedScheduleSyncStatus"] != "synced":
+                    time.sleep(0.03)
+                    st_ok = restarted.get_status()
+                self.assertEqual(st_ok["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_ok["speedScheduleError"])
+                self.assertEqual(st_ok["activeSpeedMode"], "default")
+                self.assertEqual(st_ok["effectiveSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+                self.assertEqual(restart_driver.limits[-1], (80, 20))
+            finally:
+                restarted.close()
+
+    def test_batch_reconciliation_rpc_counts_and_lazy_completion_for_30_tasks(self) -> None:
+        task_count = 30
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u10001" / "data"
+            qb_save = data_dir / "QbBatch"
+            mx_save = data_dir / "MxBatch"
+            qb_save.mkdir(parents=True)
+            mx_save.mkdir(parents=True)
+
+            # 1) qBittorrent batch reconciliation: 1 /torrents/info call + 0 /torrents/files for 30 active tasks
+            qb_hashes = [f"{i:040x}" for i in range(1, task_count + 1)]
+            qb_torrents: dict[str, dict[str, Any]] = {
+                h: {
+                    "hash": h,
+                    "name": f"file-{idx}.bin",
+                    "progress": 0.4,
+                    "size": 1000,
+                    "amount_left": 600,
+                    "dlspeed": 1024,
+                    "upspeed": 128,
+                    "state": "downloading",
+                    "save_path": str(qb_save),
+                }
+                for idx, h in enumerate(qb_hashes, start=1)
+            }
+            qb_files_map: dict[str, list[dict[str, Any]]] = {
+                h: [{"name": f"file-{idx}.bin", "size": 1000, "progress": 0.4, "priority": 1}]
+                for idx, h in enumerate(qb_hashes, start=1)
+            }
+            qb_rpc_counts = {"info": 0, "files": 0}
+            qb_delay_sec = 0.015
+
+            def _qb_batch_info(req: MockHTTPRequest) -> Any:
+                time.sleep(qb_delay_sec)
+                qb_rpc_counts["info"] += 1
+                h_q = req.query_first("hashes")
+                return [qb_torrents[p.lower()] for p in h_q.split("|") if p.lower() in qb_torrents]
+
+            def _qb_batch_files(req: MockHTTPRequest) -> Any:
+                time.sleep(qb_delay_sec)
+                qb_rpc_counts["files"] += 1
+                return qb_files_map.get(req.query_first("hash").lower(), [])
+
+            qb_srv = MockHTTPServer({
+                ("POST", "/*"): MockHTTPResponse(200, b"Ok.", content_type="application/json"),
+                ("GET", "/api/v2/torrents/info"): _qb_batch_info,
+                ("GET", "/api/v2/torrents/files"): _qb_batch_files,
+            }).start()
+            self.addCleanup(qb_srv.stop)
+
+            qb_drv = QbittorrentWebApiDriver(
+                api_url=qb_srv.url,
+                host_data_root=data_dir,
+                container_download_root=str(data_dir),
+            )
+            qb = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-batch-st",
+                pool_mount=pool_mount,
+                driver=qb_drv,
+                require_pool_ready=False,
+            )
+
+            with qb._lock:
+                for idx, h in enumerate(qb_hashes, start=1):
+                    qb._state["tasks"].append(
+                        {
+                            "id": f"qb-task-{idx:012x}",
+                            "engineGid": h,
+                            "name": f"file-{idx}.bin",
+                            "sourceUri": f"magnet:?xt=urn:btih:{h}&dn=file-{idx}.bin",
+                            "sizeText": "待解析",
+                            "expectedBytes": 0,
+                            "totalBytes": 0,
+                            "downloadedBytes": 0,
+                            "downloadedSizeText": "0 B",
+                            "createdAtNs": time.time_ns(),
+                            "preexistingTarget": None,
+                            "downloadSpeedText": "0 B/s",
+                            "uploadSpeedText": "0 B/s",
+                            "etaText": "",
+                            "percent": 0,
+                            "serverConfirmedCompleted": False,
+                            "status": "transferring",
+                            "category": "downloading",
+                            "engineStatus": "",
+                            "savePath": "/nas/pool0/u10001/data/QbBatch",
+                            "peersText": "",
+                        }
+                    )
+                qb._persist_locked()
+
+            t0 = time.monotonic()
+            st_qb = qb.get_status()
+            elapsed_qb = time.monotonic() - t0
+            self.assertEqual(qb_rpc_counts["info"], 1)
+            self.assertEqual(qb_rpc_counts["files"], 0)
+            self.assertEqual(st_qb["totalCount"], task_count)
+            self.assertTrue(all(t["percent"] == 40 and t["status"] == "transferring" for t in st_qb["tasks"]))
+            # 1 batch RPC @ 15ms vs 60 sequential RPCs (~900ms): must stay well below sequential waterfall
+            self.assertLess(elapsed_qb, 0.45)
+
+            # Promote 1 task to completion candidate with real file on disk, and 1 without file on disk
+            done_hash = qb_hashes[0]
+            confirming_hash = qb_hashes[1]
+            (qb_save / "file-1.bin").write_bytes(b"a" * 1000)
+            qb_torrents[done_hash].update(progress=1.0, amount_left=0, state="uploading", dlspeed=0)
+            qb_files_map[done_hash] = [{"name": "file-1.bin", "size": 1000, "progress": 1.0, "priority": 1}]
+            qb_torrents[confirming_hash].update(progress=1.0, amount_left=0, state="uploading", dlspeed=0)
+            qb_files_map[confirming_hash] = [{"name": "file-2.bin", "size": 1000, "progress": 1.0, "priority": 1}]
+            qb_rpc_counts["info"] = 0
+            qb_rpc_counts["files"] = 0
+
+            st_qb2 = qb.get_status()
+            self.assertEqual(qb_rpc_counts["info"], 1)
+            self.assertEqual(qb_rpc_counts["files"], 2)
+            by_name_qb = {t["name"]: t for t in st_qb2["tasks"]}
+            self.assertEqual(by_name_qb["file-1.bin"]["status"], "completed")
+            self.assertTrue(by_name_qb["file-1.bin"]["serverConfirmedCompleted"])
+            self.assertEqual(by_name_qb["file-2.bin"]["status"], "confirming")
+            self.assertFalse(by_name_qb["file-2.bin"]["serverConfirmedCompleted"])
+            self.assertEqual(by_name_qb["file-3.bin"]["status"], "transferring")
+
+            # 2) Motrix batch reconciliation: 1 query:listTasks RPC + 0 detail/files RPCs for 30 active tasks + orphan detection
+            mx_tasks_store: dict[str, dict[str, Any]] = {}
+            mx_files_store: dict[str, list[dict[str, Any]]] = {}
+            for idx in range(1, task_count + 1):
+                tid = f"mtx-{idx:03d}"
+                is_bt = idx <= 15
+                ih = f"{(100 + idx):040x}" if is_bt else ""
+                mx_tasks_store[tid] = {
+                    "id": tid,
+                    "type": "bt" if is_bt else "http",
+                    "kind": "bt" if is_bt else "direct",
+                    "status": "downloading",
+                    "transitionPhase": "idle",
+                    "infoHash": ih,
+                    "totalBytes": 2000,
+                    "downloadedBytes": 1000,
+                    "downloadSpeed": 2048,
+                    "uploadSpeed": 256,
+                    "saveDir": str(mx_save),
+                    "finalName": f"mx-{idx}.bin",
+                    "finalPath": str(mx_save / f"mx-{idx}.bin"),
+                }
+                mx_files_store[tid] = [
+                    {"path": f"mx-{idx}.bin", "size": 2000, "completedBytes": 1000, "selected": True}
+                ]
+            # Add an untracked orphan task in Motrix to confirm single-listTasks reuse for orphan detection
+            mx_tasks_store["mtx-orphan-1"] = {
+                "id": "mtx-orphan-1",
+                "type": "http",
+                "status": "downloading",
+                "totalBytes": 500,
+                "downloadedBytes": 100,
+                "downloadSpeed": 50,
+                "finalName": "stray.bin",
+            }
+            mx_rpc_counts = {"listTasks": 0, "getTaskDetail": 0, "getTaskFiles": 0}
+            mx_delay_sec = 0.015
+
+            def _mx_batch_post(req: MockHTTPRequest) -> Any:
+                time.sleep(mx_delay_sec)
+                channel = urllib.parse.unquote(req.raw_path.split("/", 3)[-1])
+                args = req.json().get("args") or []
+                if channel == "query:listTasks":
+                    mx_rpc_counts["listTasks"] += 1
+                    val: Any = list(mx_tasks_store.values())
+                elif channel == "query:getTaskDetail":
+                    mx_rpc_counts["getTaskDetail"] += 1
+                    val = mx_tasks_store.get(str(args[0])) if args else None
+                elif channel == "query:getTaskFiles":
+                    mx_rpc_counts["getTaskFiles"] += 1
+                    val = mx_files_store.get(str(args[0]), []) if args else []
+                else:
+                    val = {"ok": True}
+                return {"protocol": "motrix-rpc-v1", "ok": True, "value": val}
+
+            mx_srv = MockHTTPServer({("POST", "/*"): _mx_batch_post}).start()
+            self.addCleanup(mx_srv.stop)
+
+            mx_drv = MotrixServerRpcDriver(
+                api_url=mx_srv.url,
+                host_data_root=data_dir,
+                container_download_root=str(data_dir),
+            )
+            mx = self._make_backend(
+                provider_id="motrix",
+                state_dir=root / "mx-batch-st",
+                pool_mount=pool_mount,
+                driver=mx_drv,
+                require_pool_ready=False,
+            )
+
+            with mx._lock:
+                for idx in range(1, task_count + 1):
+                    tid = f"mtx-{idx:03d}"
+                    is_bt = idx <= 15
+                    ih = f"{(100 + idx):040x}"
+                    src = (
+                        f"magnet:?xt=urn:btih:{ih}&dn=mx-{idx}.bin"
+                        if is_bt
+                        else f"https://downloads.example.com/mx-{idx}.bin"
+                    )
+                    mx._state["tasks"].append(
+                        {
+                            "id": f"mx-task-{idx:012x}",
+                            "engineGid": tid,
+                            "name": f"mx-{idx}.bin",
+                            "sourceUri": src,
+                            "sizeText": "待解析",
+                            "expectedBytes": 0,
+                            "totalBytes": 0,
+                            "downloadedBytes": 0,
+                            "downloadedSizeText": "0 B",
+                            "createdAtNs": time.time_ns(),
+                            "preexistingTarget": None,
+                            "downloadSpeedText": "0 B/s",
+                            "uploadSpeedText": "0 B/s",
+                            "etaText": "",
+                            "percent": 0,
+                            "serverConfirmedCompleted": False,
+                            "status": "transferring",
+                            "category": "downloading",
+                            "engineStatus": "",
+                            "savePath": "/nas/pool0/u10001/data/MxBatch",
+                            "peersText": "",
+                        }
+                    )
+                mx._persist_locked()
+
+            t0_mx = time.monotonic()
+            st_mx = mx.get_status()
+            elapsed_mx = time.monotonic() - t0_mx
+            self.assertEqual(mx_rpc_counts["listTasks"], 1)
+            self.assertEqual(mx_rpc_counts["getTaskDetail"], 0)
+            self.assertEqual(mx_rpc_counts["getTaskFiles"], 0)
+            self.assertEqual(st_mx["totalCount"], task_count)
+            self.assertTrue(all(t["percent"] == 50 and t["status"] == "transferring" for t in st_mx["tasks"]))
+            self.assertEqual([o["engineTaskId"] for o in st_mx["orphanTasks"]], ["mtx-orphan-1"])
+            # 1 batch listTasks RPC @ 15ms vs 76+ sequential RPCs (>1.1s)
+            self.assertLess(elapsed_mx, 0.45)
+
+            # Promote 1 Motrix task to completed on engine + write payload on disk -> lazy detail+files fetch
+            (mx_save / "mx-1.bin").write_bytes(b"b" * 2000)
+            mx_tasks_store["mtx-001"].update(status="completed", downloadedBytes=2000, downloadSpeed=0)
+            mx_files_store["mtx-001"] = [
+                {"path": "mx-1.bin", "size": 2000, "completedBytes": 2000, "selected": True}
+            ]
+            mx_rpc_counts["listTasks"] = 0
+            mx_rpc_counts["getTaskDetail"] = 0
+            mx_rpc_counts["getTaskFiles"] = 0
+
+            st_mx2 = mx.get_status()
+            self.assertEqual(mx_rpc_counts["listTasks"], 1)
+            self.assertEqual(mx_rpc_counts["getTaskDetail"], 1)
+            self.assertEqual(mx_rpc_counts["getTaskFiles"], 1)
+            by_name_mx = {t["name"]: t for t in st_mx2["tasks"]}
+            self.assertEqual(by_name_mx["mx-1.bin"]["status"], "completed")
+            self.assertTrue(by_name_mx["mx-1.bin"]["serverConfirmedCompleted"])
+            self.assertEqual(by_name_mx["mx-2.bin"]["status"], "transferring")
+
+    def test_lock_free_get_status_allows_concurrent_mutations_and_prevents_stale_overwrite(self) -> None:
+        in_fetch = threading.Event()
+        allow_finish = threading.Event()
+        block_enabled = threading.Event()
+
+        class SlowBatchDriver(StubDownloadDriver):
+            def query_tasks_batch(self, engine_gids: list[str]) -> dict[str, dict[str, Any]]:
+                if block_enabled.is_set():
+                    in_fetch.set()
+                    allow_finish.wait(timeout=5.0)
+                return {
+                    gid: dict(self.completion_by_gid[gid])
+                    for gid in engine_gids
+                    if gid in self.completion_by_gid
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
+            drv = SlowBatchDriver()
+            backend = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "conc-st",
+                pool_mount=pool_mount,
+                driver=drv,
+                require_pool_ready=False,
+            )
+
+            t_del = backend.create_task(
+                source_uri="https://downloads.example.com/del.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            t_pause = backend.create_task(
+                source_uri="https://downloads.example.com/pause.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            t_resume = backend.create_task(
+                source_uri="https://downloads.example.com/resume.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            t_keep = backend.create_task(
+                source_uri="https://downloads.example.com/keep.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            # Pause t_resume first so we can concurrently resume it during in-flight fetch
+            backend.mutate_task(task_id=t_resume["id"], action="pause")
+
+            # Prepare stale snapshot responses that SlowBatchDriver will return after mutations happen
+            gid_by_id = {t["id"]: t["engineGid"] for t in backend._state["tasks"]}
+            drv.completion_by_gid[gid_by_id[t_del["id"]]] = {
+                "engineCompleted": False, "status": "downloading", "totalBytes": 1000, "downloadedBytes": 500, "downloadSpeed": 100, "uploadSpeed": 0, "files": [],
+            }
+            drv.completion_by_gid[gid_by_id[t_pause["id"]]] = {
+                "engineCompleted": False, "status": "downloading", "totalBytes": 1000, "downloadedBytes": 500, "downloadSpeed": 100, "uploadSpeed": 0, "files": [],
+            }
+            drv.completion_by_gid[gid_by_id[t_resume["id"]]] = {
+                "engineCompleted": False, "status": "pausedDL", "totalBytes": 1000, "downloadedBytes": 200, "downloadSpeed": 0, "uploadSpeed": 0, "files": [],
+            }
+            drv.completion_by_gid[gid_by_id[t_keep["id"]]] = {
+                "engineCompleted": False, "status": "downloading", "totalBytes": 1000, "downloadedBytes": 600, "downloadSpeed": 100, "uploadSpeed": 0, "files": [],
+            }
+            block_enabled.set()
+
+            status_box: dict[str, Any] = {}
+            status_err: list[BaseException] = []
+
+            def _run_poll() -> None:
+                try:
+                    status_box["res"] = backend.get_status()
+                except BaseException as exc:
+                    status_err.append(exc)
+
+            poll_thread = threading.Thread(target=_run_poll, daemon=True)
+            poll_thread.start()
+            try:
+                self.assertTrue(in_fetch.wait(timeout=2.0), "get_status did not enter batch driver fetch")
+
+                # Concurrent speed-limit update and task mutations MUST complete while get_status is blocked in I/O
+                t0 = time.monotonic()
+                limits = backend.update_speed_limits(download_limit_mib=120, upload_limit_mib=25)
+                self.assertEqual(limits, {"downloadLimitMib": 120, "uploadLimitMib": 25})
+                backend.mutate_task(task_id=t_del["id"], action="delete")
+                backend.mutate_task(task_id=t_pause["id"], action="pause")
+                backend.mutate_task(task_id=t_resume["id"], action="resume")
+                self.assertLess(time.monotonic() - t0, 1.0, "Concurrent mutations blocked behind slow status RPC")
+            finally:
+                allow_finish.set()
+                poll_thread.join(timeout=3.0)
+            self.assertFalse(poll_thread.is_alive())
+            self.assertEqual(status_err, [])
+
+            final_tasks = {t["id"]: t for t in status_box["res"]["tasks"]}
+            # Deleted task must NOT be resurrected
+            self.assertNotIn(t_del["id"], final_tasks)
+            # Paused task must NOT be overwritten by stale downloading snapshot
+            self.assertEqual(final_tasks[t_pause["id"]]["status"], "paused")
+            self.assertEqual(final_tasks[t_pause["id"]]["category"], "stopped")
+            # Resumed task must NOT be overwritten by stale paused snapshot
+            self.assertEqual(final_tasks[t_resume["id"]]["status"], "transferring")
+            self.assertEqual(final_tasks[t_resume["id"]]["category"], "downloading")
+            # Unmodified task MUST receive the merged batch progress update
+            self.assertEqual(final_tasks[t_keep["id"]]["percent"], 60)
+            self.assertEqual(final_tasks[t_keep["id"]]["status"], "transferring")
+
+    def test_concurrent_get_status_rejects_stale_poll_overwrite(self) -> None:
+        poll1_entered = threading.Event()
+        release_poll1 = threading.Event()
+        call_num = [0]
+        call_lock = threading.Lock()
+
+        class OutOfOrderBatchDriver(StubDownloadDriver):
+            def query_tasks_batch(self, engine_gids: list[str]) -> dict[str, dict[str, Any]]:
+                with call_lock:
+                    call_num[0] += 1
+                    seq = call_num[0]
+                if seq == 1:
+                    poll1_entered.set()
+                    release_poll1.wait(timeout=5.0)
+                    pct_bytes = 200
+                else:
+                    pct_bytes = 800
+                return {
+                    gid: {
+                        "engineCompleted": False,
+                        "status": "downloading",
+                        "totalBytes": 1000,
+                        "downloadedBytes": pct_bytes,
+                        "downloadSpeed": 100,
+                        "uploadSpeed": 0,
+                        "files": [],
+                    }
+                    for gid in engine_gids
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
+            backend = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "ooo-st",
+                pool_mount=pool_mount,
+                driver=OutOfOrderBatchDriver(),
+                require_pool_ready=False,
+            )
+
+            task = backend.create_task(
+                source_uri="https://downloads.example.com/progress.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+
+            poll1_box: dict[str, Any] = {}
+            poll1_err: list[BaseException] = []
+
+            def _run_poll1() -> None:
+                try:
+                    poll1_box["res"] = backend.get_status()
+                except BaseException as exc:
+                    poll1_err.append(exc)
+
+            t1 = threading.Thread(target=_run_poll1, daemon=True)
+            t1.start()
+            try:
+                self.assertTrue(poll1_entered.wait(timeout=2.0), "first get_status did not enter driver")
+
+                # Second poll starts later and finishes first with 80%
+                st2 = backend.get_status()
+                self.assertEqual(st2["tasks"][0]["percent"], 80)
+            finally:
+                # Release first poll returning stale 20%; it must NOT overwrite saved 80%
+                release_poll1.set()
+                t1.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+            self.assertEqual(poll1_err, [])
+            self.assertEqual(poll1_box["res"]["tasks"][0]["percent"], 80)
+
+            with backend._lock:
+                saved = next(t for t in backend._state["tasks"] if t["id"] == task["id"])
+                self.assertEqual(saved["percent"], 80)
+                self.assertEqual(saved["downloadedBytes"], 800)
+
+    def test_qbittorrent_batch_preserves_succeeded_tasks_when_files_request_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u10001" / "data"
+            qb_save = data_dir / "QbPartial"
+            qb_save.mkdir(parents=True)
+
+            hash_a = "a" * 40
+            hash_b = "b" * 40
+            hash_c = "c" * 40
+            torrents = {
+                hash_a: {
+                    "hash": hash_a,
+                    "name": "task-a.bin",
+                    "progress": 0.6,
+                    "size": 1000,
+                    "amount_left": 400,
+                    "dlspeed": 512,
+                    "upspeed": 0,
+                    "state": "downloading",
+                    "save_path": str(qb_save),
+                },
+                hash_b: {
+                    "hash": hash_b,
+                    "name": "task-b.bin",
+                    "progress": 1.0,
+                    "size": 1000,
+                    "amount_left": 0,
+                    "dlspeed": 0,
+                    "upspeed": 0,
+                    "state": "uploading",
+                    "save_path": str(qb_save),
+                },
+                hash_c: {
+                    "hash": hash_c,
+                    "name": "task-c.bin",
+                    "progress": 1.0,
+                    "size": 1000,
+                    "amount_left": 0,
+                    "dlspeed": 0,
+                    "upspeed": 0,
+                    "state": "uploading",
+                    "save_path": str(qb_save),
+                },
+            }
+            files_requested: list[str] = []
+
+            class PartialTimeoutQbDriver(QbittorrentWebApiDriver):
+                def _request(
+                    self,
+                    method: str,
+                    path: str,
+                    form_fields: dict[str, Any] | None = None,
+                    *,
+                    allow_404_fallback: bool = False,
+                    mark_add_rejected: bool = False,
+                ) -> tuple[int, bytes]:
+                    parsed = urllib.parse.urlparse(path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/api/v2/torrents/info":
+                        h_q = (qs.get("hashes") or [""])[0]
+                        rows = [torrents[p.lower()] for p in h_q.split("|") if p.lower() in torrents]
+                        return 200, json.dumps(rows).encode("utf-8")
+                    if parsed.path == "/api/v2/torrents/files":
+                        h = (qs.get("hash") or [""])[0].lower()
+                        files_requested.append(h)
+                        raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "files request timed out", 503)
+                    return 200, b"Ok."
+
+            qb_drv = PartialTimeoutQbDriver(
+                api_url="http://127.0.0.1:18088",
+                host_data_root=data_dir,
+                container_download_root=str(data_dir),
+            )
+            qb = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-partial-st",
+                pool_mount=pool_mount,
+                driver=qb_drv,
+                require_pool_ready=False,
+            )
+
+            with qb._lock:
+                for idx, (h, name) in enumerate([(hash_a, "task-a.bin"), (hash_b, "task-b.bin"), (hash_c, "task-c.bin")], start=1):
+                    qb._state["tasks"].append(
+                        {
+                            "id": f"qb-part-{idx:012x}",
+                            "engineGid": h,
+                            "name": name,
+                            "sourceUri": f"magnet:?xt=urn:btih:{h}&dn={name}",
+                            "sizeText": "待解析",
+                            "expectedBytes": 0,
+                            "totalBytes": 0,
+                            "downloadedBytes": 0,
+                            "downloadedSizeText": "0 B",
+                            "createdAtNs": time.time_ns(),
+                            "preexistingTarget": None,
+                            "downloadSpeedText": "0 B/s",
+                            "uploadSpeedText": "0 B/s",
+                            "etaText": "",
+                            "percent": 0,
+                            "serverConfirmedCompleted": False,
+                            "status": "transferring",
+                            "category": "downloading",
+                            "engineStatus": "",
+                            "savePath": "/nas/pool0/u10001/data/QbPartial",
+                            "peersText": "",
+                        }
+                    )
+                qb._persist_locked()
+
+            st = qb.get_status()
+            pct_by_name = {t["name"]: t["percent"] for t in st["tasks"]}
+            # Task A must retain its 60% from batch info; B and C remain at 0%
+            self.assertEqual(pct_by_name["task-a.bin"], 60)
+            self.assertEqual(pct_by_name["task-b.bin"], 0)
+            self.assertEqual(pct_by_name["task-c.bin"], 0)
+            # After B's files request fails with ENGINE_UNAVAILABLE, C must NOT trigger another files request
+            self.assertEqual(files_requested, [hash_b])
+
+    def test_motrix_reconciled_bt_successor_not_reported_as_orphan_or_deleted_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+            tok_file = root / "mx.tok"
+            atomic_write_private_bytes(tok_file, b"mx-op-tok")
+
+            motrix_tasks: dict[str, dict[str, Any]] = {}
+            remove_calls: list[str] = []
+            seq = [0]
+
+            def _strict_remove_rpc(req: MockHTTPRequest) -> Any:
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "bt" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "finalName": f"item-{seq[0]}",
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 1000,
+                            "downloadedBytes": 100,
+                            "downloadSpeed": 50,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:removeTask":
+                        tid = str((args[0] or {}).get("taskId") or "")
+                        remove_calls.append(tid)
+                        if tid not in motrix_tasks:
+                            return (404, {"error": "task not found"})
+                        motrix_tasks.pop(tid, None)
+                        return {"ok": True}
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                if ch == "query:getTaskDetail":
+                    tid = str(args[0]) if args else ""
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return []
+                return (404, b"")
+
+            eng_srv = MockHTTPServer({("POST", "/rpc/command/*"): _strict_remove_rpc, ("POST", "/rpc/query/*"): _strict_remove_rpc}).start()
+            self.addCleanup(eng_srv.stop)
+
+            mx = self._make_backend(
+                provider_id="motrix",
+                state_dir=root / "mx-bt-succ-st",
+                pool_mount=pool_mount,
+                driver=MotrixServerRpcDriver(
+                    api_url=eng_srv.url,
+                    operator_token_file=tok_file,
+                ),
+            )
+
+            # Keep one active task so reconciliation always fetches prefetched_tasks
+            mx.create_task(
+                source_uri="https://downloads.example.com/keep.bin",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            cancelled_btih = "5566" * 10
+            t_bt = mx.create_task(
+                source_uri=f"magnet:?xt=urn:btih:{cancelled_btih}&dn=CancelledPack",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            # Delete the BT task -> creates MOTRIX_BTIH_WATCH_PREFIX entry in cancelledPending
+            mx.mutate_task(task_id=t_bt["id"], action="delete")
+
+            # Case 1: BT successor appears; get_status deletes it during reconciliation and must NOT report it as orphan
+            motrix_tasks["mtx-successor-1"] = {
+                "id": "mtx-successor-1",
+                "type": "bt",
+                "kind": "bt",
+                "infoHash": cancelled_btih,
+                "saveDir": str(media_dir),
+                "finalName": "CancelledPack",
+                "status": "downloading",
+                "transitionPhase": "idle",
+                "totalBytes": 2000,
+                "downloadedBytes": 0,
+                "downloadSpeed": 0,
+            }
+            st = mx.get_status()
+            self.assertNotIn("mtx-successor-1", motrix_tasks)
+            self.assertEqual(st["orphanTasks"], [])
+            self.assertEqual(remove_calls.count("mtx-successor-1"), 1)
+
+            # Case 2: Another BT successor appears; clear_orphan_tasks must NOT attempt to delete it twice
+            motrix_tasks["mtx-successor-2"] = {
+                "id": "mtx-successor-2",
+                "type": "bt",
+                "kind": "bt",
+                "infoHash": cancelled_btih,
+                "saveDir": str(media_dir),
+                "finalName": "CancelledPack",
+                "status": "downloading",
+                "transitionPhase": "idle",
+                "totalBytes": 2000,
+                "downloadedBytes": 0,
+                "downloadSpeed": 0,
+            }
+            cleared = mx.clear_orphan_tasks(delete_temp_files=False)
+            self.assertTrue(cleared["ok"])
+            self.assertEqual(cleared["clearedCount"], 0)
+            self.assertEqual(cleared["orphanTasks"], [])
+            self.assertNotIn("mtx-successor-2", motrix_tasks)
+            self.assertEqual(remove_calls.count("mtx-successor-2"), 1)
+
+    def test_qbittorrent_batch_preserves_succeeded_chunk_when_second_chunk_response_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u10001" / "data"
+            qb_save = data_dir / "QbChunk"
+            qb_save.mkdir(parents=True)
+
+            task_count = 101
+            qb_hashes = [f"{i:040x}" for i in range(1, task_count + 1)]
+            hash_101 = qb_hashes[-1]
+            second_chunk_body = [b'[{"hash": "truncated']
+
+            def _chunked_info(req: MockHTTPRequest) -> Any:
+                req_hashes = [p.lower() for p in req.query_first("hashes").split("|") if p]
+                if hash_101 in req_hashes and len(req_hashes) == 1:
+                    return MockHTTPResponse(200, second_chunk_body[0], content_type="application/json")
+                return [
+                    {
+                        "hash": h,
+                        "name": f"chunk-{idx}.bin",
+                        "progress": 0.6,
+                        "size": 1000,
+                        "amount_left": 400,
+                        "dlspeed": 2048,
+                        "upspeed": 0,
+                        "state": "downloading",
+                        "save_path": str(qb_save),
+                    }
+                    for idx, h in enumerate(req_hashes, start=1)
+                ]
+
+            srv = MockHTTPServer({("GET", "/api/v2/torrents/info"): _chunked_info}).start()
+            self.addCleanup(srv.stop)
+
+            qb = self._make_backend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-chunk-st",
+                pool_mount=pool_mount,
+                driver=QbittorrentWebApiDriver(
+                    api_url=srv.url,
+                    host_data_root=data_dir,
+                    container_download_root=str(data_dir),
+                ),
+                require_pool_ready=False,
+            )
+
+            with qb._lock:
+                for idx, h in enumerate(qb_hashes, start=1):
+                    qb._state["tasks"].append(
+                        {
+                            "id": f"qb-c-{idx:012x}",
+                            "engineGid": h,
+                            "name": f"chunk-{idx}.bin",
+                            "sourceUri": f"magnet:?xt=urn:btih:{h}&dn=chunk-{idx}.bin",
+                            "sizeText": "1000 B",
+                            "expectedBytes": 1000,
+                            "totalBytes": 1000,
+                            "downloadedBytes": 150,
+                            "downloadedSizeText": "150 B",
+                            "createdAtNs": time.time_ns(),
+                            "preexistingTarget": None,
+                            "downloadSpeedText": "0 B/s",
+                            "uploadSpeedText": "0 B/s",
+                            "etaText": "",
+                            "percent": 15,
+                            "serverConfirmedCompleted": False,
+                            "status": "transferring",
+                            "category": "downloading",
+                            "engineStatus": "downloading",
+                            "savePath": "/nas/pool0/u10001/data/QbChunk",
+                            "peersText": "",
+                        }
+                    )
+                qb._persist_locked()
+
+            # 1) Second chunk returns truncated/incomplete JSON: first 100 update to 60%, 101st stays at 15%
+            st = qb.get_status()
+            by_id = {t["id"]: t for t in st["tasks"]}
+            for idx in range(1, 101):
+                t = by_id[f"qb-c-{idx:012x}"]
+                self.assertEqual(t["percent"], 60)
+                self.assertEqual(t["status"], "transferring")
+            t101 = by_id[f"qb-c-{task_count:012x}"]
+            self.assertEqual(t101["percent"], 15)
+            self.assertEqual(t101["status"], "transferring")
+            self.assertNotEqual(t101.get("engineStatus"), "missing")
+
+            # 2) Second chunk returns empty or non-list JSON: still NOT treated as valid empty list / engineMissing
+            for bad_payload in (b"", b"{}"):
+                second_chunk_body[0] = bad_payload
+                st_bad = qb.get_status()
+                t101_bad = {t["id"]: t for t in st_bad["tasks"]}[f"qb-c-{task_count:012x}"]
+                self.assertEqual(t101_bad["percent"], 15)
+                self.assertEqual(t101_bad["status"], "transferring")
+                self.assertNotEqual(t101_bad.get("engineStatus"), "missing")
+
+    def test_motrix_concurrent_delete_and_orphan_clear_do_not_expose_stale_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+
+            class GatedMotrixDriver(StubDownloadDriver):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.tasks_lock = threading.Lock()
+                    self.engine_tasks: dict[str, dict[str, Any]] = {}
+                    self.gate_first_list = False
+                    self.list_started = threading.Event()
+                    self.list_release = threading.Event()
+                    self.list_calls = 0
+
+                def list_engine_tasks(self) -> list[dict[str, Any]]:
+                    with self.tasks_lock:
+                        self.list_calls += 1
+                        snapshot = [dict(v) for v in self.engine_tasks.values()]
+                        should_gate = self.gate_first_list
+                        if should_gate:
+                            self.gate_first_list = False
+                    if should_gate:
+                        self.list_started.set()
+                        self.list_release.wait(timeout=5.0)
+                    return snapshot
+
+                def query_tasks_batch(
+                    self,
+                    engine_gids: list[str],
+                    *,
+                    prefetched_tasks: list[dict[str, Any]] | None = None,
+                ) -> dict[str, dict[str, Any]]:
+                    listed = prefetched_tasks if prefetched_tasks is not None else self.list_engine_tasks()
+                    by_id = {str(item["id"]): item for item in listed if isinstance(item, dict)}
+                    out: dict[str, dict[str, Any]] = {}
+                    for gid in engine_gids:
+                        item = by_id.get(gid)
+                        if item is None:
+                            continue
+                        out[gid] = {
+                            "engineCompleted": False,
+                            "status": str(item.get("status") or "downloading"),
+                            "totalBytes": int(item.get("totalBytes") or 0),
+                            "downloadedBytes": int(item.get("downloadedBytes") or 0),
+                            "downloadSpeed": int(item.get("downloadSpeed") or 0),
+                            "uploadSpeed": 0,
+                            "files": [],
+                        }
+                    return out
+
+                def add_uri(self, uri: str, save_dir: str, task_name: str) -> str:
+                    gid = super().add_uri(uri, save_dir, task_name)
+                    with self.tasks_lock:
+                        self.engine_tasks[gid] = {
+                            "id": gid,
+                            "type": "http",
+                            "status": "downloading",
+                            "totalBytes": 1000,
+                            "downloadedBytes": 150,
+                            "downloadSpeed": 100,
+                            "finalName": task_name,
+                        }
+                    return gid
+
+                def apply_action(self, engine_gid: str, action: str) -> None:
+                    super().apply_action(engine_gid, action)
+                    if action == "delete":
+                        with self.tasks_lock:
+                            self.engine_tasks.pop(engine_gid, None)
+
+            drv = GatedMotrixDriver()
+            mx = self._make_backend(
+                provider_id="motrix",
+                state_dir=root / "mx-stale-orphan-st",
+                pool_mount=pool_mount,
+                driver=drv,
+            )
+
+            t1 = mx.create_task(
+                source_uri="https://downloads.example.com/one.bin",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            t2 = mx.create_task(
+                source_uri="https://downloads.example.com/two.bin",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            # Advance t2 to 60% in engine
+            with mx._lock:
+                t2_gid = next(str(t["engineGid"]) for t in mx._state["tasks"] if t["id"] == t2["id"])
+            with drv.tasks_lock:
+                drv.engine_tasks[t2_gid]["downloadedBytes"] = 600
+
+            # Case 1: Concurrent normal HTTP task deletion while get_status is mid-flight
+            drv.gate_first_list = True
+            drv.list_started.clear()
+            drv.list_release.clear()
+            poll_result: dict[str, Any] = {}
+            poll_errors: list[BaseException] = []
+
+            def run_poll() -> None:
+                try:
+                    poll_result["status"] = mx.get_status()
+                except BaseException as exc:  # pragma: no cover
+                    poll_errors.append(exc)
+
+            th = threading.Thread(target=run_poll)
+            th.start()
+            try:
+                self.assertTrue(drv.list_started.wait(timeout=3.0))
+
+                # Delete t1 while poll holds the pre-delete engine list snapshot
+                mx.mutate_task(task_id=t1["id"], action="delete")
+            finally:
+                drv.list_release.set()
+                th.join(timeout=5.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(poll_errors, [])
+            st1 = poll_result["status"]
+            self.assertEqual(st1["orphanTasks"], [])
+            self.assertEqual([t["id"] for t in st1["tasks"]], [t2["id"]])
+            self.assertEqual(st1["tasks"][0]["percent"], 60)
+
+            # Case 2: Concurrent clear_orphan_tasks while get_status is mid-flight
+            with drv.tasks_lock:
+                drv.engine_tasks["mtx-orphan-99"] = {
+                    "id": "mtx-orphan-99",
+                    "type": "http",
+                    "status": "downloading",
+                    "totalBytes": 500,
+                    "downloadedBytes": 100,
+                    "downloadSpeed": 50,
+                    "finalName": "orphan.bin",
+                }
+            drv.gate_first_list = True
+            drv.list_started.clear()
+            drv.list_release.clear()
+            poll_result.clear()
+
+            th2 = threading.Thread(target=run_poll)
+            th2.start()
+            try:
+                self.assertTrue(drv.list_started.wait(timeout=3.0))
+
+                cleared = mx.clear_orphan_tasks(delete_temp_files=False)
+                self.assertTrue(cleared["ok"])
+                self.assertEqual(cleared["clearedCount"], 1)
+                self.assertEqual(cleared["orphanTasks"], [])
+            finally:
+                drv.list_release.set()
+                th2.join(timeout=5.0)
+            self.assertFalse(th2.is_alive())
+            self.assertEqual(poll_errors, [])
+            st2 = poll_result["status"]
+            self.assertEqual(st2["orphanTasks"], [])
+
+    def test_fixture_isolates_notification_socket_and_close_reaps_backend_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            with mock.patch("hub.notification_reporter._send_http_post", return_value=(False, None)) as send_spy:
+                isolated = self._make_backend(
+                    provider_id="qbittorrent",
+                    state_dir=root / "iso-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=StubDownloadDriver(),
+                    start_reconciler=True,
+                    reconcile_poll_sec=0.05,
+                )
+                try:
+                    op_id, _ = isolated._create_engine_operation(kind="engine_deploy", target="img:iso")
+                    isolated._finish_engine_operation_success(op_id, {"ok": True})
+                    self.assertIsNone(isolated._notifier._thread)
+                    self.assertIsNotNone(isolated._reconciler_thread)
+                    self.assertTrue(isolated._reconciler_thread.is_alive())
+                finally:
+                    isolated.close()
+                send_spy.assert_not_called()
+                self.assertFalse(isolated._reconciler_thread.is_alive())
+
+                default_backend = DownloadBackend(
+                    provider_id="motrix",
+                    state_dir=root / "raw-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=StubDownloadDriver(),
+                    start_reconciler=True,
+                    reconcile_poll_sec=0.05,
+                )
+                try:
+                    default_backend._create_engine_operation(kind="engine_deploy", target="img:raw")
+                    self.assertIsNotNone(default_backend._notifier._thread)
+                    self.assertTrue(default_backend._notifier._thread.is_alive())
+                    self.assertIsNotNone(default_backend._reconciler_thread)
+                    self.assertTrue(default_backend._reconciler_thread.is_alive())
+                finally:
+                    default_backend.close()
+                self.assertFalse(default_backend._notifier._thread.is_alive())
+                self.assertFalse(default_backend._reconciler_thread.is_alive())
 
 
 if __name__ == "__main__":

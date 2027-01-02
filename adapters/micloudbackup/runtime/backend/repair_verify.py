@@ -11,14 +11,15 @@ import posixpath
 import re
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from hub.security import SecurityBoundaryError
 
 from auth import MiCloudClient, MiCloudError
 from calllog import list_calllogs, merge_calllog_records, render_calllog_csv
-from contacts import build_phone_name_map, download_contact_avatar, fetch_contact_phone_map
+from contacts import download_contact_avatar, fetch_contact_phone_map
 from drive import (
     DRIVE_ROOT_FOLDER_ID,
     EMPTY_SHA1,
@@ -28,7 +29,7 @@ from drive import (
     drive_node_definitely_unavailable,
     drive_parent_id,
 )
-from e2ee import E2eeError
+from hub.services.xiaomi_e2ee import E2eeError
 from gallery import (
     PRIVATE_ALBUM_ID,
     ItemDeletedOnCloudError,
@@ -193,6 +194,8 @@ class RepairVerifyRunner:
         # Never read a retained original as the baseline for a generated master archive.
         name = f"{kind}_archive.json"
         choice = ledger.get_rebuild_decision(task_id, f"{kind}:json")
+        if choice and choice["action"] == "pending_conflict":
+            return None
         if choice and choice["action"] == "keep_both":
             name = choice["actualPath"]
         if ledger.is_rebuild_path_retained(task_id, name, item_id=f"{kind}:json"):
@@ -955,6 +958,10 @@ class RepairVerifyRunner:
                     raise TaskCancelledError("任务已停止")
                 item_id = str(entry["itemId"])
                 action = str(entry["action"])
+                if ledger.is_rebuild_conflict_pending(task_id, item_id):
+                    failed_errors[item_id] = "请在重建冲突列表中处理该项"
+                    stats["failed"] += 1
+                    continue
                 if item_id in media_sides:
                     try:
                         result = repair_side(item_id, action)

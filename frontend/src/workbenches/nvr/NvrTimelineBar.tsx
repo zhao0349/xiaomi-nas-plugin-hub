@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { axisScale, clamp, deviceDate, formatDeviceClockTime, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import { SrOnly } from '../../components/SrOnly';
+import {
+  axisScale,
+  clamp,
+  deviceDate,
+  findAdjacentMotionEvent,
+  formatDeviceClockTime,
+  isValidClockTime,
+  recentDates,
+  useCoverageWindow,
+  type CoverageLoader,
+} from './nvrTimelineWindow';
 
 export interface NvrTimelineBarProps {
   timeMs: number;
@@ -11,6 +22,7 @@ export interface NvrTimelineBarProps {
   bounds: { firstStart: string | null; lastEnd: string | null } | null;
   cacheKey: string;
   loadCoverage: CoverageLoader;
+  isMotionCamera?: boolean;
   onSelectDate: (date: string) => void;
   onSeek: (unixMs: number) => void;
   onLatest: () => void;
@@ -88,9 +100,9 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
         {days.map(({ date, weekday }) => (
           <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date} disabled={!recorded.has(date)}
             className={recorded.has(date) ? 'hg-btn-sm has-recordings' : 'hg-btn-sm'}
-            aria-label={`${date} 周${weekday}${recorded.has(date) ? '，有录像' : '，无录像'}`}
             onClick={() => onSelectDate(date)}>
             <span>{weekday}</span><b>{date.slice(-2)}</b>
+            <SrOnly>{`（${date}${recorded.has(date) ? '，有录像' : '，无录像'}）`}</SrOnly>
           </button>
         ))}
       </div>
@@ -99,7 +111,7 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
 }
 
 function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtcOffsetMinutes,
-  recordedDays, bounds, loadCoverage, onSelectDate, onSeek, onLatest }: NvrTimelineBarProps) {
+  recordedDays, bounds, loadCoverage, isMotionCamera, onSelectDate, onSeek, onLatest }: NvrTimelineBarProps) {
   const first = Date.parse(bounds?.firstStart ?? '');
   const last = Date.parse(bounds?.lastEnd ?? '');
   const enabled = first < last;
@@ -118,7 +130,10 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   const center = draft ?? timeMs;
   const from = center - span / 2;
   const to = center + span / 2;
-  const { ranges, error, loading, retry } = useCoverageWindow(from, to, first, last, loadCoverage);
+  const { ranges, motionRanges, allMotionEvents, error, loading, retry } = useCoverageWindow(from, to, first, last, loadCoverage);
+  const prevMotionMs = useMemo(() => findAdjacentMotionEvent(allMotionEvents, center, 'prev'), [allMotionEvents, center]);
+  const nextMotionMs = useMemo(() => findAdjacentMotionEvent(allMotionEvents, center, 'next'), [allMotionEvents, center]);
+  const showMotionUi = Boolean(isMotionCamera) || allMotionEvents.length > 0;
 
   useLayoutEffect(() => {
     const el = track.current;
@@ -250,20 +265,30 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     onSelectDate(date);
   };
   const shownDate = draft === null ? selectedDate : deviceDate(draft, deviceTimeZone, deviceUtcOffsetMinutes ?? 0);
+  const currentClock = clock(timeMs);
+  const draftClock = draft !== null ? clock(draft) : null;
   const shortcuts = '方向键移动，Shift + 方向键移动一大格，Enter 确认，Esc 取消';
   return (
     <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
       <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
       <div className="hg-nvr-axis-clocks hg-tabular-nums">
-        <time aria-label="当前时间">{clock(timeMs)}</time>
-        {draft !== null && <>
+        {isValidClockTime(currentClock) ? (
+          <time className="hg-nvr-axis-clock" dateTime={currentClock}><SrOnly>当前时间 </SrOnly>{currentClock}</time>
+        ) : (
+          <span className="hg-nvr-axis-clock"><SrOnly>当前时间 </SrOnly>{currentClock}</span>
+        )}
+        {draftClock !== null && <>
           <span className="hg-nvr-seek-pending"><small>停止调整 2 秒后定位</small>
             <button type="button" className="hg-btn hg-btn-sm" aria-label="取消定位" onClick={() => {
               cancelDraft();
               track.current?.focus({ preventScroll: true });
             }}>取消</button>
           </span>
-          <time aria-label="目标时间">{clock(draft)}</time>
+          {isValidClockTime(draftClock) ? (
+            <time className="hg-nvr-axis-clock hg-nvr-axis-clock-target" dateTime={draftClock}><SrOnly>目标时间 </SrOnly>{draftClock}</time>
+          ) : (
+            <span className="hg-nvr-axis-clock hg-nvr-axis-clock-target"><SrOnly>目标时间 </SrOnly>{draftClock}</span>
+          )}
         </>}
       </div>
       <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular-nums" tabIndex={enabled ? 0 : -1}
@@ -291,17 +316,74 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
           confirmAfterRelease();
         }}>
         <span className="hg-nvr-axis-sample" ref={sample} aria-hidden="true">00:00:00</span>
-        <div className="hg-nvr-axis-band" aria-hidden="true">
+        <div className="hg-nvr-axis-band" aria-hidden={!showMotionUi || motionRanges.length === 0}>
           {ranges.map(([start, end]) => <i key={start} style={{ left: `${(start - from) / span * 100}%`,
             width: `${(end - start) / span * 100}%` }} />)}
+          {motionRanges.map(([start, end]) => (
+            <button
+              key={`m-${start}`}
+              type="button"
+              className="hg-nvr-motion-marker"
+              data-testid="nvr-timeline-motion-marker"
+              title={`移动侦测 ${clock(start)} – ${clock(end)}`}
+              aria-label={`跳至移动侦测事件 ${clock(start)}`}
+              style={{
+                left: `${(start - from) / span * 100}%`,
+                width: `${Math.max(0.35, (end - start) / span * 100)}%`,
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                cancelDraft();
+                seek.current(start);
+              }}
+            />
+          ))}
         </div>
         {ticks.map(({ ms, pct, text }) => <span key={ms} className="hg-nvr-axis-tick" aria-hidden="true"
           style={{ left: `${pct}%` }}><span>{text}</span></span>)}
         <i className="hg-nvr-axis-center" aria-hidden="true" />
       </div>
       <div className="hg-nvr-axis-tools">
-        <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
         <div>
+          <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
+          {showMotionUi && (
+            <span data-testid="nvr-timeline-motion-legend"><i className="is-motion" aria-hidden="true" />移动侦测</span>
+          )}
+        </div>
+        <div>
+          {showMotionUi && (
+            <>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-nvr-axis-motion-btn"
+                data-testid="nvr-timeline-prev-motion"
+                aria-label="上一移动事件"
+                disabled={!enabled || prevMotionMs === null}
+                onClick={() => {
+                  if (prevMotionMs === null) return;
+                  cancelDraft();
+                  seek.current(prevMotionMs);
+                }}
+              >
+                ‹ 上一事件
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-nvr-axis-motion-btn"
+                data-testid="nvr-timeline-next-motion"
+                aria-label="下一移动事件"
+                disabled={!enabled || nextMotionMs === null}
+                onClick={() => {
+                  if (nextMotionMs === null) return;
+                  cancelDraft();
+                  seek.current(nextMotionMs);
+                }}
+              >
+                下一事件 ›
+              </button>
+            </>
+          )}
           <button type="button" className="hg-btn hg-btn-sm hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
             cancelDraft(); onLatest();
           }}>最近一段</button>

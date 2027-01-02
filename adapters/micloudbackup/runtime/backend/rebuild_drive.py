@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from drive import (
-    DRIVE_ROOT_FOLDER_ID, MAX_DRIVE_TREE_DEPTH, _apply_mtime, _is_normal_active_node,
+    DRIVE_ROOT_FOLDER_ID, DRIVE_SYNC_CURSOR_KEY, MAX_DRIVE_TREE_DEPTH, _apply_mtime, _is_normal_active_node,
     allocate_drive_path_segments, download_drive_file, drive_parent_id,
     resolve_drive_tree_rel_path, sync_drive_records_ex,
 )
@@ -27,11 +27,13 @@ def _hidden_ancestor(node, nodes):
     return False
 
 
-def build_source(service, task, *, drive_segments, evidence, cancel):
+def build_source(service, task, *, drive_segments, evidence, cancel, progress=None):
     client = service._get_client(task["accountId"])
     # Never reuse the live task cursor here: deltas cannot identify local-only paths.
-    nodes, _, truncated = sync_drive_records_ex(
+    nodes, cursor, truncated = sync_drive_records_ex(
         client, sync_token="", cancel_event=cancel, require_full_metadata=True,
+        on_page=(lambda pages, count: progress(phase="scanning", scannedPages=pages,
+                                                processed=count, totalItems=None, percent=None)) if progress else None,
     )
     old = list(drive_segments)
     legacy = [
@@ -65,13 +67,18 @@ def build_source(service, task, *, drive_segments, evidence, cancel):
                        parentId=drive_parent_id(node), albumId=top or DRIVE_ROOT_FOLDER_ID,
                        mediaType="file", dateTakenMs=node["modifyTimeMs"])
         rows.append(row)
-    snapshot = snapshot_from_allocated_rows(rows, complete=not truncated, drive_segments=(*old, *new))
+    snapshot = snapshot_from_allocated_rows(rows, complete=not truncated, drive_segments=(*old, *new),
+                                            drive_nodes=nodes, drive_cursor=(DRIVE_SYNC_CURSOR_KEY, cursor) if cursor else None)
     return _DriveSource(service, task, client, snapshot)
 
 
 class _DriveSource:
     def __init__(self, service, task, client, snapshot):
         self.service, self.task, self.client, self.snapshot = service, task, client, snapshot
+        self.nodes = {node["id"]: node for node in snapshot.drive_nodes}
+
+    def failure_payload(self, entry, metadata):
+        return dict(self.nodes[entry.item_id], _relSegs=entry.rel_path.split("/"), _topFolderId=metadata["albumId"])
 
     @contextmanager
     def fetch(self, entry, *, metadata, cancel):

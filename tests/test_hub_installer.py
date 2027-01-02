@@ -603,6 +603,61 @@ class HubInstallerTest(unittest.TestCase):
             self.assertEqual([c for c in cmds_115 if "pip" in c], [])
             probe.assert_called_once()
 
+    def test_cloudsync_ledger_upgrade_blocks_snapshot_only_packages_with_retained_state(self) -> None:
+        catalog = load_verified_catalog(self._full_catalog_dir, self._full_pub_key)
+        for pid in ("115sync", "aliyundrivesync"):
+            with self.subTest(plugin=pid), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001",
+                                    root=root / "nas", execute_system=False)
+                current = next(p for p in catalog["packages"] if p["id"] == pid)
+                # Recreate the last pre-journal package's install contract with the same test signer.
+                adapter = root / pid
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = adapter / "spec.json"
+                legacy = json.loads(spec.read_bytes())
+                legacy["version"] = "0.1.13"
+                legacy.pop("dataVersion", None)
+                legacy.pop("minDataVersion", None)
+                spec.write_text(json.dumps(legacy), encoding="utf-8")
+                previous = build_plugin_bundle(adapter, root / "old", self._signing_key)
+                old_files = (root / "old" / previous["bundle"], root / "old" / previous["signature"])
+                inst.install_artifact(*old_files, package_id=pid)
+                account = inst.root / "data/backup/plugins" / pid / "state/accounts/demo"
+                (account / "partials").mkdir(parents=True)
+                checkpoint = account / "checkpoints.json"
+                checkpoint.write_bytes(b'{"task":{"offsetBytes":3,"percent":30}}')
+                self.assertTrue(inst.install(pid)["ok"])
+                unit = inst.root / "etc/systemd/system" / legacy["service"]
+                record = (inst.state_dir / f"{pid}.json").relative_to(inst.root)
+                self.assertIn(f"--install-state /{record.as_posix()}", unit.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(checkpoint.read_bytes())["task"]["offsetBytes"], 3)
+                self.assertGreater(compare_semver(current["version"], previous["version"]), 0)
+                self.assertEqual((current["minDataVersion"], current["dataVersion"]), (1, 2))
+
+                journal = account / "partials/task-__ledger_journal__.upload-session.json"
+                delta = b'{"ops":[["set","b",{"size":5}]]}\n'
+                journal.write_bytes(delta)
+                checkpoint.write_bytes(b'{"task":{"offsetBytes":8,"percent":80}}')
+                with self.assertRaises(HubError) as online:
+                    inst.install_artifact(*old_files, package_id=pid, channel="online")
+                self.assertEqual(online.exception.code, "PLUGIN_DOWNGRADE")
+                for installed in (True, False):
+                    if not installed:
+                        inst.uninstall(pid, clean_mode="none")
+                    with self.assertRaises(HubError) as manual:
+                        inst.install_artifact(*old_files, package_id=pid)
+                    self.assertEqual(manual.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+                    # Even a same-version rebuild without journal support must not bypass the watermark.
+                    _, compat = inst.evaluate_install_compatibility(
+                        {**previous, "version": current["version"]}, public_key_der_sha256(self._full_pub_key)
+                    )
+                    self.assertEqual(compat["status"], "incompatible_data_newer")
+                    self.assertEqual(compat["storedDataVersion"], 2)
+                self.assertTrue(inst.install(pid)["ok"])
+                self.assertEqual(json.loads(checkpoint.read_bytes())["task"]["offsetBytes"], 8)
+                self.assertEqual(journal.read_bytes(), delta)
+
     def test_adapter_install_rollback_aborts_on_stop_failure(self) -> None:
         for pid, service_name in (
             ("dockerctl", "xiaomi-dockerctl.service"),
@@ -2093,6 +2148,115 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
                 with self.assertRaises(HubError) as exc_ctx:
                     inst._run_cmd(["nginx", "-t"])
             self.assertIn("nginx failed:", str(exc_ctx.exception))
+
+    def test_catalog_status_batches_service_checks_and_control_plugin_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _fp = build_sample_catalog(work / "sample", plugin_id="dockerctl", version="1.0.0")
+            root = work / "nas"
+            root.mkdir()
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=root,
+                execute_system=False,
+            )
+            self.assertTrue(inst.install("dockerctl")["ok"])
+            # Add a second managed plugin state to verify batching across multiple managed plugins
+            second_manifest = json.loads((inst.state_dir / "dockerctl.json").read_text(encoding="utf-8"))
+            second_manifest["id"] = "webdav"
+            second_manifest["manifest"]["id"] = "webdav"
+            second_manifest["manifest"]["pluginId"] = 11009
+            second_manifest["manifest"]["port"] = 18120
+            second_manifest["manifest"]["name"] = "WebDAV"
+            second_manifest["manifest"]["service"] = "xiaomi-webdav.service"
+            second_manifest["manifest"]["paths"]["uiKey"] = "webdav"
+            (inst.state_dir / "webdav.json").write_text(json.dumps(second_manifest), encoding="utf-8")
+            inst.registry.publish_plugin(second_manifest["manifest"], "u10001", remove=False, expected=None)
+
+            # 1. Batched systemctl is-active runs once for all managed plugins
+            inst.execute_system = True
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    units = cmd[2:]
+                    mapping = {
+                        "xiaomi-dockerctl.service": "active",
+                        "xiaomi-webdav.service": "failed",
+                    }
+                    lines = [mapping.get(u, "inactive") for u in units]
+                    rc = 0 if all(v == "active" for v in lines) else 3
+                    return subprocess.CompletedProcess(cmd, rc, stdout="\n".join(lines) + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("hub.installer.subprocess.run", side_effect=fake_run):
+                cat = inst.catalog_status()
+            is_active_calls = [c for c in seen_cmds if c[:2] == ["systemctl", "is-active"]]
+            self.assertEqual(len(is_active_calls), 1)
+            self.assertEqual(set(is_active_calls[0][2:]), {"xiaomi-dockerctl.service", "xiaomi-webdav.service"})
+            pkg_by_id = {p["id"]: p for p in cat["packages"]}
+            self.assertEqual(pkg_by_id["dockerctl"]["serviceStatus"], "active")
+            self.assertEqual(pkg_by_id["webdav"]["serviceStatus"], "failed")
+
+            # 2. Timeout falls back cleanly to unknown without raising
+            with patch("hub.installer.subprocess.run", side_effect=subprocess.TimeoutExpired(["systemctl"], 3.0)):
+                cat_timeout = inst.catalog_status(verified_catalog={"schemaVersion": 1, "packages": []})
+            pkg_timeout = {p["id"]: p for p in cat_timeout["packages"]}
+            self.assertEqual(pkg_timeout["dockerctl"]["serviceStatus"], "unknown")
+            self.assertEqual(pkg_timeout["webdav"]["serviceStatus"], "unknown")
+
+            # 3. control_plugin_service executes start/stop/restart without disable and returns refreshed status
+            ctrl_cmds: list[list[str]] = []
+            state_map = {"xiaomi-dockerctl.service": "active"}
+
+            def fake_ctrl(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                ctrl_cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "stop"]:
+                    state_map[cmd[2]] = "inactive"
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] in (["systemctl", "start"], ["systemctl", "restart"]):
+                    state_map[cmd[2]] = "active"
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    val = state_map.get(cmd[2], "unknown")
+                    return subprocess.CompletedProcess(cmd, 0 if val == "active" else 3, stdout=f"{val}\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("hub.installer.subprocess.run", side_effect=fake_ctrl):
+                stop_res = inst.control_plugin_service("dockerctl", "stop")
+                start_res = inst.control_plugin_service("dockerctl", "start")
+                restart_res = inst.control_plugin_service("dockerctl", "restart")
+            self.assertEqual(stop_res["serviceStatus"], "inactive")
+            self.assertEqual(start_res["serviceStatus"], "active")
+            self.assertEqual(restart_res["serviceStatus"], "active")
+            self.assertIn(["systemctl", "stop", "xiaomi-dockerctl.service"], ctrl_cmds)
+            self.assertIn(["systemctl", "start", "xiaomi-dockerctl.service"], ctrl_cmds)
+            self.assertIn(["systemctl", "restart", "xiaomi-dockerctl.service"], ctrl_cmds)
+            self.assertFalse(any("disable" in c for c in ctrl_cmds))
+
+            # 4. Command failure is sanitized (no raw stderr or system paths leaked)
+            with patch(
+                "hub.installer.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["systemctl", "restart", "xiaomi-dockerctl.service"],
+                    1,
+                    stdout="",
+                    stderr="Failed to restart /etc/systemd/system/xiaomi-dockerctl.service: Unit masked",
+                ),
+            ):
+                with self.assertRaises(HubError) as err_ctx:
+                    inst.control_plugin_service("dockerctl", "restart")
+            self.assertEqual(err_ctx.exception.code, "PLUGIN_SERVICE_CONTROL_FAILED")
+            self.assertNotIn("/etc/systemd/system", str(err_ctx.exception))
+            self.assertNotIn("Unit masked", str(err_ctx.exception))
+
+            # 5. Unmanaged / unknown plugins are rejected
+            with self.assertRaises(HubError) as unmanaged_ctx:
+                inst.control_plugin_service("motrix", "start")
+            self.assertEqual(unmanaged_ctx.exception.code, "PLUGIN_NOT_MANAGED")
 
 
 if __name__ == "__main__":

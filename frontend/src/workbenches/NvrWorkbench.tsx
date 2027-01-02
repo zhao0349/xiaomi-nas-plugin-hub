@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { FolderBrowserModal, type FolderCreateSubfolderResponse } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  segmentedPanelId,
+  segmentedTabId,
+} from '../components/SegmentedControl';
 import {
   EMPTY_NAS_DIRECTORIES,
   mergeDirectoryOptions,
 } from '../lib/pluginWorkbenches';
 import { NvrMediaSessionManager } from '../lib/nvrSession';
 import {
+  DEFAULT_NVR_ALERTS_CONFIG,
   formatStreamProbeSummary,
+  type NvrAlertsConfig,
   type NvrCameraItem,
   type NvrEngineState,
   type NvrLegacyShmState,
@@ -55,9 +62,11 @@ const EMPTY_LIVE_STATE: NvrStatePayload = {
     poolFreeBytes: null,
     recordingsBytes: null,
     retentionDays: 30,
+    maxArchiveGb: null,
     diskThresholdPercent: 85,
     diskThresholdNotice: '录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。',
   },
+  alerts: DEFAULT_NVR_ALERTS_CONFIG,
   cameras: [],
   capabilities: {
     hasFfmpeg: false,
@@ -88,9 +97,9 @@ export const NvrWorkbench: React.FC = () => {
   const refreshCleanup = missingCleanup.refresh;
 
   // Camera CRUD modals & actions
+  const confirmAction = useConfirmAction();
   const [cameraModalOpen, setCameraModalOpen] = useState<boolean>(false);
   const [editingCamera, setEditingCamera] = useState<NvrCameraItem | null>(null);
-  const [deletingCamera, setDeletingCamera] = useState<NvrCameraItem | null>(null);
   const [cameraBusy, setCameraBusy] = useState<{
     id: string;
     action: 'recording' | 'audio' | 'reprobe' | 'delete';
@@ -296,10 +305,7 @@ export const NvrWorkbench: React.FC = () => {
     }
   };
 
-  const handleConfirmDeleteCamera = async () => {
-    const cam = deletingCamera;
-    if (!cam) return;
-    setDeletingCamera(null);
+  const handleConfirmDeleteCamera = async (cam: NvrCameraItem) => {
     if (!runtimeCtx) return;
     setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'delete' });
@@ -311,8 +317,9 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok) {
-        setCameraError(res.error || '删除摄像机失败');
-        return;
+        const errMsg = res.error?.trim() || '删除摄像机失败';
+        setCameraError(errMsg);
+        return { ok: false, error: errMsg };
       }
       applyStateMutation((prev) => ({
         ...prev,
@@ -382,6 +389,8 @@ export const NvrWorkbench: React.FC = () => {
       {/* Top Toolbar */}
       <div className="hg-wb-toolbar">
         <SegmentedControl
+          role="tablist"
+          idPrefix="nvr-workbench"
           ariaLabel="摄像头录像工作台导航"
           value={activeTab}
           onChange={(nextId) => setActiveTab(nextId as NvrWorkbenchTab)}
@@ -429,15 +438,16 @@ export const NvrWorkbench: React.FC = () => {
       ) : null}
 
       {/* Live Monitoring Tab */}
-      {activeTab === 'live' ? (
-        needsStorageGuide || needsCameraGuide ? (
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="live" hidden={activeTab !== 'live'}>
+        {activeTab === 'live' ? (
+          needsStorageGuide || needsCameraGuide ? (
           <div className="hg-dm-panel hg-nvr-onboarding" data-testid="nvr-onboarding-card">
             <div className="hg-dm-panel-head">
               <div className="hg-dm-panel-title-wrap">
                 <span className="hg-dm-section-icon">
                   <HyperGlassIcon name="camera-video" size={20} />
                 </span>
-                <h3 className="hg-dm-panel-title">初始化 NVR 监控与录像</h3>
+                <h2 className="hg-dm-panel-title">初始化 NVR 监控与录像</h2>
               </div>
             </div>
             <p className="hg-field-hint">
@@ -497,37 +507,50 @@ export const NvrWorkbench: React.FC = () => {
             ensureMediaSession={ensureMediaSession}
             onNavigateTab={setActiveTab}
           />
-        )
-      ) : null}
+          )
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Historical Playback Tab */}
-      {activeTab === 'playback' ? (
-        <NvrPlaybackView
-          engineStatus={state.engine.status}
-          onOpenStorage={() => setActiveTab('storage')}
-          onOpenRecordings={() => setActiveTab('recordings')}
-          cameras={state.cameras}
-          capabilities={state.capabilities}
-          runtimeCtx={runtimeCtx}
-          ensureMediaSession={ensureMediaSession}
-          deviceTimeZone={state.deviceTimeZone}
-        />
-      ) : null}
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="playback" hidden={activeTab !== 'playback'}>
+        {activeTab === 'playback' ? (
+          <NvrPlaybackView
+            engineStatus={state.engine.status}
+            onOpenStorage={() => setActiveTab('storage')}
+            onOpenRecordings={() => setActiveTab('recordings')}
+            cameras={state.cameras}
+            capabilities={state.capabilities}
+            runtimeCtx={runtimeCtx}
+            ensureMediaSession={ensureMediaSession}
+            deviceTimeZone={state.deviceTimeZone}
+          />
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Cameras Management Tab */}
-      {activeTab === 'recordings' && (
-        <NvrRecordingsView cameras={state.cameras} missingCleanup={missingCleanup}
-          capabilities={state.capabilities} runtimeCtx={runtimeCtx} ensureMediaSession={ensureMediaSession}
-          deviceTimeZone={state.deviceTimeZone} />
-      )}
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="recordings" hidden={activeTab !== 'recordings'}>
+        {activeTab === 'recordings' ? (
+          <NvrRecordingsView cameras={state.cameras} missingCleanup={missingCleanup}
+            capabilities={state.capabilities} runtimeCtx={runtimeCtx} ensureMediaSession={ensureMediaSession}
+            deviceTimeZone={state.deviceTimeZone} />
+        ) : null}
+      </SegmentedTabPanel>
 
-      {activeTab === 'cameras' ? (
-        <div className="hg-nvr-cameras-root" data-testid="nvr-cameras-view">
+      <div
+        className="hg-nvr-cameras-root"
+        role="tabpanel"
+        id={segmentedPanelId('nvr-workbench', 'cameras')}
+        aria-labelledby={segmentedTabId('nvr-workbench', 'cameras')}
+        hidden={activeTab !== 'cameras'}
+        data-testid={activeTab === 'cameras' ? 'nvr-cameras-view' : undefined}
+      >
+        {activeTab === 'cameras' ? (
+          <>
           <div className="hg-nvr-notice-box">
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
           </div>
-          {cameraError ? (
+          {cameraError && !confirmAction.isOpen ? (
             <div className="hg-nvr-banner is-error" role="alert">
               {cameraError}
             </div>
@@ -550,7 +573,7 @@ export const NvrWorkbench: React.FC = () => {
                           <HyperGlassIcon name="camera-video" size={18} />
                         </span>
                         <div>
-                          <h3 className="hg-dm-panel-title">{cam.name}</h3>
+                          <h2 className="hg-dm-panel-title">{cam.name}</h2>
                           <p className="hg-field-hint hg-tabular-nums">主码流：{cam.mainUrlMasked}</p>
                         </div>
                       </div>
@@ -570,6 +593,12 @@ export const NvrWorkbench: React.FC = () => {
                           <div>
                             <strong>子码流：</strong>
                             <span>{formatStreamProbeSummary(cam.probed?.sub)}</span>
+                          </div>
+                        ) : null}
+                        {typeof cam.retentionDays === 'number' && cam.retentionDays >= 1 ? (
+                          <div data-testid={`nvr-camera-retention-${cam.id}`}>
+                            <strong>保留周期：</strong>
+                            <span>独立保留 {cam.retentionDays} 天（覆盖全局 {state.storage.retentionDays} 天）</span>
                           </div>
                         ) : null}
                         {cam.probed?.error ? (
@@ -632,7 +661,21 @@ export const NvrWorkbench: React.FC = () => {
                           disabled={busy}
                           onClick={(e) => {
                             deleteCameraTriggerRef.current = e.currentTarget;
-                            setDeletingCamera(cam);
+                            confirmAction.requestConfirm({
+                              modalId: 'nvr-delete-camera-modal',
+                              title: '确认删除摄像机',
+                              message: (
+                                <>
+                                  确认移除摄像机「{cam.name}」？删除后将停止该路推流与继续录像；
+                                  <strong>NAS 磁盘上已保存的历史录像文件不会被删除</strong>。
+                                </>
+                              ),
+                              confirmLabel: '确认删除配置',
+                              busyLabel: '正在删除…',
+                              triggerRef: deleteCameraTriggerRef,
+                              confirmTestId: 'nvr-confirm-delete-camera-btn',
+                              onConfirm: () => handleConfirmDeleteCamera(cam),
+                            });
                           }}
                         >
                           删除
@@ -644,33 +687,39 @@ export const NvrWorkbench: React.FC = () => {
               })}
             </div>
           )}
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </div>
 
       {/* Storage & Engine Tab */}
-      {activeTab === 'storage' ? (
-        <NvrStorageEngineView
-          state={state}
-          runtimeCtx={runtimeCtx}
-          selectedRecordingDir={selectedRecordingDir}
-          onSelectFolderClick={() => {
-            setFolderModalOpen(true);
-            void handleBrowseDirectories();
-          }}
-          onStorageSaved={(nextStorage: NvrStorageState) => {
-            setSelectedRecordingDir(nextStorage.recordingDir);
-            applyStateMutation((prev) => ({
-              ...prev,
-              deviceTimeZone: nextStorage.deviceTimeZone ?? prev.deviceTimeZone,
-              storage: nextStorage,
-              engine: { ...prev.engine, storageConfigured: Boolean(nextStorage.recordingDir) },
-            }));
-          }}
-          onEngineUpdated={(nextEngine: NvrEngineState) => {
-            applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
-          }}
-        />
-      ) : null}
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="storage" hidden={activeTab !== 'storage'}>
+        {activeTab === 'storage' ? (
+          <NvrStorageEngineView
+            state={state}
+            runtimeCtx={runtimeCtx}
+            selectedRecordingDir={selectedRecordingDir}
+            onSelectFolderClick={() => {
+              setFolderModalOpen(true);
+              void handleBrowseDirectories();
+            }}
+            onStorageSaved={(nextStorage: NvrStorageState) => {
+              setSelectedRecordingDir(nextStorage.recordingDir);
+              applyStateMutation((prev) => ({
+                ...prev,
+                deviceTimeZone: nextStorage.deviceTimeZone ?? prev.deviceTimeZone,
+                storage: nextStorage,
+                engine: { ...prev.engine, storageConfigured: Boolean(nextStorage.recordingDir) },
+              }));
+            }}
+            onEngineUpdated={(nextEngine: NvrEngineState) => {
+              applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
+            }}
+            onAlertsSaved={(nextAlerts: NvrAlertsConfig) => {
+              applyStateMutation((prev) => ({ ...prev, alerts: nextAlerts }));
+            }}
+          />
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Add/Edit Camera Modal */}
       <NvrCameraModal
@@ -694,33 +743,7 @@ export const NvrWorkbench: React.FC = () => {
       />
 
       {/* Confirm Delete Camera Modal */}
-      <HyperGlassModal
-        isOpen={Boolean(deletingCamera)}
-        modalId="nvr-delete-camera-modal"
-        title="确认删除摄像机"
-        triggerRef={deleteCameraTriggerRef}
-        onClose={() => setDeletingCamera(null)}
-        footer={({ onRequestClose }) => (
-          <div className="hg-nvr-modal-footer-right">
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              onClick={() => void handleConfirmDeleteCamera()}
-              data-testid="nvr-confirm-delete-camera-btn"
-            >
-              确认删除配置
-            </button>
-          </div>
-        )}
-      >
-        <p className="hg-field-hint">
-          确认移除摄像机「{deletingCamera?.name}」？删除后将停止该路推流与继续录像；
-          <strong>NAS 磁盘上已保存的历史录像文件不会被删除</strong>。
-        </p>
-      </HyperGlassModal>
+      <ConfirmActionModal {...confirmAction.modalProps} />
 
       {/* Folder Browser Modal for NVR专用目录 */}
       {folderModalOpen ? (

@@ -4,7 +4,9 @@ import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { focusIfLost } from '../../components/useModalKeyboardFocus';
+import { focusFirstInvalidField } from '../../lib/useFormValidation';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
 import {
@@ -138,7 +140,7 @@ export interface TaskModalProps {
   onSwitchToEditTask?: (task: MiCloudTaskSummary) => void;
   onClose: () => void;
   onSaved: (cursorReset?: boolean) => void;
-  onRebuilt?: (retainedCount?: number) => void;
+  onRebuildSubmitted?: (created: boolean) => void;
 }
 
 // The backend appends the chosen directory path to this error. Only its
@@ -186,7 +188,7 @@ export function TaskModal({
   onSwitchToEditTask,
   onClose,
   onSaved,
-  onRebuilt,
+  onRebuildSubmitted,
 }: TaskModalProps) {
   const formId = useId();
   const fieldId = (key: string) => formId + '-' + key;
@@ -268,14 +270,17 @@ export function TaskModal({
   const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
   const [errorField, setErrorField] = useState<TaskErrorField | null>(null);
 
+  const formStackRef = useRef<HTMLDivElement>(null);
   const saveErrorBox = useRef<HTMLDivElement>(null);
   const saveHadFocus = useRef(false);
   useLayoutEffect(() => {
     if (error && !saving && saveHadFocus.current) {
       saveHadFocus.current = false;
-      focusIfLost(saveErrorBox.current);
+      if (errorDirTarget !== null || !focusFirstInvalidField(formStackRef.current)) {
+        focusIfLost(saveErrorBox.current);
+      }
     }
-  }, [error, errorSeq, saving]);
+  }, [error, errorDirTarget, errorSeq, saving]);
 
   const clearSaveError = useCallback(() => {
     setError('');
@@ -456,6 +461,7 @@ export function TaskModal({
       setPrivateFolderName('私密相册');
       setPrivateHideDot(true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing form reset effect deps; defer semantic review to dedicated follow-up.
   }, [isOpen, editingTask, defaultDataRoot]);
 
   useEffect(() => {
@@ -900,8 +906,16 @@ export function TaskModal({
       showValidationError('当前任务不支持原位重建，请选择空目录');
       return;
     }
-    if (!name.trim() || !accountId || !targetDir.trim()) {
-      showValidationError('请填写任务名称、所属账号和目标目录');
+    if (!name.trim()) {
+      showValidationError('请填写任务名称', 'name');
+      return;
+    }
+    if (!accountId) {
+      showValidationError('请选择所属小米账号', 'account');
+      return;
+    }
+    if (!targetDir.trim()) {
+      showValidationError('请填写或选择 NAS 备份目标目录', 'main');
       return;
     }
     const retention = parseTaskLimit(contactSnapshotRetention, 365);
@@ -916,15 +930,14 @@ export function TaskModal({
     }
     const submit = async (payload: Record<string, unknown>) => {
       if (rebuild) {
-        // Keep one immutable server preview draft, never re-save a non-empty
-        // directory with a client-side override to the normal task endpoint.
+        // Freeze the confirmed draft; the separate rebuild endpoint owns non-empty directories.
         setRebuildDraft(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>);
       } else {
         await submitPayload(payload);
       }
     };
     if (blockingDirectoryConflicts.length > 0) {
-      showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
+      showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存', 'main');
       return;
     }
     if (isRecorder) {
@@ -1107,7 +1120,9 @@ export function TaskModal({
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-task-save-error"
               >
-                <p className="mcb-footer-alert-text">{error}</p>
+                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                  {error}
+                </ScrollableRegion>
                 {errorDirTarget ? (
                   <div className="mcb-field-row">
                     <button
@@ -1139,18 +1154,7 @@ export function TaskModal({
                   saveHadFocus.current = event.currentTarget.matches(':focus');
                   void handleSave();
                 }}
-                disabled={
-                  saving ||
-                  !name.trim() ||
-                  !accountId ||
-                  !targetDir.trim() ||
-                  blockingDirectoryConflicts.length > 0 ||
-                  (isRecorder
-                    ? selectedCategories.length === 0
-                    : isDrive
-                      ? driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles
-                      : Boolean(privateFolderValidationError))
-                }
+                disabled={saving}
                 data-testid="mcb-task-save-btn"
               >
                 {saving ? '保存中…' : '保存任务'}
@@ -1159,7 +1163,7 @@ export function TaskModal({
           </div>
         }
       >
-        <div className="mcb-form-stack">
+        <div ref={formStackRef} className="mcb-form-stack">
 
           {editingTask ? (
             <div className="mcb-field-row">
@@ -1298,6 +1302,31 @@ export function TaskModal({
                 浏览目录
               </button>
             </div>
+            {blockingDirectoryConflicts.length > 0 ? (
+              <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
+                <p id={conflictErrorId} style={{ margin: 0 }}>
+                  <strong>禁止保存（目录冲突）：</strong>
+                  {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
+                  。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
+                </p>
+                {!editingTask &&
+                blockingDirectoryConflicts.length === 1 &&
+                onSwitchToEditTask &&
+                blockingDirectoryConflicts[0].task.accountId === accountId &&
+                (blockingDirectoryConflicts[0].task.taskType || 'gallery') === taskType ? (
+                  <div>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      onClick={() => onSwitchToEditTask(blockingDirectoryConflicts[0].task)}
+                      data-testid="mcb-switch-to-edit-overlap"
+                    >
+                      改为编辑原任务「{blockingDirectoryConflicts[0].task.name}」
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           {isRecorder ? (
@@ -1332,7 +1361,7 @@ export function TaskModal({
                   </button>
                 </div>
               </div>
-              {recorderError ? <p className="mcb-field-error">{recorderError}</p> : null}
+              {recorderError ? <p className="mcb-field-error" role="alert">{recorderError}</p> : null}
               <div className="mcb-album-list">
                 {recorderCategories.map((item) => (
                   <div key={item.category} className="mcb-album-item">
@@ -1406,7 +1435,7 @@ export function TaskModal({
                         </button>
                       </div>
                     </div>
-                    {driveFoldersError ? <p className="mcb-field-error">{driveFoldersError}</p> : null}
+                    {driveFoldersError ? <p className="mcb-field-error" role="alert">{driveFoldersError}</p> : null}
                     <div className="mcb-album-list">
                       {visibleDriveFolders.length === 0 ? (
                         <p className="mcb-field-hint">
@@ -1490,7 +1519,7 @@ export function TaskModal({
                     {noteSummaryLoading ? '刷新中…' : '刷新统计'}
                   </button>
                 </div>
-                {noteSummaryError ? <p className="mcb-field-error">{noteSummaryError}</p> : null}
+                {noteSummaryError ? <p className="mcb-field-error" role="alert">{noteSummaryError}</p> : null}
                 <p className="mcb-field-hint">
                   按云端文件夹输出可读 Markdown、原始附件（attachments/）与去密后的无损 JSON（完整保留思维导图结构与元数据）。
                 </p>
@@ -1729,7 +1758,7 @@ export function TaskModal({
                 label="隐藏空相册"
               />
             </div>
-            {albumsError ? <p className="mcb-field-error">{albumsError}</p> : null}
+            {albumsError ? <p className="mcb-field-error" role="alert">{albumsError}</p> : null}
             <div className="mcb-album-list">
               {visibleAlbums.length === 0 ? (
                 <p className="mcb-field-hint">{albumsLoading ? '正在加载云相册列表…' : '暂无匹配相册'}</p>
@@ -1854,32 +1883,6 @@ export function TaskModal({
           </div>
             </>
           )}
-
-          {blockingDirectoryConflicts.length > 0 ? (
-            <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
-              <p id={conflictErrorId} style={{ margin: 0 }}>
-                <strong>禁止保存（目录冲突）：</strong>
-                {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
-                。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
-              </p>
-              {!editingTask &&
-              blockingDirectoryConflicts.length === 1 &&
-              onSwitchToEditTask &&
-              blockingDirectoryConflicts[0].task.accountId === accountId &&
-              (blockingDirectoryConflicts[0].task.taskType || 'gallery') === taskType ? (
-                <div>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm"
-                    onClick={() => onSwitchToEditTask(blockingDirectoryConflicts[0].task)}
-                    data-testid="mcb-switch-to-edit-overlap"
-                  >
-                    改为编辑原任务「{blockingDirectoryConflicts[0].task.name}」
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
 
           {warningDirectoryConflicts.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-dir-conflict-warn">
@@ -2155,10 +2158,11 @@ export function TaskModal({
         <RebuildModal draft={rebuildDraft} privateDir={anyPrivateEnabled ? effectivePrivatePreview : undefined}
           accountLabel={accountOptions.find(option => option.value === rebuildDraft.accountId)?.label || '所选小米账号'}
           onClose={() => setRebuildDraft(null)}
-          onCompleted={(retainedCount) => {
+          onSubmitted={(created) => {
             setRebuildDraft(null);
-            if (onRebuilt) onRebuilt(retainedCount);
-            else onSaved(false);
+            if (onRebuildSubmitted) onRebuildSubmitted(created);
+            else if (created) onSaved(false);
+            else onClose();
           }}
         />
       )}

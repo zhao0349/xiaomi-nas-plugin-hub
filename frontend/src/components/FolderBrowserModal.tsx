@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
@@ -198,44 +199,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     if (!targetPath.trim() || pathCopied) {
       return;
     }
-    let copied = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(targetPath);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied && typeof document !== 'undefined') {
-      const rootNode = copyBtnRef.current?.getRootNode?.() as
-        | (Document | ShadowRoot)
-        | undefined;
-      const prevFocused =
-        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
-          document.activeElement) as HTMLElement | null;
-      const fallbackInput = document.createElement('textarea');
-      fallbackInput.value = targetPath;
-      fallbackInput.setAttribute('readonly', '');
-      fallbackInput.style.position = 'fixed';
-      fallbackInput.style.top = '-9999px';
-      fallbackInput.style.left = '-9999px';
-      try {
-        document.body.appendChild(fallbackInput);
-        fallbackInput.select();
-        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-      } catch {
-        copied = false;
-      } finally {
-        if (fallbackInput.parentNode) {
-          fallbackInput.parentNode.removeChild(fallbackInput);
-        }
-        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
-          prevFocused.focus({ preventScroll: true });
-        }
-      }
-    }
-    if (!mountedRef.current || currentDirRef.current !== targetPath) {
+    const isCurrent = () => mountedRef.current && currentDirRef.current === targetPath && copyBtnRef.current !== null;
+    const copied = await copyTextToClipboard(targetPath, {
+      focusAnchor: copyBtnRef.current,
+      canFallback: isCurrent,
+      restoreFocusOnFailure: true,
+    });
+    if (!isCurrent()) {
       return;
     }
     if (copied) {
@@ -441,7 +411,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="button"
           className={`hg-btn hg-btn-sm hg-folder-action-btn hg-folder-copy-btn${pathCopied ? ' is-copied' : ''}`}
           disabled={!currentDir.trim()}
-          aria-label={pathCopied ? '已复制当前路径' : '复制当前路径'}
+          aria-label={pathCopied ? '已复制当前目录路径' : '复制路径（当前目录）'}
           title={pathCopied ? '已复制' : '复制路径'}
           data-copied={pathCopied ? 'true' : 'false'}
           onClick={() => void handleCopyPath()}

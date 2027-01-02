@@ -6,6 +6,7 @@ second viewer of the same range.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import timedelta
 import ctypes
@@ -28,7 +29,7 @@ import time
 from ..security import SecurityBoundaryError
 from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
-from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
+from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, open_regular
 
 try:
     from .. import log_utils as _log_utils
@@ -384,118 +385,187 @@ class Preparations:
         cursor, previous_end, bytes_planned = 0.0, None, 0
         window_has_audio, resume_from = None, None
         unread_fragments = False
-        for rec in job.records:
-            if job.cancel.is_set():
-                raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
-            path, info = media._path(rec, root)
-            codec, _, _ = inspect_original(path, info)
-            source_start, source_end = _utc(rec['started_at']), _utc(rec['ended_at'])
-            source_seconds = max(.001, (source_end - source_start).total_seconds())
-            if previous_end is not None and source_end <= previous_end:
-                continue
-            vod_mode = None if job.export else media._vod_mode('auto', codec)
-            full_bytes = int(info.st_size) * 2 + 1024 * 1024
-            can_full_cache = (
-                bool(vod_mode)
-                and bytes_planned + full_bytes <= VOD_LIMIT
-                and 8.0 <= source_seconds <= FULL_FILE_CACHE_MAX_SECONDS
-                and (job.end - source_start).total_seconds() >= 4.0
-            )
-            directory = None
-            if can_full_cache:
-                if job.continuous:
-                    # hls.js needs a fresh MediaSource to switch between video
-                    # alone and multiplexed audio/video. G.711 is rendered as AAC
-                    # and has the same track layout as native AAC or Opus.
-                    has_audio = codec is not None
-                    if entries and has_audio != window_has_audio:
-                        resume_from = _iso(max(previous_end, source_start))
+        with media._playlist_batch() as batch:
+            window = deque()
+            window_limit = batch.max_workers
+            rec_iter = iter(job.records)
+            input_exhausted = False
+            audio_boundary_pending = False
+            wave_has_audio = window_has_audio
+            wave_has_entries = bool(entries)
+            planned = bytes_planned
+
+            def fill_window():
+                nonlocal input_exhausted, audio_boundary_pending, wave_has_audio, wave_has_entries, planned
+                while not input_exhausted and not audio_boundary_pending and len(window) < window_limit:
+                    if job.cancel.is_set():
+                        raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
+                    try:
+                        rec = next(rec_iter)
+                    except StopIteration:
+                        input_exhausted = True
                         break
-                    window_has_audio = has_audio
-                directory = media.renditions.vod(
-                    path, vod_mode, offset=0, duration=None,
-                    source_seconds=source_seconds, cancel=job.cancel, expected=info,
-                )
-                with self.lock:
-                    job.directories.add(directory)
-                    media.renditions.extend_leases(job.directories)
-                all_cached = _fragments(media._read_manifest(directory))
-                selected, unread = _select_fragments(all_cached, source_start, job.start, job.end, previous_end)
-                unread_fragments |= unread
-                if not selected:
-                    continue
-                offset = selected[0][0]
-                span = sum(f[1] for f in selected)
-                actual_start = source_start + timedelta(seconds=offset)
-                actual_end = min(source_end, actual_start + timedelta(seconds=span))
-                bytes_planned += full_bytes
-            else:
-                prefix, playlist = media._recording_playlist(job.camera, rec)
-                fragments = _fragments(playlist)
-                selected, unread = _select_fragments(
-                    fragments, source_start, job.start, job.end, previous_end,
-                    prefix=prefix, native_pattern=VOD_NATIVE,
-                )
-                unread_fragments |= unread
-                if not selected:
-                    continue
-                offset = selected[0][0]
-                span = sum(f[1] for f in selected)
-                actual_start = source_start + timedelta(seconds=offset)
-                actual_end = min(source_end, actual_start + timedelta(seconds=span))
-                if job.continuous:
-                    # hls.js needs a fresh MediaSource to switch between video
-                    # alone and multiplexed audio/video. G.711 is rendered as AAC
-                    # and has the same track layout as native AAC or Opus.
-                    has_audio = codec is not None
-                    if entries and has_audio != window_has_audio:
-                        resume_from = _iso(max(previous_end, actual_start))
+                    try:
+                        path, info = media._path(rec, root)
+                        codec, _, _ = inspect_original(path, info)
+                    except Exception as exc:
+                        window.append((rec, None, None, None, None, None, None, None, None, None, exc, False))
+                        input_exhausted = True
                         break
-                    window_has_audio = has_audio
-                bytes_planned += int(info.st_size * min(1, span / source_seconds)) * 2 + 1024 * 1024
-                if bytes_planned > VOD_LIMIT:
-                    raise _error('NVR_CACHE_LIMIT', '关键帧展开后的范围超过准备预算，请缩短时段')
-                if not job.export and vod_mode:
-                    whole_file = len(selected) == len(fragments)
-                    vod_offset = 0 if whole_file else offset
-                    vod_duration = None if whole_file else span
+                    source_start, source_end = _utc(rec['started_at']), _utc(rec['ended_at'])
+                    source_seconds = max(.001, (source_end - source_start).total_seconds())
+                    if previous_end is not None and source_end <= previous_end:
+                        continue
+                    vod_mode = None if job.export else media._vod_mode('auto', codec)
+                    full_bytes = int(info.st_size) * 2 + 1024 * 1024
+                    can_full_cache_est = (
+                        bool(vod_mode)
+                        and planned + full_bytes <= VOD_LIMIT
+                        and 8.0 <= source_seconds <= FULL_FILE_CACHE_MAX_SECONDS
+                        and (job.end - source_start).total_seconds() >= 4.0
+                    )
+                    handle = None
+                    if not can_full_cache_est:
+                        handle = batch.submit(job.camera, rec, cancel=job.cancel)
+                    else:
+                        planned += full_bytes
+                    is_audio_boundary = False
+                    if job.continuous:
+                        has_audio = codec is not None
+                        if wave_has_entries and has_audio != wave_has_audio:
+                            is_audio_boundary = True
+                            audio_boundary_pending = True
+                        else:
+                            wave_has_audio = has_audio
+                            wave_has_entries = True
+                    window.append((
+                        rec, path, info, codec, source_start, source_end,
+                        source_seconds, vod_mode, full_bytes, handle, None, is_audio_boundary,
+                    ))
+
+            while True:
+                fill_window()
+                if not window:
+                    break
+                if job.cancel.is_set():
+                    raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
+                (
+                    rec, path, info, codec, source_start, source_end,
+                    source_seconds, vod_mode, full_bytes, handle, precheck_error, is_audio_boundary,
+                ) = window.popleft()
+                if precheck_error is not None:
+                    raise precheck_error
+                if is_audio_boundary:
+                    audio_boundary_pending = False
+                    wave_has_audio = window_has_audio
+                    wave_has_entries = bool(entries)
+                if previous_end is not None and source_end <= previous_end:
+                    batch.discard(handle)
+                    continue
+                can_full_cache = (
+                    bool(vod_mode)
+                    and bytes_planned + full_bytes <= VOD_LIMIT
+                    and 8.0 <= source_seconds <= FULL_FILE_CACHE_MAX_SECONDS
+                    and (job.end - source_start).total_seconds() >= 4.0
+                )
+                directory = None
+                if can_full_cache:
+                    batch.discard(handle)
+                    if job.continuous:
+                        # hls.js needs a fresh MediaSource to switch between video
+                        # alone and multiplexed audio/video. G.711 is rendered as AAC
+                        # and has the same track layout as native AAC or Opus.
+                        has_audio = codec is not None
+                        if entries and has_audio != window_has_audio:
+                            resume_from = _iso(max(previous_end, source_start))
+                            break
+                        window_has_audio = has_audio
                     directory = media.renditions.vod(
-                        path, vod_mode, offset=vod_offset, duration=vod_duration,
+                        path, vod_mode, offset=0, duration=None,
                         source_seconds=source_seconds, cancel=job.cancel, expected=info,
                     )
                     with self.lock:
                         job.directories.add(directory)
                         media.renditions.extend_leases(job.directories)
-                    selected = _fragments(media._read_manifest(directory))
+                    all_cached = _fragments(media._read_manifest(directory))
+                    selected, unread = _select_fragments(all_cached, source_start, job.start, job.end, previous_end)
+                    unread_fragments |= unread
+                    if not selected:
+                        continue
+                    offset = selected[0][0]
                     span = sum(f[1] for f in selected)
-            entry = {'recordingId': rec['id'], 'startTime': _iso(actual_start), 'endTime': _iso(actual_end),
-                     'mediaStartSec': cursor, 'mediaEndSec': cursor + span}
-            entry_index = len(entries)
-            if periods:
-                periods.append('#EXT-X-DISCONTINUITY')
-            periods.append('#EXT-X-PROGRAM-DATE-TIME:' + _iso(actual_start))
-            last_init = None
-            for _, seconds, init, uri in selected:
-                if directory is None:
-                    init_url, uri_url = f'{entry_index}/{init[len(prefix):]}', f'{entry_index}/{uri[len(prefix):]}'
-                    if not job.export:
-                        job.assets[init_url] = (init, None)
-                        job.assets[uri_url] = (uri, None)
+                    actual_start = source_start + timedelta(seconds=offset)
+                    actual_end = min(source_end, actual_start + timedelta(seconds=span))
+                    bytes_planned += full_bytes
                 else:
-                    if not re.fullmatch(r'init\.mp4|seg\d+\.m4s', init) or not re.fullmatch(r'seg\d+\.m4s', uri):
-                        raise _error('NVR_PLAYLIST_UNAVAILABLE', '转换分片地址无效')
-                    init_url, uri_url = f'{entry_index}/{init}', f'{entry_index}/{uri}'
-                    job.assets[init_url] = (directory / init, directory)
-                    job.assets[uri_url] = (directory / uri, directory)
-                if init_url != last_init:
-                    periods.append(f'#EXT-X-MAP:URI="{init_url}"')
-                    last_init = init_url
-                periods.extend((f'#EXTINF:{seconds:.6f},', uri_url))
-            entries.append(entry)
-            clips.append((path, offset, (actual_end - actual_start).total_seconds(), info))
-            job.sources.append((rec, media_identity(info)))
-            cursor += span
-            previous_end = max(previous_end, actual_end) if previous_end is not None else actual_end
+                    if handle is None:
+                        handle = batch.submit(job.camera, rec, cancel=job.cancel)
+                    prefix, playlist = batch.wait(handle, cancel=job.cancel)
+                    fragments = _fragments(playlist)
+                    selected, unread = _select_fragments(
+                        fragments, source_start, job.start, job.end, previous_end,
+                        prefix=prefix, native_pattern=VOD_NATIVE,
+                    )
+                    unread_fragments |= unread
+                    if not selected:
+                        continue
+                    offset = selected[0][0]
+                    span = sum(f[1] for f in selected)
+                    actual_start = source_start + timedelta(seconds=offset)
+                    actual_end = min(source_end, actual_start + timedelta(seconds=span))
+                    if job.continuous:
+                        # hls.js needs a fresh MediaSource to switch between video
+                        # alone and multiplexed audio/video. G.711 is rendered as AAC
+                        # and has the same track layout as native AAC or Opus.
+                        has_audio = codec is not None
+                        if entries and has_audio != window_has_audio:
+                            resume_from = _iso(max(previous_end, actual_start))
+                            break
+                        window_has_audio = has_audio
+                    bytes_planned += int(info.st_size * min(1, span / source_seconds)) * 2 + 1024 * 1024
+                    if bytes_planned > VOD_LIMIT:
+                        raise _error('NVR_CACHE_LIMIT', '关键帧展开后的范围超过准备预算，请缩短时段')
+                    if not job.export and vod_mode:
+                        whole_file = len(selected) == len(fragments)
+                        vod_offset = 0 if whole_file else offset
+                        vod_duration = None if whole_file else span
+                        directory = media.renditions.vod(
+                            path, vod_mode, offset=vod_offset, duration=vod_duration,
+                            source_seconds=source_seconds, cancel=job.cancel, expected=info,
+                        )
+                        with self.lock:
+                            job.directories.add(directory)
+                            media.renditions.extend_leases(job.directories)
+                        selected = _fragments(media._read_manifest(directory))
+                        span = sum(f[1] for f in selected)
+                entry = {'recordingId': rec['id'], 'startTime': _iso(actual_start), 'endTime': _iso(actual_end),
+                         'mediaStartSec': cursor, 'mediaEndSec': cursor + span}
+                entry_index = len(entries)
+                if periods:
+                    periods.append('#EXT-X-DISCONTINUITY')
+                periods.append('#EXT-X-PROGRAM-DATE-TIME:' + _iso(actual_start))
+                last_init = None
+                for _, seconds, init, uri in selected:
+                    if directory is None:
+                        init_url, uri_url = f'{entry_index}/{init[len(prefix):]}', f'{entry_index}/{uri[len(prefix):]}'
+                        if not job.export:
+                            job.assets[init_url] = (init, None)
+                            job.assets[uri_url] = (uri, None)
+                    else:
+                        if not re.fullmatch(r'init\.mp4|seg\d+\.m4s', init) or not re.fullmatch(r'seg\d+\.m4s', uri):
+                            raise _error('NVR_PLAYLIST_UNAVAILABLE', '转换分片地址无效')
+                        init_url, uri_url = f'{entry_index}/{init}', f'{entry_index}/{uri}'
+                        job.assets[init_url] = (directory / init, directory)
+                        job.assets[uri_url] = (directory / uri, directory)
+                    if init_url != last_init:
+                        periods.append(f'#EXT-X-MAP:URI="{init_url}"')
+                        last_init = init_url
+                    periods.extend((f'#EXTINF:{seconds:.6f},', uri_url))
+                entries.append(entry)
+                clips.append((path, offset, (actual_end - actual_start).total_seconds(), info))
+                job.sources.append((rec, media_identity(info)))
+                cursor += span
+                previous_end = max(previous_end, actual_end) if previous_end is not None else actual_end
         if not entries:
             raise _error('NVR_RECORDINGS_EMPTY', '该范围没有可播放的完整录像', 404)
         if len(periods) > MAX_FRAGMENTS * 4:
@@ -668,6 +738,21 @@ class Preparations:
         if media_identity(info) != job.export_identity:
             raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
         return info
+
+    def locked_recording_ids(self):
+        """Return recording IDs referenced by active or still-leased preparation jobs."""
+        with self.lock:
+            self._expire()
+            locked = set()
+            for job in self.jobs.values():
+                if job.cancel.is_set():
+                    continue
+                if job.state in ('queued', 'running') or (job.state == 'ready' and job.refs):
+                    for rec in job.records:
+                        rec_id = rec.get('id') if isinstance(rec, dict) else None
+                        if rec_id:
+                            locked.add(rec_id)
+            return locked
 
     def close(self):
         self.closed.set()

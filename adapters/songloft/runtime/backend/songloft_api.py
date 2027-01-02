@@ -4,11 +4,19 @@ import http.client
 import ipaddress
 import json
 import re
-import secrets
 import socket
 import threading
 import time
 from urllib.parse import urlencode, urlsplit
+
+from hub.services.xiaomi_auth import (
+    PasswordLoginManager,
+    QrLoginManager,
+    XiaomiAuthError,
+    default_http_request,
+    mask_user_id,
+    parse_curl_or_manual_credentials,
+)
 
 
 class ApiError(Exception):
@@ -126,7 +134,7 @@ def qr_status(result):
     if state == "success" and isinstance(account_id, str) and re.fullmatch(r"[0-9]+", account_id):
         return {"state": state, "message": "小米账号已绑定。"}
     if state in ("waiting", "scanned"):
-        message = "已扫码，请在手机上确认。" if state == "scanned" else "等待扫码…"
+        message = "等待授权中…"
         if reason == "QR_RETRY":
             message = "小米扫码服务暂时不可用，正在重试…"
         if reason == "QR_CONFIRMING":
@@ -139,12 +147,13 @@ def qr_status(result):
 
 
 class Songloft:
-    def __init__(self, engine, sandbox):
+    def __init__(self, engine, sandbox, *, logger=None, auth_http_fn=None):
         from local_music import LocalMusic
         from library import Library
 
         self.engine = engine
         self.sandbox = sandbox
+        self._logger = logger
         self.port = urlsplit(engine.base_url).port
         self.token = ""
         self.login_lock = threading.Lock()
@@ -154,9 +163,61 @@ class Songloft:
         self._scan_maybe_active = False
         self.library = Library(self)
         self.local = LocalMusic(self)
+        http_fn = auth_http_fn or default_http_request
+        self._qr_manager = QrLoginManager(
+            sid="mijia",
+            on_completed=self._finalize_xiaomi_login,
+            http_fn=http_fn,
+            default_origin="",
+            allow_link_only=True,
+            qr_size=240,
+            logger=self._logger,
+            thread_prefix="sl-qr",
+        )
+        self._password_manager = PasswordLoginManager(
+            sid="i.mi.com",
+            on_completed=self._finalize_xiaomi_login,
+            http_fn=http_fn,
+            default_origin="",
+            service_login_query="",
+            require_pass_token=True,
+            logger=self._logger,
+            thread_prefix="sl-2fa",
+        )
+
+    def close(self):
+        self._qr_manager.close()
+        self._password_manager.close()
+
+    def _finalize_xiaomi_login(self, session, _relogin_account_id=None):
+        ac = session.get("accountCookies") or {}
+        user_id = str(session.get("userId") or ac.get("userId") or "").strip()
+        pass_token = str(ac.get("passToken") or "").strip()
+        c_user_id = str(session.get("cUserId") or ac.get("cUserId") or "").strip()
+        device_id = str(session.get("deviceId") or ac.get("deviceId") or "").strip()
+        if not re.fullmatch(r"\d+", user_id) or not pass_token or pass_token.upper() == "EXPIRED":
+            raise XiaomiAuthError("LOGIN_INCOMPLETE", "登录未返回有效的小米账号凭据，请重试。", 502)
+        try:
+            result = self.miot("/auth/token", {
+                "account_id": user_id,
+                "user_id": user_id,
+                "pass_token": pass_token,
+                "c_user_id": c_user_id,
+                "device_id": device_id,
+            })
+        except ApiError as exc:
+            code = exc.code if exc.code in QR_MESSAGES else "QR_EXCHANGE"
+            raise XiaomiAuthError(code, QR_MESSAGES[code], exc.status) from None
+        if result.get("state") != "success":
+            reason = result.get("message")
+            code = reason if isinstance(reason, str) and reason in QR_MESSAGES else "QR_EXCHANGE"
+            raise XiaomiAuthError(code, QR_MESSAGES[code], 502)
+        return {"id": user_id, "name": mask_user_id(user_id), "loggedIn": True}
 
     def _request(self, method, path, data, token, image=False, *, timeout=40):
         if not self.engine.state()["running"]:
+            if hasattr(self, "library"):
+                self.library.reset_migration()
             raise ApiError("请先启动 Songloft 引擎", 503)
         headers = {"Accept": "image/*" if image else "application/json"}
         if token:
@@ -218,6 +279,7 @@ class Songloft:
             if player.snapshot().get("state") == "playing":
                 return True, "正在使用局域网音箱播放音乐"
         if not self.engine.state().get("running"):
+            self.library.reset_migration()
             with self._state_lock:
                 self._active_cloud_targets.clear()
                 self._scan_maybe_active = False
@@ -256,10 +318,16 @@ class Songloft:
             raise ApiError("无效的歌曲 ID")
         return self.call(f"/songs/{song_id}/cover?local_only=1&w=192", image=True)
 
-    def miot(self, path, data=None):
-        result = self.call("/jsplugin/miot" + path, method="POST" if data is not None else "GET", data=data)
+    def miot(self, path, data=None, *, method=None):
+        http_method = method or ("POST" if data is not None else "GET")
+        result = self.call("/jsplugin/miot" + path, method=http_method, data=data)
         if not isinstance(result, dict) or result.get("success") is not True:
             # Upstream errors can include URLs and account parameters.
+            if path.startswith("/account"):
+                reason = result.get("error") if isinstance(result, dict) else None
+                if isinstance(reason, str) and reason.strip().lower() == "account not found":
+                    raise ApiError("该小米账号已退出或不存在，请刷新后重试", 404, code="ACCOUNT_NOT_FOUND")
+                raise ApiError("退出小米账号失败，请确认引擎已启动后重试", 502)
             if path.startswith("/auth/"):
                 reason = result.get("error") if isinstance(result, dict) else None
                 if isinstance(reason, str) and reason in QR_MESSAGES:
@@ -297,6 +365,8 @@ class Songloft:
                     view.update(self.cloud_settings())
             except ApiError as exc:
                 view["engineError"] = str(exc)
+        else:
+            self.library.reset_migration()
         return view
 
     def settings(self, data, *, local=False):
@@ -335,6 +405,8 @@ class Songloft:
             rows = self.miot("/auth/status")["data"]
             return {"accounts": [{"id": r["id"], "name": r.get("account_name") or r["id"],
                                   "loggedIn": bool(r.get("logged_in") and r.get("is_valid"))} for r in rows]}
+        if path == "/api/auth/password/twofa-status":
+            return self._password_manager.twofa_status(field(query, "flowId"))
         if path == "/api/devices":
             groups = self.miot("/mina/devices")["data"]
             return {"devices": [{"id": d["deviceID"], "name": d.get("alias") or d.get("name") or d["deviceID"],
@@ -391,32 +463,87 @@ class Songloft:
             }
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
+                self.library.reset_migration()
                 self.engine.start()
             else:
                 self.local.close()
                 self.engine.stop()
+                self.library.reset_migration()
                 with self._state_lock:
                     self._active_cloud_targets.clear()
                     self._scan_maybe_active = False
             return {}
         if path == "/api/auth/qrcode":
-            flow = "qr_" + secrets.token_hex(16)
-            result = self.miot("/auth/qrcode", {"account_id": flow})
-            image = qr_image(result.get("qrcode_url"))
-            link = result.get("login_url")
+            try:
+                started = self._qr_manager.start()
+            except XiaomiAuthError as exc:
+                code = exc.code if exc.code in QR_MESSAGES else "QR_INIT"
+                raise ApiError(QR_MESSAGES[code], 502, code=code) from None
+            image = qr_image(started.get("qrDataUrl"))
+            link = started.get("loginUrl")
             if not isinstance(link, str) or not re.fullmatch(
                     r"https://(?:[a-z0-9-]+\.)*account\.xiaomi\.com(?::443)?(?:[/?#][^\s\\\x00-\x1f\x7f]*)?",
                     link, re.IGNORECASE | re.ASCII):
                 link = ""
-            if result.get("account_id") != flow or not (image or link):
+            if not (image or link):
+                self._qr_manager.cancel(started["flowId"])
                 raise ApiError(QR_MESSAGES["QR_INIT"], 502, code="QR_INIT")
-            return {"accountId": flow, "qrUrl": image, "loginUrl": link}
+            return {"accountId": started["flowId"], "qrUrl": image, "loginUrl": link}
         if path == "/api/auth/poll":
-            result = self.miot("/auth/qrcode/poll", {"account_id": field(data, "accountId")})
-            return qr_status(result)
+            try:
+                detail = self._qr_manager.status_detail(field(data, "accountId"))
+            except XiaomiAuthError as exc:
+                if exc.code == "QR_FLOW_NOT_FOUND":
+                    return {"state": "error", "message": QR_MESSAGES["QR_GONE"], "errorCode": "QR_GONE"}
+                code = exc.code if exc.code in QR_MESSAGES else "QR_INVALID"
+                return {"state": "error", "message": QR_MESSAGES[code], "errorCode": code}
+            state = detail["status"]
+            if state == "completed":
+                return {"state": "success", "message": "小米账号已绑定。"}
+            if state == "waiting":
+                return {"state": "waiting", "message": "等待授权中…"}
+            if state == "scanned":
+                msg = "已确认，正在获取音箱服务授权…" if detail.get("confirming") else "等待授权中…"
+                return {"state": "scanned", "message": msg}
+            if state == "expired":
+                code = "QR_TIMEOUT" if detail.get("errorCode") == "QR_TIMEOUT" else "QR_EXPIRED"
+                return {"state": "expired", "message": QR_MESSAGES[code]}
+            if state == "cancelled":
+                return {"state": "error", "message": QR_MESSAGES["QR_GONE"], "errorCode": "QR_GONE"}
+            code = detail.get("errorCode") if detail.get("errorCode") in QR_MESSAGES else "QR_INVALID"
+            return {"state": "error", "message": QR_MESSAGES[code], "errorCode": code}
         if path == "/api/auth/cancel":
-            self.miot("/auth/qrcode/cancel", {"account_id": field(data, "accountId")})
+            self._qr_manager.cancel(field(data, "accountId"))
             return {}
+        if path == "/api/auth/password/start":
+            return self._password_manager.start(
+                str(data.get("account") or ""),
+                str(data.get("password") or ""),
+                captcha_code=str(data.get("captchaCode") or ""),
+                flow_id=str(data.get("flowId") or "").strip() or None,
+            )
+        if path == "/api/auth/password/captcha-refresh":
+            return self._password_manager.refresh_captcha(field(data, "flowId"))
+        if path == "/api/auth/password/verify":
+            return self._password_manager.verify_2fa(field(data, "flowId"), field(data, "code"))
+        if path == "/api/auth/password/twofa-select":
+            return self._password_manager.select_2fa_channel(field(data, "flowId"), field(data, "channel"))
+        if path == "/api/auth/password/cancel":
+            self._password_manager.cancel(str(data.get("flowId") or "").strip())
+            return {"cancelled": True}
+        if path == "/api/auth/import":
+            session = parse_curl_or_manual_credentials(data, require_pass_token=True)
+            account = self._finalize_xiaomi_login(session, None)
+            return {"account": account}
+        if path == "/api/auth/logout":
+            account_id = field(data, "accountId")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", account_id):
+                raise ApiError("无效的小米账号标识", 400)
+            self.miot("/account?" + urlencode({"account_id": account_id}), method="DELETE")
+            with self._state_lock:
+                for key in [k for k in self._active_cloud_targets if k[0] == account_id]:
+                    self._active_cloud_targets.pop(key, None)
+            return {"accountId": account_id, "loggedOut": True}
         if path in ("/api/player/play", "/api/player/toggle", "/api/player/previous", "/api/player/next",
                     "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}

@@ -6,7 +6,7 @@
 
 ## 1. 市场与插件图标
 
-插件市场顶栏与 10 款插件共使用 11 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
+插件市场顶栏与 11 款插件共使用 12 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
 
 | 图标 | 设计或来源 | 许可与署名说明 |
 | :--- | :--- | :--- |
@@ -19,10 +19,11 @@
 | 摄像头录像 | [半球摄像头](../assets/icons/nvr.svg) | 本项目原创 |
 | 115 云备份 | [云端归档托盘](../assets/icons/115sync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
 | 阿里云盘备份 | [折角文档与云朵](../assets/icons/aliyundrivesync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
+| 小米云备份 | [相框与云朵下载](../assets/icons/micloudbackup.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
 | qBittorrent | [5.1.4 官方 ICO](https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico) 256 像素原始 PNG 帧 | HVS 原作，Atif Afzal 矢量化修改；官方标注 GPL-2.0-or-later，本包按 GPLv3 随附于 [`adapters/qbittorrent/licenses`](../adapters/qbittorrent/licenses) |
 | Motrix | [1.8.19 官方应用图标](https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png) 裁剪全透明外边并缩放 | Dr_rOot，MIT 许可；原文与处理说明随附于 [`adapters/motrix/licenses`](../adapters/motrix/licenses) |
 
-两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 9 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
+两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 10 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
 
 ```sh
 python -m pip install resvg-py==0.5.0
@@ -52,7 +53,7 @@ Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实�
 
 ## 小爱点歌台的 Songloft 和 MIoT
 
-插件使用基于 Songloft v2.13.16 的 Linux ARM64 精简引擎和基于 MIoT v2026.12.21.0 的小米云播放器。Hub 对 MIoT 的适配包括小米账号扫码登录与音箱授权校验、短曲换歌、L06A 的整曲定位及音箱进度回读。两者均附带 Apache-2.0 许可证，发布包保留 Songloft 的版权声明、MIoT 组件及其依赖的许可。音频处理使用固件提供的 FFmpeg 和 ffprobe。
+插件使用基于 Songloft v2.13.16 的 Linux ARM64 精简引擎和基于 MIoT v2026.12.21.0 的小米云播放器。点歌台的小米账号登录复用 Hub 公共认证后端 `hub/services/xiaomi_auth.py`（`sid="mijia"`），支持扫码授权、账号密码（含图形验证码与四种二次验证）以及 cURL / `passToken` 手动导入，并将取得的 `passToken` 交给 MIoT 加固后的 `/auth/token`（`setToken`）接口完成 `micoapi` 令牌兑换、音箱接口校验、原子写入以及 `login_method: "token"` 的 HTTP 401 自动续期。扫码授权链接用于在浏览器打开小米官方登录页；取消扫码或切换页签后，迟到的查询结果不再更新已取消的流程。Hub 对 MIoT 的其他适配还包括短曲换歌、L06A 的整曲定位及音箱进度回读。两者均附带 Apache-2.0 许可证，发布包保留 Songloft 的版权声明、MIoT 组件及其依赖的许可。音频处理使用固件提供的 FFmpeg 和 ffprobe。
 
 Hub 的补丁将局域网访问限制为带 Songloft 凭据的本地歌曲播放请求，曲库和音箱管理接口只接受本机连接。构建脚本固定 Go 工具链、Songloft 源码和标签解析子模块的版本，并校验引擎与 MIoT 成品的 SHA-256。发行包在 `runtime/licenses/rebuild/` 内附带补丁、来源清单和构建脚本。[构建说明](../adapters/songloft/licenses/BUILD.md) · [Songloft 许可](https://github.com/songloft-org/songloft/blob/v2.13.16/LICENSE) · [MIoT 许可与使用说明](https://github.com/songloft-org/songloft-plugin-miot/blob/v2026.12.21.0/README.en.md)
 

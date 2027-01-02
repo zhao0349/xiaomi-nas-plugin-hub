@@ -2,6 +2,17 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
 import type { OtherPlayback } from './TransportControls';
 
+export class SongloftApiError extends Error {
+  readonly code: string | null;
+  readonly status: number;
+  constructor(message: string, code: string | null, status: number) {
+    super(message);
+    this.name = 'SongloftApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export class TakeoverRequiredError extends Error {
   readonly otherPlayback: OtherPlayback;
   constructor(message: string, otherPlayback: OtherPlayback) {
@@ -48,14 +59,16 @@ export async function post<T = unknown>(path: string, body: unknown = {}, signal
     if (result.status === 409 && result.errorCode === 'OTHER_MODE_PLAYING' && other) {
       throw new TakeoverRequiredError(result.error || '另一播放方式正在播放，确认后将切换并接管播放。', other);
     }
-    throw new Error(result.error || '请求失败，请重试。');
+    throw new SongloftApiError(result.error || '请求失败，请重试。', result.errorCode ?? null, result.status);
   }
   return result.data;
 }
 
 export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
   const result = await workbenchApiGet<T>(context(), '/api/' + path, { credentials: 'include', signal });
-  if (!result.ok || !result.data) throw new Error(result.error || '读取失败，请重试。');
+  if (!result.ok || !result.data) {
+    throw new SongloftApiError(result.error || '读取失败，请重试。', result.errorCode ?? null, result.status);
+  }
   return result.data;
 }
 
@@ -74,8 +87,33 @@ interface CachedRead {
 export function createSongloftReads() { return new Map<string, CachedRead>(); }
 export const SongloftReads = createContext<ReturnType<typeof createSongloftReads> | null>(null);
 
+export interface SongloftAccountList { accounts: { id: string; name: string; loggedIn: boolean }[] }
+export interface SongloftDeviceList { devices: { id: string; accountId?: string; name: string }[] }
+
+function isCloudList(key: string | null) {
+  return key === 'accounts' || key === 'devices';
+}
+
+function retainedData(key: string | null, entry: CachedRead | undefined, revision: number) {
+  return entry?.revision === revision || isCloudList(key) ? entry?.data : undefined;
+}
+
+// Both lists can be off-screen when logout completes. Replace their snapshots
+// before refreshing so even a late response cannot put the removed rows back.
+export function removeAccountFromReads(cache: Map<string, CachedRead>, accountId: string) {
+  function prune<T>(key: string, filter: (data: T) => T) {
+    const entry = cache.get(key);
+    if (!entry) return;
+    entry.pending?.controller.abort();
+    if (entry.data === undefined) cache.delete(key);
+    else cache.set(key, { data: filter(entry.data as T), checked: 0, revision: entry.revision });
+  }
+  prune<SongloftAccountList>('accounts', data => ({ ...data, accounts: data.accounts.filter(a => a.id !== accountId) }));
+  prune<SongloftDeviceList>('devices', data => ({ ...data, devices: data.devices.filter(d => d.accountId !== accountId) }));
+}
+
 function cacheKey(path: string | null) {
-  if (path?.startsWith('library/songs?') || path === 'library/playlists' || path === 'library/sources' || path === 'devices') return path;
+  if (path?.startsWith('library/songs?') || path === 'library/playlists' || path === 'library/sources' || isCloudList(path)) return path;
   if (path === 'local/devices' || path === 'local/devices?refresh=1') return 'local/devices';
   return null;
 }
@@ -95,7 +133,7 @@ function retainedRead<T>(cache: Map<string, CachedRead>, key: string, path: stri
   }
   entry?.pending?.controller.abort();
   const controller = new AbortController();
-  const next: CachedRead = { data: entry?.revision === revision ? entry.data : undefined, checked: 0, revision };
+  const next: CachedRead = { data: retainedData(key, entry, revision), checked: 0, revision };
   const url = key === 'local/devices' && entry?.revision === revision ? key : path;
   const promise = fetchView<T>(url, controller.signal).then(result => {
     if (result.data !== null) { next.data = result.data; next.checked = Date.now(); }
@@ -106,7 +144,7 @@ function retainedRead<T>(cache: Map<string, CachedRead>, key: string, path: stri
   cache.set(key, next);
   // Keep recent track searches and pages within this mounted workbench.
   if (cache.size > 40) {
-    const oldest = [...cache].find(([, value]) => !value.pending);
+    const oldest = [...cache].find(([name, value]) => !value.pending && !isCloudList(name));
     if (oldest) cache.delete(oldest[0]);
   }
   return promise;
@@ -116,7 +154,7 @@ export function useRead<T>(path: string | null, revision: number, pollMs = 0) {
   const cache = useContext(SongloftReads);
   const key = cacheKey(path);
   const entry = key && cache ? cache.get(key) : undefined;
-  const retained = entry?.revision === revision ? entry.data as T | undefined : undefined;
+  const retained = retainedData(key, entry, revision) as T | undefined;
   const empty = { path, data: retained ?? null, error: '' };
   const [result, setResult] = useState<ReadResult<T>>(empty);
   useEffect(() => {
@@ -138,6 +176,9 @@ export function useRead<T>(path: string | null, revision: number, pollMs = 0) {
     void read();
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [path, revision, pollMs, cache, key]);
+  // The shared snapshot reflects confirmed logouts even when the component's
+  // last successful response predates them. Show refresh errors alongside it.
+  if (cache && isCloudList(key)) return { ...empty, error: result.path === path ? result.error : '' };
   return result.path === path ? { ...result, data: result.data ?? retained ?? null } : empty;
 }
 
