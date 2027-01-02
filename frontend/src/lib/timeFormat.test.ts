@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatAutoUpdateTimestamp } from './autoUpdateState';
-import { formatDurationHms } from './nvrState';
+import { formatDurationHms } from '../../../adapters/nvr/frontend/lib/nvrState';
 import { formatInstalledTime } from './pluginCardState';
 import { formatCloudSyncBytes, formatCloudSyncHistoryTimestamp } from '../workbenches/cloudsync/presentationModel';
 import { formatClockDuration, formatUnixTimestamp } from './timeFormat';
@@ -9,7 +9,7 @@ import {
   formatCompactTimestamp as formatMiCloudCompactTimestamp,
   formatTimestamp as formatMiCloudTimestamp,
 } from '../workbenches/micloudbackup/types';
-import { formatMediaClock } from '../workbenches/nvr/NvrPlayerControls';
+import { formatMediaClock } from '../../../adapters/nvr/frontend/components/NvrPlayerControls';
 
 test('formatUnixTimestamp preserves date boundaries, negative/pre-epoch option, out-of-range NaN behavior, and type guards', () => {
   assert.equal(formatUnixTimestamp(null, { invalidFallback: '未记录' }), '未记录');

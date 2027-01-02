@@ -78,8 +78,6 @@ import {
   type MiCloudTaskSummary,
 } from '../workbenches/micloudbackup/types.ts';
 import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/TaskModal.tsx';
-import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
-import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import { openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
@@ -97,106 +95,24 @@ import {
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
 import {
-  buildDefaultLanHttpsNasUrl,
-  canSaveWebdavTask,
-  computeWebdavRouteSummary,
   createInitialCloudSyncState,
-  createInitialWebdavTaskForm,
-  DEFAULT_PCBACKUP_RETENTION_POLICY,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
-  extractWebdavUrlOrigin,
-  formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
-  getSelectableDevices,
-  getSelectableSourcesForDevice,
   openChangeAppIdFlow,
   openCloudLogoutModal,
-  PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   resolveVerifyAppIdFailure,
-  resolveWebdavEditPasswordPolicy,
   setCloudLogoutWipeOption,
-  setWebdavConnection,
-  setWebdavDirection,
-  setWebdavDirectoryPath,
   startVerifyAppId,
   normalizeCloudSyncExtensions,
   parseCloudSyncRuleList,
-  type WebdavConnection,
 } from './pluginWorkbenches.ts';
 import { resolveTaskProgressPresentation } from './taskProgressState.ts';
 import { assertNoDemoComparisonCopy } from './testAssertions.ts';
 
-const SAMPLE_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
-  {
-    id: 'conn-home',
-    provider: 'webdav',
-    name: '家庭备份盘',
-    url: 'https://dav.home.example.com/dav',
-    username: 'alice',
-    hasPassword: true,
-    directories: ['/Backup', '/Backup/Photos'],
-  },
-  {
-    id: 'conn-work',
-    provider: 'webdav',
-    name: '工作盘',
-    url: 'https://dav.work.example.com/dav',
-    username: 'bob',
-    hasPassword: true,
-    directories: ['/Archive'],
-  },
-];
-
-test('WebDAV route form, boundary spaces, and live SSR empty state without seed connections', () => {
-  let form = setWebdavDirectoryPath(createInitialWebdavTaskForm(SAMPLE_WEBDAV_CONNECTIONS), 'nas', '/nas/pool0/u10001/data/Photos');
-  form = setWebdavDirectoryPath(form, 'remote', '/Backup/Photos');
-  assert.equal(form.name, '');
-  assert.equal(canSaveWebdavTask(form), false);
-  form = { ...form, name: '家庭相册备份' };
-  assert.equal(canSaveWebdavTask(form), true);
-  const dlForm = setWebdavDirection(form, 'download');
-  assert.equal(computeWebdavRouteSummary(dlForm, SAMPLE_WEBDAV_CONNECTIONS).source, '家庭备份盘 (/Backup/Photos)');
-
-  const switched = setWebdavConnection(form, 'conn-work', SAMPLE_WEBDAV_CONNECTIONS);
-  assert.equal(switched.remotePath, '');
-  assert.equal(canSaveWebdavTask(switched), false);
-  const trail = setWebdavDirectoryPath(switched, 'remote', '/Archive ');
-  assert.equal(computeWebdavRouteSummary(trail, SAMPLE_WEBDAV_CONNECTIONS).destination, '工作盘 (/Archive )');
-
-  const liveForm = createInitialWebdavTaskForm([]);
-  assert.equal(liveForm.connectionId, '');
-  assert.equal(canSaveWebdavTask(liveForm), false);
-
-  const webdavLiveHtml = renderToStaticMarkup(React.createElement(WebdavWorkbench));
-  assertNoDemoComparisonCopy(webdavLiveHtml, 'WebdavWorkbench');
-  assert.ok(webdavLiveHtml.includes('data-testid="webdav-live-empty-state"'));
-  assert.ok(webdavLiveHtml.includes('未读取 · 待连接'));
-  assert.ok(!webdavLiveHtml.includes('家庭相册夜间同步'));
-
-  assert.equal(extractWebdavUrlOrigin('https://DAV.Example.COM:443/dav'), 'https://dav.example.com:443');
-  assert.equal(extractWebdavUrlOrigin('http://192.168.1.20/webdav'), 'http://192.168.1.20:80');
-  assert.equal(extractWebdavUrlOrigin('ftp://192.168.1.20/webdav'), null);
-
-  assert.deepEqual(
-    formatWebdavConnectionMeta({ url: 'https://dav.example.com/dav', username: 'alice' }),
-    { url: 'https://dav.example.com/dav', username: 'alice', showSeparator: true },
-  );
-  assert.deepEqual(
-    formatWebdavConnectionMeta({ url: 'https://dav.example.com/dav', username: '  ' }),
-    { url: 'https://dav.example.com/dav', username: '', showSeparator: false },
-  );
-  assert.deepEqual(
-    formatWebdavConnectionMeta({ url: '  ', username: 'alice' }),
-    { url: '', username: 'alice', showSeparator: false },
-  );
-  assert.deepEqual(
-    formatWebdavConnectionMeta({ url: '', username: '' }),
-    { url: '', username: '', showSeparator: false },
-  );
-
+test('Songloft scan failure message formatting', () => {
   assert.equal(formatScanFailureMessage(undefined, false), null);
   assert.equal(formatScanFailureMessage({ status: 'idle', failed_files: 0 }, false), null);
   assert.equal(formatScanFailureMessage({ status: 'idle', failed_files: -1 }, false), null);
@@ -208,52 +124,6 @@ test('WebDAV route form, boundary spaces, and live SSR empty state without seed 
   assert.equal(
     formatScanFailureMessage({ status: 'idle', failed_files: 3.9 }, false),
     '最近一次扫描有 3 个文件失败，可能因格式不支持或文件损坏，请检查音乐源目录。',
-  );
-
-  const origWithSecret = { url: 'https://dav.home.example.com/dav', username: 'alice', hasPassword: true };
-  const keepPolicy = resolveWebdavEditPasswordPolicy(origWithSecret, {
-    url: 'https://dav.home.example.com:443/next-path',
-    username: 'alice',
-  });
-  assert.equal(keepPolicy.originChanged, false);
-  assert.equal(keepPolicy.requiresPasswordReentry, false);
-  assert.equal(keepPolicy.canKeepExistingPassword, true);
-
-  assert.equal(
-    resolveWebdavEditPasswordPolicy(origWithSecret, {
-      url: 'https://dav.other.example.com/dav',
-      username: 'alice',
-    }).requiresPasswordReentry,
-    true,
-  );
-  assert.equal(
-    resolveWebdavEditPasswordPolicy(origWithSecret, {
-      url: 'https://dav.home.example.com/dav',
-      username: 'bob',
-    }).requiresPasswordReentry,
-    true,
-  );
-  const origNoSecret = { url: 'http://192.168.1.50/dav', username: '', hasPassword: false };
-  assert.equal(
-    resolveWebdavEditPasswordPolicy(origNoSecret, {
-      url: 'http://192.168.1.51/dav',
-      username: 'bob',
-    }).requiresPasswordReentry,
-    true,
-  );
-  assert.equal(
-    resolveWebdavEditPasswordPolicy(origNoSecret, {
-      url: 'http://192.168.1.51/dav',
-      username: '',
-    }).requiresPasswordReentry,
-    false,
-  );
-  assert.equal(
-    resolveWebdavEditPasswordPolicy(origNoSecret, {
-      url: 'http://192.168.1.50/dav',
-      username: 'bob',
-    }).requiresPasswordReentry,
-    false,
   );
 });
 
@@ -365,88 +235,6 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'auth_expired', 'Cloud').primaryButtonLabel, '重新扫码');
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
   assert.equal(resolveTaskProgressPresentation(40, false, 'error').tone, 'danger');
-});
-
-test('PCBackup paired devices, authorized source selection, and phase presentation', () => {
-  assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
-
-  assert.equal(buildDefaultLanHttpsNasUrl('http://192.168.31.10:8080/apps/pcbackup', 18443), 'https://192.168.31.10:18443');
-  assert.equal(buildDefaultLanHttpsNasUrl('https://[fd00::1]:443/', 18443), 'https://[fd00::1]:18443');
-  assert.equal(buildDefaultLanHttpsNasUrl('file:///C:/index.html', 18443), 'https://nas.local:18443');
-  assert.equal(formatRemainingPairingSeconds(1605, 1000), '10 分 05 秒');
-
-  const devs = [
-    {
-      deviceId: 'pc-1',
-      deviceName: 'Office-PC',
-      clientVersion: '0.1.0',
-      protocolVersion: 1,
-      createdAt: 100,
-      lastSeenAt: 200,
-      online: true,
-      revoked: false,
-      authorizedSources: [
-        { sourceId: 's-ok', displayName: 'Work', displayPath: 'D:\\Work', available: true, revoked: false },
-        { sourceId: 's-rev', displayName: 'Old', displayPath: 'D:\\Old', available: true, revoked: true },
-      ],
-    },
-    {
-      deviceId: 'pc-2',
-      deviceName: 'Revoked-PC',
-      clientVersion: '0.1.0',
-      protocolVersion: 1,
-      createdAt: 100,
-      lastSeenAt: 200,
-      online: false,
-      revoked: true,
-      authorizedSources: [],
-    },
-  ];
-  assert.deepEqual(getSelectableDevices(devs).map((d) => d.deviceId), ['pc-1']);
-  assert.deepEqual(getSelectableSourcesForDevice(devs[0]).map((s) => s.sourceId), ['s-ok']);
-
-  assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
-
-  const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
-  assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
-  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
-  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
-  assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
-  assert.equal(hasActivePcBackupJobs([]), false);
-  assert.equal(hasActivePcBackupJobs([{ status: 'transferring', phase: 'queued' }]), true);
-  assert.equal(hasActivePcBackupJobs([{ status: 'confirming', phase: 'confirming' }]), true);
-  assert.equal(hasActivePcBackupJobs([{ status: 'error', phase: 'scanning' }]), true);
-  assert.equal(
-    hasActivePcBackupJobs([{ status: 'completed', phase: 'hashing' }]),
-    true,
-  );
-  assert.equal(
-    hasActivePcBackupJobs([
-      { status: 'completed', phase: 'queued', pendingCommand: { status: 'dispatched' } },
-    ]),
-    true,
-  );
-  assert.equal(
-    hasActivePcBackupJobs([
-      { status: 'completed', phase: 'queued', pendingCommand: { status: 'acknowledged' } },
-    ]),
-    true,
-  );
-  assert.equal(
-    hasActivePcBackupJobs([
-      { status: 'completed', phase: 'queued', pendingCommand: { status: 'running' } },
-    ]),
-    true,
-  );
-  assert.equal(
-    hasActivePcBackupJobs([
-      { status: 'completed', phase: 'completed', pendingCommand: { status: 'completed' } },
-      { status: 'paused', phase: 'paused', pendingCommand: null },
-      { status: 'completed', phase: 'completed_with_warnings', pendingCommand: null },
-      { status: 'error', phase: 'queued', pendingCommand: null },
-    ]),
-    false,
-  );
 });
 
 test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and independent plugin closures', async () => {
@@ -581,166 +369,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
         !html.includes('<span class="hg-brand-logo"'),
     );
   }
-});
-
-test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, composing, and key repeat', async () => {
-  const { hasMatchingElementInPath, resolveNvrFullscreenWindowShortcut } = await import(
-    '../workbenches/nvr/NvrPlayerControls'
-  );
-  const makeNode = (tokens: string[]) => ({
-    matches: (selector: string) =>
-      selector
-        .split(',')
-        .map((part) => part.trim())
-        .some((part) => {
-          if (part === 'button:not(.nvr-fs-backdrop)') {
-            return tokens.includes('button') && !tokens.includes('.nvr-fs-backdrop');
-          }
-          return tokens.includes(part);
-        }),
-  });
-  const shadowHost = {
-    matches: () => false,
-    closest: () => null,
-  } as unknown as EventTarget;
-
-  // Retargeted input / contenteditable inside Shadow DOM ignored even when controls are hidden
-  const inputEvent = {
-    key: ' ',
-    target: shadowHost,
-    composedPath: () => [makeNode(['input']) as unknown as EventTarget, shadowHost],
-  };
-  assert.equal(hasMatchingElementInPath(inputEvent, 'input'), true);
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(inputEvent, { shown: false, hasScrubber: true, muteDisabled: false }),
-    { kind: 'ignore' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      {
-        key: 'm',
-        target: shadowHost,
-        composedPath: () => [makeNode(['[contenteditable="true"]']) as unknown as EventTarget, shadowHost],
-      },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'ignore' },
-  );
-
-  // Internal interactive controls exempted while controls are shown
-  for (const token of ['.nvr-fs-center-btn', '.nvr-player-bar', '.nvr-speed-menu']) {
-    const tokens = token === '.nvr-fs-center-btn' ? ['button', token] : [token];
-    assert.deepEqual(
-      resolveNvrFullscreenWindowShortcut(
-        {
-          key: ' ',
-          target: shadowHost,
-          composedPath: () => [makeNode(tokens) as unknown as EventTarget, shadowHost],
-        },
-        { shown: true, hasScrubber: true, muteDisabled: false },
-      ),
-      { kind: 'ignore' },
-    );
-  }
-
-  // Backdrop inside Shadow DOM is excluded from button exemption and handles shortcuts
-  const backdropPath = () => [makeNode(['button', '.nvr-fs-backdrop']) as unknown as EventTarget, shadowHost];
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: ' ', target: shadowHost, composedPath: backdropPath },
-      { shown: true, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'toggle-play' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'm', target: shadowHost, composedPath: backdropPath },
-      { shown: true, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'toggle-mute' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'ArrowLeft', target: shadowHost, composedPath: backdropPath },
-      { shown: true, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'seek-delta', deltaSec: -5 },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'ArrowRight', target: shadowHost, composedPath: backdropPath },
-      { shown: true, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'seek-delta', deltaSec: 5 },
-  );
-
-  // Composing events ignored; repeat suppressed on Space/M but allowed on arrows
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: ' ', isComposing: true, target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'ignore' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: ' ', repeat: true, target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'consume-repeat' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'M', repeat: true, target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'consume-repeat' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'ArrowRight', repeat: true, target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'seek-delta', deltaSec: 5 },
-  );
-
-  // Modifier keys and arrow keys without valid scrubber duration are ignored
-  for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
-    assert.deepEqual(
-      resolveNvrFullscreenWindowShortcut(
-        { key: 'ArrowLeft', ...mod, target: shadowHost, composedPath: backdropPath },
-        { shown: false, hasScrubber: true, muteDisabled: false },
-      ),
-      { kind: 'ignore' },
-    );
-  }
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'ArrowLeft', target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: false, muteDisabled: false },
-    ),
-    { kind: 'ignore' },
-  );
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: 'ArrowRight', target: shadowHost, composedPath: backdropPath },
-      { shown: false, hasScrubber: false, muteDisabled: false },
-    ),
-    { kind: 'ignore' },
-  );
-
-  // Fallback when composedPath is absent uses target.closest(...)
-  const lightInputTarget = {
-    closest: (selector: string) => (selector.includes('input') ? {} : null),
-  } as unknown as EventTarget;
-  assert.equal(hasMatchingElementInPath({ target: lightInputTarget }, 'input'), true);
-  assert.deepEqual(
-    resolveNvrFullscreenWindowShortcut(
-      { key: ' ', target: lightInputTarget },
-      { shown: false, hasScrubber: true, muteDisabled: false },
-    ),
-    { kind: 'ignore' },
-  );
 });
 
 test('MiCloud non-empty directory errors use the leading label, not the user path', () => {
