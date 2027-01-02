@@ -29,7 +29,6 @@ UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
         ".nvmrc",
-        "adapters/devicemanager/runtime/server.py",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
@@ -46,6 +45,7 @@ UI_SMOKE_FILES = frozenset(
 # backends under hub/. Only modules outside its runtime import closure are
 # excluded below.
 UI_SMOKE_DIRS = (
+    "adapters/devicemanager/runtime/",
     "frontend/",
     "assets/icons/",
     "hub/",

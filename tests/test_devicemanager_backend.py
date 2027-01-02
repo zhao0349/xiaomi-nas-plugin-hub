@@ -290,10 +290,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 boot_id_reader=lambda:"fixture",shutdown_executor=lambda:self.fail("not called"))
             counters=proc/"net/dev"
             counters.write_text("eth0: 10 1 0 0 0 0 0 0 12 1\neth1: 10000 1 0 0 0 0 0 0 10000 1")
-            with patch.object(dm,"list_active_physical_interfaces",return_value=["eth0"]):
+            with patch.object(dm.telemetry,"list_active_physical_interfaces",return_value=["eth0"]):
                 backend.sample_live_snapshot()
             clock.advance(2)
-            with patch.object(dm,"list_active_physical_interfaces",return_value=["eth0","eth1"]):
+            with patch.object(dm.telemetry,"list_active_physical_interfaces",return_value=["eth0","eth1"]):
                 self.assertIsNone(backend.sample_live_snapshot()["network"]["rxBps"])
                 counters.write_text("eth0: 20 1 0 0 0 0 0 0 22 1")
                 clock.advance(2)
@@ -420,7 +420,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(shutdown_calls, [])
 
             # Persist failure must not mutate memory policyEnabled
-            with patch.object(dm, "_atomic_write_json", side_effect=OSError("ROFS")):
+            with patch.object(dm.ups, "_atomic_write_json", side_effect=OSError("ROFS")):
                 with self.assertRaises(OSError):
                     ups.set_policy(True, client_id="c1", client_seq=1)
             self.assertFalse(ups.snapshot()["policyEnabled"])
@@ -459,7 +459,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(ups2.tick()["timer"]["remainingSec"], 290)
 
             uci_values["system.ups.state"] = None
-            with patch.object(dm, "_dm_log") as log:
+            with patch.object(dm.ups, "_dm_log") as log:
                 self.assertFalse(ups2.tick()["timer"]["active"])
                 self.assertFalse(ups2.tick()["timer"]["active"])
                 log.assert_called_once_with(None, dm.logging.WARNING, "ups_countdown_cancelled",
@@ -2357,7 +2357,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertTrue(first_details["docker"]["available"])
             initial_cursor = first_details["history"]["cursor"]
             self.assertRegex(initial_cursor, r"^[0-9a-f]{12}:[0-9]+$")
-            with patch.object(dm, "copy_snapshot", side_effect=AssertionError("copy_snapshot must not run on cache hit")):
+            with patch.object(dm.telemetry, "copy_snapshot", side_effect=AssertionError("copy_snapshot must not run on cache hit")):
                 cached_drives = backend.collect_drives()
                 cached_docker = backend.collect_docker()
                 cached_details = backend.get_details(history_cursor=initial_cursor)
@@ -3127,7 +3127,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     self.assertTrue(allow_write_finish.wait(timeout=5.0))
                 real_atomic_write_bytes(path, payload, mode=mode)
 
-            with patch.object(dm, "_atomic_write_bytes", side_effect=slow_atomic_write_bytes):
+            with patch.object(dm.common, "_atomic_write_bytes", side_effect=slow_atomic_write_bytes):
                 writer = threading.Thread(
                     target=backend.record_history_point,
                     args=(make_snap(60_000, 11.0),),
@@ -3196,7 +3196,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     history_writes.append(len(payload))
                 real_atomic_write_bytes(path, payload, mode=mode)
 
-            with patch.object(dm, "_atomic_write_bytes", side_effect=counting_write):
+            with patch.object(dm.common, "_atomic_write_bytes", side_effect=counting_write):
                 for idx in range(1, 1441):
                     clock.advance(60.0)
                     backend.record_history_point(
@@ -3241,7 +3241,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     clear_backend._history_lock.release()
                 real_atomic_write_bytes(path, payload, mode=mode)
 
-            with patch.object(dm, "_atomic_write_bytes", side_effect=check_clear_write):
+            with patch.object(dm.common, "_atomic_write_bytes", side_effect=check_clear_write):
                 clear_backend.record_history_point(
                     {
                         "sampledAtMs": int(clock.wall() * 1000),
