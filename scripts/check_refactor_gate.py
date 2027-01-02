@@ -422,16 +422,34 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
 
 
 def _is_forbidden_edge(source: str, target: str) -> bool:
-    # Hub core or plugin_sdk must never depend on hub/services/ or adapters/.
+    # Hub core or plugin_sdk must never depend on hub/services/, adapters/, or shared/plugin_families/.
     if (source.startswith("hub/") and not source.startswith("hub/services/")) or source.startswith("plugin_sdk/"):
-        return target.startswith(("hub/services/", "adapters/"))
+        return target.startswith(("hub/services/", "adapters/", "shared/plugin_families/"))
 
     # Legacy hub/services/ must never depend on adapters/.
     if source.startswith("hub/services/"):
         return target.startswith("adapters/")
 
+    # shared/plugin_runtime/ must never depend on hub/, adapters/, plugin_sdk/, or shared/plugin_families/.
+    if source.startswith("shared/plugin_runtime/"):
+        return target.startswith(("hub/", "adapters/", "plugin_sdk/", "shared/plugin_families/"))
+
+    # shared/plugin_families/<family>/ must never depend on adapters/, hub/services/,
+    # other families, or private hub/ modules outside ALLOWED_PLUGIN_HUB_MODULES.
+    if source.startswith("shared/plugin_families/"):
+        family = source.split("/")[2] if len(source.split("/")) > 2 else ""
+        if target.startswith(("adapters/", "hub/services/")):
+            return True
+        if target.startswith("hub/"):
+            return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/plugin_families/"):
+            target_family = target.split("/")[2] if len(target.split("/")) > 2 else ""
+            return target_family != family
+        return False
+
     # Plugins (adapters/<plugin>/*) must not depend on other plugins, hub/services/,
     # or private hub/ modules outside the explicit shared allowlist.
+    # They may depend on shared/plugin_runtime/.
     if source.startswith("adapters/"):
         plugin = source.split("/")[1]
         if target.startswith("adapters/"):

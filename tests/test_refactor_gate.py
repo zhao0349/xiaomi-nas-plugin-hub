@@ -402,6 +402,41 @@ class RefactorGateTest(unittest.TestCase):
         code_tip = self._commit("c2 within approved exception")
         self.assertEqual(gate.evaluate_first_parent_chain(self.repo, policy_tip, code_tip), [])
 
+    def test_shared_plugin_runtime_direction_rules(self) -> None:
+        self._write("hub/__init__.py", "")
+        self._write("hub/security.py", "X = 1\n")
+        self._write("hub/log_utils.py", "Y = 2\n")
+        self._write("shared/__init__.py", "")
+        self._write("shared/plugin_runtime/__init__.py", "")
+        self._write("shared/plugin_runtime/atomic_io.py", "A = 1\n")
+        self._write("adapters/foo/runtime/server.py", "from shared.plugin_runtime import atomic_io\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["shared/plugin_runtime/atomic_io.py"]}))
+        base = self._commit("base shared runtime")
+
+        # 1. Hub core and plugins may import and vendor shared/plugin_runtime/.
+        self._write("hub/core_mod.py", "from shared.plugin_runtime import atomic_io\n")
+        self._write("adapters/bar/runtime/server.py", "from shared.plugin_runtime import atomic_io\n")
+        self._write("adapters/bar/spec.json", json.dumps({"vendorModules": ["shared/plugin_runtime/atomic_io.py"]}))
+        ok_commit = self._commit("allowed shared runtime imports")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, ok_commit), [])
+
+        # 2. shared/plugin_runtime/ must not import hub/ or adapters/.
+        _git(self.repo, "checkout", "-B", "bad-shared-hub", base)
+        self._write("shared/plugin_runtime/atomic_io.py", "from hub import security\n")
+        bad_hub = self._commit("shared runtime imports hub")
+        errors = gate.evaluate_refs(self.repo, base, bad_hub)
+        self.assertTrue(
+            any("shared/plugin_runtime/atomic_io.py -> hub/security.py" in e for e in errors)
+        )
+
+        _git(self.repo, "checkout", "-B", "bad-shared-adapter", base)
+        self._write("shared/plugin_runtime/atomic_io.py", "from adapters.foo.runtime import server\n")
+        bad_adapter = self._commit("shared runtime imports adapter")
+        errors = gate.evaluate_refs(self.repo, base, bad_adapter)
+        self.assertTrue(
+            any("shared/plugin_runtime/atomic_io.py -> adapters/foo/runtime/server.py" in e for e in errors)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
