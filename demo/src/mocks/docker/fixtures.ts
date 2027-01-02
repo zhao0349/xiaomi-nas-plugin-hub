@@ -1,11 +1,18 @@
 import type {
+  DockerComposeEngineStatus,
   DockerContainerItem,
   DockerImageItem,
-} from '../../../adapters/dockerctl/frontend/model';
+} from '../../../../adapters/dockerctl/frontend/model';
 import type {
   DockerNetworkItem,
   DockerVolumeItem,
-} from '../../../adapters/dockerctl/frontend/topologyModel';
+} from '../../../../adapters/dockerctl/frontend/topologyModel';
+
+export interface DockerComposeStackFile {
+  yaml: string;
+  env: Record<string, string>;
+  updatedAt: number;
+}
 
 export function createInitialDockerMockFixtures(): {
   containers: DockerContainerItem[];
@@ -176,5 +183,67 @@ export function createInitialDockerMockFixtures(): {
         protectedReason: '',
       },
     ],
+  };
+}
+
+export function createInitialComposeStackFiles(nowSec: number): Record<string, DockerComposeStackFile> {
+  return {
+    'media-stack': {
+      yaml: [
+        'services:',
+        '  immich-server:',
+        '    image: ghcr.io/immich-app/immich-server:release',
+        '    ports:',
+        '      - "${IMMICH_PORT:-2283}:3001"',
+        '    environment:',
+        '      TZ: "${TZ:-Asia/Shanghai}"',
+        '      DB_PASSWORD: "${DB_PASSWORD}"',
+        '    volumes:',
+        '      - /nas/pool0/docker/immich:/usr/src/app/upload',
+        '    restart: unless-stopped',
+      ].join('\n'),
+      env: {
+        IMMICH_PORT: '2283',
+        TZ: 'Asia/Shanghai',
+        DB_PASSWORD: 'demo-immich-secret-password',
+      },
+      updatedAt: nowSec - 86_400,
+    },
+    'home-automation': {
+      yaml: [
+        'services:',
+        '  homeassistant:',
+        '    image: ghcr.io/home-assistant/home-assistant:stable',
+        '    ports:',
+        '      - "${HA_PORT:-8123}:8123"',
+        '    volumes:',
+        '      - /nas/pool0/docker/homeassistant:/config',
+        '    restart: unless-stopped',
+      ].join('\n'),
+      env: {
+        HA_PORT: '8123',
+      },
+      updatedAt: nowSec - 172_800,
+    },
+  };
+}
+
+export function createInitialComposeEngine(): DockerComposeEngineStatus {
+  return {
+    available: true,
+    source: 'managed_binary',
+    version: 'v2.40.3',
+    binaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedInstalled: true,
+    managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedTrusted: true,
+    managedDigestTrustSource: 'official_trusted',
+    managedSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    canUninstallManaged: true,
+    defaultRelease: {
+      version: 'v2.40.3',
+      url: 'https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64',
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    },
   };
 }
