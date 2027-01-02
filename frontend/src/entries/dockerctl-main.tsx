@@ -1,3 +1,4 @@
+import '../workbenches/docker/dockerStandalone.css';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench';
 import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
 

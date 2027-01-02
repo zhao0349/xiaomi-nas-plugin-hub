@@ -12,6 +12,7 @@
   "iconName": "dockerctl.icon",
   "runtime": {
     "runtime/server.py": "server.py",
+    "runtime/backend": "backend",
     "ui": "ui"
   },
   "vendorModules": [

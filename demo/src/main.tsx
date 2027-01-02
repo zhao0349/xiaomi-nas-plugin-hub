@@ -15,6 +15,7 @@ import '../../frontend/src/workbenches/nvr/NvrRecordingFilters.css';
 import '../../frontend/src/workbenches/nvr/NvrTimeZonePicker.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingRules.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingMode.css';
+import '../../frontend/src/workbenches/docker/dockerStandalone.css';
 import './demo.css';
 import { DemoApp, type DemoNoticeEvent } from './DemoApp';
 import { parseHashRoute } from './routes';

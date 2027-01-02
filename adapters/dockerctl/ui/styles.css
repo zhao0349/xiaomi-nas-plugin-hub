@@ -4001,71 +4001,6 @@ main.hg-main:focus:not(:focus-visible) {
   min-width: 0;
 }
 
-.hg-docker-limit-badge {
-  display: inline-block;
-  margin-top: 2px;
-  font-size: 11px;
-  line-height: 1.3;
-  color: var(--text-secondary);
-}
-
-.hg-docker-limits-trigger {
-  grid-column: 1 / -1;
-  justify-self: start;
-}
-
-.hg-docker-limits-popover {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-elevated, rgba(255, 255, 255, 0.04));
-}
-
-.hg-docker-limits-popover-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px 12px;
-}
-
-.hg-docker-limits-fields,
-.hg-docker-wizard-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 12px;
-}
-
-.hg-docker-limits-presets {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.hg-docker-wizard-kv-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.hg-docker-wizard-kv-row .hg-input {
-  flex: 1 1 140px;
-  min-width: 110px;
-}
-
-@media (max-width: 640px) {
-  .hg-docker-limits-fields,
-  .hg-docker-wizard-grid-2 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 /* Download Workbench Unified Task Card & Strict Button-Edge Truncation */
 .hg-dl-task-card {
   gap: 8px;
@@ -7878,3 +7813,5 @@ html {
     padding: 0 10px;
   }
 }
+
+.hg-docker-limit-badge{display:inline-block;margin-top:2px;font-size:11px;line-height:1.3;color:var(--text-secondary)}.hg-docker-limits-trigger{grid-column:1 / -1;justify-self:start}.hg-docker-limits-popover{grid-column:1 / -1;display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:14px;border:1px solid var(--border-subtle);background:var(--surface-elevated, rgba(255, 255, 255, .04))}.hg-docker-limits-popover-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 12px}.hg-docker-limits-fields,.hg-docker-wizard-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}.hg-docker-limits-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.hg-docker-wizard-kv-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.hg-docker-wizard-kv-row .hg-input{flex:1 1 140px;min-width:110px}@media(max-width:640px){.hg-docker-limits-fields,.hg-docker-wizard-grid-2{grid-template-columns:minmax(0,1fr)}}

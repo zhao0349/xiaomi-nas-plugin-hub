@@ -36,7 +36,6 @@ import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActio
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
-import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import {
@@ -115,23 +114,19 @@ import {
   type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
-  type DockerContainerConfigSpec,
   type DockerContainerUpgradeConfirmPayload,
-  type DockerContainerWizardMode,
   type DockerHostPrivilegeChallenge,
   needsNewComposeDigestConfirmation,
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
   type DockerPendingContainerUpgradeItem,
   type DockerUnconfirmedComposeDeploymentItem,
-  DOCKER_MAX_MEMORY_LIMIT_MIB,
-  createDockerWizardFileImportController,
-  formatDockerCpuLimit,
-  formatDockerMemoryLimit,
-  normalizeDockerContainerConfigSpec,
-  validateDockerResourceLimitInput,
-  validateDockerWizardBasicStep,
 } from '../lib/pluginWorkbenches';
+import { formatDockerCpuLimit, formatDockerMemoryLimit } from '../lib/dockerStandalone';
+import { DockerComposeConfirmModals } from './docker/DockerComposeConfirmModals';
+import { DockerContainerWizardModal } from './docker/DockerContainerWizardModal';
+import { DockerResourceLimitsPopover } from './docker/DockerResourceLimitsPopover';
+import { useDockerStandaloneWizard } from './docker/useDockerStandaloneWizard';
 
 const RECOVERY_STATE_LABELS: Record<string, string> = {
   running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
@@ -764,47 +759,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     customSha256?: string;
     onConfirmContainer?: () => Promise<void>;
   } | null>(null);
-  const [limitEditorContainerId, setLimitEditorContainerId] = useState<string | null>(null);
-  const [limitCpuInput, setLimitCpuInput] = useState('');
-  const [limitMemMibInput, setLimitMemMibInput] = useState('');
-  const [limitEditorError, setLimitEditorError] = useState<string | null>(null);
-  const [limitEditorSaving, setLimitEditorSaving] = useState(false);
-
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardMode, setWizardMode] = useState<DockerContainerWizardMode>('create');
-  const [wizardStep, setWizardStep] = useState<'basic' | 'network' | 'storage'>('basic');
-  const [wizardTargetId, setWizardTargetId] = useState('');
-  const [wizardName, setWizardName] = useState('');
-  const [wizardImage, setWizardImage] = useState('');
-  const [wizardRestartPolicy, setWizardRestartPolicy] = useState<DockerRestartPolicy>('unless-stopped');
-  const [wizardStartImmediately, setWizardStartImmediately] = useState(true);
-  const [wizardCpuInput, setWizardCpuInput] = useState('');
-  const [wizardMemMibInput, setWizardMemMibInput] = useState('');
-  const [wizardNetwork, setWizardNetwork] = useState('bridge');
-  const [wizardPorts, setWizardPorts] = useState<
-    Array<{ id: string; hostIp: string; hostPort: string; containerPort: string; protocol: 'tcp' | 'udp' }>
-  >([]);
-  const [wizardMounts, setWizardMounts] = useState<
-    Array<{ id: string; type: 'bind' | 'volume'; source: string; target: string; readOnly: boolean }>
-  >([]);
-  const [wizardEnv, setWizardEnv] = useState<Array<{ id: string; key: string; value: string }>>([]);
-  const [wizardPrivileged, setWizardPrivileged] = useState(false);
-  const [wizardDevicesText, setWizardDevicesText] = useState('');
-  const [wizardImportOpen, setWizardImportOpen] = useState(false);
-  const [wizardImportJsonText, setWizardImportJsonText] = useState('');
-  const [wizardError, setWizardError] = useState<string | null>(null);
-  const [wizardBusy, setWizardBusy] = useState(false);
-  const wizardFileInputRef = useRef<HTMLInputElement | null>(null);
-  const wizardImportControllerRef = useRef(createDockerWizardFileImportController());
-  const wizardRowSeqRef = useRef(0);
-  const nextWizardRowId = (prefix: string) => `${prefix}-${++wizardRowSeqRef.current}`;
-
-  useEffect(() => {
-    const controller = wizardImportControllerRef.current;
-    return () => {
-      controller.invalidateSession();
-    };
-  }, []);
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
   const [containerStackFilter, setContainerStackFilter] = useState<string | null>(null);
@@ -4020,465 +3974,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     });
   };
 
-  const applyConfigToWizardForm = (
-    cfg: DockerContainerConfigSpec,
-    options?: { overrideName?: string },
-  ) => {
-    setWizardName(options?.overrideName !== undefined ? options.overrideName : cfg.name);
-    setWizardImage(cfg.image);
-    setWizardRestartPolicy(cfg.restartPolicy);
-    setWizardNetwork(cfg.network || 'bridge');
-    setWizardCpuInput(cfg.cpuLimitCores > 0 ? String(cfg.cpuLimitCores) : '');
-    setWizardMemMibInput(
-      cfg.memoryLimitBytes > 0 ? String(Math.round(cfg.memoryLimitBytes / (1024 * 1024))) : '',
-    );
-    setWizardPorts(
-      cfg.ports.map((p) => ({
-        id: nextWizardRowId('port'),
-        hostIp: p.hostIp ?? '',
-        hostPort: p.hostPort !== undefined ? String(p.hostPort) : '',
-        containerPort: String(p.containerPort),
-        protocol: p.protocol,
-      })),
-    );
-    setWizardMounts(
-      cfg.mounts.map((m) => ({
-        id: nextWizardRowId('mnt'),
-        type: m.type,
-        source: m.source,
-        target: m.target,
-        readOnly: m.readOnly,
-      })),
-    );
-    setWizardEnv(
-      cfg.env.map((e) => ({
-        id: nextWizardRowId('env'),
-        key: e.key,
-        value: e.value,
-      })),
-    );
-    setWizardPrivileged(Boolean(cfg.privileged));
-    setWizardDevicesText((cfg.devices ?? []).join('\n'));
-  };
-
-  const handleOpenCreateWizard = (options?: {
-    image?: string;
-    mode?: DockerContainerWizardMode;
-    targetId?: string;
-    config?: DockerContainerConfigSpec;
-    overrideName?: string;
-  }) => {
-    wizardImportControllerRef.current.beginSession();
-    const mode = options?.mode ?? 'create';
-    setWizardMode(mode);
-    setWizardStep('basic');
-    setWizardTargetId(options?.targetId ?? '');
-    setWizardError(null);
-    setWizardImportOpen(false);
-    setWizardImportJsonText('');
-    setWizardStartImmediately(true);
-    if (options?.config) {
-      applyConfigToWizardForm(options.config, { overrideName: options.overrideName });
-    } else {
-      const rawImg = (options?.image ?? '').trim();
-      const suggestedName = rawImg
-        ? rawImg
-            .split('/')
-            .pop()
-            ?.split(':')[0]
-            ?.replace(/[^A-Za-z0-9_.-]/g, '-')
-            .replace(/^[^A-Za-z0-9]+/, '') || ''
-        : '';
-      setWizardName(suggestedName);
-      setWizardImage(rawImg);
-      setWizardRestartPolicy('unless-stopped');
-      setWizardCpuInput('');
-      setWizardMemMibInput('');
-      setWizardNetwork('bridge');
-      setWizardPorts([]);
-      setWizardMounts([]);
-      setWizardEnv([]);
-      setWizardPrivileged(false);
-      setWizardDevicesText('');
-    }
-    setWizardOpen(true);
-  };
-
-  const fetchContainerConfigSpec = async (
-    container: DockerContainerItem,
-    actionLabel: string,
-  ): Promise<DockerContainerConfigSpec | null> => {
-    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
-    if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
-      return null;
-    }
-    setMutationBusy(true);
-    try {
-      const res = await workbenchApiGet<{ ok?: boolean; config?: unknown }>(
-        ctx,
-        `/api/containers/config?id=${encodeURIComponent(container.id)}`,
-      );
-      if (!res.ok || !res.data) {
-        setStatusNotice(res.error || `${actionLabel}失败`);
-        return null;
-      }
-      const normalized = normalizeDockerContainerConfigSpec(res.data.config);
-      if (!normalized) {
-        setStatusNotice(`${actionLabel}失败：服务端返回的配置格式无效`);
-        return null;
-      }
-      return normalized;
-    } finally {
-      setMutationBusy(false);
-    }
-  };
-
-  const handleOpenEditContainer = async (container: DockerContainerItem) => {
-    const cfg = await fetchContainerConfigSpec(container, `读取容器 ${container.name} 配置`);
-    if (!cfg) return;
-    handleOpenCreateWizard({
-      mode: 'edit',
-      targetId: container.id,
-      config: cfg,
-    });
-  };
-
-  const handleOpenDuplicateContainer = async (container: DockerContainerItem) => {
-    const cfg = await fetchContainerConfigSpec(container, `复制容器 ${container.name} 配置`);
-    if (!cfg) return;
-    const baseName = (cfg.name || container.name).replace(/-copy(-\d+)?$/, '');
-    handleOpenCreateWizard({
-      mode: 'duplicate',
-      config: cfg,
-      overrideName: `${baseName}-copy`,
-    });
-  };
-
-  const handleExportContainerJson = async (container: DockerContainerItem) => {
-    const cfg = await fetchContainerConfigSpec(container, `导出容器 ${container.name} 配置`);
-    if (!cfg) return;
-    const jsonText = `${JSON.stringify(cfg, null, 2)}\n`;
-    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
-    const safeName = container.name.replace(/[^A-Za-z0-9_.-]/g, '_');
-    triggerBrowserBlobDownload(blob, `${safeName}-docker-config.json`);
-    setStatusNotice(`已导出容器 ${container.name} 的 JSON 配置文件`);
-  };
-
-  const handleCloseWizard = () => {
-    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
-    wizardImportControllerRef.current.invalidateSession();
-    setWizardOpen(false);
-  };
-
-  const applyImportedWizardConfig = (config: DockerContainerConfigSpec) => {
-    if (wizardImportControllerRef.current.isBusy()) return;
-    applyConfigToWizardForm(config);
-    setWizardStep('basic');
-    setWizardError(null);
-    setWizardImportOpen(false);
-    setWizardImportJsonText('');
-    setStatusNotice(`已导入容器 JSON 配置（镜像：${config.image}），请核对后提交`);
-  };
-
-  const handleImportWizardJsonText = (rawText: string) => {
-    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
-    wizardImportControllerRef.current.importJsonText(rawText, {
-      onSuccess: (config) => {
-        applyImportedWizardConfig(config);
-      },
-      onError: (error) => {
-        setWizardError(error);
-      },
-    });
-  };
-
-  const handleImportWizardJsonFile = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || wizardBusy || wizardImportControllerRef.current.isBusy()) return;
-    wizardImportControllerRef.current.readFile(file, {
-      onSuccess: (config) => {
-        applyImportedWizardConfig(config);
-      },
-      onError: (error) => {
-        setWizardError(error);
-      },
-    });
-  };
-
-  const handleSelectWizardStep = (nextStep: 'basic' | 'network' | 'storage') => {
-    if (wizardBusy || nextStep === wizardStep) return;
-    if (wizardStep === 'basic' && nextStep !== 'basic') {
-      const basicValidation = validateDockerWizardBasicStep({
-        name: wizardName,
-        image: wizardImage,
-        cpuInput: wizardCpuInput,
-        memoryMibInput: wizardMemMibInput,
-      });
-      if (!basicValidation.ok) {
-        setWizardError(basicValidation.error);
-        return;
-      }
-      setWizardError(null);
-    }
-    setWizardStep(nextStep);
-  };
-
-  const handleWizardNextStep = () => {
-    handleSelectWizardStep(wizardStep === 'basic' ? 'network' : 'storage');
-  };
-
-  const handleSubmitContainerWizard = async (confirmHostPrivilege = false) => {
-    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
-    wizardImportControllerRef.current.cancelPendingRead();
-    const basicValidation = validateDockerWizardBasicStep({
-      name: wizardName,
-      image: wizardImage,
-      cpuInput: wizardCpuInput,
-      memoryMibInput: wizardMemMibInput,
-    });
-    if (!basicValidation.ok) {
-      setWizardStep('basic');
-      setWizardError(basicValidation.error);
-      return;
-    }
-    const { trimmedName, trimmedImage } = basicValidation;
-    const limitValidation = {
-      cpuLimitCores: basicValidation.cpuLimitCores,
-      memoryLimitBytes: basicValidation.memoryLimitBytes,
-    };
-
-    const portsPayload: Array<{
-      hostIp?: string;
-      hostPort?: number;
-      containerPort: number;
-      protocol: 'tcp' | 'udp';
-    }> = [];
-    for (const row of wizardPorts) {
-      const cTrim = row.containerPort.trim();
-      const hTrim = row.hostPort.trim();
-      if (!cTrim && !hTrim) continue;
-      const cPort = Number(cTrim);
-      if (!Number.isInteger(cPort) || cPort < 1 || cPort > 65535) {
-        setWizardStep('network');
-        setWizardError('容器端口必须为 1–65535 之间的整数');
-        return;
-      }
-      const entry: {
-        hostIp?: string;
-        hostPort?: number;
-        containerPort: number;
-        protocol: 'tcp' | 'udp';
-      } = {
-        containerPort: cPort,
-        protocol: row.protocol,
-      };
-      if (hTrim) {
-        const hPort = Number(hTrim);
-        if (!Number.isInteger(hPort) || hPort < 1 || hPort > 65535) {
-          setWizardStep('network');
-          setWizardError('宿主机端口必须为 1–65535 之间的整数或留空');
-          return;
-        }
-        entry.hostPort = hPort;
-      }
-      if (row.hostIp.trim()) {
-        entry.hostIp = row.hostIp.trim();
-      }
-      portsPayload.push(entry);
-    }
-
-    const mountsPayload: Array<{
-      type: 'bind' | 'volume';
-      source: string;
-      target: string;
-      readOnly: boolean;
-    }> = [];
-    for (const row of wizardMounts) {
-      const src = row.source.trim();
-      const tgt = row.target.trim();
-      if (!src && !tgt) continue;
-      if (!src || !tgt) {
-        setWizardStep('storage');
-        setWizardError('挂载条目的来源与容器内路径均不能为空');
-        return;
-      }
-      mountsPayload.push({
-        type: row.type,
-        source: src,
-        target: tgt,
-        readOnly: row.readOnly,
-      });
-    }
-
-    const envPayload: Array<{ key: string; value: string }> = [];
-    for (const row of wizardEnv) {
-      const k = row.key.trim();
-      if (!k && !row.value) continue;
-      if (!k) {
-        setWizardStep('storage');
-        setWizardError('环境变量名称不能为空');
-        return;
-      }
-      envPayload.push({ key: k, value: row.value });
-    }
-
-    const devicesPayload = wizardDevicesText
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean);
-
-    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
-    const isEdit = wizardMode === 'edit';
-    const actionLabel = isEdit ? `编辑重建容器 ${trimmedName}` : `创建容器 ${trimmedName}`;
-    if (!ctx) {
-      setWizardError(formatBackendUnavailableMessage(actionLabel));
-      return;
-    }
-
-    const endpoint = isEdit ? '/api/containers/recreate' : '/api/containers/create';
-    const payload: Record<string, unknown> = {
-      ...(isEdit ? { id: wizardTargetId } : { start: wizardStartImmediately }),
-      name: trimmedName,
-      image: trimmedImage,
-      restartPolicy: wizardRestartPolicy,
-      network: wizardNetwork.trim() || 'bridge',
-      ports: portsPayload,
-      mounts: mountsPayload,
-      env: envPayload,
-      cpuLimitCores: limitValidation.cpuLimitCores,
-      memoryLimitBytes: limitValidation.memoryLimitBytes,
-      privileged: wizardPrivileged,
-      devices: devicesPayload,
-      ...(confirmHostPrivilege ? { confirmHostPrivilege: true } : {}),
-    };
-
-    wizardImportControllerRef.current.setBusy(true);
-    setWizardBusy(true);
-    setMutationBusy(true);
-    setWizardError(null);
-    try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        containers?: unknown[];
-        healthVerificationSummary?: string;
-        started?: boolean;
-      }>(ctx, endpoint, payload);
-      if (!res.ok || !res.data) {
-        const hpChallenge = parseHostPrivilegeConfirmPayload(
-          res.data,
-          isEdit ? 'container_recreate' : 'container_create',
-        );
-        if (hpChallenge) {
-          setHostPrivConfirm({
-            payload: hpChallenge,
-            onConfirmContainer: async () => {
-              await handleSubmitContainerWizard(true);
-            },
-          });
-          return;
-        }
-        setWizardError(res.error || `${actionLabel}失败`);
-        return;
-      }
-      if (Array.isArray(res.data.containers)) {
-        const normalized = normalizeDockerOverviewPayload({ containers: res.data.containers });
-        if (normalized) {
-          setContainers(normalized.containers);
-        }
-      } else {
-        await fetchLiveOverview({ clearNoticeOnSuccess: false });
-      }
-      wizardImportControllerRef.current.invalidateSession();
-      setWizardOpen(false);
-      setActiveTab('containers');
-      setStatusNotice(
-        isEdit
-          ? res.data.healthVerificationSummary || `容器 ${trimmedName} 已按新配置编辑重建完成`
-          : res.data.started
-            ? `已创建并启动单容器：${trimmedName}`
-            : `已创建单容器（未启动）：${trimmedName}`,
-      );
-    } finally {
-      wizardImportControllerRef.current.setBusy(false);
-      setWizardBusy(false);
-      setMutationBusy(false);
-    }
-  };
-
-  const handleOpenResourceLimitEditor = (container: DockerContainerItem) => {
-    if (limitEditorContainerId === container.id) {
-      setLimitEditorContainerId(null);
-      setLimitEditorError(null);
-      return;
-    }
-    setLimitEditorContainerId(container.id);
-    setLimitCpuInput(container.cpuLimitCores && container.cpuLimitCores > 0 ? String(container.cpuLimitCores) : '');
-    setLimitMemMibInput(
-      container.memoryLimitBytes && container.memoryLimitBytes > 0
-        ? String(Math.round(container.memoryLimitBytes / (1024 * 1024)))
-        : '',
-    );
-    setLimitEditorError(null);
-  };
-
-  const handleSaveResourceLimits = async (container: DockerContainerItem) => {
-    const validated = validateDockerResourceLimitInput(limitCpuInput, limitMemMibInput);
-    if (!validated.ok) {
-      setLimitEditorError(validated.error);
-      return;
-    }
-    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
-    if (!ctx) {
-      setLimitEditorError(formatBackendUnavailableMessage(`更新容器 ${container.name} 资源限制`));
-      return;
-    }
-    setLimitEditorSaving(true);
-    setLimitEditorError(null);
-    try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        cpuLimitCores?: number;
-        memoryLimitBytes?: number;
-        containers?: unknown[];
-      }>(ctx, '/api/containers/resources', {
-        id: container.id,
-        cpuLimitCores: validated.cpuLimitCores,
-        memoryLimitBytes: validated.memoryLimitBytes,
-      });
-      if (!res.ok || !res.data) {
-        setLimitEditorError(res.error || '更新容器资源限制失败');
-        return;
-      }
-      if (Array.isArray(res.data.containers)) {
-        const normalized = normalizeDockerOverviewPayload({ containers: res.data.containers });
-        if (normalized) {
-          setContainers(normalized.containers);
-        }
-      } else {
-        setContainers((prev) =>
-          prev.map((c) =>
-            c.id === container.id
-              ? {
-                  ...c,
-                  cpuLimitCores: validated.cpuLimitCores,
-                  memoryLimitBytes: validated.memoryLimitBytes,
-                }
-              : c,
-          ),
-        );
-      }
-      setLimitEditorContainerId(null);
-      setStatusNotice(
-        `已实时更新容器 ${container.name} 资源限制（CPU：${formatDockerCpuLimit(
-          validated.cpuLimitCores,
-        )}，内存：${formatDockerMemoryLimit(validated.memoryLimitBytes)}），无需重启容器`,
-      );
-    } finally {
-      setLimitEditorSaving(false);
-    }
-  };
+  const standalone = useDockerStandaloneWizard({
+    setContainers,
+    setMutationBusy,
+    setStatusNotice,
+    setActiveTabToContainers: () => setActiveTab('containers'),
+    fetchLiveOverview,
+    onRequireHostPrivilegeConfirm: (payload, onConfirmContainer) => {
+      setHostPrivConfirm({ payload, onConfirmContainer });
+    },
+  });
 
   const handleUninstallComposeEngine = async (): Promise<string | null> => {
     const actionLabel = '卸载受管 Compose 引擎';
@@ -5082,7 +4587,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="button"
                 className="hg-btn hg-btn-sm hg-btn-primary"
                 disabled={mutationBusy}
-                onClick={() => handleOpenCreateWizard()}
+                onClick={() => standalone.handleOpenCreateWizard()}
                 data-testid="docker-create-container-btn"
               >
                 <HyperGlassIcon name="plus" size={14} />
@@ -5356,7 +4861,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           upgradeEligibility.reason ||
                           '编辑独立容器的端口、挂载、环境变量或资源限制（安全重建并支持失败自动回滚）'
                         }
-                        onClick={() => void handleOpenEditContainer(container)}
+                        onClick={() => void standalone.handleOpenEditContainer(container)}
                         data-testid={`docker-edit-btn-${container.name}`}
                       >
                         <HyperGlassIcon name="settings-gear" size={15} />
@@ -5371,7 +4876,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           upgradeEligibility.reason ||
                           '以当前容器配置预填创建向导，快速复制新实例'
                         }
-                        onClick={() => void handleOpenDuplicateContainer(container)}
+                        onClick={() => void standalone.handleOpenDuplicateContainer(container)}
                         data-testid={`docker-duplicate-btn-${container.name}`}
                       >
                         <HyperGlassIcon name="docker-box" size={15} />
@@ -5386,7 +4891,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           upgradeEligibility.reason ||
                           '导出脱敏后的独立容器 JSON 配置文件（可重新导入向导）'
                         }
-                        onClick={() => void handleExportContainerJson(container)}
+                        onClick={() => void standalone.handleExportContainerJson(container)}
                         data-testid={`docker-export-btn-${container.name}`}
                       >
                         <HyperGlassIcon name="download-install" size={15} />
@@ -5433,14 +4938,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     <button
                       type="button"
                       className="hg-btn hg-btn-sm hg-docker-limits-trigger"
-                      disabled={isProtected || mutationBusy || limitEditorSaving}
+                      disabled={isProtected || mutationBusy || standalone.limitEditorSaving}
                       title={
                         isProtected
                           ? '系统核心容器 miot_central 禁止调整实时资源限制'
                           : '在线调整 CPU 核数与内存上限（docker update 实时生效，无需重启容器）'
                       }
-                      aria-expanded={limitEditorContainerId === container.id}
-                      onClick={() => handleOpenResourceLimitEditor(container)}
+                      aria-expanded={standalone.limitEditorContainerId === container.id}
+                      onClick={() => standalone.handleOpenResourceLimitEditor(container)}
                       data-testid={`docker-limits-btn-${container.name}`}
                     >
                       <HyperGlassIcon name="speed-gauge" size={13} />
@@ -5462,107 +4967,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     />
                   </div>
 
-                  {limitEditorContainerId === container.id ? (
-                    <div
-                      className="hg-docker-limits-popover"
-                      role="region"
-                      aria-label={`设置 ${container.name} 实时资源限制`}
-                      data-testid={`docker-limits-popover-${container.name}`}
-                    >
-                      <div className="hg-docker-limits-popover-head">
-                        <strong>实时资源限制（{container.name}）</strong>
-                        <span className="hg-field-hint" style={{ margin: 0 }}>
-                          通过 <code>docker update</code> 热生效，无需重启容器；留空或填 0 表示取消限制
-                        </span>
-                      </div>
-                      <div className="hg-docker-limits-fields">
-                        <div>
-                          <label
-                            className="hg-field-label"
-                            htmlFor={`docker-limit-cpu-input-${container.id}`}
-                          >
-                            CPU 上限（核数，如 0.5 / 1 / 2）
-                          </label>
-                          <HyperGlassNumberInput
-                            id={`docker-limit-cpu-input-${container.id}`}
-                            min={0}
-                            max={128}
-                            step={0.25}
-                            stepperLabel="CPU 上限"
-                            inputClassName="hg-tabular-nums"
-                            placeholder="0 表示不限制"
-                            value={limitCpuInput}
-                            disabled={limitEditorSaving}
-                            onChange={setLimitCpuInput}
-                            data-testid={`docker-limit-cpu-input-${container.name}`}
-                          />
-                        </div>
-                        <div>
-                          <label
-                            className="hg-field-label"
-                            htmlFor={`docker-limit-mem-input-${container.id}`}
-                          >
-                            内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}）
-                          </label>
-                          <HyperGlassNumberInput
-                            id={`docker-limit-mem-input-${container.id}`}
-                            min={0}
-                            max={DOCKER_MAX_MEMORY_LIMIT_MIB}
-                            step={64}
-                            stepperLabel="内存上限"
-                            inputClassName="hg-tabular-nums"
-                            placeholder="0 表示不限制"
-                            value={limitMemMibInput}
-                            disabled={limitEditorSaving}
-                            onChange={setLimitMemMibInput}
-                            data-testid={`docker-limit-mem-input-${container.name}`}
-                          />
-                        </div>
-                      </div>
-                      <div className="hg-docker-limits-presets">
-                        <span className="hg-field-hint" style={{ margin: 0 }}>
-                          常用内存档位：
-                        </span>
-                        {[256, 512, 1024, 2048, 0].map((mib) => (
-                          <button
-                            key={mib}
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            disabled={limitEditorSaving}
-                            onClick={() => setLimitMemMibInput(mib === 0 ? '' : String(mib))}
-                          >
-                            {mib === 0 ? '不限' : mib >= 1024 ? `${mib / 1024} GiB` : `${mib} MiB`}
-                          </button>
-                        ))}
-                      </div>
-                      {limitEditorError ? (
-                        <div className="hg-modal-danger-box" role="alert">
-                          {limitEditorError}
-                        </div>
-                      ) : null}
-                      <div className="hg-wb-actions" style={{ justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          disabled={limitEditorSaving}
-                          onClick={() => {
-                            setLimitEditorContainerId(null);
-                            setLimitEditorError(null);
-                          }}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm hg-btn-primary"
-                          disabled={limitEditorSaving}
-                          onClick={() => void handleSaveResourceLimits(container)}
-                          data-testid={`docker-limits-save-btn-${container.name}`}
-                        >
-                          <span>{limitEditorSaving ? '正在应用…' : '应用实时限制'}</span>
-                        </button>
-                      </div>
-                    </div>
+                  {standalone.limitEditorContainerId === container.id ? (
+                    <DockerResourceLimitsPopover
+                      container={container}
+                      cpuInput={standalone.limitCpuInput}
+                      memMibInput={standalone.limitMemMibInput}
+                      error={standalone.limitEditorError}
+                      saving={standalone.limitEditorSaving}
+                      onCpuChange={standalone.setLimitCpuInput}
+                      onMemMibChange={standalone.setLimitMemMibInput}
+                      onCancel={standalone.closeLimitEditor}
+                      onSave={(item) => void standalone.handleSaveResourceLimits(item)}
+                    />
                   ) : null}
                 </div>
               );
@@ -5670,7 +5086,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       onClick={() => {
                         const ref =
                           img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
-                        handleOpenCreateWizard({ image: ref, mode: 'create' });
+                        standalone.handleOpenCreateWizard({ image: ref, mode: 'create' });
                       }}
                       data-testid={`docker-image-run-${img.repository}`}
                     >
@@ -7764,96 +7180,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         })() : null}
       </HyperGlassModal>
 
-      {/* 3-Zone Protected Container Restart Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={protectedRestartTarget !== null}
-        modalId="docker-protected-restart-modal"
-        title={protectedRestartTarget ? `高影响操作确认 · 重启 ${protectedRestartTarget.name}` : '高影响操作确认'}
-        subtitle="该容器为小米 NAS 原厂核心守护容器，重启期间原厂服务将短暂中断"
-        closeDisabled={mutationBusy}
-        triggerElementId={
-          protectedRestartTarget
-            ? `docker-protected-restart-btn-${protectedRestartTarget.name}`
-            : undefined
-        }
-        backdropTestId="docker-protected-restart-modal"
-        dialogTestId="docker-protected-restart-dialog"
-        closeAriaLabel="关闭核心容器重启确认弹窗"
-        onClose={handleCloseProtectedRestartModal}
-        footer={({ onRequestClose }) => (
-          <>
-            <button
-              type="button"
-              className="hg-btn"
-              disabled={mutationBusy}
-              onClick={onRequestClose}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              disabled={mutationBusy || !protectedRestartChecked}
-              onClick={() => void handleConfirmProtectedRestart()}
-              data-testid="docker-protected-restart-confirm-btn"
-            >
-              {mutationBusy ? '正在重启…' : '确认重启'}
-            </button>
-          </>
-        )}
-      >
-        {protectedRestartTarget ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-danger-box" role="alert">
-              重启 miot_central 属于高影响操作，可能导致小米 NAS 原厂应用与 MiOT 守护服务短暂中断，已连接的客户端可能短暂重连。该容器仍受保护，禁止停止或删除。
-            </div>
-
-            <div className="hg-modal-info-box hg-tabular-nums" style={{ overflowWrap: 'anywhere' }}>
-              <div>
-                <strong>目标容器：</strong>
-                <span>{protectedRestartTarget.name}</span>
-              </div>
-              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                <strong>容器 ID：</strong>
-                <span>{protectedRestartTarget.id}</span>
-              </div>
-              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                <strong>当前镜像：</strong>
-                <span>{protectedRestartTarget.image}</span>
-              </div>
-              <div style={{ marginTop: 4 }}>
-                <strong>当前状态：</strong>
-                <span>{protectedRestartTarget.statusText}</span>
-              </div>
-            </div>
-
-            <HyperGlassCheckbox
-              id="docker-protected-restart-confirm-checkbox"
-              checked={protectedRestartChecked}
-              disabled={mutationBusy}
-              onChange={(checked) => {
-                setProtectedRestartChecked(checked);
-                if (checked) {
-                  setProtectedRestartError(null);
-                }
-              }}
-              label="我已了解重启 miot_central 将导致小米 NAS 原厂服务短暂中断，确认继续重启"
-              testId="docker-protected-restart-confirm-checkbox"
-            />
-
-            {protectedRestartError ? (
-              <div
-                className="hg-modal-danger-box"
-                role="alert"
-                data-testid="docker-protected-restart-error"
-              >
-                {protectedRestartError}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
       {/* 3-Zone Standalone Container Safe Upgrade Modal */}
       <HyperGlassModal
         isOpen={upgradeTarget !== null}
@@ -8005,759 +7331,50 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
       <ConfirmActionModal {...confirmAction.modalProps} />
 
-      {/* Single-Container Create / Duplicate / Edit Wizard Modal */}
-      <HyperGlassModal
-        isOpen={wizardOpen}
-        modalId="docker-container-wizard-modal"
-        title={
-          wizardMode === 'edit'
-            ? `编辑独立容器 · ${wizardName || wizardTargetId}`
-            : wizardMode === 'duplicate'
-              ? '复制容器配置并创建新实例'
-              : '新建单容器向导'
-        }
-        subtitle={
-          wizardMode === 'edit'
-            ? '提交后将按新配置安全重建容器；若启动或健康核验失败，自动使用 v=0 清理失败实例并回滚至原容器'
-            : '无需编写 Compose YAML，按步骤配置镜像、资源限制、端口、挂载与环境变量'
-        }
-        backdropTestId="docker-container-wizard-modal"
-        dialogTestId="docker-container-wizard-dialog"
-        closeDisabled={wizardBusy}
-        closeAriaLabel="关闭单容器配置向导"
-        onClose={handleCloseWizard}
-        footer={({ onRequestClose }) => (
-          <>
-            <button
-              type="button"
-              className="hg-btn"
-              disabled={wizardBusy}
-              onClick={onRequestClose}
-            >
-              取消
-            </button>
-            {wizardStep !== 'basic' ? (
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={wizardBusy}
-                onClick={() =>
-                  setWizardStep((prev) => (prev === 'storage' ? 'network' : 'basic'))
-                }
-                data-testid="docker-wizard-prev-btn"
-              >
-                上一步
-              </button>
-            ) : null}
-            {wizardStep !== 'storage' ? (
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={wizardBusy}
-                onClick={handleWizardNextStep}
-                data-testid="docker-wizard-next-btn"
-              >
-                下一步
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={wizardBusy || !wizardName.trim() || !wizardImage.trim()}
-                onClick={() => void handleSubmitContainerWizard(false)}
-                data-testid="docker-wizard-submit-btn"
-              >
-                <span>
-                  {wizardBusy
-                    ? wizardMode === 'edit'
-                      ? '正在安全重建…'
-                      : '正在创建容器…'
-                    : wizardMode === 'edit'
-                      ? '确认编辑并重建'
-                      : wizardStartImmediately
-                        ? '创建并启动容器'
-                        : '仅创建容器'}
-                </span>
-              </button>
-            )}
-          </>
-        )}
-      >
-        <div className="hg-workbench-stack" style={{ gap: 14 }}>
-          <div className="hg-wb-toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
-            <SegmentedControl
-              idPrefix="docker-wizard-steps"
-              ariaLabel="容器向导步骤"
-              value={wizardStep}
-              onChange={(next) =>
-                handleSelectWizardStep(next as 'basic' | 'network' | 'storage')
-              }
-              options={[
-                { id: 'basic', label: '1. 基本与限制', testId: 'docker-wizard-step-basic' },
-                { id: 'network', label: '2. 端口与网络', testId: 'docker-wizard-step-network' },
-                { id: 'storage', label: '3. 挂载与环境', testId: 'docker-wizard-step-storage' },
-              ]}
-            />
-            {wizardMode !== 'edit' ? (
-              <div className="hg-wb-actions">
-                <input
-                  ref={wizardFileInputRef}
-                  type="file"
-                  accept=".json,application/json"
-                  style={{ display: 'none' }}
-                  disabled={wizardBusy}
-                  onChange={handleImportWizardJsonFile}
-                  data-testid="docker-wizard-import-file-input"
-                />
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm"
-                  disabled={wizardBusy}
-                  onClick={() => wizardFileInputRef.current?.click()}
-                  data-testid="docker-wizard-import-file-btn"
-                >
-                  导入 JSON 文件
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm"
-                  disabled={wizardBusy}
-                  onClick={() => setWizardImportOpen((prev) => !prev)}
-                  data-testid="docker-wizard-import-paste-toggle"
-                >
-                  {wizardImportOpen ? '收起粘贴区' : '粘贴 JSON'}
-                </button>
-              </div>
-            ) : null}
-          </div>
+      <DockerContainerWizardModal
+        wizard={standalone}
+        hostPrivilege={hostPrivilege}
+        networks={networks}
+        volumes={volumes}
+      />
 
-          {wizardImportOpen ? (
-            <div className="hg-modal-info-box hg-workbench-stack" style={{ gap: 8 }}>
-              <label className="hg-field-label" htmlFor="docker-wizard-import-textarea">
-                粘贴导出的 dockerctl 容器配置 JSON
-              </label>
-              <HyperGlassTextarea
-                id="docker-wizard-import-textarea"
-                rows={5}
-                disabled={wizardBusy}
-                placeholder='{"schemaVersion": 1, "kind": "dockerctl.container-config", "name": "my-app", "image": "nginx:alpine", ...}'
-                value={wizardImportJsonText}
-                onChange={(e) => {
-                  if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
-                  setWizardImportJsonText(e.target.value);
-                }}
-                data-testid="docker-wizard-import-textarea"
-              />
-              <div className="hg-wb-actions" style={{ justifyContent: 'flex-end' }}>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-primary"
-                  disabled={wizardBusy}
-                  onClick={() => handleImportWizardJsonText(wizardImportJsonText)}
-                  data-testid="docker-wizard-import-apply-btn"
-                >
-                  解析并填充向导
-                </button>
-              </div>
-            </div>
-          ) : null}
-
-          {wizardStep === 'basic' ? (
-            <div className="hg-workbench-stack" style={{ gap: 12 }} data-testid="docker-wizard-panel-basic">
-              <div className="hg-docker-wizard-grid-2">
-                <div>
-                  <label className="hg-field-label" htmlFor="docker-wizard-name-input">
-                    容器名称
-                  </label>
-                  <input
-                    id="docker-wizard-name-input"
-                    type="text"
-                    className="hg-input hg-tabular-nums"
-                    placeholder="例如 nginx-home（禁止使用 miot_central）"
-                    value={wizardName}
-                    disabled={wizardBusy}
-                    onChange={(e) => setWizardName(e.target.value)}
-                    data-testid="docker-wizard-name-input"
-                  />
-                </div>
-                <div>
-                  <label className="hg-field-label" htmlFor="docker-wizard-image-input">
-                    镜像名称与标签
-                  </label>
-                  <input
-                    id="docker-wizard-image-input"
-                    type="text"
-                    className="hg-input hg-tabular-nums"
-                    placeholder="例如 nginx:alpine"
-                    value={wizardImage}
-                    disabled={wizardBusy}
-                    onChange={(e) => setWizardImage(e.target.value)}
-                    data-testid="docker-wizard-image-input"
-                  />
-                </div>
-              </div>
-
-              <div className="hg-docker-wizard-grid-2">
-                <div>
-                  <label className="hg-field-label" htmlFor="docker-wizard-cpu-input">
-                    CPU 上限（核数，留空或 0 表示不限制）
-                  </label>
-                  <HyperGlassNumberInput
-                    id="docker-wizard-cpu-input"
-                    min={0}
-                    max={128}
-                    step={0.25}
-                    stepperLabel="CPU 上限"
-                    inputClassName="hg-tabular-nums"
-                    placeholder="例如 1.5"
-                    value={wizardCpuInput}
-                    disabled={wizardBusy}
-                    onChange={setWizardCpuInput}
-                    data-testid="docker-wizard-cpu-input"
-                  />
-                </div>
-                <div>
-                  <label className="hg-field-label" htmlFor="docker-wizard-mem-input">
-                    内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}，留空或 0 表示不限制）
-                  </label>
-                  <HyperGlassNumberInput
-                    id="docker-wizard-mem-input"
-                    min={0}
-                    max={DOCKER_MAX_MEMORY_LIMIT_MIB}
-                    step={64}
-                    stepperLabel="内存上限"
-                    inputClassName="hg-tabular-nums"
-                    placeholder="例如 512（保护 RP05 内存）"
-                    value={wizardMemMibInput}
-                    disabled={wizardBusy}
-                    onChange={setWizardMemMibInput}
-                    data-testid="docker-wizard-mem-input"
-                  />
-                </div>
-              </div>
-
-              <AdaptivePicker
-                label="重启策略"
-                sheetTitle="选择容器重启策略"
-                variant="dual-line"
-                options={DOCKER_RESTART_POLICY_OPTIONS}
-                value={wizardRestartPolicy}
-                disabled={wizardBusy}
-                onChange={setWizardRestartPolicy}
-                testId="docker-wizard-restart-picker"
-              />
-
-              {wizardMode !== 'edit' ? (
-                <HyperGlassCheckbox
-                  id="docker-wizard-start-checkbox"
-                  checked={wizardStartImmediately}
-                  disabled={wizardBusy}
-                  onChange={setWizardStartImmediately}
-                  label="创建完成后立即启动容器"
-                  testId="docker-wizard-start-checkbox"
-                />
-              ) : (
-                <div className="hg-modal-info-box">
-                  编辑重建会保留未修改的底层镜像入口参数；若新容器启动失败或健康核验超时，服务端自动使用{' '}
-                  <code>v=0</code> 删除失败容器并恢复原容器，挂载卷数据不受删除影响。
-                </div>
-              )}
-            </div>
-          ) : null}
-
-          {wizardStep === 'network' ? (
-            <div className="hg-workbench-stack" style={{ gap: 12 }} data-testid="docker-wizard-panel-network">
-              <div>
-                <label className="hg-field-label" htmlFor="docker-wizard-network-input">
-                  网络模式 / 自定义网络名称
-                </label>
-                <input
-                  id="docker-wizard-network-input"
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  placeholder="默认 bridge（使用 host 需先在 root SSH 批准宿主级权限模式）"
-                  value={wizardNetwork}
-                  disabled={wizardBusy}
-                  onChange={(e) => setWizardNetwork(e.target.value)}
-                  list="docker-wizard-network-datalist"
-                  data-testid="docker-wizard-network-input"
-                />
-                <datalist id="docker-wizard-network-datalist">
-                  <option value="bridge" />
-                  <option value="none" />
-                  {hostPrivilege?.state === 'ENABLED' ? <option value="host" /> : null}
-                  {networks
-                    .filter((n) => !['bridge', 'none', 'host', 'miot_internal'].includes(n.name))
-                    .map((n) => (
-                      <option key={n.id} value={n.name} />
-                    ))}
-                </datalist>
-              </div>
-
-              <div className="hg-workbench-stack" style={{ gap: 8 }}>
-                <div className="hg-wb-toolbar">
-                  <span className="hg-field-label" style={{ margin: 0 }}>
-                    端口映射（宿主机端口 -&gt; 容器端口）
-                  </span>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm"
-                    disabled={wizardBusy}
-                    onClick={() =>
-                      setWizardPorts((prev) => [
-                        ...prev,
-                        {
-                          id: nextWizardRowId('port'),
-                          hostIp: '',
-                          hostPort: '',
-                          containerPort: '',
-                          protocol: 'tcp',
-                        },
-                      ])
-                    }
-                    data-testid="docker-wizard-add-port-btn"
-                  >
-                    <HyperGlassIcon name="plus" size={13} />
-                    <span>添加端口</span>
-                  </button>
-                </div>
-                {wizardPorts.length === 0 ? (
-                  <p className="hg-field-hint" style={{ margin: 0 }}>
-                    未配置端口映射，点击「添加端口」映射服务端口。
-                  </p>
-                ) : (
-                  wizardPorts.map((row, idx) => (
-                    <div key={row.id} className="hg-docker-wizard-kv-row">
-                      <HyperGlassNumberInput
-                        min={1}
-                        max={65535}
-                        stepper={false}
-                        inputClassName="hg-tabular-nums"
-                        placeholder="宿主机端口（如 8080）"
-                        aria-label={`第 ${idx + 1} 项宿主机端口`}
-                        value={row.hostPort}
-                        disabled={wizardBusy}
-                        onChange={(value) =>
-                          setWizardPorts((prev) =>
-                            prev.map((item) =>
-                              item.id === row.id ? { ...item, hostPort: value } : item,
-                            ),
-                          )
-                        }
-                        data-testid={`docker-wizard-port-host-${idx}`}
-                      />
-                      <HyperGlassNumberInput
-                        min={1}
-                        max={65535}
-                        stepper={false}
-                        inputClassName="hg-tabular-nums"
-                        placeholder="容器端口（如 80）"
-                        aria-label={`第 ${idx + 1} 项容器端口`}
-                        value={row.containerPort}
-                        disabled={wizardBusy}
-                        onChange={(value) =>
-                          setWizardPorts((prev) =>
-                            prev.map((item) =>
-                              item.id === row.id ? { ...item, containerPort: value } : item,
-                            ),
-                          )
-                        }
-                        data-testid={`docker-wizard-port-container-${idx}`}
-                      />
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        disabled={wizardBusy}
-                        onClick={() =>
-                          setWizardPorts((prev) =>
-                            prev.map((item) =>
-                              item.id === row.id
-                                ? { ...item, protocol: item.protocol === 'tcp' ? 'udp' : 'tcp' }
-                                : item,
-                            ),
-                          )
-                        }
-                      >
-                        {row.protocol.toUpperCase()}
-                      </button>
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm hg-btn-danger-subtle"
-                        disabled={wizardBusy}
-                        aria-label="删除该端口映射"
-                        onClick={() =>
-                          setWizardPorts((prev) => prev.filter((item) => item.id !== row.id))
-                        }
-                      >
-                        移除
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {wizardStep === 'storage' ? (
-            <div className="hg-workbench-stack" style={{ gap: 14 }} data-testid="docker-wizard-panel-storage">
-              <div className="hg-workbench-stack" style={{ gap: 8 }}>
-                <div className="hg-wb-toolbar">
-                  <span className="hg-field-label" style={{ margin: 0 }}>
-                    存储挂载（数据池绑定目录或命名卷）
-                  </span>
-                  <div className="hg-wb-actions">
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm"
-                      disabled={wizardBusy}
-                      onClick={() =>
-                        setWizardMounts((prev) => [
-                          ...prev,
-                          {
-                            id: nextWizardRowId('mnt'),
-                            type: 'bind',
-                            source: '/nas/pool0/u10001/data/',
-                            target: '',
-                            readOnly: false,
-                          },
-                        ])
-                      }
-                      data-testid="docker-wizard-add-bind-btn"
-                    >
-                      <HyperGlassIcon name="plus" size={13} />
-                      <span>添加目录挂载</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm"
-                      disabled={wizardBusy}
-                      onClick={() =>
-                        setWizardMounts((prev) => [
-                          ...prev,
-                          {
-                            id: nextWizardRowId('mnt'),
-                            type: 'volume',
-                            source: volumes.find((v) => !v.protected)?.name ?? '',
-                            target: '',
-                            readOnly: false,
-                          },
-                        ])
-                      }
-                      data-testid="docker-wizard-add-vol-btn"
-                    >
-                      <HyperGlassIcon name="volume-disk" size={13} />
-                      <span>添加命名卷</span>
-                    </button>
-                  </div>
-                </div>
-                <p className="hg-field-hint" style={{ margin: 0 }}>
-                  普通模式仅允许绑定 <code>/nas/pool0/&lt;owner&gt;/data</code> 内目录与命名卷；
-                  <code>/data/docker</code> 与 <code>/nas/pool0/*/bak</code> 在任何模式下均禁止挂载。
-                </p>
-                {wizardMounts.map((row, idx) => (
-                  <div key={row.id} className="hg-docker-wizard-kv-row">
-                    <span className="hg-dm-status-pill hg-pill-neutral">
-                      {row.type === 'volume' ? '命名卷' : '目录'}
-                    </span>
-                    <input
-                      type="text"
-                      className="hg-input hg-tabular-nums"
-                      placeholder={
-                        row.type === 'volume' ? '命名卷名称' : '/nas/pool0/u10001/data/app'
-                      }
-                      aria-label={`第 ${idx + 1} 项挂载源`}
-                      value={row.source}
-                      disabled={wizardBusy}
-                      onChange={(e) =>
-                        setWizardMounts((prev) =>
-                          prev.map((item) =>
-                            item.id === row.id ? { ...item, source: e.target.value } : item,
-                          ),
-                        )
-                      }
-                      data-testid={`docker-wizard-mount-source-${idx}`}
-                    />
-                    <input
-                      type="text"
-                      className="hg-input hg-tabular-nums"
-                      placeholder="容器路径（如 /config）"
-                      aria-label={`第 ${idx + 1} 项容器路径`}
-                      value={row.target}
-                      disabled={wizardBusy}
-                      onChange={(e) =>
-                        setWizardMounts((prev) =>
-                          prev.map((item) =>
-                            item.id === row.id ? { ...item, target: e.target.value } : item,
-                          ),
-                        )
-                      }
-                      data-testid={`docker-wizard-mount-target-${idx}`}
-                    />
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm"
-                      disabled={wizardBusy}
-                      onClick={() =>
-                        setWizardMounts((prev) =>
-                          prev.map((item) =>
-                            item.id === row.id ? { ...item, readOnly: !item.readOnly } : item,
-                          ),
-                        )
-                      }
-                    >
-                      {row.readOnly ? '只读 ro' : '读写 rw'}
-                    </button>
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
-                      disabled={wizardBusy}
-                      onClick={() =>
-                        setWizardMounts((prev) => prev.filter((item) => item.id !== row.id))
-                      }
-                    >
-                      移除
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="hg-workbench-stack" style={{ gap: 8 }}>
-                <div className="hg-wb-toolbar">
-                  <span className="hg-field-label" style={{ margin: 0 }}>
-                    环境变量（KEY = VALUE）
-                  </span>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm"
-                    disabled={wizardBusy}
-                    onClick={() =>
-                      setWizardEnv((prev) => [
-                        ...prev,
-                        { id: nextWizardRowId('env'), key: '', value: '' },
-                      ])
-                    }
-                    data-testid="docker-wizard-add-env-btn"
-                  >
-                    <HyperGlassIcon name="plus" size={13} />
-                    <span>添加变量</span>
-                  </button>
-                </div>
-                {wizardEnv.map((row, idx) => (
-                  <div key={row.id} className="hg-docker-wizard-kv-row">
-                    <input
-                      type="text"
-                      className="hg-input hg-tabular-nums"
-                      placeholder="变量名（如 TZ）"
-                      aria-label={`第 ${idx + 1} 项环境变量名`}
-                      value={row.key}
-                      disabled={wizardBusy}
-                      onChange={(e) =>
-                        setWizardEnv((prev) =>
-                          prev.map((item) =>
-                            item.id === row.id ? { ...item, key: e.target.value } : item,
-                          ),
-                        )
-                      }
-                      data-testid={`docker-wizard-env-key-${idx}`}
-                    />
-                    <input
-                      type="text"
-                      className="hg-input hg-tabular-nums"
-                      placeholder="变量值（如 Asia/Shanghai）"
-                      aria-label={`第 ${idx + 1} 项环境变量值`}
-                      value={row.value}
-                      disabled={wizardBusy}
-                      onChange={(e) =>
-                        setWizardEnv((prev) =>
-                          prev.map((item) =>
-                            item.id === row.id ? { ...item, value: e.target.value } : item,
-                          ),
-                        )
-                      }
-                      data-testid={`docker-wizard-env-val-${idx}`}
-                    />
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
-                      disabled={wizardBusy}
-                      onClick={() =>
-                        setWizardEnv((prev) => prev.filter((item) => item.id !== row.id))
-                      }
-                    >
-                      移除
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {wizardError ? (
-            <div className="hg-modal-danger-box" role="alert" data-testid="docker-wizard-error">
-              {wizardError}
-            </div>
-          ) : null}
-        </div>
-      </HyperGlassModal>
-
-      {/* 3-Zone Compose Stack Clean (down) Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={composeDownTarget !== null}
-        modalId="docker-compose-down-modal"
-        title={composeDownTarget ? `清理 Compose 编排栈 · ${composeDownTarget.name}` : '清理 Compose 编排栈'}
-        subtitle="将停止并移除该编排栈创建的容器与专属网络，默认保留所有命名数据卷与 NAS 目录数据"
-        size="default"
-        triggerElementId={
-          composeDownTarget ? `docker-compose-down-btn-${composeDownTarget.name}` : undefined
-        }
-        closeDisabled={mutationBusy}
-        backdropTestId="docker-compose-down-modal"
-        closeAriaLabel="关闭清理编排栈弹窗"
-        onClose={() => {
+      <DockerComposeConfirmModals
+        composeDownTarget={composeDownTarget}
+        composeDownRemoveConfig={composeDownRemoveConfig}
+        mutationBusy={mutationBusy}
+        hasActivePullOrComposeOp={Boolean(activePullOrComposeOp)}
+        onCloseComposeDown={() => {
           if (!mutationBusy) {
             setComposeDownTarget(null);
             setComposeDownRemoveConfig(false);
           }
         }}
-        footer={({ onRequestClose }) => (
-          <>
-            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              disabled={mutationBusy || Boolean(activePullOrComposeOp)}
-              onClick={() => void handleConfirmComposeDown()}
-              data-testid="docker-compose-down-confirm-btn"
-            >
-              <span>{mutationBusy ? '正在提交清理…' : '确认清理编排栈'}</span>
-            </button>
-          </>
-        )}
-      >
-        {composeDownTarget ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-info-box">
-              <div>
-                <strong>数据安全保护：</strong>
-                执行 <code>docker compose down --remove-orphans</code> 仅移除该编排栈的容器与网络，绝不传递{' '}
-                <code>--volumes</code>，也不会删除 <code>/nas/pool0</code> 下的用户持久化数据。
-              </div>
-              <div style={{ marginTop: 6 }}>
-                当前状态：服务 {composeDownTarget.serviceCount ?? 0} 个 · 运行中容器{' '}
-                {composeDownTarget.runningCount ?? 0}/{composeDownTarget.totalCount ?? 0} 个
-              </div>
-            </div>
-            <HyperGlassCheckbox
-              id="docker-compose-down-remove-config-checkbox"
-              checked={composeDownRemoveConfig}
-              disabled={mutationBusy}
-              onChange={setComposeDownRemoveConfig}
-              label="清理完成后同时删除已保存的 Compose 配置文件与栈内 .env 文件（仅清理配置文件，不影响 NAS 数据卷）"
-              testId="docker-compose-down-remove-config-checkbox"
-            />
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
-      {/* Unsaved Compose Draft Switch Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={pendingComposeSwitch !== null}
-        modalId="docker-compose-switch-confirm-modal"
-        title="放弃未保存的 Compose 草稿？"
-        subtitle="当前编排栈存在尚未部署的 YAML 或环境变量修改，切换目标后将被清空"
-        size="default"
-        closeDisabled={composeStackLoading}
-        backdropTestId="docker-compose-switch-confirm-modal"
-        closeAriaLabel="关闭切换编排栈确认弹窗"
-        onClose={() => setPendingComposeSwitch(null)}
-        footer={({ onRequestClose }) => (
-          <>
-            <button
-              type="button"
-              className="hg-btn"
-              onClick={onRequestClose}
-              data-testid="docker-compose-switch-cancel-btn"
-            >
-              保留当前草稿
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              onClick={handleConfirmPendingComposeSwitch}
-              data-testid="docker-compose-switch-confirm-btn"
-            >
-              放弃草稿并切换
-            </button>
-          </>
-        )}
-      >
-        {pendingComposeSwitch ? (
-          <div className="hg-modal-info-box">
-            {pendingComposeSwitch.kind === 'new' ? (
-              <div>
-                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并新建空白编排栈吗？
-              </div>
-            ) : (
-              <div>
-                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并切换至编排栈「
-                <code>{pendingComposeSwitch.stackName}</code>」吗？
-              </div>
-            )}
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
-      {/* Compose Stack Name Switch Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={pendingStackNameFill !== null}
-        modalId="docker-compose-stack-name-switch-modal"
-        title="确认仅切换编排栈名称"
-        subtitle="该操作只会修改栈名输入框，不会读取已有栈的 YAML 配置"
-        backdropTestId="docker-compose-stack-name-switch-modal"
-        dialogTestId="docker-compose-stack-name-switch-dialog"
-        closeAriaLabel="关闭切换编排栈名称确认弹窗"
-        onClose={() => setPendingStackNameFill(null)}
-        footer={({ onRequestClose }) => (
-          <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-primary"
-              onClick={() => {
-                if (pendingStackNameFill) {
-                  applyComposeStackNameFill(pendingStackNameFill);
-                }
-                setPendingStackNameFill(null);
-              }}
-              data-testid="docker-compose-stack-name-switch-confirm-btn"
-            >
-              确认仅填入栈名
-            </button>
-          </>
-        )}
-      >
-        {pendingStackNameFill ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-info-box">
-              <div>
-                编辑器中当前存在未提交的 YAML 草稿
-                {composeStackName.trim()
-                  ? `（原目标栈名：「${composeStackName.trim()}」）`
-                  : '（尚未指定目标栈名）'}
-                。
-              </div>
-              <div style={{ marginTop: 6 }}>
-                继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
-                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 与环境变量草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </HyperGlassModal>
+        onComposeDownRemoveConfigChange={setComposeDownRemoveConfig}
+        onConfirmComposeDown={() => void handleConfirmComposeDown()}
+        pendingComposeSwitch={pendingComposeSwitch}
+        composeStackLoading={composeStackLoading}
+        composeStackName={composeStackName}
+        selectedComposeStack={selectedComposeStack}
+        onClosePendingComposeSwitch={() => setPendingComposeSwitch(null)}
+        onConfirmPendingComposeSwitch={handleConfirmPendingComposeSwitch}
+        pendingStackNameFill={pendingStackNameFill}
+        onClosePendingStackNameFill={() => setPendingStackNameFill(null)}
+        onConfirmPendingStackNameFill={(stackName) => {
+          applyComposeStackNameFill(stackName);
+          setPendingStackNameFill(null);
+        }}
+        protectedRestartTarget={protectedRestartTarget}
+        protectedRestartChecked={protectedRestartChecked}
+        protectedRestartError={protectedRestartError}
+        onCloseProtectedRestart={handleCloseProtectedRestartModal}
+        onProtectedRestartCheckedChange={(checked) => {
+          setProtectedRestartChecked(checked);
+          if (checked) {
+            setProtectedRestartError(null);
+          }
+        }}
+        onConfirmProtectedRestart={() => void handleConfirmProtectedRestart()}
+      />
     </div>
   );
 };
