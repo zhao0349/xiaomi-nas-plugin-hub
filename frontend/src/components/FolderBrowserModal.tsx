@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/clipboard';
+import './FolderBrowserModal.css';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,

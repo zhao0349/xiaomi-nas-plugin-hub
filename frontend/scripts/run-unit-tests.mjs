@@ -55,9 +55,10 @@ function main() {
     process.exit(1);
   }
 
+  const cssLoaderPath = path.join(__dirname, 'ignore-css-loader.mjs');
   const result = spawnSync(
     process.execPath,
-    [tsxCliPath, '--test', ...rawArgs, ...testFiles],
+    [tsxCliPath, '--import', cssLoaderPath, '--test', ...rawArgs, ...testFiles],
     {
       cwd: repoRoot,
       stdio: 'inherit',
