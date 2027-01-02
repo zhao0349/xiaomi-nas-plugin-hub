@@ -3316,6 +3316,580 @@ class DeviceManagerBackendTest(unittest.TestCase):
             saved = json.loads(history_file.read_text(encoding="utf-8"))
             self.assertTrue(any(pt["cpuPercent"] == 33.5 for pt in saved))
 
+    def test_parallel_smartctl_preserves_lsblk_order_and_bounds_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            disk_names = ["sda", "sdb", "sdc", "sdd", "sde", "sdf"]
+            delays = {"sda": 0.08, "sdb": 0.06, "sdc": 0.04, "sdd": 0.02, "sde": 0.01, "sdf": 0.0}
+            lock = threading.Lock()
+            active = 0
+            max_active = 0
+            smart_cmds: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                nonlocal active, max_active
+                if cmd[0] == "lsblk":
+                    blockdevices = [
+                        {"name": name, "type": "disk", "size": 4000000000000, "model": f"Model-{name}", "serial": f"SER-{name}", "rota": True}
+                        for name in disk_names
+                    ]
+                    blockdevices.insert(1, {"name": "sda1", "type": "part", "size": 1000000})
+                    return (0, json.dumps({"blockdevices": blockdevices}), "")
+                if "smartctl" in cmd[0]:
+                    dev = cmd[-1].rsplit("/", 1)[-1]
+                    with lock:
+                        smart_cmds.append(list(cmd))
+                        active += 1
+                        if active > max_active:
+                            max_active = active
+                    try:
+                        time.sleep(delays[dev])
+                        return (
+                            0,
+                            json.dumps({
+                                "model_name": f"SMART-{dev}",
+                                "serial_number": f"SN-{dev}",
+                                "temperature": {"current": 30 + disk_names.index(dev)},
+                                "smart_status": {"passed": True},
+                                "power_on_time": {"hours": 100 + disk_names.index(dev)},
+                            }),
+                            "",
+                        )
+                    finally:
+                        with lock:
+                            active -= 1
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-parallel",
+            )
+            result = backend.collect_drives()
+            self.assertTrue(result["available"])
+            self.assertEqual([item["device"] for item in result["items"]], [f"/dev/{name}" for name in disk_names])
+            self.assertEqual(len(smart_cmds), len(disk_names))
+            for cmd in smart_cmds:
+                self.assertIn("-n", cmd)
+                self.assertIn("standby,0", cmd)
+            self.assertGreaterEqual(max_active, 2)
+            self.assertLessEqual(max_active, 4)
+
+    def test_cold_get_details_parallelizes_drives_and_docker_and_bounds_latency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            barrier = threading.Barrier(2, timeout=3.0)
+
+            def concurrent_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    barrier.wait()
+                    time.sleep(0.04)
+                    return (
+                        0,
+                        json.dumps({"blockdevices": [
+                            {"name": f"sd{c}", "type": "disk", "size": 4000000000000, "model": "HDD", "serial": f"S{i}", "rota": True}
+                            for i, c in enumerate("abcd")
+                        ]}),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    time.sleep(0.08)
+                    return (0, json.dumps({"smart_status": {"passed": True}, "temperature": {"current": 35}}), "")
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    barrier.wait()
+                    time.sleep(0.05)
+                    return (
+                        0,
+                        json.dumps({"ID": "c1", "Names": "app1", "Image": "alpine", "State": "running", "Status": "Up 1h"}) + "\n",
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "stats"]:
+                    time.sleep(0.07)
+                    return (
+                        0,
+                        json.dumps({"Name": "app1", "CPUPerc": "1.0%", "MemPerc": "2.0%", "MemUsage": "10MiB / 1GiB"}) + "\n",
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    time.sleep(0.04)
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                cmd_runner=concurrent_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-latency",
+            )
+            # Sequential time would be 0.04 + 4*0.08 + 0.05 + 0.04 + 0.07 = 0.52s;
+            # parallel time is max(0.04 + 0.08, max(0.05, 0.04) + 0.07) = ~0.12s.
+            t0 = time.monotonic()
+            details = backend.get_details()
+            elapsed = time.monotonic() - t0
+            self.assertTrue(details["drives"]["available"])
+            self.assertEqual([item["device"] for item in details["drives"]["items"]], ["/dev/sda", "/dev/sdb", "/dev/sdc", "/dev/sdd"])
+            self.assertTrue(details["docker"]["available"])
+            self.assertEqual(details["docker"]["version"], "24.0.7")
+            self.assertLess(elapsed, 0.35)
+
+            # Warm hit must take the direct synchronous path with zero ThreadPoolExecutor usage
+            with patch.object(dm, "ThreadPoolExecutor", side_effect=AssertionError("ThreadPoolExecutor must not run on warm cache hit")):
+                warm = backend.get_details()
+            self.assertIs(warm["drives"], details["drives"])
+            self.assertIs(warm["docker"], details["docker"])
+
+    def test_docker_version_cached_across_stats_expiries_and_cleared_on_ps_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            lock = threading.Lock()
+            ps_calls = 0
+            version_calls = 0
+            docker_ps_ok = True
+            current_version = "24.0.7"
+            cold_barrier = threading.Barrier(2, timeout=3.0)
+            use_barrier = True
+
+            def wait_for_docker_idle(backend: dm.DeviceMonitorBackend) -> None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with backend._docker_lock:
+                        if not backend._docker_refreshing:
+                            return
+                    time.sleep(0.005)
+                self.fail("Timed out waiting for docker background refresh")
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                nonlocal ps_calls, version_calls
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    with lock:
+                        ps_calls += 1
+                        should_wait = use_barrier
+                        ok = docker_ps_ok
+                    if should_wait:
+                        cold_barrier.wait()
+                    if not ok:
+                        return (1, "", "cannot connect to docker daemon")
+                    return (
+                        0,
+                        json.dumps({"ID": "c1", "Names": "app1", "Image": "alpine", "State": "exited", "Status": "Exited"}) + "\n",
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    with lock:
+                        version_calls += 1
+                        should_wait = use_barrier
+                        ver = current_version
+                    if should_wait:
+                        cold_barrier.wait()
+                    return (0, f"{ver}\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-ver",
+                docker_stats_ttl_sec=10,
+                docker_version_ttl_sec=300,
+            )
+
+            # 1. Cold fetch runs docker ps and docker version concurrently
+            first = backend.collect_docker()
+            self.assertEqual(first["version"], "24.0.7")
+            self.assertEqual((ps_calls, version_calls), (1, 1))
+            use_barrier = False
+
+            # 2. After 10s stats TTL expires (still within 300s version TTL), docker version is skipped
+            clock.advance(12.0)
+            stale = backend.collect_docker()
+            self.assertIs(stale, first)
+            wait_for_docker_idle(backend)
+            refreshed = backend.collect_docker()
+            self.assertEqual(refreshed["version"], "24.0.7")
+            self.assertEqual((ps_calls, version_calls), (2, 1))
+
+            # 3. After 300s version TTL expires, docker version is refreshed
+            current_version = "24.0.9"
+            clock.advance(310.0)
+            backend.collect_docker()
+            wait_for_docker_idle(backend)
+            after_ver_ttl = backend.collect_docker()
+            self.assertEqual(after_ver_ttl["version"], "24.0.9")
+            self.assertEqual((ps_calls, version_calls), (3, 2))
+
+            # 4. When docker ps fails, cached version is cleared so a restarted daemon reports its new version
+            docker_ps_ok = False
+            clock.advance(12.0)
+            backend.collect_docker()
+            wait_for_docker_idle(backend)
+            with backend._docker_lock:
+                self.assertIsNone(backend._docker_version_cache)
+            failed = backend.collect_docker()
+            self.assertFalse(failed["available"])
+            wait_for_docker_idle(backend)
+
+            docker_ps_ok = True
+            current_version = "25.0.1"
+            backend.collect_docker()
+            wait_for_docker_idle(backend)
+            recovered = backend.collect_docker()
+            self.assertTrue(recovered["available"])
+            self.assertEqual(recovered["version"], "25.0.1")
+
+    def test_stale_while_revalidate_single_flight_and_failure_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            lock = threading.Lock()
+            drive_gen = 1
+            docker_gen = 1
+            lsblk_calls = 0
+            ps_calls = 0
+            fail_probes = False
+            gate_refresh = False
+            drive_started = threading.Event()
+            docker_started = threading.Event()
+            release_refresh = threading.Event()
+
+            def wait_for_idle(backend: dm.DeviceMonitorBackend) -> None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with backend._drive_lock:
+                        d_busy = backend._drive_refreshing
+                    with backend._docker_lock:
+                        k_busy = backend._docker_refreshing
+                    if not d_busy and not k_busy:
+                        return
+                    time.sleep(0.005)
+                self.fail("Timed out waiting for background SWR refreshes")
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                nonlocal lsblk_calls, ps_calls
+                if cmd[0] == "lsblk":
+                    with lock:
+                        lsblk_calls += 1
+                        gated = gate_refresh
+                        should_fail = fail_probes
+                        gen = drive_gen
+                    if gated:
+                        drive_started.set()
+                        release_refresh.wait(timeout=3.0)
+                    if should_fail:
+                        return (1, "", "lsblk failed")
+                    return (
+                        0,
+                        json.dumps({"blockdevices": [
+                            {"name": "sda", "type": "disk", "size": 4000000000000, "model": f"HDD-v{gen}", "serial": f"S{gen}", "rota": True}
+                        ]}),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    with lock:
+                        gen = drive_gen
+                    return (0, json.dumps({"model_name": f"HDD-v{gen}", "smart_status": {"passed": True}, "temperature": {"current": 30 + gen}}), "")
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    with lock:
+                        ps_calls += 1
+                        gated = gate_refresh
+                        should_fail = fail_probes
+                        gen = docker_gen
+                    if gated:
+                        docker_started.set()
+                        release_refresh.wait(timeout=3.0)
+                    if should_fail:
+                        return (1, "", "docker failed")
+                    return (
+                        0,
+                        json.dumps({"ID": f"c{gen}", "Names": f"app-v{gen}", "Image": "alpine", "State": "exited", "Status": "Exited"}) + "\n",
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-swr",
+            )
+
+            # 1. Cold start is synchronous and returns v1
+            v1 = backend.get_details()
+            self.assertEqual(v1["drives"]["items"][0]["model"], "HDD-v1")
+            self.assertEqual(v1["docker"]["containers"][0]["name"], "app-v1")
+            self.assertEqual((lsblk_calls, ps_calls), (1, 1))
+
+            # 2. Expire both caches and fire 5 concurrent get_details() calls while background probes are gated
+            drive_gen = 2
+            docker_gen = 2
+            gate_refresh = True
+            clock.advance(305.0)
+            results: list[dict[str, Any]] = []
+            threads = [threading.Thread(target=lambda: results.append(backend.get_details()), daemon=True) for _ in range(5)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=2.0)
+            self.assertEqual(len(results), 5)
+            # All 5 callers received stale v1 immediately without blocking on release_refresh
+            for res in results:
+                self.assertIs(res["drives"], v1["drives"])
+                self.assertIs(res["docker"], v1["docker"])
+            self.assertTrue(drive_started.wait(timeout=2.0))
+            self.assertTrue(docker_started.wait(timeout=2.0))
+            # Single-flight: only 1 background refresh started for each cache
+            self.assertEqual((lsblk_calls, ps_calls), (2, 2))
+
+            release_refresh.set()
+            wait_for_idle(backend)
+            gate_refresh = False
+
+            v2 = backend.get_details()
+            self.assertEqual(v2["drives"]["items"][0]["model"], "HDD-v2")
+            self.assertEqual(v2["docker"]["containers"][0]["name"], "app-v2")
+
+            # 3. Failed background refresh clears in-flight flags in finally and does not strand recovery
+            fail_probes = True
+            clock.advance(305.0)
+            stale_before_fail = backend.get_details()
+            self.assertIs(stale_before_fail["drives"], v2["drives"])
+            self.assertIs(stale_before_fail["docker"], v2["docker"])
+            wait_for_idle(backend)
+
+            # Next call sees failure state and retries in background once probes recover
+            fail_probes = False
+            drive_gen = 3
+            docker_gen = 3
+            failed_view = backend.get_details()
+            self.assertFalse(failed_view["drives"]["available"])
+            self.assertFalse(failed_view["docker"]["available"])
+            wait_for_idle(backend)
+
+            v3 = backend.get_details()
+            self.assertTrue(v3["drives"]["available"])
+            self.assertEqual(v3["drives"]["items"][0]["model"], "HDD-v3")
+            self.assertTrue(v3["docker"]["available"])
+            self.assertEqual(v3["docker"]["containers"][0]["name"], "app-v3")
+
+    def test_manual_refresh_waits_for_expired_items_over_http(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            lock = threading.Lock()
+            drive_gen = 1
+            docker_name = "app-1"
+            docker_fail = False
+            lsblk_calls = 0
+            ps_calls = 0
+            gate_ps = False
+            ps_started = threading.Event()
+            release_ps = threading.Event()
+            both_barrier: threading.Barrier | None = None
+
+            def wait_for_idle(backend: dm.DeviceMonitorBackend) -> None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with backend._drive_lock:
+                        d_busy = backend._drive_refreshing
+                    with backend._docker_lock:
+                        k_busy = backend._docker_refreshing
+                    if not d_busy and not k_busy:
+                        return
+                    time.sleep(0.005)
+                self.fail("Timed out waiting for background SWR refreshes")
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                nonlocal lsblk_calls, ps_calls
+                if cmd[0] == "lsblk":
+                    with lock:
+                        lsblk_calls += 1
+                        gen = drive_gen
+                        barrier = both_barrier
+                    if barrier is not None:
+                        barrier.wait()
+                    return (
+                        0,
+                        json.dumps({"blockdevices": [
+                            {"name": "sda", "type": "disk", "size": 4000000000000, "model": f"HDD-v{gen}", "serial": f"S{gen}", "rota": True}
+                        ]}),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    with lock:
+                        gen = drive_gen
+                    return (0, json.dumps({"model_name": f"HDD-v{gen}", "smart_status": {"passed": True}, "temperature": {"current": 34}}), "")
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    with lock:
+                        ps_calls += 1
+                        gated = gate_ps
+                        should_fail = docker_fail
+                        cname = docker_name
+                        barrier = both_barrier
+                    if barrier is not None:
+                        barrier.wait()
+                    if gated:
+                        ps_started.set()
+                        release_ps.wait(timeout=3.0)
+                    if should_fail:
+                        return (1, "", "cannot connect to docker daemon")
+                    return (
+                        0,
+                        json.dumps({"ID": f"id-{cname}", "Names": cname, "Image": "alpine", "State": "exited", "Status": "Exited"}) + "\n",
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-manual-refresh",
+            )
+            backend.record_history_point(
+                {
+                    "sampledAtMs": 60_000,
+                    "cpu": {"percent": 5.0},
+                    "memory": {"percent": 20.0},
+                    "storage": {"percent": 50.0, "usedBytes": 1024 * 1024},
+                    "sensors": {"summary": {"maxCelsius": 40.0}, "fans": [{"rpm": 1000}]},
+                    "network": {"rxBps": 100, "txBps": 200},
+                    "diskIo": {"readBps": 300, "writeBps": 400},
+                }
+            )
+
+            server = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, trusted_proxy=True)
+            port = server.server_address[1]
+            start_test_server(server)
+            try:
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                mtls = {"X-Real-IP": "192.168.31.88", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}
+                with urlopen(Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                auth_hdrs = {"X-DeviceManager-Session": sess_tok}
+
+                def fetch_json(query: str = "") -> dict[str, Any]:
+                    url = f"{base}/api/details" + (f"?{query}" if query else "")
+                    with urlopen(Request(url, headers=auth_hdrs), timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # 1. Cold start populates app-1 and HDD-v1
+                initial = fetch_json()
+                self.assertEqual(initial["drives"]["items"][0]["model"], "HDD-v1")
+                self.assertEqual(initial["docker"]["containers"][0]["name"], "app-1")
+                self.assertEqual((lsblk_calls, ps_calls), (1, 1))
+                cursor = initial["history"]["cursor"]
+
+                # 2. After 20s (docker TTL=10s expired, drive TTL=300s still fresh), gate docker ps:
+                #    - polling returns stale app-1 immediately (SWR)
+                #    - manual refresh=1 waits for the in-flight single-flight refresh, does NOT re-probe fresh drives,
+                #      and returns app-2 on that same request
+                docker_name = "app-2"
+                gate_ps = True
+                ps_started.clear()
+                release_ps.clear()
+                clock.advance(20.0)
+
+                poll_body = fetch_json()
+                self.assertEqual(poll_body["docker"]["containers"][0]["name"], "app-1")
+                self.assertTrue(ps_started.wait(timeout=2.0))
+
+                manual_box: list[dict[str, Any]] = []
+                manual_done = threading.Event()
+
+                def _run_manual() -> None:
+                    manual_box.append(fetch_json("refresh=1"))
+                    manual_done.set()
+
+                t_manual = threading.Thread(target=_run_manual, daemon=True)
+                t_manual.start()
+                self.assertFalse(manual_done.wait(timeout=0.12))
+
+                release_ps.set()
+                self.assertTrue(manual_done.wait(timeout=3.0))
+                t_manual.join(timeout=2.0)
+                wait_for_idle(backend)
+                gate_ps = False
+
+                self.assertEqual(manual_box[0]["docker"]["containers"][0]["name"], "app-2")
+                self.assertEqual(manual_box[0]["drives"]["items"][0]["model"], "HDD-v1")
+                # Fresh drives were not re-probed; docker ps ran once for the coalesced refresh
+                self.assertEqual((lsblk_calls, ps_calls), (1, 2))
+
+                # 3. Gated docker ps failure: manual refresh=1 blocks until release and returns unavailable on that same request,
+                #    while concurrent polling still returns stale app-2 immediately
+                docker_fail = True
+                gate_ps = True
+                ps_started.clear()
+                release_ps.clear()
+                clock.advance(20.0)
+
+                fail_box: list[dict[str, Any]] = []
+                fail_done = threading.Event()
+
+                def _run_manual_fail() -> None:
+                    fail_box.append(fetch_json("refresh=1"))
+                    fail_done.set()
+
+                t_fail = threading.Thread(target=_run_manual_fail, daemon=True)
+                t_fail.start()
+                self.assertTrue(ps_started.wait(timeout=2.0))
+                self.assertFalse(fail_done.wait(timeout=0.08))
+
+                poll_during_fail = fetch_json("refresh=0")
+                self.assertEqual(poll_during_fail["docker"]["containers"][0]["name"], "app-2")
+
+                release_ps.set()
+                self.assertTrue(fail_done.wait(timeout=3.0))
+                t_fail.join(timeout=2.0)
+                wait_for_idle(backend)
+                gate_ps = False
+
+                self.assertFalse(fail_box[0]["docker"]["available"])
+                self.assertEqual(fail_box[0]["docker"]["containers"], [])
+
+                # 4. After 1 hour idle (both drives and docker expired), manual refresh=1 runs both in parallel
+                #    and preserves historyCursor incremental semantics
+                docker_fail = False
+                docker_name = "app-3"
+                drive_gen = 2
+                both_barrier = threading.Barrier(2, timeout=3.0)
+                clock.advance(3600.0)
+
+                both_refreshed = fetch_json(f"refresh=1&historyCursor={cursor}")
+                both_barrier = None
+                self.assertEqual(both_refreshed["drives"]["items"][0]["model"], "HDD-v2")
+                self.assertTrue(both_refreshed["docker"]["available"])
+                self.assertEqual(both_refreshed["docker"]["containers"][0]["name"], "app-3")
+                self.assertIs(both_refreshed["history"]["incremental"], True)
+                self.assertEqual(both_refreshed["history"]["points"], [])
+
+                # 5. Invalid refresh query parameters return HTTP 400
+                for bad_query in ("refresh=", "refresh=2", "refresh=true", "refresh=1&refresh=1"):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(f"{base}/api/details?{bad_query}", headers=auth_hdrs), timeout=5)
+                    self.assertEqual(ctx.exception.code, 400, msg=bad_query)
+                    err_body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertIs(err_body.get("ok"), False, msg=bad_query)
+                    ctx.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

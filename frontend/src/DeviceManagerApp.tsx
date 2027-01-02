@@ -270,7 +270,7 @@ export interface DeviceManagerRuntimeController {
   start: () => void;
   stop: () => void;
   fetchLive: (options?: { force?: boolean }) => Promise<boolean>;
-  fetchDetails: (options?: { force?: boolean; fullHistory?: boolean }) => Promise<boolean>;
+  fetchDetails: (options?: { force?: boolean; fullHistory?: boolean; refresh?: boolean }) => Promise<boolean>;
   refreshAll: () => Promise<void>;
   toggleUpsPolicy: (nextEnabled: boolean) => Promise<void>;
   getState: () => {
@@ -714,12 +714,18 @@ export function createDeviceManagerRuntimeController(
   const fetchDetails = async (options?: {
     force?: boolean;
     fullHistory?: boolean;
+    refresh?: boolean;
   }): Promise<boolean> => {
     const pointsAtRequest = acceptedHistoryPoints;
-    const relPath =
-      !options?.fullHistory && historyCursor
-        ? `api/details?historyCursor=${encodeURIComponent(historyCursor)}`
-        : 'api/details';
+    const params = new URLSearchParams();
+    if (!options?.fullHistory && historyCursor) {
+      params.set('historyCursor', historyCursor);
+    }
+    if (options?.refresh) {
+      params.set('refresh', '1');
+    }
+    const query = params.toString();
+    const relPath = query ? `api/details?${query}` : 'api/details';
     return runChannelGet<DetailsSnapshotPayload & { error?: string }>(
       'details',
       relPath,
@@ -759,7 +765,7 @@ export function createDeviceManagerRuntimeController(
   const refreshAll = async (): Promise<void> => {
     await Promise.all([
       fetchLive({ force: true }),
-      fetchDetails({ force: true, fullHistory: true }),
+      fetchDetails({ force: true, fullHistory: true, refresh: true }),
     ]);
   };
 
