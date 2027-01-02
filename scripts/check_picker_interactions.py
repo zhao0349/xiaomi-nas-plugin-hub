@@ -14,7 +14,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.chromium_cdp import CDPClient, WAIT_FOR_JS, launch_chromium, serve_fixture_dir
+from scripts.chromium_cdp import (
+    CDPClient,
+    WAIT_FOR_JS,
+    launch_chromium,
+    serve_fixture_dir,
+    terminate_process,
+)
+
+# Preserve shared process cleanup import used by tests/test_frontend_build_gate.py.
+_terminate_process = terminate_process
 
 FIXTURE = """
 import React, { useState } from 'react';

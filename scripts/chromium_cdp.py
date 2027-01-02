@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+import errno
 from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -149,6 +151,24 @@ def find_chromium_binary() -> str:
         if cand.is_file():
             return str(cand)
     raise RuntimeError("No Chromium/Chrome/Edge executable found on this machine")
+
+
+@contextmanager
+def chrome_profile_dir(parent: Path | None = None, *, prefix: str = "chrome-") -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+    try:
+        yield Path(directory.name)
+    finally:
+        # A Chrome helper can still write between scandir and rmdir after the
+        # browser process has been reaped. Retry only removal of this profile.
+        for delay in (0.05, 0.1, 0.2, None):
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY or delay is None:
+                    raise
+                time.sleep(delay)
 
 
 class CDPClient:
@@ -411,7 +431,7 @@ def serve_fixture_dir(
 
 
 def launch_chromium(
-    profile_root: Path,
+    profile_root: Path | None,
     stack: ExitStack,
     *,
     chrome_bin: str | None = None,
@@ -424,54 +444,54 @@ def launch_chromium(
 ) -> CDPClient:
     """Launch an isolated headless Chromium instance and return a CDPClient."""
     binary = chrome_bin or find_chromium_binary()
-    ws_url = ""
     for idx in range(max(1, retries)):
-        prof = profile_root / f"chrome-prof-{idx}"
-        prof.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            binary,
-            *DEFAULT_CHROMIUM_ARGS,
-            f"--user-data-dir={prof}",
-            *extra_args,
-            "about:blank",
-        ]
-        popen_kwargs: dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if cwd is not None:
-            popen_kwargs["cwd"] = cwd
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        stack.callback(terminate_process, proc, terminate_timeout)
-        port_f = prof / "DevToolsActivePort"
-        deadline = time.time() + startup_timeout
-        cdp_port: int | None = None
-        while time.time() < deadline and proc.poll() is None:
-            if cdp_port is None and port_f.is_file():
-                lines = port_f.read_text(encoding="utf-8").splitlines()
-                cdp_port = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
-            if cdp_port is not None:
-                try:
-                    with no_proxy_open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=2.0) as resp:
-                        pages = [
-                            target
-                            for target in json.loads(resp.read().decode("utf-8"))
-                            if target.get("type") == "page" and target.get("webSocketDebuggerUrl")
-                        ]
-                        if pages:
-                            ws_url = str(pages[0]["webSocketDebuggerUrl"])
-                            break
-                except Exception:
-                    pass
-            time.sleep(0.05)
-        if ws_url:
-            break
-        terminate_process(proc, terminate_timeout)
-    if not ws_url:
-        raise RuntimeError("Timed out waiting for headless Chromium CDP target")
-
-    cdp = CDPClient(ws_url)
-    stack.callback(cdp.close)
-    for domain in enable_domains:
-        cdp.call(f"{domain}.enable")
-    return cdp
+        with ExitStack() as attempt_stack:
+            prof = attempt_stack.enter_context(
+                chrome_profile_dir(parent=profile_root, prefix=f"chrome-prof-{idx}-")
+            )
+            cmd = [
+                binary,
+                *DEFAULT_CHROMIUM_ARGS,
+                f"--user-data-dir={prof}",
+                *extra_args,
+                "about:blank",
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if cwd is not None:
+                popen_kwargs["cwd"] = cwd
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            attempt_stack.callback(terminate_process, proc, terminate_timeout)
+            port_f = prof / "DevToolsActivePort"
+            deadline = time.time() + startup_timeout
+            cdp_port: int | None = None
+            ws_url = ""
+            while time.time() < deadline and proc.poll() is None:
+                if cdp_port is None and port_f.is_file():
+                    lines = port_f.read_text(encoding="utf-8").splitlines()
+                    cdp_port = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
+                if cdp_port is not None:
+                    try:
+                        with no_proxy_open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=2.0) as resp:
+                            pages = [
+                                target
+                                for target in json.loads(resp.read().decode("utf-8"))
+                                if target.get("type") == "page" and target.get("webSocketDebuggerUrl")
+                            ]
+                            if pages:
+                                ws_url = str(pages[0]["webSocketDebuggerUrl"])
+                                break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            if not ws_url:
+                continue
+            cdp = CDPClient(ws_url)
+            attempt_stack.callback(cdp.close)
+            for domain in enable_domains:
+                cdp.call(f"{domain}.enable")
+            stack.push(attempt_stack.pop_all())
+            return cdp
+    raise RuntimeError("Timed out waiting for headless Chromium CDP target")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import errno
 from pathlib import Path
 import json
 import shutil
@@ -143,6 +144,207 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
         self.assertEqual(captured_cwds, [root])
         self.assertEqual(enabled_domains, [])
         self.assertEqual(events, ["cdp.close", "proc.terminate", "proc.wait(5.0)"])
+
+    @staticmethod
+    def _fake_cdp_list_resp() -> object:
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/page/1"}]'
+
+        return _FakeResp()
+
+    @staticmethod
+    def _make_recording_tempdir_factory(
+        events: list[str],
+        created_dirs: list[tempfile.TemporaryDirectory[str]],
+        *,
+        cleanup_outcomes: list[Exception | None] | None = None,
+        indexed_labels: bool = False,
+    ) -> object:
+        real_tempdir = tempfile.TemporaryDirectory
+        outcomes = list(cleanup_outcomes or ())
+
+        class _RecordingTempDir:
+            def __init__(self, **kwargs: object) -> None:
+                self._inner = real_tempdir(**kwargs)
+                created_dirs.append(self._inner)
+                self.name = self._inner.name
+                self._label = f"profile-{len(created_dirs) - 1}" if indexed_labels else "profile"
+
+            def cleanup(self) -> None:
+                events.append(f"{self._label}.cleanup")
+                if outcomes:
+                    outcome = outcomes.pop(0)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                self._inner.cleanup()
+
+        return _RecordingTempDir
+
+    def test_launch_chromium_cleanup_order_closes_cdp_reaps_proc_then_cleans_profile(self) -> None:
+        events: list[str] = []
+        sleeps: list[float] = []
+        fake_proc = _FakeProc(
+            events,
+            wait_outcomes=[subprocess.TimeoutExpired(cmd="chrome", timeout=5.0), -9],
+        )
+        transient = OSError(errno.ENOTEMPTY, "Directory not empty", "Default")
+        created_dirs: list[tempfile.TemporaryDirectory[str]] = []
+        td_cls = self._make_recording_tempdir_factory(events, created_dirs, cleanup_outcomes=[transient, None])
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+            prof = Path(next(a for a in cmd if a.startswith("--user-data-dir=")).split("=", 1)[1])
+            (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
+            return fake_proc
+
+        class _FakeCDP:
+            def __init__(self, _ws_url: str) -> None:
+                pass
+
+            def call(self, _method: str, _params: object = None) -> None:
+                return None
+
+            def close(self) -> None:
+                events.append("cdp.close")
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+                mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cdp_mod, "no_proxy_open", return_value=self._fake_cdp_list_resp()),
+                mock.patch.object(cdp_mod, "CDPClient", _FakeCDP),
+                mock.patch.object(cdp_mod.tempfile, "TemporaryDirectory", side_effect=td_cls),
+                mock.patch.object(cdp_mod.time, "sleep", side_effect=sleeps.append),
+            ):
+                with ExitStack() as stack:
+                    cdp_mod.launch_chromium(Path(tmp), stack)
+        finally:
+            for td in created_dirs:
+                td.cleanup()
+
+        self.assertEqual(
+            events,
+            [
+                "cdp.close",
+                "proc.terminate",
+                "proc.wait(5.0)",
+                "proc.kill",
+                "proc.wait(5.0)",
+                "profile.cleanup",
+                "profile.cleanup",
+            ],
+        )
+        self.assertEqual(sleeps, [0.05])
+
+    def test_launch_chromium_failed_attempt_cleans_up_independently_before_retry(self) -> None:
+        events: list[str] = []
+        attempt_idx = 0
+        created_dirs: list[tempfile.TemporaryDirectory[str]] = []
+        td_cls = self._make_recording_tempdir_factory(events, created_dirs, indexed_labels=True)
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+            nonlocal attempt_idx
+            idx = attempt_idx
+            attempt_idx += 1
+            events.append(f"popen-{idx}")
+            proc = _FakeProc(events)
+            if idx == 1:
+                prof = Path(next(a for a in cmd if a.startswith("--user-data-dir=")).split("=", 1)[1])
+                (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
+            return proc
+
+        class _FakeCDP:
+            def __init__(self, _ws_url: str) -> None:
+                pass
+
+            def call(self, _method: str, _params: object = None) -> None:
+                return None
+
+            def close(self) -> None:
+                events.append("cdp.close")
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+                mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cdp_mod, "no_proxy_open", return_value=self._fake_cdp_list_resp()),
+                mock.patch.object(cdp_mod, "CDPClient", _FakeCDP),
+                mock.patch.object(cdp_mod.tempfile, "TemporaryDirectory", side_effect=td_cls),
+            ):
+                with ExitStack() as stack:
+                    cdp_mod.launch_chromium(Path(tmp), stack, startup_timeout=0.01, retries=2)
+                    events.append("launched")
+        finally:
+            for td in created_dirs:
+                td.cleanup()
+
+        self.assertEqual(
+            events,
+            [
+                "popen-0",
+                "proc.terminate",
+                "proc.wait(5.0)",
+                "profile-0.cleanup",
+                "popen-1",
+                "launched",
+                "cdp.close",
+                "proc.terminate",
+                "proc.wait(5.0)",
+                "profile-1.cleanup",
+            ],
+        )
+
+    def test_launch_chromium_enable_domain_failure_cleans_up_independently(self) -> None:
+        events: list[str] = []
+        fake_proc = _FakeProc(events)
+        created_dirs: list[tempfile.TemporaryDirectory[str]] = []
+        td_cls = self._make_recording_tempdir_factory(events, created_dirs)
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+            prof = Path(next(a for a in cmd if a.startswith("--user-data-dir=")).split("=", 1)[1])
+            (prof / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
+            return fake_proc
+
+        class _FailingCDP:
+            def __init__(self, _ws_url: str) -> None:
+                pass
+
+            def call(self, method: str, _params: object = None) -> None:
+                if method == "Runtime.enable":
+                    raise RuntimeError("domain enable failed")
+
+            def close(self) -> None:
+                events.append("cdp.close")
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(cdp_mod, "find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+                mock.patch.object(cdp_mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cdp_mod, "no_proxy_open", return_value=self._fake_cdp_list_resp()),
+                mock.patch.object(cdp_mod, "CDPClient", _FailingCDP),
+                mock.patch.object(cdp_mod.tempfile, "TemporaryDirectory", side_effect=td_cls),
+            ):
+                with ExitStack() as stack:
+                    with self.assertRaisesRegex(RuntimeError, "domain enable failed"):
+                        cdp_mod.launch_chromium(Path(tmp), stack)
+                    events.append("after-failed-launch")
+        finally:
+            for td in created_dirs:
+                td.cleanup()
+
+        self.assertEqual(
+            events,
+            ["cdp.close", "proc.terminate", "proc.wait(5.0)", "profile.cleanup", "after-failed-launch"],
+        )
 
     def test_serve_fixture_dir_registers_lifo_teardown(self) -> None:
         events: list[str] = []
