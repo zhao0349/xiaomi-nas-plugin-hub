@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+from functools import lru_cache
 import hashlib
 import os
 import shutil
@@ -18,6 +21,12 @@ MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 MAX_EXPANDED_BYTES = 192 * 1024 * 1024
 MAX_BUNDLE_FILES = 5000
 DETERMINISTIC_ZIP_TIME = (2026, 9, 2, 0, 0, 0)
+
+# RFC 5480 uncompressed P-256 (prime256v1 / secp256r1) SubjectPublicKeyInfo DER prefix (27 bytes).
+_P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+_P256_SPKI_DER_LEN = len(_P256_SPKI_PREFIX) + 64
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
 
 # Keep in parity with scripts/download_plugin_sdk.py (which runs standalone outside a checkout).
 if os.name == "nt":
@@ -84,20 +93,75 @@ def sha256_digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def public_key_der_sha256(public_key: Path) -> str:
-    """Compute canonical SHA-256 hex digest of a PEM SubjectPublicKeyInfo DER encoding."""
-    if public_key.is_symlink() or not public_key.is_file():
-        raise SignatureError(f"Public key is not a regular file: {public_key}")
+class _InvalidPublicKeyPem(SignatureError):
+    """Internal error raised when OpenSSL rejects a public key PEM."""
+
+
+def _decode_p256_spki_der(pem_bytes: bytes) -> bytes | None:
+    """Strictly decode an uncompressed P-256 SPKI PEM into DER, or return None to fall back to OpenSSL."""
+    try:
+        text = pem_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if (
+        len(lines) < 3
+        or lines[0] != "-----BEGIN PUBLIC KEY-----"
+        or lines[-1] != "-----END PUBLIC KEY-----"
+    ):
+        return None
+    body = lines[1:-1]
+    if any(not line or len(line) > 64 or any(ch.isspace() for ch in line) for line in body):
+        return None
+    try:
+        der = base64.b64decode("".join(body), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(der) != _P256_SPKI_DER_LEN or not der.startswith(_P256_SPKI_PREFIX):
+        return None
+    x = int.from_bytes(der[27:59], "big")
+    y = int.from_bytes(der[59:91], "big")
+    if x >= _P256_P or y >= _P256_P:
+        return None
+    if (y * y - (x * x * x - 3 * x + _P256_B)) % _P256_P != 0:
+        return None
+    return der
+
+
+@lru_cache(maxsize=256)
+def _public_key_der_sha256_from_pem(pem_bytes: bytes) -> str:
+    der = _decode_p256_spki_der(pem_bytes)
+    if der is not None:
+        return hashlib.sha256(der).hexdigest()
     openssl = find_openssl()
     res = subprocess.run(
-        [openssl, "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"],
+        [openssl, "pkey", "-pubin", "-outform", "DER"],
+        input=pem_bytes,
         capture_output=True,
         check=False,
     )
     if res.returncode != 0 or not res.stdout:
         detail = (res.stderr or res.stdout or b"invalid public key").decode("utf-8", errors="replace").strip()
-        raise SignatureError(f"Invalid public key PEM ({public_key.name}): {detail}")
+        raise _InvalidPublicKeyPem(detail)
     return hashlib.sha256(res.stdout).hexdigest()
+
+
+def public_key_der_sha256(public_key: Path) -> str:
+    """Compute canonical SHA-256 hex digest of a PEM SubjectPublicKeyInfo DER encoding."""
+    if public_key.is_symlink() or not public_key.is_file():
+        raise SignatureError(f"Public key is not a regular file: {public_key}")
+    try:
+        pem_bytes = public_key.read_bytes()
+    except OSError as exc:
+        raise SignatureError(f"Invalid public key PEM ({public_key.name}): {exc}") from exc
+    try:
+        return _public_key_der_sha256_from_pem(pem_bytes)
+    except _InvalidPublicKeyPem as exc:
+        raise SignatureError(f"Invalid public key PEM ({public_key.name}): {exc}") from None
 
 
 def prepare_signing_key(private_key: Path, public_key: Path, create: bool = False) -> tuple[str, bool]:
