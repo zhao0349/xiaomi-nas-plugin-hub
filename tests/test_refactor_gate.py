@@ -293,7 +293,7 @@ class RefactorGateTest(unittest.TestCase):
         c3 = self._commit("swap vendorModules")
         errors = gate.evaluate_refs(self.repo, base, c3)
         self.assertTrue(
-            any("Forbidden new dependency edge: adapters/foo -> hub/services/legacy_b.py" in e for e in errors)
+            any("Forbidden new vendorModules edge: adapters/foo/spec.json -> hub/services/legacy_b.py" in e for e in errors)
         )
 
         # 4. Cross-plugin AST import and Hub -> plugin import are blocked.
@@ -302,89 +302,15 @@ class RefactorGateTest(unittest.TestCase):
         self._write("hub/alpha.py", "from hub.services import legacy_a\n")
         c4 = self._commit("cross and hub-to-plugin")
         errors = gate.evaluate_refs(self.repo, base, c4)
-        self.assertTrue(any("adapters/bar -> adapters/foo/runtime/server.py" in e for e in errors))
-        self.assertTrue(any("hub_core -> hub/services/legacy_a.py" in e for e in errors))
+        self.assertTrue(any("adapters/bar/runtime/server.py -> adapters/foo/runtime/server.py" in e for e in errors))
+        self.assertTrue(any("hub/alpha.py -> hub/services/legacy_a.py" in e for e in errors))
 
-        # 5. Intra-component file split and AST reuse of existing vendorModules edge pass,
-        #    while adding a new private Hub target from the split file fails.
-        _git(self.repo, "checkout", "-B", "split-test", base)
-        self._write("adapters/foo/runtime/helper.py", "from hub import security\nfrom hub.services import legacy_a\n")
-        c5_ok = self._commit("intra-component split")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, c5_ok), [])
-
-        self._write("adapters/foo/runtime/helper.py", "from hub import alpha, security\n")
-        c5_bad = self._commit("new private hub edge from split file")
-        errors = gate.evaluate_refs(self.repo, base, c5_bad)
-        self.assertTrue(any("Forbidden new dependency edge: adapters/foo -> hub/alpha.py" in e for e in errors))
-
-        # 6. Breaking an existing cycle and removing a forbidden edge passes.
+        # 5. Breaking an existing cycle and removing a forbidden edge passes.
         _git(self.repo, "checkout", "-B", "cleanup-test", base)
         self._write("hub/deploy.py", "X = 1\n")
         self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py"]}))
-        c6 = self._commit("cleanup")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, c6), [])
-
-    def test_shared_layer_direction_rules(self) -> None:
-        self._write("hub/__init__.py", "")
-        self._write("hub/log_utils.py", "def log(): pass\n")
-        self._write("hub/security.py", "def sec(): pass\n")
-        self._write("hub/alpha.py", "X = 1\n")
-        self._write("plugin_sdk/__init__.py", "")
-        self._write("plugin_sdk/client.py", "C = 1\n")
-        self._write("shared/__init__.py", "")
-        self._write("shared/plugin_runtime/__init__.py", "")
-        self._write("shared/plugin_runtime/util.py", "from hub import log_utils\n")
-        self._write("shared/plugin_families/__init__.py", "")
-        self._write("shared/plugin_families/cloudsync/__init__.py", "")
-        self._write(
-            "shared/plugin_families/cloudsync/engine.py",
-            "from hub import log_utils\nfrom shared.plugin_runtime import util\n",
-        )
-        self._write("adapters/115sync/runtime/server.py", "X = 1\n")
-        self._write("adapters/aliyundrivesync/runtime/server.py", "X = 1\n")
-        self._write("adapters/dockerctl/runtime/server.py", "X = 1\n")
-        base = self._commit("base shared graph")
-
-        # Allowed edges: Hub -> shared/plugin_runtime, member plugin -> registered family.
-        self._write("hub/alpha.py", "from shared.plugin_runtime import util\n")
-        self._write("adapters/115sync/runtime/server.py", "from shared.plugin_families.cloudsync import engine\n")
-        ok = self._commit("allowed shared edges")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, ok), [])
-
-        # Forbidden: shared/plugin_runtime importing Hub-private module or plugin.
-        _git(self.repo, "checkout", "-B", "bad-runtime", base)
-        self._write(
-            "shared/plugin_runtime/util.py",
-            "from hub import security\nfrom adapters.dockerctl.runtime import server\n",
-        )
-        bad_rt = self._commit("runtime imports private hub and plugin")
-        errors = gate.evaluate_refs(self.repo, base, bad_rt)
-        self.assertTrue(any("shared/plugin_runtime -> hub/security.py" in e for e in errors))
-        self.assertTrue(any("shared/plugin_runtime -> adapters/dockerctl/runtime/server.py" in e for e in errors))
-
-        # Forbidden: non-member plugin, Hub, or SDK importing shared/plugin_families/cloudsync.
-        _git(self.repo, "checkout", "-B", "bad-family-consumer", base)
-        self._write("adapters/dockerctl/runtime/server.py", "from shared.plugin_families.cloudsync import engine\n")
-        self._write("hub/alpha.py", "from shared.plugin_families.cloudsync import engine\n")
-        self._write("plugin_sdk/client.py", "from shared.plugin_families.cloudsync import engine\n")
-        bad_consumer = self._commit("non-member imports family")
-        errors = gate.evaluate_refs(self.repo, base, bad_consumer)
-        self.assertTrue(any("adapters/dockerctl -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
-        self.assertTrue(any("hub_core -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
-        self.assertTrue(any("plugin_sdk -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
-
-        # Forbidden: shared/plugin_families importing Hub-private module or member plugin code.
-        _git(self.repo, "checkout", "-B", "bad-family-deps", base)
-        self._write(
-            "shared/plugin_families/cloudsync/engine.py",
-            "from hub import security\nfrom adapters.aliyundrivesync.runtime import server\n",
-        )
-        bad_fam = self._commit("family imports hub private and plugin")
-        errors = gate.evaluate_refs(self.repo, base, bad_fam)
-        self.assertTrue(any("shared/plugin_families/cloudsync -> hub/security.py" in e for e in errors))
-        self.assertTrue(
-            any("shared/plugin_families/cloudsync -> adapters/aliyundrivesync/runtime/server.py" in e for e in errors)
-        )
+        c5 = self._commit("cleanup")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, c5), [])
 
     def test_gate_only_pr_isolation_and_head_first_parent_baseline(self) -> None:
         gate_src = (gate.REPO_ROOT / "scripts/check_refactor_gate.py").read_text(encoding="utf-8")

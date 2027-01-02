@@ -52,11 +52,7 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
   - 新增文件及默认上限内的存量文件改动后均须保持在默认上限内；存量超限文件降到默认上限以内后，永久按默认上限约束。
   - 存量超限文件按行数和字节两个维度独立判断、互不抵消：已超限的维度只减不增（不启用单次增长额度），未超限维度仍严格执行默认上限。
   - 超限文件改名或搬迁后，新路径一律按默认上限计算，不沿用旧路径预算。极少数合法例外须由维护者单独登记在 `scripts/refactor_gate_exceptions.json`（仅接受仓库相对精确路径与非空理由，禁止通配符）。
-- **组件级依赖边界与 `shared/` 方向规则**：门禁将生产 Python 代码的 AST 静态导入与 `adapters/*/spec.json` 中的 `vendorModules` 统一归并为“组件 → 目标模块”边，组件划分为 `hub_core`（`hub/` 除 `hub/services/` 外）、`hub_services`、`plugin_sdk`、`adapters/<plugin>`、`shared/plugin_runtime` 与 `shared/plugin_families/<family>`。组件内部拆分文件不会新增违规边；存量违规按集合只减不增，禁止以删旧增新抵消；`hub/services/` 下禁止新增文件，Hub 内部禁止新增循环导入。
-  - `hub_core` 与 `plugin_sdk` 不得引用 `hub/services/`、`adapters/` 或 `shared/plugin_families/`；`hub_services` 不得引用 `adapters/` 或 `shared/plugin_families/`。
-  - 插件（`adapters/<plugin>`）仅可依赖自身代码、`plugin_sdk/`、`shared/plugin_runtime/`、其已登记所属的 `shared/plugin_families/<family>` 及白名单内的 Hub 共享模块，不得引用其他插件私有代码、`hub/services/` 或 Hub 私有模块。
-  - `shared/plugin_runtime` 不得引用 Hub 私有模块、`hub/services/`、任何插件或业务族目录。
-  - `shared/plugin_families/<family>` 仅允许门禁政策中登记的成员插件引用（当前登记 `cloudsync`、`downloader`、`xiaomi_account` 三组），自身仅可依赖本族、`plugin_sdk/`、`shared/plugin_runtime/` 及白名单内的 Hub 共享模块，不得引用任何插件私有代码或 Hub 私有模块。
+- **静态依赖边界与只减不增**：门禁扫描生产 Python 代码的 AST 静态导入与 `adapters/*/spec.json` 中的 `vendorModules`。`hub/`（除 `hub/services/` 外）与 `plugin_sdk/` 不得引用 `hub/services/` 或 `adapters/`；`hub/services/` 下禁止新增文件且不得引用 `adapters/`；插件（`adapters/<plugin>/`）不得引用其他插件、`hub/services/` 或白名单之外的 Hub 私有模块；Hub 内部禁止新增循环导入。存量违规按集合只减不增，禁止以删旧增新抵消。
 
 ### 正式发行前的验证边界
 

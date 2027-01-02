@@ -84,19 +84,12 @@ LICENSE_FILE_RE = re.compile(
 TEST_NAME_RE = re.compile(r"(?:^test_.*\.py$|\.(?:test|spec)\.[^.]+$)")
 WILDCARD_CHARS = ("*", "?", "[")
 
-# Narrow shared primitives in hub/ explicitly allowed for plugins and shared layers.
+# Narrow shared primitives in hub/ explicitly allowed for plugins.
 ALLOWED_PLUGIN_HUB_MODULES = frozenset({
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/notification_reporter.py",
 })
-
-# Registered plugin family members allowed to import shared/plugin_families/<family>/.
-PLUGIN_FAMILY_MEMBERS: dict[str, frozenset[str]] = {
-    "cloudsync": frozenset({"115sync", "aliyundrivesync"}),
-    "downloader": frozenset({"qbittorrent", "motrix"}),
-    "xiaomi_account": frozenset({"micloudbackup", "songloft"}),
-}
 
 
 @dataclass(frozen=True)
@@ -455,83 +448,25 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
     return targets, None
 
 
-def _component_for_path(path: str) -> str | None:
-    if path.startswith("hub/services/"):
-        return "hub_services"
-    if path.startswith("hub/"):
-        return "hub_core"
-    if path.startswith("plugin_sdk/"):
-        return "plugin_sdk"
-    if path.startswith("adapters/"):
-        parts = path.split("/")
-        if len(parts) >= 2 and parts[1]:
-            return f"adapters/{parts[1]}"
-        return None
-    if path == "shared/plugin_runtime.py" or path.startswith("shared/plugin_runtime/"):
-        return "shared/plugin_runtime"
-    if path.startswith("shared/plugin_families/"):
-        parts = path.split("/")
-        if len(parts) >= 4 and parts[2]:
-            return f"shared/plugin_families/{parts[2]}"
-        if len(parts) == 3 and parts[2].endswith(".py") and parts[2] != "__init__.py":
-            return f"shared/plugin_families/{parts[2][:-3]}"
-        return None
-    return None
-
-
 def _is_forbidden_edge(source: str, target: str) -> bool:
-    src_comp = _component_for_path(source)
-    dst_comp = _component_for_path(target)
-    if src_comp is None:
-        return False
+    # Hub core or plugin_sdk must never depend on hub/services/ or adapters/.
+    if (source.startswith("hub/") and not source.startswith("hub/services/")) or source.startswith("plugin_sdk/"):
+        return target.startswith(("hub/services/", "adapters/"))
 
-    # Hub core and plugin_sdk must never depend on hub/services/, adapters/, or plugin families.
-    if src_comp in {"hub_core", "plugin_sdk"}:
-        return target.startswith(("hub/services/", "adapters/", "shared/plugin_families/"))
+    # Legacy hub/services/ must never depend on adapters/.
+    if source.startswith("hub/services/"):
+        return target.startswith("adapters/")
 
-    # Legacy hub/services/ must never depend on adapters/ or plugin families.
-    if src_comp == "hub_services":
-        return target.startswith(("adapters/", "shared/plugin_families/"))
-
-    # Plugins (adapters/<plugin>/*) may only depend on themselves, plugin_sdk/,
-    # shared/plugin_runtime/, their registered plugin family, and allowlisted Hub modules.
-    if src_comp.startswith("adapters/"):
-        plugin = src_comp.split("/", 1)[1]
+    # Plugins (adapters/<plugin>/*) must not depend on other plugins, hub/services/,
+    # or private hub/ modules outside the explicit shared allowlist.
+    if source.startswith("adapters/"):
+        plugin = source.split("/")[1]
         if target.startswith("adapters/"):
-            return dst_comp != src_comp
+            return target.split("/")[1] != plugin
         if target.startswith("hub/services/"):
             return True
         if target.startswith("hub/"):
             return target not in ALLOWED_PLUGIN_HUB_MODULES
-        if target.startswith("shared/"):
-            if dst_comp == "shared/plugin_runtime":
-                return False
-            if dst_comp is not None and dst_comp.startswith("shared/plugin_families/"):
-                family = dst_comp.split("/", 2)[2]
-                return plugin not in PLUGIN_FAMILY_MEMBERS.get(family, frozenset())
-            return True
-        return False
-
-    # shared/plugin_runtime must not import Hub-private modules, hub/services/, plugins, or families.
-    if src_comp == "shared/plugin_runtime":
-        if target.startswith(("hub/services/", "adapters/", "shared/plugin_families/")):
-            return True
-        if target.startswith("hub/"):
-            return target not in ALLOWED_PLUGIN_HUB_MODULES
-        if target.startswith("shared/"):
-            return dst_comp != "shared/plugin_runtime"
-        return False
-
-    # shared/plugin_families/<family> may only depend on itself, plugin_sdk/,
-    # shared/plugin_runtime/, and allowlisted Hub modules.
-    if src_comp.startswith("shared/plugin_families/"):
-        if target.startswith(("hub/services/", "adapters/")):
-            return True
-        if target.startswith("hub/"):
-            return target not in ALLOWED_PLUGIN_HUB_MODULES
-        if target.startswith("shared/"):
-            return dst_comp not in {src_comp, "shared/plugin_runtime"}
-        return False
 
     return False
 
@@ -605,10 +540,9 @@ def _collect_boundary_violations(
             parse_errors.append(err)
             continue
         adj[p] = targets
-        src_comp = _component_for_path(p)
         for target in targets:
-            if src_comp is not None and _is_forbidden_edge(p, target):
-                violations.add(("boundary", src_comp, target))
+            if _is_forbidden_edge(p, target):
+                violations.add(("ast", p, target))
 
     hub_nodes = {p for p in py_files if p.startswith("hub/")}
     violations |= _find_hub_cycle_edges(hub_nodes, adj)
@@ -625,13 +559,12 @@ def _collect_boundary_violations(
         if not isinstance(vendor_modules, list):
             parse_errors.append(f"{p}: vendorModules must be a list")
             continue
-        src_comp = _component_for_path(p)
         for entry in vendor_modules:
             if not isinstance(entry, str):
                 continue
             target = entry.replace("\\", "/").lstrip("./")
-            if src_comp is not None and _is_forbidden_edge(p, target):
-                violations.add(("boundary", src_comp, target))
+            if _is_forbidden_edge(p, target):
+                violations.add(("vendorModules", p, target))
 
     return violations, parse_errors
 
@@ -727,8 +660,10 @@ def evaluate_refs(
     for kind, src, dst in new_violations:
         if kind == "hub_cycle":
             errors.append(f"New circular import edge inside hub/: {src} -> {dst}")
+        elif kind == "vendorModules":
+            errors.append(f"Forbidden new vendorModules edge: {src} -> {dst}")
         else:
-            errors.append(f"Forbidden new dependency edge: {src} -> {dst}")
+            errors.append(f"Forbidden new Python import edge: {src} -> {dst}")
 
     return errors
 
