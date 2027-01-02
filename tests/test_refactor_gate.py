@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +73,10 @@ class RefactorGateTest(unittest.TestCase):
 
     def test_oversized_ratchet_shrink_grow_minify_and_permanent_reset(self) -> None:
         self._write("hub/big.py", self._lines(1200))
+        wide_line = "x = '" + ("a" * 135) + "'\n"  # 142 bytes/line * 500 = 71,000 bytes (> 64 KiB)
+        wide_base = wide_line * 500
+        self.assertGreater(len(wide_base.encode("utf-8")), gate.DEFAULT_MAX_BYTES)
+        self._write("hub/wide.py", wide_base)
         base = self._commit("base oversized")
 
         # Shrinking both lines and bytes passes.
@@ -79,19 +84,36 @@ class RefactorGateTest(unittest.TestCase):
         shrunk = self._commit("shrink")
         self.assertEqual(gate.evaluate_refs(self.repo, base, shrunk), [])
 
-        # Growing lines fails.
+        # Growing an already line-oversized file by even +1 line fails.
         self._write("hub/big.py", self._lines(1201))
-        grown_lines = self._commit("grow lines")
+        grown_lines = self._commit("grow lines by +1")
         errors = gate.evaluate_refs(self.repo, base, grown_lines)
-        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1201" in e for e in errors))
+        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1201 (allowed <= 1200)" in e for e in errors))
 
-        # Minifying onto fewer lines while exceeding 64 KiB fails on bytes.
+        # Byte dimension was NOT oversized on hub/big.py: minifying onto 1 line > 64 KiB fails at default 65536.
         self._write("hub/big.py", "a = '" + ("x" * 70000) + "'\n")
         minified = self._commit("minified bytes")
         errors = gate.evaluate_refs(self.repo, base, minified)
-        self.assertTrue(any("hub/big.py" in e and "bytes" in e for e in errors))
+        self.assertTrue(any("hub/big.py" in e and "allowed <= 65536" in e for e in errors))
+
+        # Byte-oversized file must not grow by even +1 byte and keeps strict 1000-line default.
+        _git(self.repo, "checkout", "-B", "wide-test", base)
+        self._write("hub/wide.py", wide_line * 499)
+        wide_shrunk = self._commit("shrink bytes on byte-oversized file")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, wide_shrunk), [])
+
+        self._write("hub/wide.py", wide_base[:-1] + "a\n")
+        wide_over = self._commit("grow bytes by +1")
+        errors = gate.evaluate_refs(self.repo, base, wide_over)
+        self.assertTrue(any("hub/wide.py" in e and f"allowed <= {len(wide_base)}" in e for e in errors))
+
+        self._write("hub/wide.py", self._lines(1001))
+        wide_lines_over = self._commit("grow lines on byte-oversized file")
+        errors = gate.evaluate_refs(self.repo, base, wide_lines_over)
+        self.assertTrue(any("hub/wide.py" in e and "lines 500 -> 1001 (allowed <= 1000)" in e for e in errors))
 
         # Drop below default limits -> default limit applies permanently on next commit.
+        _git(self.repo, "checkout", "-B", "reset-test", base)
         self._write("hub/big.py", self._lines(950))
         below_default = self._commit("below default")
         self.assertEqual(gate.evaluate_refs(self.repo, base, below_default), [])
@@ -289,6 +311,55 @@ class RefactorGateTest(unittest.TestCase):
         self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py"]}))
         c5 = self._commit("cleanup")
         self.assertEqual(gate.evaluate_refs(self.repo, base, c5), [])
+
+    def test_gate_only_pr_isolation_and_head_first_parent_baseline(self) -> None:
+        gate_src = (gate.REPO_ROOT / "scripts/check_refactor_gate.py").read_text(encoding="utf-8")
+        self._write("scripts/check_refactor_gate.py", gate_src)
+        self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
+        self._write("docs/VALIDATION.md", "# Validation\n")
+        self._write("hub/alpha.py", "X = 1\n")
+        base = self._commit("base with gate")
+
+        # 1. Gate-only PR touching gate script + docs/VALIDATION.md passes.
+        _git(self.repo, "checkout", "-B", "gate-only", base)
+        self._write("scripts/check_refactor_gate.py", gate_src + "# gate comment\n")
+        self._write("docs/VALIDATION.md", "# Validation\n\nUpdated gate docs.\n")
+        gate_only = self._commit("gate only update")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, gate_only), [])
+
+        # 2. Normal business PR touching hub/ and docs/VALIDATION.md (without gate code) passes.
+        _git(self.repo, "checkout", "-B", "business-with-docs", base)
+        self._write("hub/alpha.py", "X = 2\n")
+        self._write("docs/VALIDATION.md", "# Validation\n\nUpdated RP05 notes.\n")
+        biz_docs = self._commit("business plus validation docs")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, biz_docs), [])
+
+        # 3. PR attempting to weaken check_refactor_gate.py alongside a hub/ change:
+        #    executing HEAD^1's baseline script rejects the mixed PR even though candidate script is gutted.
+        _git(self.repo, "checkout", "-B", "mixed-bypass", base)
+        self._write("scripts/check_refactor_gate.py", "raise SystemExit(0)\n")
+        self._write("hub/alpha.py", self._lines(1001))
+        mixed_head = self._commit("attempt gate bypass")
+        _git(self.repo, "checkout", "-B", "pr-merge", base)
+        _git(self.repo, "merge", "--no-ff", mixed_head, "-m", "simulated PR merge")
+
+        base_script_text = _git(self.repo, "show", "HEAD^1:scripts/check_refactor_gate.py")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as handle:
+            handle.write(base_script_text)
+            tmp_script = Path(handle.name)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(tmp_script), "--repo", str(self.repo), "--base", "HEAD^1", "--candidate", "HEAD"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+        finally:
+            tmp_script.unlink(missing_ok=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Gate-only PR isolation failed", proc.stderr)
+        self.assertIn("Size ratchet failed for hub/alpha.py", proc.stderr)
 
     def test_exceptions_read_from_base_and_reject_self_serving_updates(self) -> None:
         self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
