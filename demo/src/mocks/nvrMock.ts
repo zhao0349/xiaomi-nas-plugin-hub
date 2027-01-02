@@ -6,7 +6,7 @@ import {
   type NvrRecordingRule,
   type NvrStatePayload,
   type NvrTimelineSegment,
-} from '../../../frontend/src/lib/nvrState';
+} from '../../../adapters/nvr/frontend/lib/nvrState';
 import {
   errorResponse,
   jsonResponse,

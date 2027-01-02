@@ -62,9 +62,10 @@ _SHARED_CSS_ENTRY = "\n".join(
         'frontend/src/workbenches/micloudbackup/VerifyModal.css',
         'frontend/src/workbenches/songloft/songloft.css',
         'frontend/src/workbenches/songloft/library-manager.css',
-        'frontend/src/workbenches/nvr/NvrWorkbench.css',
-        'frontend/src/workbenches/nvr/nvrTimeline.css',
-        'frontend/src/workbenches/nvr/NvrRecordingMode.css',
+        'adapters/nvr/frontend/components/NvrWorkbench.css',
+        'adapters/nvr/frontend/components/nvrTimeline.css',
+        'adapters/nvr/frontend/components/nvrPlayerControls.css',
+        'adapters/nvr/frontend/components/NvrRecordingMode.css',
     )
 )
 

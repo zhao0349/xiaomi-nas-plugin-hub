@@ -2,15 +2,15 @@ import type {
   AttachNvrVideoPlayerOptions,
   NvrVideoPlayerHandle,
   NvrVideoPlayerStatus,
-} from '../../../frontend/src/lib/nvrPlayer';
+} from '../../../adapters/nvr/frontend/lib/nvrPlayer';
 
-export { NvrMediaSessionManager, type NvrMediaSessionManagerOptions } from '../../../frontend/src/lib/nvrSession';
+export { NvrMediaSessionManager, type NvrMediaSessionManagerOptions } from '../../../adapters/nvr/frontend/lib/nvrSession';
 export type {
   AttachNvrVideoPlayerOptions,
   NvrVideoEngineKind,
   NvrVideoPlayerHandle,
   NvrVideoPlayerStatus,
-} from '../../../frontend/src/lib/nvrPlayer';
+} from '../../../adapters/nvr/frontend/lib/nvrPlayer';
 
 const ACTIVE_CANVAS_BY_VIDEO = new WeakMap<HTMLVideoElement, HTMLCanvasElement>();
 

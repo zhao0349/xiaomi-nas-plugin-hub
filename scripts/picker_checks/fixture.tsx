@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { NvrRecordingModePicker } from '../../frontend/src/workbenches/nvr/NvrRecordingMode';
-import { NvrFullscreenStage, useNvrFullscreen } from '../../frontend/src/workbenches/nvr/NvrFullscreenStage';
+import { NvrRecordingModePicker } from '../../adapters/nvr/frontend/components/NvrRecordingMode';
+import { NvrFullscreenStage, useNvrFullscreen } from '../../adapters/nvr/frontend/components/NvrFullscreenStage';
 import { WheelColumn, WheelGroup } from '../../frontend/src/components/WheelPicker';
 import { FolderBrowserModal } from '../../frontend/src/components/FolderBrowserModal';
 import { UpdateCenterDialog } from '../../frontend/src/components/UpdateCenterDialog';
@@ -17,9 +17,6 @@ import { setInlineWorkbenchRuntimeContext } from '../../frontend/src/lib/workben
 import { DiagnosticsModal } from '../../frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from '../../frontend/src/lib/diagnosticsClient';
 import { WorkbenchShell } from '../../frontend/src/workbenches/WorkbenchShell';
-// The production stylesheet includes the shared controls and the cloud backup filter overrides.
-import css from './adapters/micloudbackup/ui/styles.css';
-import nvrTimelineCss from '../../frontend/src/workbenches/nvr/nvrTimeline.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 const externalHostBtn = document.createElement('button');
 externalHostBtn.id = 'sl-reorder-host-btn';
