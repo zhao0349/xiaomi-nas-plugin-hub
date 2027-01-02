@@ -5,7 +5,6 @@ import hashlib
 import io
 import itertools
 import json
-import sys
 import threading
 import unittest
 from unittest import mock
@@ -17,8 +16,7 @@ else:  # unittest discover -s tests
     from test_micloudbackup_structured import _StructuredClient, fixture
 from tests.test_micloudbackup_rebuild_lifecycle import RebuildWsgiMixin
 
-with mock.patch.object(sys, "path", [str(fixture.BACKEND_DIR), *sys.path]):
-    import rebuild_structured
+from xmhub_micloudbackup import rebuild_structured
 
 
 class _Client(_StructuredClient):
@@ -286,7 +284,7 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertNotIn("note_md:p", book.list_failed_item_ids(tid))
 
     def test_legacy_attachment_cannot_claim_or_materialize_a_reserved_name(self):
-        from notes import MiCloudError, download_note_attachment
+        from xmhub_micloudbackup.notes import MiCloudError, download_note_attachment
         target = self.archive / "reserved.png"
         for contents in (None, self.client.image):
             with self.subTest(contents=contents):

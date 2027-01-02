@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import unittest
@@ -16,10 +15,8 @@ from hub.security import DataPoolSandbox
 
 from tests import test_micloudbackup_backend as fixture
 
-backend = fixture.BACKEND_DIR
-with patch.object(sys, "path", [str(backend), *sys.path]):
-    import rebuild as planner
-    import rebuild_drive as source
+from xmhub_micloudbackup import rebuild as planner
+from xmhub_micloudbackup import rebuild_drive as source
 
 ROOT = "/nas/pool0/u100/data/backup"
 
@@ -179,7 +176,7 @@ class DriveRebuildTest(unittest.TestCase):
         # a genuine zero-byte cloud download. Only the listing endpoint is fake.
         self.inventory(folder("d", "归档"), file("z", "document.txt", "d"))
         mod = fixture
-        with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
+        with mod._isolated_micloud_fixture(
                 lambda *_: self.client) as (svc, _, data, account):
             task = dict(self.task, accountId=account, name="重建云盘", enabled=True, schedule="manual")
             task.pop("id")
@@ -225,7 +222,7 @@ class DriveRebuildTest(unittest.TestCase):
             self.assertEqual(expected_sha1, node["sha1"])
             (dest_dir / final_filename).write_bytes(v1)
 
-        with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
+        with mod._isolated_micloud_fixture(
                 lambda *_: self.client, retry_backoff_sec=0) as (svc, _, data, account):
             original = data / "rebuild/Old/report.txt"
             original.parent.mkdir(parents=True)
@@ -234,7 +231,7 @@ class DriveRebuildTest(unittest.TestCase):
                         enabled=True, driveSyncMode="strict")
             task.pop("id")
             post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
-            with patch("rebuild_drive.download_drive_file", side_effect=transfer):
+            with patch("xmhub_micloudbackup.rebuild_drive.download_drive_file", side_effect=transfer):
                 tid = post("rebuild/start", task)["taskId"]
                 self.assertTrue(svc.run_next_job_sync())
                 post("resolve-conflicts", {"taskId": tid, "actions": [{"itemId": "f", "action": "keep_both"}]})
@@ -523,7 +520,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             self.assertEqual(book.list_failed_items("t")[0]["errorCode"], "REBUILD_COPY_CHANGED")
 
     def test_later_foreign_contact_snapshot_not_opened_or_pruned(self):
-        import contacts
+        from xmhub_micloudbackup import contacts
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for suffix in ("vcf", "json"):

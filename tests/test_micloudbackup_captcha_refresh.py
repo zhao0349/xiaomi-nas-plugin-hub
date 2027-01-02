@@ -13,7 +13,7 @@ import urllib.parse
 from typing import Any
 from unittest import mock
 
-from hub.services import xiaomi_auth
+from shared.plugin_families.xiaomi_account import qr_login as qr, twofa as tf
 from tests.test_micloudbackup_backend import auth, mcb_app, service
 
 
@@ -569,12 +569,12 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             ("verify", "phone", 70016, None, "LOGIN_2FA_WRONG", 400, "错误或已过期"),
         ):
             with self.subTest(stage=stage, channel=channel, code=code):
-                got_code, got_msg, got_status = xiaomi_auth._format_identity_error(code, stage=stage, channel=channel, values=values)
+                got_code, got_msg, got_status = tf._format_identity_error(code, stage=stage, channel=channel, values=values)
                 self.assertEqual((got_code, got_status), (expected_code, expected_status))
                 self.assertIn(fragment, got_msg)
 
-        self.assertIn("已过期", xiaomi_auth._format_qr_poll_error(70024))
-        self.assertIn("冻结", xiaomi_auth._format_qr_poll_error(350008))
+        self.assertIn("已过期", qr._format_qr_poll_error(70024))
+        self.assertIn("冻结", qr._format_qr_poll_error(350008))
 
     def test_identity_list_code2_direct_bypass_and_preflight_failure(self) -> None:
         # code=0 with location bypasses challenge directly (even if flag is present),

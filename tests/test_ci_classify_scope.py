@@ -27,16 +27,16 @@ class CiClassifyScopeTest(unittest.TestCase):
     def test_non_ui_backend_and_tooling_paths_skip_ui_smoke_and_frontend(self) -> None:
         non_ui_paths = (
             "hub/cli.py",
-            "hub/services/xiaomi_auth.py",
-            "hub/services/xiaomi_crypto.py",
-            "hub/services/xiaomi_e2ee.py",
+            "shared/plugin_families/xiaomi_account/common.py",
+            "shared/plugin_families/xiaomi_account/crypto.py",
+            "shared/plugin_families/xiaomi_account/e2ee.py",
             "adapters/pcbackup/spec.json",
             "adapters/nvr/runtime/server.py",
             "adapters/nvr/runtime/ui/helper.py",
             "adapters/hub-restore/boot-restore.sh",
             "adapters/hub-store/native-api.cgi",
-            "adapters/songloft/runtime/backend/app.py",
-            "adapters/micloudbackup/runtime/backend/app.py",
+            "adapters/songloft/runtime/xmhub_songloft/app.py",
+            "adapters/micloudbackup/runtime/xmhub_micloudbackup/app.py",
             "companion/pcbackup/app.py",
             "plugin_sdk/VERSION",
             "tests/test_hub_server.py",
@@ -159,9 +159,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/micloudbackup/ui/index.html",
             "adapters/micloudbackup/ui/styles.css",
             "frontend/src/workbenches/micloudbackup/BatchManageTasksModal.tsx",
-            "frontend/src/workbenches/songloft/AccountPanel.tsx",
             "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
-            "frontend/src/workbenches/SongloftWorkbench.tsx",
             "frontend/src/lib/formatBytes.test.ts",
             "frontend/src/components/AdaptivePicker.test.tsx",
         )
@@ -261,13 +259,18 @@ class CiClassifyScopeTest(unittest.TestCase):
             {"cloudsync", "downloader", "xiaomi_account"},
         )
         for family in sorted(PLUGIN_FAMILY_MEMBERS):
+            expect_ui_smoke = family != "xiaomi_account"
             for path in (
                 f"shared/plugin_families/{family}/__init__.py",
                 f"shared/plugin_families/{family}/engine.py",
                 f"shared/plugin_families/{family}/sub/helper.py",
             ):
                 with self.subTest(family_path=path):
-                    self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                    self.assertEqual(
+                        needs_ui_smoke(path),
+                        expect_ui_smoke,
+                        f"Unexpected UI smoke classification for {path}",
+                    )
                     self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
                     self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
 
@@ -281,7 +284,7 @@ class CiClassifyScopeTest(unittest.TestCase):
                 family_scope,
                 {
                     "windows_needed": False,
-                    "ui_smoke_needed": True,
+                    "ui_smoke_needed": expect_ui_smoke,
                     "frontend_needed": False,
                     "force_full": False,
                 },
@@ -386,7 +389,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/pcbackup/ui/index.html",
             "adapters/pcbackup/ui/styles.css",
             "hub/web/index.html",
-            "hub/services/xiaomi_crypto.py",
+            "shared/plugin_families/xiaomi_account/crypto.py",
             "hub/services/cloudsync_service.py",
             "tests/pcbackup/test_backend_sync_core.py",
             "scripts/ci_classify_scope.py",
@@ -476,7 +479,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             event_name="push",
             ref_name="refs/heads/main",
             docs_only=False,
-            paths=("hub/services/xiaomi_crypto.py",),
+            paths=("shared/plugin_families/xiaomi_account/crypto.py",),
         )
         self.assertTrue(scope["ui_smoke_needed"])
         self.assertTrue(scope["frontend_needed"])
@@ -544,7 +547,7 @@ class CiClassifyScopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             (tmp_dir / "non-doc-paths").write_bytes(
-                b"hub/services/xiaomi_crypto.py\0adapters/pcbackup/spec.json\0"
+                b"shared/plugin_families/xiaomi_account/crypto.py\0adapters/pcbackup/spec.json\0"
             )
             github_output = tmp_dir / "github_output.txt"
             env = {

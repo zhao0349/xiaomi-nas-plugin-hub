@@ -1079,9 +1079,9 @@ class PluginHealthzContractTests(unittest.TestCase):
             self.assertNotIsInstance(d1["lastUserActivityAt"], bool)
 
             # Songloft local playing queue sets deferUpdate=True without network blocking.
-            backend_dir = str(REPO_ROOT / "adapters" / "songloft" / "runtime" / "backend")
-            with patch.object(sys, "path", [backend_dir, str(REPO_ROOT), *sys.path]):
-                from songloft_api import Songloft  # type: ignore
+            rt_dir = str(REPO_ROOT / "adapters" / "songloft" / "runtime")
+            with patch.object(sys, "path", [rt_dir, str(REPO_ROOT), *sys.path]):
+                from xmhub_songloft.songloft_api import Songloft
 
                 engine = SimpleNamespace(base_url="http://127.0.0.1:18126", state=lambda: {"running": False})
                 sg = Songloft(engine, SimpleNamespace(owner_id="u10001"))

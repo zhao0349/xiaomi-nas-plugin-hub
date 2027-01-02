@@ -27,45 +27,28 @@ from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
 
-import importlib.util
-
-from hub.services import xiaomi_auth
-from hub.services import xiaomi_crypto as crypto_openssl
-from hub.services import xiaomi_e2ee as e2ee
+from shared.plugin_families import xiaomi_account as xiaomi_auth
+from shared.plugin_families.xiaomi_account import crypto as crypto_openssl
+from shared.plugin_families.xiaomi_account import e2ee
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
+MCB_RUNTIME_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime"
+if str(MCB_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(MCB_RUNTIME_DIR))
 
-
-def _load_mcb_modules() -> tuple[Any, ...]:
-    """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
-    saved_path = list(sys.path)
-    saved_mods = {name: sys.modules.get(name) for name in names}
-    try:
-        sys.path.insert(0, str(BACKEND_DIR))
-        loaded = {}
-        for name in names:
-            if name in sys.modules:
-                del sys.modules[name]
-            spec = importlib.util.spec_from_file_location(f"mcb_{name}" if name == "app" else name, BACKEND_DIR / f"{name}.py")
-            assert spec and spec.loader
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[name] = mod
-            spec.loader.exec_module(mod)
-            loaded[name] = mod
-        return tuple(loaded[name] for name in names)
-    finally:
-        sys.path[:] = saved_path
-        for name in names:
-            prev = saved_mods[name]
-            if prev is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = prev
-
-
-auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
+from xmhub_micloudbackup import (  # noqa: E402
+    app as mcb_app,
+    audio_meta,
+    auth,
+    exif,
+    gallery,
+    ledger,
+    mipush,
+    paths,
+    recorder,
+    service,
+    xmp,
+)
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
@@ -1197,6 +1180,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "runtime = pathlib.Path(sys.argv[1]); "
                 "sys.path[:0] = [str(runtime / 'backend'), str(runtime)]; "
                 "mod = importlib.import_module('app'); "
+                "impl = importlib.import_module('xmhub_micloudbackup.app'); "
                 "sdk = importlib.import_module('sdk_http'); "
                 "app = sdk.plugin_application('micloudbackup', 'u10001', 'fixture', runtime / 'ui', mod.application); "
                 "status = []; "
@@ -1209,14 +1193,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "assert mod.defer_update() == (False, ''); "
                 "assert callable(mod.begin_shutdown); "
                 "assert callable(mod.shutdown); "
-                "assert mod.MANAGED_SHUTDOWN_SECONDS == 29.0; "
+                "assert impl.MANAGED_SHUTDOWN_SECONDS == 29.0; "
                 "mod.begin_shutdown(); "
-                "assert mod._service._stop_event.is_set(); "
-                "close=mod._service.close; budgets=[]; "
-                "mod._service.close=lambda timeout: budgets.append(timeout) or close(timeout=timeout); "
+                "assert impl._service._stop_event.is_set(); "
+                "close=impl._service.close; budgets=[]; "
+                "impl._service.close=lambda timeout: budgets.append(timeout) or close(timeout=timeout); "
                 "time.sleep(0.05); "
                 "assert mod.shutdown() is True; assert mod.shutdown() is True; "
-                "assert len(budgets)==1 and 0 < budgets[0] < mod.MANAGED_SHUTDOWN_SECONDS-0.02; "
+                "assert len(budgets)==1 and 0 < budgets[0] < impl.MANAGED_SHUTDOWN_SECONDS-0.02; "
                 "print('BOOTSTRAP_OK')"
             )
             res = subprocess.run(
@@ -1929,8 +1913,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             db_path = root / "state" / "ledgers" / f"{aid}.db"
             script = (
                 "import os,sys; "
-                f"sys.path.insert(0, {str(BACKEND_DIR)!r}); "
-                "from ledger import AccountLedger; "
+                f"sys.path.insert(0, {str(MCB_RUNTIME_DIR)!r}); "
+                "from xmhub_micloudbackup.ledger import AccountLedger; "
                 f"book=AccountLedger({str(db_path)!r}); "
                 f"common=dict(task_id='fixture-task',account_id={aid!r},task_name='fixture',trigger_type='manual'); "
                 "book.record_run_start(run_id='completed',**common); "
@@ -5674,7 +5658,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         )
 
     def test_drive_api_tree_resolution_privacy_filter_and_zero_byte(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
 
         # Path sanitization rules
         self.assertEqual(paths.sanitize_drive_filename(".gitignore", "f1", is_root_child=True), ".gitignore")
@@ -5776,7 +5760,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertEqual(res2["status"], "skipped_duplicate")
 
     def test_drive_sibling_namespace_and_incremental_rename_stability(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
 
         def folder(nid: str, name: str, parent: str = "0") -> dict[str, Any]:
             return {"id": nid, "parentId": parent, "type": "folder", "name": name,
@@ -5925,7 +5909,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_drive_legacy_shared_paths_upgrade_and_retry(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
 
         def node(nid: str, parent: str, name: str, kind: str = "file") -> dict[str, Any]:
             return {"id": nid, "parentId": parent, "name": name, "type": kind,
@@ -6113,7 +6097,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_drive_legacy_directory_file_collision_and_hidden_repair(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
 
         def node(nid, parent, name, kind="file"):
             return {"id": nid, "parentId": parent, "name": name, "type": kind,
@@ -6229,7 +6213,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 book.close()
 
     def test_drive_reservation_reconciliation_and_invalid_device_name(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
         from hub.security import validate_subfolder_name
 
         def node(nid, parent, name, kind="file"):
@@ -6304,7 +6288,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         self.assertTrue(truncated)
 
     def test_drive_force_repair_checks_reserved_name_before_read_or_write(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
         with tempfile.TemporaryDirectory() as tmp:
             pool = Path(tmp) / "pool0"
             dest = pool / "u100" / "data"
@@ -6326,8 +6310,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), content)
 
     def test_drive_service_three_sync_modes_history_relocate_and_no_local_delete(self) -> None:
-        import drive
-
         for sync_mode in ("smart", "append_only", "strict"):
             with self.subTest(sync_mode=sync_mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -7558,7 +7540,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_drive_delta_scoped_incremental_sync_and_conditional_ledger_updates(self) -> None:
-        import drive
+        from xmhub_micloudbackup import drive
 
         a1_bytes = b"branch-a-sub-file"
         a1_sha = hashlib.sha1(a1_bytes).hexdigest()
@@ -8237,7 +8219,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         self.assertEqual(ctx_b64.exception.code, "E2EE_METADATA_INVALID")
 
     def test_note_lists_reject_malformed_active_rows_and_preserve_explicit_tombstones(self) -> None:
-        import notes as notes_mod
+        from xmhub_micloudbackup import notes as notes_mod
 
         class _ListClient:
             def __init__(self, data: dict[str, Any]) -> None:
@@ -8704,8 +8686,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 # Reserved folder disambiguation (`_history`, `todos`/`TODOS`), XML <quote> & comparison operators,
                 # exact attachment ID precedence, and single corrupt E2EE note isolation
-                import notes as _notes_mod
-                import structured_io as _sio_mod
+                from xmhub_micloudbackup import notes as _notes_mod
+                from xmhub_micloudbackup import structured_io as _sio_mod
 
                 self.assertNotEqual(
                     _sio_mod.sanitize_structured_name("_history", "123456", reserved_names=frozenset({"_history", "todos"})).lower(),
@@ -8946,7 +8928,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(len(list(snap_dir.glob("*.vcf"))), 1)
 
                 # vCard QP decoding (with soft line break), group prefix, multi-TYPE, escaping & semicolon split
-                import contacts as _contacts_mod
+                from xmhub_micloudbackup import contacts as _contacts_mod
 
                 qp_vcf = (
                     "BEGIN:VCARD\r\n"
@@ -9221,9 +9203,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(q_sms, [t_sms])
 
                 # Colliding sanitized SMS conversation filenames must stay distinct
-                import calllog as _calllog_mod
-                import sms as _sms_mod
-                import structured_io as _sio_mod
+                from xmhub_micloudbackup import calllog as _calllog_mod
+                from xmhub_micloudbackup import sms as _sms_mod
+                from xmhub_micloudbackup import structured_io as _sio_mod
 
                 coll_mds = _sms_mod.build_sms_conversation_markdowns(
                     [
@@ -9327,8 +9309,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_cross_type_dir_isolation_and_case_insensitive_overlap(self) -> None:
-        import drive
-
         self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Backup", "/nas/pool0/u100/data/backup"))
         self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Café", "/nas/pool0/u100/data/Cafe\u0301/sub"))
 
@@ -9535,8 +9515,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         self.assertEqual(svc.get_state()["accounts"][0]["status"], account_status)
 
     def test_real_micloud_client_session_stream_auth_and_redirect_isolation(self) -> None:
-        import contacts as _contacts_mod
-        import notes as _notes_mod
+        from xmhub_micloudbackup import contacts as _contacts_mod
+        from xmhub_micloudbackup import notes as _notes_mod
 
         class _FakeResp:
             def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
@@ -10037,8 +10017,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
     def test_contacts_full_response_integrity_preserves_prior_backup(self) -> None:
         import http.client
-        import contacts as _contacts_mod
-        import notes as _notes_mod
+        from xmhub_micloudbackup import contacts as _contacts_mod
+        from xmhub_micloudbackup import notes as _notes_mod
 
         vcf1 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:One\r\nEND:VCARD\r\n"
         vcf2 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Two\r\nEND:VCARD\r\n"
@@ -10250,10 +10230,10 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
 
     def test_pagination_completeness_across_all_eight_list_apis(self) -> None:
-        import calllog as _calllog_mod
-        import contacts as _contacts_mod
-        import notes as _notes_mod
-        import sms as _sms_mod
+        from xmhub_micloudbackup import calllog as _calllog_mod
+        from xmhub_micloudbackup import contacts as _contacts_mod
+        from xmhub_micloudbackup import notes as _notes_mod
+        from xmhub_micloudbackup import sms as _sms_mod
 
         class _TwoPageClient:
             def __init__(self, mode: str = "advance") -> None:
@@ -10302,7 +10282,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             fn(_TwoPageClient("advance"), 3)
 
     def test_sms_calllog_missing_null_capacity_anon_ids_enospc_and_copy_report(self) -> None:
-        import structured_io as _sio_mod
+        from xmhub_micloudbackup import structured_io as _sio_mod
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -10594,7 +10574,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 created_ids: dict[str, str] = {}
                 for tt, extra in type_specs:
                     with self.assertRaises(service.MiCloudError) as ctx_ne:
-                        svc.save_task({"name": f"ne_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/nonempty_dir", **extra})
+                        svc.save_task({"name": f"ne_{tt}", "accountId": aid, "taskType": tt, "targetDir": "/nas/pool0/u100/data/nonempty_dir", **extra})
                     self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
                     created_ids[tt] = svc.save_task({"name": f"ok_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/d_{tt}", **extra})["task"]["id"]
 
@@ -10731,10 +10711,10 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
     def test_pagination_empty_envelopes_and_malformed_session_redirects(self) -> None:
-        import calllog as _calllog_mod
-        import contacts as _contacts_mod
-        import notes as _notes_mod
-        import sms as _sms_mod
+        from xmhub_micloudbackup import calllog as _calllog_mod
+        from xmhub_micloudbackup import contacts as _contacts_mod
+        from xmhub_micloudbackup import notes as _notes_mod
+        from xmhub_micloudbackup import sms as _sms_mod
 
         # Reviewer B M1 / L3: real MiCloudClient rejects malformed ports & whitespace Location as MiCloudError
         for bad_loc in ("https://evil.example:99999/boom", "https://i.mi.com:abc/x", "   "):
@@ -10772,7 +10752,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertIn(ctx_p.exception.code, ("PAGINATION_INCOMPLETE", "CONTACT_INITDATA_FAILED"))
 
     def test_round4_history_eio_corrupt_archive_derived_repair_and_forget_cycle(self) -> None:
-        import sms as _sms_mod
+        from xmhub_micloudbackup import sms as _sms_mod
 
         # Reviewer B M2: anonymous SMS matches across normal thread (with threadId) and /sms/locked (no threadId)
         m_norm = {"id": "", "threadId": "th9", "address": "10086", "body": "anon-dup", "folder": 0, "localTime": 1700000009000}
@@ -10864,7 +10844,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertIn("first", sms_csv.read_text(encoding="utf-8-sig"))
 
                 # Reviewer A #11: batch [sms:json overwrite ENOSPC fail, sms:csv overwrite] must NOT leak m2 into CSV
-                import structured_io as _sio_mod
+                from xmhub_micloudbackup import structured_io as _sio_mod
                 with unittest.mock.patch.object(_sio_mod, "_publish_verified_file", side_effect=OSError(28, "No space left on device")):
                     svc.enqueue_repair(
                         t_sms,

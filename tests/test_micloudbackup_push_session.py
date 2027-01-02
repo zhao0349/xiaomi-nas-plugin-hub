@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
-from hub.services import xiaomi_auth
+from shared.plugin_families.xiaomi_account import twofa
 from tests.test_micloudbackup_backend import auth
 from tests.test_micloudbackup_captcha_refresh import _headers, _json
 
@@ -176,7 +176,7 @@ class PushSessionTest(unittest.TestCase):
         mgr, fid = self.open_push(passport)
         self.assertTrue(passport.first_poll.wait(1))
         old_worker = next(t for t in threading.enumerate() if t.name == f"mcb-2fa-{fid[:8]}")
-        with mock.patch.object(xiaomi_auth, "_TWOFA_PUSH_SWITCH_WAIT_SEC", 0.1):
+        with mock.patch.object(twofa, "_TWOFA_PUSH_SWITCH_WAIT_SEC", 0.1):
             start = time.monotonic()
             selection, results, errors = self.select_phone_async(mgr, fid)
             self.assertFalse(passport.phone_sent.wait(0.02))

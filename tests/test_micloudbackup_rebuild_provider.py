@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import io
-import sys
 import tempfile
 import threading
 import unittest
@@ -20,16 +18,10 @@ if __package__:
 else:
     import test_micloudbackup_rebuild as proto
 
+from xmhub_micloudbackup import rebuild_provider as provider
+
 rebuild = proto.rebuild
 ledger = proto.fixture.ledger
-_spec = importlib.util.spec_from_file_location("mcb_rebuild_provider", proto.fixture.BACKEND_DIR / "rebuild_provider.py")
-assert _spec and _spec.loader
-provider = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = provider
-with mock.patch.object(sys, "path", [str(proto.fixture.BACKEND_DIR), *sys.path]), mock.patch.dict(
-    sys.modules, {"rebuild": rebuild, "ledger": ledger}
-):
-    _spec.loader.exec_module(provider)
 
 
 def digest(data: bytes) -> str:
@@ -359,9 +351,8 @@ class RebuildProviderTest(unittest.TestCase):
             self.assertTrue(self.book.is_rebuild_path_retained("new", name))
 
     def test_drive_keep_both_keeps_allocated_path_and_actual_copy_reservation(self):
-        with mock.patch.object(sys, "path", [str(proto.fixture.BACKEND_DIR), *sys.path]):
-            from drive import allocate_drive_path_segments, resolve_drive_tree_rel_path
-            from paths import drive_disambiguated_segment, drive_smb_name_key
+        from xmhub_micloudbackup.drive import allocate_drive_path_segments, resolve_drive_tree_rel_path
+        from xmhub_micloudbackup.paths import drive_disambiguated_segment, drive_smb_name_key
         self.task.update({"taskType": "drive", "driveScope": "all"})
         self.task.pop("dirPreset")
         body = b"cloud bytes"

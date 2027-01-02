@@ -84,54 +84,65 @@ def _build_adapter_variant(
     return bundle_file, sig_file
 
 
+def _resolve_vendor_module(mod: str, py_files: set[str]) -> set[str]:
+    found: set[str] = set()
+    if not mod:
+        return found
+    parts = mod.split(".")
+    if parts[0] == "hub" and len(parts) >= 2:
+        idx = 3 if parts[1] == "services" and len(parts) >= 3 else 2
+        cand = "/".join(parts[:idx]) + ".py"
+        if cand in py_files:
+            found.add(cand)
+    elif parts[0] == "shared" and len(parts) >= 2:
+        for i in range(2, len(parts) + 1):
+            init_cand = "/".join(parts[:i]) + "/__init__.py"
+            if init_cand in py_files:
+                found.add(init_cand)
+        file_cand = "/".join(parts) + ".py"
+        if file_cand in py_files:
+            found.add(file_cand)
+    return found
+
+
 def _collect_transitive_hub_imports(plugin_id: str, spec: dict[str, Any], py_files: set[str]) -> set[str]:
     roots = sorted(p for p in py_files if p.startswith(f"adapters/{plugin_id}/runtime/"))
     if spec.get("entry") == {"type": "unix-http"}:
         roots.append("plugin_sdk/runtime.py")
 
-    def _direct_hub_imports(rel_path: str) -> set[str]:
+    def _direct_vendor_imports(rel_path: str) -> set[str]:
         tree = ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"), filename=rel_path)
         deps: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.startswith("hub."):
-                        parts = alias.name.split(".")
-                        idx = 3 if parts[1] == "services" and len(parts) >= 3 else 2
-                        deps.add("/".join(parts[:idx]) + ".py")
+                    deps.update(_resolve_vendor_module(alias.name, py_files))
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if node.level > 0 and rel_path.startswith("hub/"):
+                if node.level > 0 and rel_path.startswith(("hub/", "shared/")):
                     pkg = rel_path[:-3].split("/")[:-1]
                     up = node.level - 1
                     base = pkg[: max(0, len(pkg) - up)] if up > 0 else pkg
                     mod = ".".join(base + ([mod] if mod else []))
-                if mod == "hub":
-                    for alias in node.names:
-                        deps.add(f"hub/{alias.name}.py")
-                elif mod == "hub.services":
-                    for alias in node.names:
-                        deps.add(f"hub/services/{alias.name}.py")
-                elif mod.startswith("hub."):
-                    parts = mod.split(".")
-                    if parts[1] == "services" and len(parts) >= 3:
-                        deps.add(f"hub/services/{parts[2]}.py")
-                    else:
-                        deps.add(f"hub/{parts[1]}.py")
+                deps.update(_resolve_vendor_module(mod, py_files))
+                for alias in node.names:
+                    if alias.name != "*":
+                        target = f"{mod}.{alias.name}" if mod else alias.name
+                        deps.update(_resolve_vendor_module(target, py_files))
         return {d for d in deps if d in py_files and d != rel_path}
 
     visited = set(roots)
     queue = list(roots)
-    used_hub: set[str] = set()
+    used_vendor: set[str] = set()
     while queue:
         cur = queue.pop(0)
-        for dep in _direct_hub_imports(cur):
-            if dep.startswith("hub/"):
-                used_hub.add(dep)
+        for dep in _direct_vendor_imports(cur):
+            if dep.startswith(("hub/", "shared/")):
+                used_vendor.add(dep)
             if dep not in visited:
                 visited.add(dep)
                 queue.append(dep)
-    return used_hub
+    return used_vendor
 
 
 def _unix_http_get(socket_path: Path, path: str, timeout: float = 2.0) -> tuple[int, str]:
@@ -234,7 +245,8 @@ class R1OwnershipAndPackagingContractTest(unittest.TestCase):
     def test_eleven_plugins_vendor_modules_match_exact_transitive_imports_and_family_boundaries(self) -> None:
         py_files = {
             p.relative_to(REPO_ROOT).as_posix()
-            for root_name in ("hub", "adapters", "plugin_sdk")
+            for root_name in ("hub", "shared", "adapters", "plugin_sdk")
+            if (REPO_ROOT / root_name).exists()
             for p in (REPO_ROOT / root_name).rglob("*.py")
         }
         for pid in ALL_PLUGIN_IDS:
@@ -245,6 +257,7 @@ class R1OwnershipAndPackagingContractTest(unittest.TestCase):
                 self.assertEqual(sorted(declared - used), [], f"{pid} has unused vendorModules")
                 self.assertEqual(sorted(used - declared), [], f"{pid} is missing transitive vendorModules")
                 for mod in declared:
+                    validate_vendor_module_path(pid, mod)
                     family = FAMILY_SHARED_HUB_SERVICES.get(mod)
                     if family is not None:
                         self.assertIn(pid, PLUGIN_FAMILY_MEMBERS[family], f"{pid} must not vendor {mod}")
@@ -611,13 +624,13 @@ class R1ElevenPluginsIsolationAndCompatibilityTest(unittest.TestCase):
                 NAS_USER_ID="u10001",
             )
             if pid == "songloft":
-                # Songloft Engine hardcodes /data/backup/plugins/songloft/state (pending R6 cleanup).
+                # Songloft Engine hardcodes /data/backup/plugins/songloft/state unless overridden.
                 # Redirect only state_dir/child_dir inside the isolated test runner to avoid touching /data.
                 boot = (
                     "import os, pathlib, runpy, sys\n"
                     "rt, st = sys.argv[1], pathlib.Path(sys.argv[2])\n"
-                    "sys.path.insert(0, os.path.join(rt, 'backend'))\n"
-                    "import engine\n"
+                    "sys.path.insert(0, rt)\n"
+                    "from xmhub_songloft import engine\n"
                     "orig = engine.Engine.__init__\n"
                     "def patched(self, *a, **kw):\n"
                     "    orig(self, *a, **kw)\n"

@@ -11,7 +11,8 @@ import unittest
 import urllib.parse
 from unittest import mock
 
-from hub.services import xiaomi_auth
+from shared.plugin_families import xiaomi_account as xiaomi_auth
+from shared.plugin_families.xiaomi_account import common as xiaomi_auth_common
 
 
 ACCOUNT = "https://account.xiaomi.com"
@@ -287,7 +288,7 @@ class XiaomiAuthSharedFlowTests(unittest.TestCase):
     def test_log_login_stage_redacts_secrets_and_urls(self):
         fake_logger = logging.getLogger("test.xiaomi.auth.redaction")
         mock_utils = mock.Mock()
-        with mock.patch.object(xiaomi_auth, "_auth_log_utils", mock_utils):
+        with mock.patch.object(xiaomi_auth_common, "_auth_log_utils", mock_utils):
             xiaomi_auth.log_login_stage(
                 fake_logger,
                 mode="password",

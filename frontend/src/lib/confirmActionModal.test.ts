@@ -633,7 +633,7 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
       ],
     },
     {
-      relPath: 'workbenches/songloft/accounts.tsx',
+      relPath: '../../adapters/songloft/frontend/accounts.tsx',
       modalIds: ['sl-logout-confirm'],
       tokens: [
         'sl-confirm-logout-btn',

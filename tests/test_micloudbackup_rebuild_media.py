@@ -640,7 +640,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                         raise OSError(errno.ENOSPC, "no space for companion")
                     return fixture.gallery._publish_verified_file(staged, target, *args, **kwargs)
 
-                with mock.patch("rebuild._publish_verified_file", side_effect=publish):
+                with mock.patch("xmhub_micloudbackup.rebuild._publish_verified_file", side_effect=publish):
                     self.request("tasks/retry-failed", {"taskId": tid})
                     run = self.wait_run(tid, "failed", "partial")
                 self.assertFalse(side.exists())
