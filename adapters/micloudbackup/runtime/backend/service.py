@@ -2320,9 +2320,12 @@ class MiCloudBackupService:
                 and task_type == "gallery"
                 and not filter_expands
             ):
-                added_personal = sorted(
+                added_personal_ids = (
                     _gallery_personal_scope_ids(next_task) - _gallery_personal_scope_ids(prev)
                 )
+                if has_hist_priv_here:
+                    added_personal_ids.discard(PRIVATE_ALBUM_ID)
+                added_personal = sorted(added_personal_ids)
                 if added_personal:
                     try:
                         if self._get_ledger(account_id).reset_album_cursors(task_id, added_personal) > 0:
