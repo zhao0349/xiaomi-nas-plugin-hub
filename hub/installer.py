@@ -45,8 +45,8 @@ from .native_entry import (
     socket_bridge_enabled,
 )
 from .version import HUB_VERSION
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
-from .security import SecurityBoundaryError, mkdir_traversable, read_regular_file_bytes
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app, mkdir_traversable
+from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
     extract_verified_bundle,

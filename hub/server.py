@@ -15,6 +15,7 @@ import re
 import secrets
 import select
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -85,7 +86,6 @@ from .security import (
     ZeroTrustHttpHandlerMixin,
     account_in_admin_users,
     atomic_write_private_json,
-    bind_unix_http_server,
     derive_domain_key,
     extract_cookie_value,
     load_native_access_and_proxy_token,
@@ -94,7 +94,7 @@ from .security import (
     prepare_unix_socket_path as _prepare_unix_socket_path,
     read_stream_with_deadline,
     reject_overloaded_http_request,
-    resolve_socket_gid as resolve_socket_gid,
+    resolve_socket_gid,
     sigterm_shutdown_context,
     validate_http_header_part,
 )
@@ -770,12 +770,29 @@ class HubWebServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
-            bind_unix_http_server(
-                self,
-                self.socket_path,
-                socket_group=self.socket_group,
-                default_dedicated_socket=DEFAULT_UNIX_SOCKET,
-            )
+            gid = resolve_socket_gid(self.socket_group)
+            prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
+            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
+            sock_mode = 0o600 if is_private_socket else 0o660
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+                self._bound_unix_socket = True
+                try:
+                    st_bound = os.lstat(self.socket_path)
+                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
+                except OSError:
+                    self._bound_socket_identity = None
+            finally:
+                os.umask(old_umask)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(self.socket_path, -1, gid)
+            try:
+                os.chmod(self.socket_path, sock_mode)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
         else:
             super().server_bind()
 

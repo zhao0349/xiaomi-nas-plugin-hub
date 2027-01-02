@@ -36,8 +36,8 @@ except ImportError:  # pragma: no cover - POSIX
 from . import log_utils, native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _remove_path, _replace_tree_or_file
 from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
-from .registry import RegistryError, atomic_write_json
-from .security import LanAuthManager, SecurityBoundaryError, mkdir_traversable, read_regular_file_bytes
+from .registry import RegistryError, atomic_write_json, mkdir_traversable
+from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")

@@ -28,13 +28,12 @@ from .manifest import (
     resolve_manifest_bridge,
     resolve_manifest_lan_routing,
 )
-from .registry import atomic_write_json
+from .registry import atomic_write_json, mkdir_traversable
 from .security import (
     SecurityBoundaryError,
     check_mutation_origin_headers,
     extract_cookie_value,
     leaf_certificate_sha256,
-    mkdir_traversable,
     read_regular_file_bytes,
 )
 from .version import HUB_VERSION

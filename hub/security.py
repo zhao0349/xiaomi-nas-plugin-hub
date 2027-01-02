@@ -273,22 +273,6 @@ def validate_subfolder_name(name: str, *, check_reserved_internal: bool = True) 
 # ============================================================================
 
 
-def mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-    for new_dir in reversed(missing):
-        new_dir.mkdir(mode=mode, exist_ok=True)
-        try:
-            os.chmod(new_dir, mode)
-        except OSError:
-            pass
-
-
 def ensure_private_dir(dir_path: Path, mode: int = 0o700) -> Path:
     """Create and verify a real (non-symlink) directory with private permissions."""
     missing: list[Path] = []
@@ -2238,44 +2222,6 @@ def prepare_unix_socket_path(
     return sock_file
 
 
-def bind_unix_http_server(
-    server: Any,
-    socket_path: str | Path,
-    socket_group: str | int | None = None,
-    default_dedicated_socket: str | Path | None = None,
-    *,
-    manage_existing_dir: bool = True,
-) -> None:
-    gid = resolve_socket_gid(socket_group)
-    prepare_unix_socket_path(
-        socket_path,
-        socket_group=socket_group,
-        default_dedicated_socket=default_dedicated_socket,
-        manage_existing_dir=manage_existing_dir,
-    )
-    is_private_socket = isinstance(socket_group, str) and not socket_group.strip()
-    sock_mode = 0o600 if is_private_socket else 0o660
-    old_umask = os.umask(0o177)
-    try:
-        socketserver.TCPServer.server_bind(server)
-        server._bound_unix_socket = True
-        try:
-            st_bound = os.lstat(socket_path)
-            server._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
-        except OSError:
-            server._bound_socket_identity = None
-    finally:
-        os.umask(old_umask)
-    if gid is not None and hasattr(os, "chown"):
-        os.chown(socket_path, -1, gid)
-    try:
-        os.chmod(socket_path, sock_mode)
-    except OSError:
-        pass
-    server.server_name = "localhost"
-    server.server_port = 0
-
-
 def _split_dn_tokens(dn: str) -> list[str]:
     tokens: list[str] = []
     buf: list[str] = []
@@ -2555,12 +2501,33 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
-            bind_unix_http_server(
-                self,
+            gid = resolve_socket_gid(self.socket_group)
+            prepare_unix_socket_path(
                 self.socket_path,
                 socket_group=self.socket_group,
                 default_dedicated_socket=self.default_dedicated_socket,
             )
+            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
+            sock_mode = 0o600 if is_private_socket else 0o660
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+                self._bound_unix_socket = True
+                try:
+                    st_bound = os.lstat(self.socket_path)
+                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
+                except OSError:
+                    self._bound_socket_identity = None
+            finally:
+                os.umask(old_umask)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(self.socket_path, -1, gid)
+            try:
+                os.chmod(self.socket_path, sock_mode)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
         else:
             super().server_bind()
 
