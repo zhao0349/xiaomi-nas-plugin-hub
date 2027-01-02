@@ -127,4 +127,3 @@ export const SAVE_ERROR_FIELDS: Readonly<Record<string, TaskErrorField>> = {
   TASK_INVALID_MEDIA_FILTER: 'media',
   TASK_INVALID_SCHEDULE: 'schedule',
 };
-
