@@ -21,6 +21,7 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": [
-    "frontend/src"
+    "frontend/src",
+    "adapters/*/frontend"
   ]
 }
