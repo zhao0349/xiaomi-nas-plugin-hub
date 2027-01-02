@@ -21,8 +21,10 @@ from zoneinfo import ZoneInfoNotFoundError
 from hub.notification_reporter import HubNotificationReporter
 from hub.nvr_transport import FlvStreamNormalizer
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services.nvr_media import CHUNK, MAX_MANIFEST, PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
-from hub.services.nvr_mp4 import inspect_mp4
+from adapters.nvr.runtime.xmhub_nvr.media import NvrMedia
+from adapters.nvr.runtime.xmhub_nvr.media_helpers import CHUNK, MAX_MANIFEST, inspect_original
+from adapters.nvr.runtime.xmhub_nvr.playlist_fetcher import PLAYLIST_FETCH_WORKERS
+from adapters.nvr.runtime.xmhub_nvr.mp4 import inspect_mp4
 from tests._helpers import start_test_server
 
 
@@ -37,62 +39,7 @@ SAMPLE_MP4 = zlib.decompress(base64.b64decode(
     b"hPwFgEhzew=="
 ))
 
-
-class Response:
-    def __init__(self, method="GET", headers=None):
-        self.command = method
-        self.headers = headers or {}
-        self.sent = {}
-        self.wfile = io.BytesIO()
-        self.writes = []
-        self.wfile.write = self._write
-
-    def _write(self, data):
-        self.writes.append(len(data))
-        return io.BytesIO.write(self.wfile, data)
-
-    def send_response(self, status):
-        self.status = status
-
-    def send_header(self, name, value):
-        self.sent[name] = value
-
-    def end_headers(self):
-        pass
-
-
-class RecordingIndex:
-    def __init__(self, work):
-        self.lock = threading.RLock()
-        self.state_dir = work
-        self.device_time_zone = "UTC"
-        self.sandbox = DataPoolSandbox(work / "pool", "100")
-        self.directory = self.sandbox.data_root / "Cameras"
-        self.directory.mkdir(parents=True)
-        self.database_path = work / "nvr.db"
-        self.db = sqlite3.connect(self.database_path)
-        self.db.execute("CREATE TABLE recordings(id TEXT PRIMARY KEY,camera_id TEXT,file_path TEXT,format TEXT,"
-                        "started_at TEXT,ended_at TEXT,duration REAL,file_size INTEGER)")
-
-    def camera(self, cam):
-        if cam == "cam":
-            return {"enabled": True, "audioEnabled": True, "subUrlMasked": "rtsp://camera.test/sub"}
-        raise SecurityBoundaryError("CAMERA_NOT_FOUND", "unknown", 404)
-
-    def recording_root(self):
-        return self.directory
-
-    def running(self):
-        return True
-
-    def api_headers(self):
-        return {"X-Test-Auth": "ok"}
-
-    def add(self, rid, file, *, cam="cam", start="2026-01-01 00:00:00", end="2026-01-01 00:00:30"):
-        self.db.execute("INSERT INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)"
-                        " VALUES(?,?,?,?,?,?,?,?)",
-                        (rid, cam, str(file), "h264", start, end, 30.0, file.stat().st_size))
-        self.db.commit()
+from tests._nvr_fixtures import FakeMediaResponse as Response, FakeRecordingIndex as RecordingIndex
 
 
 class NvrMediaTests(unittest.TestCase):
@@ -184,7 +131,7 @@ class NvrMediaTests(unittest.TestCase):
         replacement.write_bytes(self.data)
         os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
         self.assertEqual(inspect_original(self.src, info), (None, None, None))
-        with patch("hub.services.nvr_media.open_regular", side_effect=lambda *args: replacement.open("rb")):
+        with patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.open_regular", side_effect=lambda *args: replacement.open("rb")):
             for operation in (lambda: self.media.prepare_download({"recordingId": "first", "mode": "original"}),
                               lambda: self.media.serve(Response(), "/media/recordings/first/file", {})):
                 with self.assertRaises(SecurityBoundaryError) as error:
@@ -195,7 +142,7 @@ class NvrMediaTests(unittest.TestCase):
         with self.src.open("rb") as stream:
             stream.seek(11)
             for limit in ("MAX_BOXES", "MAX_HEADER_BYTES"):
-                with patch("hub.services.nvr_mp4." + limit, 12), self.assertRaises(SecurityBoundaryError):
+                with patch("adapters.nvr.runtime.xmhub_nvr.mp4." + limit, 12), self.assertRaises(SecurityBoundaryError):
                     inspect_mp4(stream, self.src.stat())
                 self.assertEqual(stream.tell(), 11)
             with patch.object(stream, "read", wraps=stream.read) as reads:
@@ -338,7 +285,7 @@ class NvrMediaTests(unittest.TestCase):
         day = {"cameraId": "cam", "date": "2026-01-01"}
         picked = {**day, "hour": 8, "minute": 0}
         with patch.object(self.media, "_timezone", return_value=timezone(timedelta(hours=8))), \
-             patch("hub.services.nvr_history.time.monotonic", return_value=100) as clock:
+             patch("adapters.nvr.runtime.xmhub_nvr.history.time.monotonic", return_value=100) as clock:
             for query, total in ((day, 3), ({**day, "hour": 8}, 3), (picked, 2)):
                 self.assertEqual(h.bulk_preview(query), {"count": total})
             self.assertFalse(h.bulk_pending)
@@ -388,8 +335,8 @@ class NvrMediaTests(unittest.TestCase):
         def init():
             challenge = h.bulk_preview(day, "owner")["challenge"]
             return {k: challenge[k] for k in ("challengeId", "issuedAtMs", "nonce")}
-        with patch("hub.services.nvr_history.time.monotonic", return_value=100) as timer, \
-             patch("hub.services.nvr_history.time.time", return_value=5000) as wall:
+        with patch("adapters.nvr.runtime.xmhub_nvr.history.time.monotonic", return_value=100) as timer, \
+             patch("adapters.nvr.runtime.xmhub_nvr.history.time.time", return_value=5000) as wall:
             first = init()
             h.bulk_action("confirm", {**first, "confirmed": True}, "owner")
             # Replacing a row leaves the count the same. No replacement or
@@ -430,7 +377,7 @@ class NvrMediaTests(unittest.TestCase):
         # an externally removed recording must not turn browsing into a scan.
         self.src.unlink()
         with patch.object(self.media, "_path", side_effect=AssertionError("list opened media")), \
-             patch("hub.services.nvr_media.inspect_original", side_effect=AssertionError("list parsed audio")), \
+             patch("adapters.nvr.runtime.xmhub_nvr.media_helpers.inspect_original", side_effect=AssertionError("list parsed audio")), \
              patch.object(self.media.renditions, "vod", side_effect=AssertionError("list prepared media")), \
              patch.object(self.engine, "recording_root", wraps=self.engine.recording_root) as root:
             self.assertEqual(self.media.days({"cameraId":"cam", "month":"2026-01"})["days"], ["2026-01-01"])
@@ -486,7 +433,7 @@ class NvrMediaTests(unittest.TestCase):
     def test_missing_live_cache_does_not_abort_reaper(self):
         import time
         from unittest.mock import Mock
-        from hub.services.nvr_renditions import Renditions
+        from adapters.nvr.runtime.xmhub_nvr.renditions import Renditions
         renditions = Renditions(self.engine, self.engine.sandbox)
         missing = self.engine.state_dir / "absent-live"
         idle = self.engine.state_dir / "idle-live"
@@ -510,15 +457,15 @@ class NvrMediaTests(unittest.TestCase):
     def test_extending_legacy_playlist_leases_never_shortens_existing_lease(self):
         directory=self.engine.state_dir/"cache"
         directory.mkdir()
-        with patch("hub.services.nvr_renditions.time.monotonic", return_value=100):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.time.monotonic", return_value=100):
             self.media.renditions.extend_leases([directory], seconds=180)
-        with patch("hub.services.nvr_renditions.time.monotonic",return_value=110):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.time.monotonic",return_value=110):
             self.media.renditions.pin(directory)
         self.assertEqual(self.media.renditions.leases[directory],280)
 
     def test_media_slots_leave_control_capacity_and_started_response_is_not_rewritten(self):
         from unittest.mock import Mock
-        from hub.services.nvr_service import NvrRequestHandler
+        from adapters.nvr.runtime.xmhub_nvr.service import NvrRequestHandler
         handler=object.__new__(NvrRequestHandler)
         handler.path="/apps/nvr/media/live/cam/ws"
         handler.command="GET"
@@ -548,7 +495,7 @@ class NvrMediaTests(unittest.TestCase):
 
     def test_active_native_live_grant_checks_revocation_without_shortening_session(self):
         from unittest.mock import Mock
-        from hub.services.nvr_service import NvrRequestHandler, MEDIA_COOKIE
+        from adapters.nvr.runtime.xmhub_nvr.service import NvrRequestHandler, MEDIA_COOKIE
         handler=object.__new__(NvrRequestHandler)
         server=Mock()
         server.health_only=False
@@ -559,20 +506,20 @@ class NvrMediaTests(unittest.TestCase):
         server.revocations.is_digest_revoked.return_value=False
         handler.server=server
         handler.headers={"Cookie":f"{MEDIA_COOKIE}=100.700.u10001.projection.1.projection.digest.fixture"}
-        with patch("hub.services.nvr_service.time.time",return_value=120), patch("hub.services.nvr_service.time.monotonic",return_value=1):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.time",return_value=120), patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=1):
             check=handler._authorize_media("projection")
             self.assertTrue(check())
-        with patch("hub.services.nvr_service.time.time",return_value=900), patch("hub.services.nvr_service.time.monotonic",return_value=4):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.time",return_value=900), patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=4):
             self.assertTrue(check())  # regular connected viewing isn't cut at grant expiry
         server.revocations.is_digest_revoked.return_value=True
-        with patch("hub.services.nvr_service.time.monotonic",return_value=7):
+        with patch("adapters.nvr.runtime.xmhub_nvr.service.time.monotonic",return_value=7):
             self.assertFalse(check())
 
     def test_fixed_offset_calendar_without_installed_zoneinfo(self):
         self.engine.db.execute("DELETE FROM recordings")
         self.engine.add("midnight", self.src, start="2025-12-31 15:59:50", end="2025-12-31 16:00:10")
         self.engine.device_time_zone = "Etc/GMT-8"
-        with patch("hub.services.nvr_media.ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
+        with patch("adapters.nvr.runtime.xmhub_nvr.media.ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
             previous = self.media.days({"cameraId":"cam", "month":"2025-12"})
             following = self.media.days({"cameraId":"cam", "month":"2026-01"})
             self.assertEqual(previous["days"], ["2025-12-31"])
@@ -631,7 +578,7 @@ class NvrMediaTests(unittest.TestCase):
         self.engine.add("g711", clip, start="2026-01-05 00:00:00", end="2026-01-05 00:00:01")
         source_bytes = clip.read_bytes()
         self.assertEqual(inspect_original(clip, clip.stat())[0], "pcm_alaw")
-        with patch("hub.services.nvr_renditions.FFMPEG", ffmpeg):
+        with patch("adapters.nvr.runtime.xmhub_nvr.renditions.FFMPEG", ffmpeg):
             result = Response()
             self.media.serve(result, "/media/vod/cam/playlist.m3u8",
                              {"from":"2026-01-05T00:00:00Z", "to":"2026-01-05T00:00:01Z"})
@@ -653,401 +600,3 @@ class NvrMediaTests(unittest.TestCase):
                 self.media.serve(Response(), "/media/recordings/g711/file", {"mode": "compat_aac"})
             self.assertEqual(error.exception.code, "NVR_EXPORT_MISSING")
             self.assertEqual(source_bytes, clip.read_bytes())
-
-    def test_live_flv_normalizes_header_and_stream_id_and_preserves_errors(self):
-        def make_tag(tag_type: int, ts_ms: int, stream_id: int, payload: bytes) -> bytes:
-            hdr = bytes((
-                tag_type,
-                (len(payload) >> 16) & 0xFF, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF,
-                (ts_ms >> 16) & 0xFF, (ts_ms >> 8) & 0xFF, ts_ms & 0xFF, (ts_ms >> 24) & 0xFF,
-                (stream_id >> 16) & 0xFF, (stream_id >> 8) & 0xFF, stream_id & 0xFF,
-            ))
-            return hdr + payload + (11 + len(payload)).to_bytes(4, "big")
-
-        seq_payload = b"\x17\x00\x00\x00\x00\x01\x42\xe0\x1e"
-        idr_payload = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x00"
-        p_payload = b"\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x11"
-        aud_payload = b"\xae\x00\x14\x08"
-
-        raw_stream = (
-            b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
-            + make_tag(9, 0, 0, seq_payload)
-            + make_tag(9, 40, 0xFFFFFF, idr_payload)
-            + make_tag(9, 80, 0x001234, p_payload)
-            + make_tag(8, 80, 0x000042, aud_payload)
-        )
-        expected_stream = (
-            b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
-            + make_tag(9, 0, 0, seq_payload)
-            + make_tag(9, 40, 0, idr_payload)
-            + make_tag(9, 80, 0, p_payload)
-            + make_tag(8, 80, 0, aud_payload)
-        )
-        self.assertEqual(len(raw_stream), len(expected_stream))
-
-        # Arbitrary chunk splits (1, 3, 7, 13, and whole-stream) must yield identical output.
-        for chunk_size in (1, 3, 7, 13, len(raw_stream)):
-            normalizer = FlvStreamNormalizer(clear_audio_flag=True)
-            chunks = [normalizer.feed(raw_stream[i:i + chunk_size])
-                      for i in range(0, len(raw_stream), chunk_size)]
-            chunks.append(normalizer.flush())
-            self.assertEqual(b"".join(chunks), expected_stream, f"chunk_size={chunk_size}")
-
-        # Passthrough fallbacks: non-FLV payload, unknown tag type, and truncated <9B header.
-        non_flv = b"NOTFLV1234567890"
-        n_non = FlvStreamNormalizer()
-        self.assertEqual(n_non.feed(non_flv[:5]) + n_non.feed(non_flv[5:]) + n_non.flush(), non_flv)
-
-        unknown_tag_stream = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00" + make_tag(9, 0, 0xABCDEF, seq_payload) + b"\x63" + b"\x01\x02\x03" * 8
-        expected_unknown = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00" + make_tag(9, 0, 0, seq_payload) + b"\x63" + b"\x01\x02\x03" * 8
-        n_unk = FlvStreamNormalizer()
-        self.assertEqual(n_unk.feed(unknown_tag_stream) + n_unk.flush(), expected_unknown)
-
-        truncated = b"FLV\x01\x05\x00\x00"
-        n_trunc = FlvStreamNormalizer()
-        self.assertEqual(n_trunc.feed(truncated), b"")
-        self.assertEqual(n_trunc.flush(), truncated)
-
-        # End-to-end through NvrMedia.serve + nvr_transport.relay (200 normalized, 503 untouched).
-        err_body = b'{"error":"waiting for video stream"}'
-
-        class Upstream(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/api/cameras/cam/stream.flv?quality=main":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/x-flv")
-                    self.send_header("Content-Length", str(len(raw_stream)))
-                    self.end_headers()
-                    self.wfile.write(raw_stream[:20])
-                    self.wfile.flush()
-                    self.wfile.write(raw_stream[20:])
-                else:
-                    self.send_response(503)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err_body)))
-                    self.end_headers()
-                    self.wfile.write(err_body)
-                self.close_connection = True
-
-        with HTTPServer(("127.0.0.1", 0), Upstream) as upstream:
-            start_test_server(upstream)
-            try:
-                with patch.object(self.media, "_connection",
-                                  side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5)):
-                    ok_res = Response()
-                    self.media.serve(ok_res, "/media/live/cam/flv", {"quality": "main"})
-                    self.assertEqual(ok_res.status, 200)
-                    self.assertEqual(ok_res.wfile.getvalue(), expected_stream)
-
-                    err_res = Response()
-                    self.media.serve(err_res, "/media/live/cam/flv", {"quality": "sub"})
-                    self.assertEqual(err_res.status, 503)
-                    self.assertEqual(err_res.wfile.getvalue(), err_body)
-            finally:
-                upstream.shutdown()
-
-    def test_vod_playlist_fetches_in_bounded_parallel_batches_with_keepalive_reuse(self):
-        import time
-
-        self.engine.db.execute("DELETE FROM recordings")
-        base = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-        count = 64
-        for idx in range(count):
-            start = base + timedelta(seconds=idx * 2)
-            end = start + timedelta(seconds=2)
-            self.engine.add(
-                f"clip{idx:03}",
-                self.src,
-                start=start.strftime("%Y-%m-%d %H:%M:%S"),
-                end=end.strftime("%Y-%m-%d %H:%M:%S"),
-            )
-
-        metrics_lock = threading.Lock()
-        accepted_connections = 0
-        request_count = 0
-        active_requests = 0
-        max_active_requests = 0
-
-        class CountingKeepAliveServer(ThreadingHTTPServer):
-            allow_reuse_address = True
-
-            def get_request(self):
-                nonlocal accepted_connections
-                sock, addr = super().get_request()
-                with metrics_lock:
-                    accepted_connections += 1
-                return sock, addr
-
-        class Upstream(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                nonlocal request_count, active_requests, max_active_requests
-                with metrics_lock:
-                    request_count += 1
-                    active_requests += 1
-                    if active_requests > max_active_requests:
-                        max_active_requests = active_requests
-                try:
-                    time.sleep(0.005)
-                    query = parse_qs(urlsplit(self.path).query)
-                    rid = query["recordingId"][0]
-                    self.assertIn("start", query)
-                    self.assertIn("end", query)
-                    prefix = f"/api/cameras/cam/playback/{rid}/"
-                    body = (
-                        f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
-                        f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
-                    ).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                finally:
-                    with metrics_lock:
-                        active_requests -= 1
-
-            def assertIn(self, member, container):
-                if member not in container:
-                    raise AssertionError(f"{member!r} not in {container!r}")
-
-        with CountingKeepAliveServer(("127.0.0.1", 0), Upstream) as upstream:
-            start_test_server(upstream)
-            try:
-                query = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:03:00Z"}
-                with patch.object(
-                    self.media,
-                    "_connection",
-                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
-                ):
-                    parallel_res = Response()
-                    self.media.serve(parallel_res, "/media/vod/cam/playlist.m3u8", query)
-                    self.assertEqual(parallel_res.status, 200)
-                    self.assertEqual(request_count, count)
-                    self.assertLessEqual(accepted_connections, PLAYLIST_FETCH_WORKERS)
-                    self.assertGreaterEqual(max_active_requests, 2)
-                    self.assertLessEqual(max_active_requests, PLAYLIST_FETCH_WORKERS)
-                    self.assertEqual(self.media._active_playlist_connections, set())
-
-                    # Verify exact byte-for-byte identity against serial execution (1 worker).
-                    serial_res = Response()
-                    with patch("hub.services.nvr_media.PLAYLIST_FETCH_WORKERS", 1):
-                        self.media.serve(serial_res, "/media/vod/cam/playlist.m3u8", query)
-                    self.assertEqual(parallel_res.wfile.getvalue(), serial_res.wfile.getvalue())
-                    playlist = parallel_res.wfile.getvalue().decode("utf-8")
-                    self.assertEqual(playlist.count("#EXT-X-DISCONTINUITY"), count - 1)
-                    positions = [playlist.index(f"clip{idx:03}/f0-19.m4s") for idx in range(count)]
-                    self.assertEqual(positions, sorted(positions))
-            finally:
-                upstream.shutdown()
-
-    def test_playlist_batch_retries_once_on_stale_keepalive_socket_and_enforces_limits(self):
-        accepted = 0
-        lock = threading.Lock()
-        mode = {"drop_after_first": True, "always_drop": False, "oversized": False}
-
-        class TrackingServer(ThreadingHTTPServer):
-            allow_reuse_address = True
-
-            def get_request(self):
-                nonlocal accepted
-                sock, addr = super().get_request()
-                with lock:
-                    accepted += 1
-                return sock, addr
-
-        class StaleUpstream(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                if mode["always_drop"]:
-                    self.close_connection = True
-                    self.connection.close()
-                    return
-                if mode["oversized"]:
-                    body = b"#EXTM3U\n" + (b"x" * (MAX_MANIFEST + 16))
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                query = parse_qs(urlsplit(self.path).query)
-                rid = query["recordingId"][0]
-                prefix = f"/api/cameras/cam/playback/{rid}/"
-                body = (
-                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
-                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                self.wfile.flush()
-                if mode["drop_after_first"]:
-                    # Simulate idle keep-alive socket closed by upstream without Connection: close.
-                    mode["drop_after_first"] = False
-                    self.close_connection = True
-
-        records = [
-            {"id": "rec0", "started_at": "2026-01-01 00:00:00"},
-            {"id": "rec1", "started_at": "2026-01-01 00:00:02"},
-            {"id": "rec2", "started_at": "2026-01-01 00:00:04"},
-        ]
-
-        with TrackingServer(("127.0.0.1", 0), StaleUpstream) as upstream:
-            start_test_server(upstream)
-            try:
-                with patch.object(
-                    self.media,
-                    "_connection",
-                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
-                ):
-                    with self.media._playlist_batch(max_workers=1) as batch:
-                        p0, t0 = batch.fetch_one("cam", records[0])
-                        self.assertEqual(p0, "/api/cameras/cam/playback/rec0/")
-                        self.assertIn("rec0/f0-19.m4s", t0)
-                        # Upstream closed the socket after rec0; rec1 must reconnect once cleanly.
-                        p1, t1 = batch.fetch_one("cam", records[1])
-                        self.assertEqual(p1, "/api/cameras/cam/playback/rec1/")
-                        self.assertIn("rec1/f0-19.m4s", t1)
-                        # rec2 should reuse the freshly opened socket.
-                        p2, t2 = batch.fetch_one("cam", records[2])
-                        self.assertEqual(p2, "/api/cameras/cam/playback/rec2/")
-                        self.assertIn("rec2/f0-19.m4s", t2)
-                    self.assertEqual(accepted, 2)
-                    self.assertEqual(self.media._active_playlist_connections, set())
-
-                    mode["oversized"] = True
-                    with self.media._playlist_batch(max_workers=1) as batch:
-                        with self.assertRaises(SecurityBoundaryError) as limit_err:
-                            batch.fetch_one("cam", records[0])
-                        self.assertEqual((limit_err.exception.code, limit_err.exception.status), ("NVR_PLAYLIST_LIMIT", 502))
-
-                    mode["oversized"] = False
-                    mode["always_drop"] = True
-                    with self.media._playlist_batch(max_workers=1) as batch:
-                        with self.assertRaises(SecurityBoundaryError) as drop_err:
-                            batch.fetch_one("cam", records[0])
-                        self.assertEqual((drop_err.exception.code, drop_err.exception.status), ("NVR_PLAYLIST_UNAVAILABLE", 503))
-            finally:
-                upstream.shutdown()
-
-    def test_media_close_closes_active_playlist_connections(self):
-        closed_flags = []
-
-        class DummyConn:
-            def close(self):
-                closed_flags.append(True)
-
-        conn = DummyConn()
-        self.media._register_playlist_connection(conn)
-        self.assertIn(conn, self.media._active_playlist_connections)
-        self.media.close()
-        self.assertEqual(closed_flags, [True])
-        self.assertEqual(self.media._active_playlist_connections, set())
-
-    def test_vod_playlist_fails_fast_on_first_item_503_and_preserves_error_order(self):
-        import time
-
-        self.engine.db.execute("DELETE FROM recordings")
-        base = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-        truncated = self.src.parent / "truncated.mp4"
-        truncated.write_bytes(b"not-a-valid-mp4")
-        count = 16
-        for idx in range(count):
-            start = base + timedelta(seconds=idx * 2)
-            end = start + timedelta(seconds=2)
-            self.engine.add(
-                f"clip{idx:03}",
-                self.src,
-                start=start.strftime("%Y-%m-%d %H:%M:%S"),
-                end=end.strftime("%Y-%m-%d %H:%M:%S"),
-            )
-
-        metrics_lock = threading.Lock()
-        request_ids = []
-        fail_first = {"value": True}
-        slow_delay = {"value": 0.035}
-
-        class SlowAfterFirstUpstream(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            disable_nagle_algorithm = True
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                query = parse_qs(urlsplit(self.path).query)
-                rid = query["recordingId"][0]
-                with metrics_lock:
-                    request_ids.append(rid)
-                if rid == "clip000" and fail_first["value"]:
-                    self.send_response(503)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                if slow_delay["value"] > 0:
-                    time.sleep(slow_delay["value"])
-                prefix = f"/api/cameras/cam/playback/{rid}/"
-                body = (
-                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
-                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        with ThreadingHTTPServer(("127.0.0.1", 0), SlowAfterFirstUpstream) as upstream:
-            start_test_server(upstream)
-            try:
-                query = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:01:00Z"}
-                with patch.object(
-                    self.media,
-                    "_connection",
-                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
-                ):
-                    started_at = time.monotonic()
-                    with self.assertRaises(SecurityBoundaryError) as err:
-                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
-                    elapsed = time.monotonic() - started_at
-                    self.assertEqual((err.exception.code, err.exception.status), ("NVR_PLAYLIST_UNAVAILABLE", 503))
-                    # Must stop submitting past the initial small sliding window and avoid waiting for 16 items.
-                    with metrics_lock:
-                        sent = list(request_ids)
-                    self.assertLessEqual(len(sent), PLAYLIST_FETCH_WORKERS)
-                    self.assertLess(elapsed, 0.12)
-
-                    # Pre-check error ordering: clip001 is corrupted locally while clip000 returns 503.
-                    # Must surface clip000's 503 first, and only raise clip001's pre-check error if clip000 succeeds.
-                    self.engine.db.execute(
-                        "UPDATE recordings SET file_path = ?, file_size = ? WHERE id = ?",
-                        (str(truncated), truncated.stat().st_size, "clip001"),
-                    )
-                    self.engine.db.commit()
-                    slow_delay["value"] = 0.0
-                    with self.assertRaises(SecurityBoundaryError) as order_err:
-                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
-                    self.assertEqual((order_err.exception.code, order_err.exception.status), ("NVR_PLAYLIST_UNAVAILABLE", 503))
-
-                    fail_first["value"] = False
-                    with self.assertRaises(SecurityBoundaryError) as local_err:
-                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
-                    self.assertNotEqual(local_err.exception.code, "NVR_PLAYLIST_UNAVAILABLE")
-            finally:
-                upstream.shutdown()
