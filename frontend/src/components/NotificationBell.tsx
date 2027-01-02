@@ -27,11 +27,13 @@ const STATUS_BADGE_MAP: Partial<
 export interface NotificationBellProps {
   className?: string;
   onOpenUpdateCenter?: (batchId?: string) => void;
+  onOpenSettings?: () => void;
 }
 
 export const NotificationBell: React.FC<NotificationBellProps> = ({
   className = '',
   onOpenUpdateCenter,
+  onOpenSettings,
 }) => {
   const {
     notifications,
@@ -167,26 +169,43 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
               ) : null}
             </div>
 
-            {summary.hasClearable ? (
-              <button
-                type="button"
-                className="hg-btn hg-btn-glass hg-btn-sm"
-                disabled={clearingAll}
-                title={clearAction.title}
-                aria-label={clearAction.ariaLabel}
-                data-testid="hg-notification-clear-all-btn"
-                onClick={async () => {
-                  setClearingAll(true);
-                  try {
-                    await clearFinished();
-                  } finally {
-                    setClearingAll(false);
-                  }
-                }}
-              >
-                {clearAction.label}
-              </button>
-            ) : null}
+            <div className="hg-notif-head-actions">
+              {onOpenSettings ? (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm"
+                  data-testid="hg-notification-settings-btn"
+                  onClick={() => {
+                    setPanelOpen(false);
+                    onOpenSettings();
+                  }}
+                >
+                  <HyperGlassIcon name="settings-gear" size={14} />
+                  <span>通知设置</span>
+                </button>
+              ) : null}
+
+              {summary.hasClearable ? (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm"
+                  disabled={clearingAll}
+                  title={clearAction.title}
+                  aria-label={clearAction.ariaLabel}
+                  data-testid="hg-notification-clear-all-btn"
+                  onClick={async () => {
+                    setClearingAll(true);
+                    try {
+                      await clearFinished();
+                    } finally {
+                      setClearingAll(false);
+                    }
+                  }}
+                >
+                  {clearAction.label}
+                </button>
+              ) : null}
+            </div>
           </div>
 
           <div className="hg-notif-list">

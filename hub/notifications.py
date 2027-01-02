@@ -328,6 +328,7 @@ class NotificationCenter:
         terminal_retention_ms: int = TERMINAL_RETENTION_MS,
         gc_interval_sec: float = GC_INTERVAL_SEC,
         logger: logging.Logger | None = None,
+        on_terminal_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._state_file = state_file
         self._owner_liveness_probe = owner_liveness_probe
@@ -335,6 +336,7 @@ class NotificationCenter:
         self._max_retained = max(8, int(max_retained))
         self._terminal_retention_ms = max(1_000, int(terminal_retention_ms))
         self._gc_interval_sec = max(0.05, float(gc_interval_sec))
+        self._on_terminal_event = on_terminal_event
         self._logger = (
             logger
             if logger is not None
@@ -483,6 +485,7 @@ class NotificationCenter:
         explicit_created_ms: int | None = None,
         explicit_updated_ms: int | None = None,
         explicit_finished_ms: int | None = None,
+        emit_dispatch: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise NotificationValidationError("通知负载必须为 JSON 对象")
@@ -543,7 +546,19 @@ class NotificationCenter:
             # Flash protection: persist only on creation, status transitions, stateless content updates, or pruning.
             if existing is None or prev_status != status or content_changed or pruned:
                 self._persist_locked()
-            return build_notification_public_view(rec)
+            view = build_notification_public_view(rec)
+            should_dispatch = (
+                emit_dispatch
+                and self._on_terminal_event is not None
+                and status in TERMINAL_NOTIFICATION_STATUSES
+                and (existing is None or prev_status != status)
+            )
+        if should_dispatch and self._on_terminal_event is not None:
+            try:
+                self._on_terminal_event(view)
+            except Exception:
+                pass
+        return view
 
     def upsert(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._upsert_internal(payload, allow_unleased=False)
@@ -642,7 +657,7 @@ class NotificationCenter:
                 self._persist_locked()
             return len(victims)
 
-    def sync_hub_operation(self, op_view: dict[str, Any]) -> None:
+    def sync_hub_operation(self, op_view: dict[str, Any], *, suppress_dispatch: bool = False) -> None:
         if not isinstance(op_view, dict):
             return
         if op_view.get("suppressNotification") is True:
@@ -714,6 +729,7 @@ class NotificationCenter:
                 explicit_created_ms=started_ms,
                 explicit_updated_ms=updated_ms,
                 explicit_finished_ms=finished_ms,
+                emit_dispatch=not suppress_dispatch,
             )
         except NotificationValidationError:
             pass

@@ -53,6 +53,7 @@ import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
+import { NotificationSettingsModal } from './components/NotificationSettingsModal';
 import { HyperGlassModal } from './components/HyperGlassModal';
 import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
@@ -242,6 +243,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   } | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [notificationSettingsOpen, setNotificationSettingsOpen] = useState(false);
+  const [notificationSettingsTriggerId, setNotificationSettingsTriggerId] = useState<string | undefined>(undefined);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
   const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
   const [updateCenterFocusState, setUpdateCenterFocusState] = useState<FocusedBatchVerificationState>('idle');
@@ -2429,6 +2432,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
               {marketVisible && (
                 <NotificationBell
+                  onOpenSettings={() => {
+                    setNotificationSettingsTriggerId(undefined);
+                    setNotificationSettingsOpen(true);
+                  }}
                   onOpenUpdateCenter={(batchId) => {
                     const normalizedBatchId = batchId?.trim() || null;
                     const checkSeq = ++focusBatchCheckSeqRef.current;
@@ -2505,6 +2512,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         >
                           <HyperGlassIcon name="download-install" size={15} />
                           <span>自定义安装</span>
+                        </button>
+                        <button
+                          id="notificationSettingsBtn"
+                          data-testid="hg-hub-menu-notification-settings"
+                          type="button"
+                          role="menuitem"
+                          tabIndex={-1}
+                          className="hg-card-menu-item"
+                          onClick={() => {
+                            hubMenuKeys.close();
+                            setNotificationSettingsTriggerId('hubMoreMenuBtn');
+                            setNotificationSettingsOpen(true);
+                          }}
+                        >
+                          <HyperGlassIcon name="bell" size={15} />
+                          <span>通知设置</span>
                         </button>
                         <button
                           id="diagnosticsBtn"
@@ -3081,6 +3104,16 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           buildHeaders={buildAuthedHeaders}
           onAuthExpired={clearAuthSession}
           onClose={() => setAboutOpen(false)}
+        />
+      )}
+      {marketVisible && (
+        <NotificationSettingsModal
+          isOpen={notificationSettingsOpen}
+          triggerElementId={notificationSettingsTriggerId}
+          apiUrl={hubUrl}
+          buildHeaders={buildAuthedHeaders}
+          onAuthExpired={clearAuthSession}
+          onClose={() => setNotificationSettingsOpen(false)}
         />
       )}
       {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
