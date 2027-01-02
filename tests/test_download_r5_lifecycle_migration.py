@@ -1,28 +1,42 @@
-"""R5 first-consumer (shared/plugin_runtime) pre-to-post migration lifecycle & import tests.
+"""R5 first-consumer (shared/plugin_runtime) frozen-main to candidate lifecycle & import tests.
 
-Verifies qbittorrent and motrix across a realistic pre-migration legacy bundle shape
-(_vendor/hub/services/download_service.py + unallowlisted hub/ modules, no shared/ or xmhub_*)
-to post-migration candidate bundle shape (_vendor/shared/plugin_runtime/*,
-_vendor/shared/plugin_families/downloader/*, xmhub_<plugin>, allowlisted hub/*):
-  1. Fresh install of pre-migration bundle + realistic persisted state seeding.
+Verifies qbittorrent and motrix across real pre-migration bundles built directly from
+frozen `main` source code (`_vendor/hub/services/download_service.py` + unallowlisted
+`hub/{download_labels,security,operations}.py`, no `_vendor/shared/` or `xmhub_*`) to
+post-migration candidate bundles built from `HEAD` (`_vendor/shared/plugin_runtime/*`,
+`_vendor/shared/plugin_families/downloader/*`, `xmhub_<plugin>`, allowlisted `hub/*`):
+  1. Fresh install of frozen-`main` bundle + persisted state seeding (`{pid}-state.json`,
+     `nat.json`, `engine-config/`) + isolated `python3 -I -B` legacy import & `/api/status` check.
   2. Ordinary overwrite upgrade (same-version redeploy and patch-bump upgrade) with atomic
-     replacement, zero stale legacy _vendor residue, and persisted state preservation.
-  3. Normal isolated `python3 -I -B` import checks and live /healthz + /api/status state read-back.
-  4. Volatile-wipe recovery via HubInstaller.restore_managed().
-  5. Rollback to pre-migration bundle: same-version ordinary rollback succeeds; cross-version
-     downgrade preserves PLUGIN_DATA_INCOMPATIBLE / PLUGIN_DOWNGRADE protections and only
-     proceeds under explicit developer_mode + force_data_incompatible.
+     replacement, zero stale legacy `_vendor` residue, and byte-for-byte state preservation.
+  3. Isolated `python3 -I -B` import boundary checks and live `/healthz` + `/api/status`
+     persisted state read-back for both frozen-`main` and candidate runtimes.
+  4. Volatile-wipe recovery via `HubInstaller.restore_managed()`.
+  5. Rollback to frozen-`main` bundle: same-version ordinary rollback succeeds; cross-version
+     downgrade preserves `PLUGIN_DATA_INCOMPATIBLE` / `PLUGIN_DOWNGRADE` protections and only
+     proceeds under explicit `developer_mode` + `force_data_incompatible`.
+
+Scope boundary (offline simulation vs actual host deployment):
+  - Verified here (offline simulation): real `build_plugin_bundle` packaging of frozen `main`
+    and `HEAD` sources, real `HubInstaller` (`execute_system=False`) against an isolated
+    `nas_root`, `restore_managed()` recovery, `python3 -I -B` isolated module resolution, and
+    real loopback HTTP `/healthz` + `/api/status` read-back under `--dev`.
+  - Not verified here (actual NAS host deployment): RP05 `systemd` unit activation/restart,
+    `nginx` Unix-socket proxy wiring, real Docker container lifecycle, root `iptables` NAT,
+    or `install.sh` Hub host self-upgrade.
 """
 
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -59,100 +73,14 @@ SHARED_PLUGIN_RUNTIME_MODULES = (
     "shared.plugin_runtime.zero_trust_server",
 )
 
-_LEGACY_SERVER_PY = '''#!/usr/bin/env python3
-"""Pre-R5 legacy downloader entrypoint fixture."""
-from __future__ import annotations
-
-import sys
-from pathlib import Path
-
-_resolved = Path(__file__).resolve()
-_vendor = _resolved.parent / "_vendor"
-if (_vendor / "hub" / "services" / "download_service.py").is_file():
-    if str(_vendor) not in sys.path:
-        sys.path.insert(0, str(_vendor))
-
-from hub.services.download_service import run_download_cli
-
-
-def main(argv: list[str] | None = None) -> int:
-    return run_download_cli(provider_id={provider_id!r}, argv=argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-_LEGACY_DOWNLOAD_SERVICE_PY = '''"""Minimal pre-R5 download_service fixture matching legacy healthz/status contract."""
-from __future__ import annotations
-
-import argparse
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-
-import hub.download_labels  # noqa: F401
-import hub.http_delivery  # noqa: F401
-import hub.log_utils  # noqa: F401
-import hub.notification_reporter  # noqa: F401
-import hub.operations  # noqa: F401
-import hub.security  # noqa: F401
-
-
-def run_download_cli(*, provider_id: str, argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dev", action="store_true")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--state-dir", type=Path, required=True)
-    parser.add_argument("--ui-dir", type=Path, default=None)
-    parser.add_argument("--pool-mount", type=Path, default=None)
-    parser.add_argument("--user-id", default="u10001")
-    parser.add_argument("--engine-config-dir", type=Path, default=None)
-    parser.add_argument("--nat-state-file", type=Path, default=None)
-    parser.add_argument("--data-partition-probe", type=Path, default=None)
-    args = parser.parse_args(argv)
-
-    state_file = args.state_dir / f"{provider_id}-state.json"
-
-    class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_a: object) -> None:
-            return
-
-        def do_GET(self) -> None:
-            if self.path == "/healthz":
-                payload = {"ok": True, "provider": provider_id, "layout": "pre-r5-legacy"}
-            elif self.path == "/api/status":
-                loaded = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
-                payload = {
-                    "ok": True,
-                    "providerId": provider_id,
-                    "layout": "pre-r5-legacy",
-                    "speedLimits": {
-                        "downloadLimitMib": loaded.get("downloadLimitMib"),
-                        "uploadLimitMib": loaded.get("uploadLimitMib"),
-                    },
-                }
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-    server = ThreadingHTTPServer((args.host, args.port), _Handler)
-    try:
-        server.serve_forever(poll_interval=0.05)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-    return 0
-'''
+FROZEN_MAIN_EXPORT_PATHS = (
+    "LICENSE",
+    "COPYING.md",
+    "adapters/qbittorrent",
+    "adapters/motrix",
+    *ALLOWLISTED_HUB_MODULES,
+    *LEGACY_UNALLOWLISTED_HUB_MODULES,
+)
 
 
 def _free_loopback_port() -> int:
@@ -191,63 +119,134 @@ def _isolated_env(state_dir: Path, log_dir: Path) -> dict[str, str]:
     return env
 
 
-def _build_pre_migration_bundle(
+def _git_has_frozen_main_sources(ref: str) -> bool:
+    """Return True if `ref` resolves to a pre-R5 commit with legacy downloader sources."""
+    verify = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        return False
+    required = {
+        "hub/services/download_service.py",
+        "adapters/qbittorrent/spec.json",
+        "adapters/qbittorrent/runtime/server.py",
+        "adapters/motrix/spec.json",
+        "adapters/motrix/runtime/server.py",
+    }
+    post_r5 = {
+        "shared/plugin_runtime/security_io.py",
+        "adapters/qbittorrent/runtime/xmhub_qbittorrent/driver.py",
+        "adapters/motrix/runtime/xmhub_motrix/driver.py",
+    }
+    probe = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "ls-tree", "-r", "--name-only", ref, "--", *required, *post_r5],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return False
+    present = {line.strip() for line in probe.stdout.splitlines() if line.strip()}
+    return required.issubset(present) and present.isdisjoint(post_r5)
+
+
+def _resolve_frozen_main_ref() -> str:
+    """Resolve the frozen `main` commit containing real pre-R5 downloader sources."""
+    candidates: list[str] = []
+    override = os.environ.get("XMHUB_FROZEN_MAIN_REF", "").strip()
+    if override:
+        candidates.append(override)
+    candidates.extend(["origin/main", "main"])
+    for ref in candidates:
+        if _git_has_frozen_main_sources(ref):
+            return ref
+
+    # Shallow CI checkouts (e.g. actions/checkout fetch-depth: 1) lack origin/main locally;
+    # perform a read-only single-commit fetch of origin main into FETCH_HEAD.
+    for fetch_args in (
+        ["fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", "refs/heads/main"],
+        ["fetch", "--no-tags", "--depth=1", "origin", "refs/heads/main"],
+    ):
+        fetch = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), *fetch_args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if fetch.returncode != 0:
+            continue
+        sha = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        commit_sha = sha.stdout.strip() if sha.returncode == 0 else ""
+        if commit_sha and _git_has_frozen_main_sources(commit_sha):
+            return commit_sha
+
+    raise RuntimeError(
+        "Unable to resolve frozen `main` commit with real pre-R5 downloader sources "
+        "(checked XMHUB_FROZEN_MAIN_REF, origin/main, main, and shallow fetch of origin/main)."
+    )
+
+
+def _export_frozen_main_tree(ref: str, dest: Path) -> Path:
+    """Export real frozen `main` downloader and vendored Hub files into `dest` via git archive."""
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", ref, "--", *FROZEN_MAIN_EXPORT_PATHS],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace")
+        raise RuntimeError(f"git archive failed for frozen main ref {ref!r}: {err}")
+    dest_resolved = dest.resolve()
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as archive:
+        for member in archive.getmembers():
+            if not (member.isfile() or member.isdir()):
+                continue
+            target = (dest_resolved / member.name).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise RuntimeError(f"Unexpected archive entry outside destination: {member.name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                continue
+            with extracted:
+                target.write_bytes(extracted.read())
+    return dest
+
+
+def _build_frozen_main_bundle(
     plugin_id: str,
-    version: str,
+    frozen_repo: Path,
     work_dir: Path,
     signing_key: Path,
-) -> tuple[Path, Path]:
-    """Build a signed pre-R5 legacy-layout downloader bundle without depending on git history."""
-    synth_repo = work_dir / f"pre-repo-{plugin_id}-{version}"
-    synth_repo.mkdir(parents=True, exist_ok=True)
-    for name in ("LICENSE", "COPYING.md"):
-        shutil.copy2(REPO_ROOT / name, synth_repo / name)
-    for mod_rel in (
-        *ALLOWLISTED_HUB_MODULES,
-        "hub/download_labels.py",
-        "hub/security.py",
-        "hub/operations.py",
-    ):
-        dest = synth_repo / mod_rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPO_ROOT / mod_rel, dest)
-    legacy_svc = synth_repo / "hub" / "services" / "download_service.py"
-    legacy_svc.parent.mkdir(parents=True, exist_ok=True)
-    legacy_svc.write_text(_LEGACY_DOWNLOAD_SERVICE_PY, encoding="utf-8")
-
-    adapter_dir = synth_repo / "adapters" / plugin_id
-    shutil.copytree(REPO_ROOT / "adapters" / plugin_id, adapter_dir)
-    shutil.rmtree(adapter_dir / "runtime" / f"xmhub_{plugin_id}", ignore_errors=True)
-    (adapter_dir / "runtime" / "server.py").write_text(
-        _LEGACY_SERVER_PY.format(provider_id=plugin_id),
-        encoding="utf-8",
-    )
-    spec_path = adapter_dir / "spec.json"
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    spec["version"] = version
-    spec["runtime"] = {
-        "licenses": "licenses",
-        "runtime/server.py": "server.py",
-        "ui": "ui",
-    }
-    spec["vendorModules"] = [
-        *ALLOWLISTED_HUB_MODULES,
-        *LEGACY_UNALLOWLISTED_HUB_MODULES,
-    ]
-    spec["verification"] = {"requireVendoredSecurity": True}
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    out_cat = work_dir / f"pre-cat-{plugin_id}-{version}"
+) -> tuple[Path, Path, str]:
+    """Build a signed pre-R5 bundle directly from exported frozen `main` source files."""
+    adapter_dir = frozen_repo / "adapters" / plugin_id
+    spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+    version = str(spec["version"])
+    out_cat = work_dir / f"frozen-main-cat-{plugin_id}-{version}"
     entry = build_plugin_bundle(
         adapter_dir,
         out_cat,
         signing_key,
-        repo_root=synth_repo,
+        repo_root=frozen_repo,
         allow_missing_rclone=True,
         allow_missing_mibee_nvr=True,
         allow_missing_songloft=True,
     )
-    return out_cat / entry["bundle"], out_cat / entry["signature"]
+    return out_cat / entry["bundle"], out_cat / entry["signature"], version
 
 
 def _build_candidate_bundle(
@@ -329,12 +328,62 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
             path.write_bytes(data)
         return files
 
-    def _assert_layout_legacy(self, plugin_id: str, current: Path) -> None:
+    def _assert_layout_legacy(self, plugin_id: str, current: Path, frozen_repo: Path) -> None:
         self.assertTrue((current / "server.py").is_file())
+        self.assertEqual(
+            (current / "server.py").read_bytes(),
+            (frozen_repo / "adapters" / plugin_id / "runtime" / "server.py").read_bytes(),
+        )
         for mod_rel in (*ALLOWLISTED_HUB_MODULES, *LEGACY_UNALLOWLISTED_HUB_MODULES):
-            self.assertTrue((current / "_vendor" / mod_rel).is_file(), f"missing legacy {mod_rel}")
+            vendored = current / "_vendor" / mod_rel
+            self.assertTrue(vendored.is_file(), f"missing legacy {mod_rel}")
+            self.assertEqual(vendored.read_bytes(), (frozen_repo / mod_rel).read_bytes())
         self.assertFalse((current / "_vendor" / "shared").exists(), "legacy layout must not contain _vendor/shared")
         self.assertFalse((current / f"xmhub_{plugin_id}").exists(), f"legacy layout must not contain xmhub_{plugin_id}")
+
+    def _assert_legacy_isolated_imports(self, plugin_id: str, current: Path, state_dir: Path, log_dir: Path) -> None:
+        probe = (
+            "import importlib, importlib.util, os, sys\n"
+            "rt, rr, pid = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3]\n"
+            "sp = importlib.util.spec_from_file_location('r5_legacy_server', os.path.join(rt, 'server.py'))\n"
+            "mod = importlib.util.module_from_spec(sp)\n"
+            "sp.loader.exec_module(mod)\n"
+            "req_hub = [\n"
+            "  'hub.services.download_service',\n"
+            "  'hub.download_labels',\n"
+            "  'hub.security',\n"
+            "  'hub.operations',\n"
+            "  'hub.log_utils',\n"
+            "  'hub.http_delivery',\n"
+            "  'hub.notification_reporter',\n"
+            "]\n"
+            "for name in req_hub:\n"
+            "  m = importlib.import_module(name)\n"
+            "  f = os.path.realpath(str(m.__file__))\n"
+            "  assert f.startswith(os.path.join(rt, '_vendor', 'hub') + os.sep), (name, f)\n"
+            "for absent in ('shared.plugin_runtime.security_io', f'xmhub_{pid}.driver'):\n"
+            "  try:\n"
+            "    importlib.import_module(absent)\n"
+            "  except ModuleNotFoundError:\n"
+            "    pass\n"
+            "  else:\n"
+            "    raise AssertionError(f'post-R5 module unexpectedly importable in legacy runtime: {absent}')\n"
+            "leaks = [\n"
+            "  (n, getattr(m, '__file__', None))\n"
+            "  for n, m in sys.modules.items()\n"
+            "  if getattr(m, '__file__', None) and os.path.realpath(str(m.__file__)).startswith(rr + os.sep)\n"
+            "]\n"
+            "assert not leaks, f'repo-root import leak: {leaks}'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe, str(current), str(REPO_ROOT.resolve()), plugin_id],
+            cwd=str(current),
+            env=_isolated_env(state_dir, log_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def _assert_layout_candidate(self, plugin_id: str, current: Path) -> None:
         self.assertTrue((current / "server.py").is_file())
@@ -470,8 +519,10 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
                 proc.stderr.close()
 
     def test_pre_to_post_migration_install_upgrade_restore_rollback_and_isolated_imports(self) -> None:
+        frozen_ref = _resolve_frozen_main_ref()
         with tempfile.TemporaryDirectory(prefix="xmhub-r5-mig-") as tmp:
             work = Path(tmp)
+            frozen_repo = _export_frozen_main_tree(frozen_ref, work / "frozen-main-repo")
             for pid in R5_DOWNLOADER_IDS:
                 spec = json.loads((REPO_ROOT / "adapters" / pid / "spec.json").read_text(encoding="utf-8"))
                 cur_ver = spec["version"]
@@ -492,21 +543,25 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
                     execute_system=False,
                 )
 
-                pre_bundle, pre_sig = _build_pre_migration_bundle(pid, cur_ver, work / "bundles", self._signing_key)
+                pre_bundle, pre_sig, pre_ver = _build_frozen_main_bundle(
+                    pid, frozen_repo, work / "bundles", self._signing_key
+                )
+                self.assertEqual(pre_ver, cur_ver)
                 cand_same_bundle, cand_same_sig = _build_candidate_bundle(pid, cur_ver, work / "bundles", self._signing_key)
                 cand_next_bundle, cand_next_sig = _build_candidate_bundle(pid, next_ver, work / "bundles", self._signing_key)
 
-                with self.subTest(plugin=pid):
-                    # 1. Fresh install of pre-migration legacy bundle + realistic persisted state.
+                with self.subTest(plugin=pid, frozen_ref=frozen_ref):
+                    # 1. Fresh install of real frozen-main bundle + realistic persisted state.
                     res_pre = installer.install_artifact(pre_bundle, pre_sig, package_id=pid, channel="manual")
-                    self.assertEqual(res_pre["version"], cur_ver)
-                    self._assert_layout_legacy(pid, current)
+                    self.assertEqual(res_pre["version"], pre_ver)
+                    self._assert_layout_legacy(pid, current, frozen_repo)
                     persisted = self._seed_persisted_state(pid, nas_root, spec)
+                    self._assert_legacy_isolated_imports(pid, current, state_dir, log_dir)
                     self._assert_isolated_runtime_health_and_state(
                         pid, current, state_dir, engine_dir, pool_dir, log_dir, expect_limits=(42, 13),
                     )
 
-                    # 2. Ordinary same-version overwrite upgrade (pre-migration -> post-migration candidate).
+                    # 2. Ordinary same-version overwrite upgrade (frozen main -> post-migration candidate).
                     res_same = installer.install_artifact(cand_same_bundle, cand_same_sig, package_id=pid, channel="manual")
                     self.assertEqual(res_same["version"], cur_ver)
                     self._assert_layout_candidate(pid, current)
@@ -517,17 +572,18 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
                         pid, current, state_dir, engine_dir, pool_dir, log_dir, expect_limits=(42, 13),
                     )
 
-                    # 3. Ordinary same-version rollback (post-migration candidate -> pre-migration legacy).
+                    # 3. Ordinary same-version rollback (post-migration candidate -> frozen main).
                     res_rb_same = installer.install_artifact(pre_bundle, pre_sig, package_id=pid, channel="manual")
-                    self.assertEqual(res_rb_same["version"], cur_ver)
-                    self._assert_layout_legacy(pid, current)
+                    self.assertEqual(res_rb_same["version"], pre_ver)
+                    self._assert_layout_legacy(pid, current, frozen_repo)
                     for path, expected in persisted.items():
                         self.assertEqual(path.read_bytes(), expected)
+                    self._assert_legacy_isolated_imports(pid, current, state_dir, log_dir)
                     self._assert_isolated_runtime_health_and_state(
                         pid, current, state_dir, engine_dir, pool_dir, log_dir, expect_limits=(42, 13),
                     )
 
-                    # 4. Ordinary patch-bump overwrite upgrade (pre-migration -> post-migration candidate next_ver).
+                    # 4. Ordinary patch-bump overwrite upgrade (frozen main -> post-migration candidate next_ver).
                     res_next = installer.install_artifact(cand_next_bundle, cand_next_sig, package_id=pid, channel="manual")
                     self.assertEqual(res_next["version"], next_ver)
                     self._assert_layout_candidate(pid, current)
@@ -553,7 +609,7 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
                         pid, current, state_dir, engine_dir, pool_dir, log_dir, expect_limits=(42, 13),
                     )
 
-                    # 6. Cross-version downgrade (next_ver -> pre-migration cur_ver) preserves existing protections.
+                    # 6. Cross-version downgrade (next_ver -> frozen main cur_ver) preserves existing protections.
                     with self.assertRaises(HubError) as ctx_manual:
                         installer.install_artifact(pre_bundle, pre_sig, package_id=pid, channel="manual")
                     self.assertEqual(ctx_manual.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
@@ -575,10 +631,11 @@ class R5DownloaderMigrationLifecycleTest(unittest.TestCase):
                         developer_mode=True,
                         force_data_incompatible=True,
                     )
-                    self.assertEqual(res_rb_force["version"], cur_ver)
-                    self._assert_layout_legacy(pid, current)
+                    self.assertEqual(res_rb_force["version"], pre_ver)
+                    self._assert_layout_legacy(pid, current, frozen_repo)
                     for path, expected in persisted.items():
                         self.assertEqual(path.read_bytes(), expected)
+                    self._assert_legacy_isolated_imports(pid, current, state_dir, log_dir)
                     self._assert_isolated_runtime_health_and_state(
                         pid, current, state_dir, engine_dir, pool_dir, log_dir, expect_limits=(42, 13),
                     )
