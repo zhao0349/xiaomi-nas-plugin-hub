@@ -4,15 +4,13 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkbenchListState } from '../components/WorkbenchListState.tsx';
 import type { WorkbenchLoadStatus } from '../components/WorkbenchErrorState.tsx';
-import {
-  resolveDownloadEngineBarPresentation,
-  resolveDownloadSummaryError,
-  runDownloadLiveStatusFetch,
-} from './DownloadWorkbench.tsx';
+import { runDownloadLiveStatusFetch } from './DownloadWorkbench.tsx';
 import {
   normalizeDownloadEngineStatusPayload,
+  resolveDownloadEngineBarPresentation,
+  resolveDownloadSummaryError,
   type DownloadManagedEngineSnapshot,
-} from '../lib/pluginWorkbenches.ts';
+} from './download/model.ts';
 
 interface Deferred<T> {
   promise: Promise<T>;
