@@ -6,7 +6,7 @@ import {
   formatRateBps,
 } from './deviceManagerState.ts';
 import { formatDiagnosticsBytes } from './diagnosticsClient.ts';
-import { formatStorageCapacity } from './nvrState.ts';
+import { formatStorageCapacity } from '../../../adapters/nvr/frontend/lib/nvrState.ts';
 import { formatStorageBytes } from './pluginCardState.ts';
 import { resolveDownloadTaskCardModel } from '../workbenches/download/model.ts';
 import { formatBytes as formatMiCloudBytes } from '../workbenches/micloudbackup/types.ts';

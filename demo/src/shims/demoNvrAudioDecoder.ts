@@ -1,4 +1,4 @@
-import type { NvrWsAudioPlayerCallbacks } from '../../../frontend/src/lib/nvrAudioDecoder';
+import type { NvrWsAudioPlayerCallbacks } from '../../../adapters/nvr/frontend/lib/nvrAudioDecoder';
 
 export {
   WS_MSG_AUDIO_FRAME,
@@ -16,7 +16,7 @@ export {
   type ParsedWsEos,
   type ParsedNvrWsAudioMessage,
   type NvrWsAudioPlayerCallbacks,
-} from '../../../frontend/src/lib/nvrAudioDecoder';
+} from '../../../adapters/nvr/frontend/lib/nvrAudioDecoder';
 
 export class NvrWsAudioPlayer {
   private callbacks: NvrWsAudioPlayerCallbacks;
