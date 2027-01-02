@@ -34,7 +34,6 @@ from hub.security import (
     SecurityBoundaryError,
     validate_subfolder_name,
 )
-from shared.plugin_runtime.atomic_io import write_temp_file_bytes
 from paths import (
     RESERVED_HIDDEN_PREFIXES,
     RESERVED_INTERNAL_DIR_NAMES,
@@ -290,15 +289,12 @@ def atomic_write_bytes_file(
     sandbox.ensure_host_dir(parent_logical, validate_new_segments=False)
     owner_ids = sandbox.data_owner_ids()
     staging_dir = _ensure_staging_dir(host_path.parent, owner_ids)
-    tmp_path = write_temp_file_bytes(
-        staging_dir,
-        data,
-        prefix=".xmhub-struct-",
-        suffix=".drive.tmp",
-        mode=0o600,
-        fsync=False,
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-struct-", suffix=".drive.tmp", dir=staging_dir)
+    tmp_path = Path(tmp_name)
     try:
+        with os.fdopen(fd, "wb") as wf:
+            wf.write(data)
+            wf.flush()
         if os.lstat(tmp_path).st_size != len(data):
             raise MiCloudError("STRUCTURED_WRITE_INCOMPLETE", "暂存文件写入长度校验失败，已中止覆盖", 500)
         _apply_mtime(tmp_path, int(mtime_ms or 0))

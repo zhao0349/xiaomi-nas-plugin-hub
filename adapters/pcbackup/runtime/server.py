@@ -6,9 +6,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_vendor = Path(__file__).resolve().parent / "_vendor"
-if _vendor.is_dir() and str(_vendor) not in sys.path:
-    sys.path.insert(0, str(_vendor))
+_resolved = Path(__file__).resolve()
+_candidates = [_resolved.parent / "_vendor"]
+if len(_resolved.parents) > 3:
+    _candidates.append(_resolved.parents[3])
+for candidate in _candidates:
+    if (candidate / "hub" / "services" / "pcbackup_service.py").is_file():
+        if str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+        break
 
 from hub.services.pcbackup_service import run_pcbackup_cli
 

@@ -19,13 +19,19 @@ from typing import Any
 from collections.abc import Callable
 
 from ..security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json, read_private_json
-from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
-from shared.plugin_runtime.transport import NoRedirectHandler as _NoRedirect
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
 
 
 def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _log_utils is None:
+        return
     try:
-        _shared_log_service_event("webdav", level, event, persist=persist, **fields)
+        logger = _log_utils.get_service_logger("webdav")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
     except Exception:
         pass
 
@@ -53,6 +59,11 @@ def _port(value: Any) -> int:
     if type(value) is not int or not 1 <= value <= 65535:
         raise _invalid("端口必须是 1 到 65535 之间的整数。")
     return value
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _request(url: str, *, token: str = "", method: str = "GET", data: dict | None = None) -> bytes:

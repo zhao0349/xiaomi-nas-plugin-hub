@@ -28,10 +28,10 @@ import zlib
 from typing import Any
 from collections.abc import Callable, Iterable
 
-from shared.plugin_runtime.logging_helpers import get_log_utils as _get_log_utils
-from shared.plugin_runtime.transport import NoRedirectHandler as _NoRedirectHandler
-
-_mcb_log_utils = _get_log_utils()
+try:
+    from hub import log_utils as _mcb_log_utils
+except ImportError:  # pragma: no cover - isolated tests
+    _mcb_log_utils = None  # type: ignore[assignment]
 
 MIPUSH_MAGIC = 0xC2FE
 MIPUSH_VERSION = 6
@@ -565,6 +565,11 @@ def parse_gslb_endpoints_payload(data: dict[str, Any]) -> list[tuple[str, int]]:
             seen.add(hp)
             endpoints.append(hp)
     return endpoints
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
 
 
 def resolve_mipush_endpoints(

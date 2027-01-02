@@ -60,31 +60,23 @@ from ..security import (
     atomic_write_private_bytes,
     ensure_private_dir,
     is_forbidden_ssrf_ip,
+    load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
     resolve_data_owner_ids,
+    sigterm_shutdown_context,
     unwrap_ip_addresses,
 )
-from shared.plugin_runtime.atomic_io import atomic_write_bytes as _shared_atomic_write_bytes
-from shared.plugin_runtime.cli_runner import (
-    add_common_plugin_cli_args,
-    normalize_owner_uid,
-    resolve_cli_port,
-    resolve_native_access_and_proxy_token,
-    serve_dual_or_single_http_server,
-)
-from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
+
+try:
+    from .. import log_utils as _dl_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _dl_log_utils = None  # type: ignore[assignment]
 
 
 def _dl_log(provider_id: str, level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
-    _shared_log_service_event(
-        provider_id,
-        level,
-        event,
-        persist=persist,
-        require_persistent_name=True,
-        **fields,
-    )
+    if _dl_log_utils is not None and _dl_log_utils.persistent_log_filename(provider_id):
+        _dl_log_utils.log_event(_dl_log_utils.get_service_logger(provider_id), level, event, persist=persist, **fields)
 
 
 VALID_DOWNLOAD_PROVIDERS = ("qbittorrent", "motrix")
@@ -2634,8 +2626,31 @@ def _atomic_write_json_0600_fsync(path: Path, payload: dict[str, Any]) -> None:
     parent = path.parent
     if parent.is_symlink():
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"目标状态目录为符号链接: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _shared_atomic_write_bytes(path, raw, mode=0o600)
+    tmp_path = parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _parse_masquerade_rule_active(iptables_s_out: str, cidr: str) -> bool:
@@ -8424,13 +8439,22 @@ def run_download_cli(
     argv: list[str] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=f"Xiaomi NAS First-Party {provider_id} Service")
-    raw_na, _ = add_common_plugin_cli_args(
-        parser,
-        default_socket=default_socket,
-        default_state_dir=f"/data/backup/plugins/{provider_id}/state",
-        default_ui_dir=f"/data/plugin/{provider_id}/current/ui",
-        include_dev=True,
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket).strip())
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("STATE_DIR", "").strip() or f"/data/backup/plugins/{provider_id}/state"),
     )
+    parser.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{provider_id}/current/ui"),
+    )
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
     parser.add_argument(
         "--engine-config-dir",
@@ -8447,16 +8471,34 @@ def run_download_cli(
         type=Path,
         default=Path(os.environ.get("DATA_PARTITION_PROBE", "").strip() or "/data"),
     )
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=None)
+    _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
+    parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
-    args.port = resolve_cli_port(parser, args.port, default_port=default_port)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = default_port
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
     args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
-    owner_uid = normalize_owner_uid(args.user_id)
-    admin_users, proxy_token = resolve_native_access_and_proxy_token(
-        args,
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = args.native_access_file if args.native_access_file is not None else (Path(_raw_na) if _raw_na else None)
+    admin_users, proxy_token = load_native_access_and_proxy_token(
+        native_access_file=effective_na,
+        proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
-        raw_native_access_env=raw_na,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     driver = build_default_download_driver(
@@ -8505,43 +8547,90 @@ def run_download_cli(
     )
 
     try:
-        return serve_dual_or_single_http_server(
-            use_unix_socket=not args.dev and bool(args.unix_socket),
-            health_thread_name=f"{provider_id}-health",
-            build_unix_gateway=lambda: DownloadHTTPServer(
-                args.unix_socket,
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token=None,
-                cgi_proxy_token=proxy_token,
-                socket_group=args.socket_group,
-                require_account_header=bool(admin_users is not None),
-                default_dedicated_socket=default_socket,
-            ),
-            build_tcp_health=lambda: DownloadHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
-            ),
-            build_tcp_single=lambda: DownloadHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=args.dev,
-                trusted_proxy=bool(args.dev),
-                proxy_token=None,
-                cgi_proxy_token=None,
-            ),
-        )
+        with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+                unix_srv: DownloadHTTPServer | None = None
+                health_srv: DownloadHTTPServer | None = None
+                health_thread: threading.Thread | None = None
+                health_started = False
+                try:
+                    unix_srv = DownloadHTTPServer(
+                        args.unix_socket,
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        admin_users=admin_users,
+                        dev=False,
+                        trusted_proxy=True,
+                        proxy_token=None,
+                        cgi_proxy_token=proxy_token,
+                        socket_group=args.socket_group,
+                        require_account_header=bool(admin_users is not None),
+                        default_dedicated_socket=default_socket,
+                    )
+                    health_srv = DownloadHTTPServer(
+                        (args.host, args.port),
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        dev=False,
+                        trusted_proxy=False,
+                        health_only=True,
+                    )
+                    health_thread = threading.Thread(
+                        target=health_srv.serve_forever,
+                        name=f"{provider_id}-health",
+                        daemon=True,
+                    )
+                    health_thread.start()
+                    health_started = True
+                    register_active_server(unix_srv)
+                    if not stop_requested.is_set() or dispatched_box[0]:
+                        try:
+                            unix_srv.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                finally:
+                    register_active_server(None)
+                    try:
+                        if unix_srv is not None:
+                            unix_srv.server_close()
+                    finally:
+                        try:
+                            if health_started and health_srv is not None:
+                                health_srv.shutdown()
+                        finally:
+                            try:
+                                if health_started and health_thread is not None:
+                                    health_thread.join(timeout=2.0)
+                            finally:
+                                if health_srv is not None:
+                                    health_srv.server_close()
+                return 0
+
+            srv: DownloadHTTPServer | None = None
+            try:
+                srv = DownloadHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    dev=args.dev,
+                    trusted_proxy=bool(args.dev),
+                    proxy_token=None,
+                    cgi_proxy_token=None,
+                )
+                register_active_server(srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                if srv is not None:
+                    srv.server_close()
+            return 0
     finally:
         backend.close()

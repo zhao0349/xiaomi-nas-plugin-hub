@@ -116,8 +116,6 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/services/dockerctl_service.py",
             "hub/services/pcbackup_service.py",
             "hub/services/nvr_service.py",
-            "shared/plugin_runtime/http_server.py",
-            "shared/plugin_runtime/cli_runner.py",
             "adapters/devicemanager/runtime/server.py",
             "adapters/devicemanager/assets/devicemanager.png",
             "adapters/nvr/assets/nvr.png",
@@ -173,6 +171,58 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
+    def test_adapter_frontend_paths_trigger_frontend_and_ui_smoke_without_new_skips(self) -> None:
+        both_paths = (
+            "adapters/dockerctl/frontend/DockerWorkbench.tsx",
+            "adapters/dockerctl/frontend/styles/docker.css",
+            "adapters/dockerctl/frontend/dockerState.test.ts",
+            "adapters/nvr/frontend/NvrWorkbench.test.tsx",
+            "adapters/115sync/frontend/index.ts",
+            "adapters/pcbackup/frontend/PcBackupWorkbench.tsx",
+        )
+        for path in both_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+
+        # Existing UI_SMOKE_EXCLUDED_DIRS rules stay intact for songloft and micloudbackup.
+        for path in (
+            "adapters/songloft/frontend/SongloftWorkbench.tsx",
+            "adapters/micloudbackup/frontend/MiCloudBackupWorkbench.tsx",
+        ):
+            with self.subTest(excluded_ui_smoke=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        # Windows scope keeps existing pcbackup coverage with no new skip logic.
+        self.assertTrue(needs_windows("adapters/pcbackup/frontend/PcBackupWorkbench.tsx"))
+        self.assertFalse(needs_windows("adapters/dockerctl/frontend/DockerWorkbench.tsx"))
+
+        # Non-adapter-frontend paths must not match.
+        for path in (
+            "adapters/nvr/runtime/frontend/helper.py",
+            "adapters/frontend/App.tsx",
+        ):
+            with self.subTest(non_matching=path):
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/457/merge",
+            docs_only=False,
+            paths=("adapters/dockerctl/frontend/DockerWorkbench.tsx",),
+        )
+        self.assertEqual(
+            scope,
+            {
+                "windows_needed": False,
+                "ui_smoke_needed": True,
+                "frontend_needed": True,
+                "force_full": False,
+            },
+        )
+
     def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
         should_trigger = (
             "companion/pcbackup/app.py",
@@ -182,8 +232,6 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/installer.py",
             "hub/signing.py",
             "hub/security.py",
-            "shared/plugin_runtime/atomic_io.py",
-            "shared/plugin_runtime/transport.py",
             "hub/services/__init__.py",
             "hub/services/pcbackup_service.py",
             "hub/VERSION",

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import sys
 from html.parser import HTMLParser
@@ -17,8 +18,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NamedTuple
 from collections.abc import Mapping
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
-
-from shared.plugin_runtime.transport import UnixHTTPConnection as _SharedUnixHTTPConnection
 
 from .log_utils import HUB_CORE_LOG_FILENAMES, HUB_OWN_LOG_SERVICES, cleanup_service_logs
 from .manifest import (
@@ -473,9 +472,15 @@ location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
     return '\n\n'.join(blocks) + '\n'
 
 
-class UnixConnection(_SharedUnixHTTPConnection):
+class UnixConnection(http.client.HTTPConnection):
     def __init__(self, host: str, timeout: float = 60, socket_path: str = SOCKET):
-        super().__init__(socket_path, timeout=timeout, host=host)
+        super().__init__(host, timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
 
 
 def _norm_uid(value: str | None) -> str:
@@ -1131,10 +1136,8 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             except OSError:
                 pass
     # The payload contains only project sources and the already verified public catalog.
-    for directory in ('hub', 'shared', 'adapters/hub-store', 'adapters/hub-restore'):
+    for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
         source = source_root / directory
-        if directory == 'shared' and not source.is_dir():
-            continue
         dst_dir = runtime / directory
         _mkdir_traversable(dst_dir.parent, 0o755)
         if source.resolve() != dst_dir.resolve():

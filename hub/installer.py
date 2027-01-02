@@ -22,8 +22,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from collections.abc import Callable
 
-from shared.plugin_runtime.atomic_io import atomic_write_bytes as _shared_atomic_write_bytes
-
 from . import log_utils
 from .docker_mount_guard import check_and_correct_docker_mount
 from .manifest import (
@@ -451,13 +449,67 @@ def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -
     """Atomically write a regular file via a same-directory temp file without altering parent perms."""
     if path.is_symlink():
         raise HubError(f"Refusing symlink target path: {path}")
-    _shared_atomic_write_bytes(
-        path,
-        payload,
-        mode=mode,
-        ensure_parent=lambda parent: _mkdir_traversable(parent, 0o755),
-        fsync_dir=True,
+    _mkdir_traversable(path.parent, 0o755)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
     )
+    tmp_path: Path | None = None
+    fd: int | None = None
+    try:
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(str(candidate), flags, mode)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError(f"Failed to create unique temp file for {path}")
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while writing {tmp_path}")
+            written += n
+        os.fsync(fd)
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        os.close(fd)
+        fd = None
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _copy_owned_snapshot(src: Path, dst: Path) -> None:
@@ -1338,14 +1390,6 @@ class HubInstaller:
                 shutil.copytree(
                     web_src,
                     hub_pkg_dst / "web",
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
-            shared_src = HUB_PACKAGE_DIR.parent / "shared"
-            if shared_src.is_dir():
-                shutil.copytree(
-                    shared_src,
-                    hub_release / "shared",
                     dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
                 )

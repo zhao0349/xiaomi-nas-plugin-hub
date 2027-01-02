@@ -11,13 +11,13 @@ import ipaddress
 import re
 import secrets
 import socket
+import ssl
 import time
 from urllib.parse import unquote, urlsplit, urlunsplit
 import uuid
 import xml.etree.ElementTree as ET
 
 from hub.security import SecurityBoundaryError
-from shared.plugin_runtime.transport import open_pinned_http_connection as _open_pinned_http_connection
 from .nvr_engine import _invalid, _resolved_host, _rtsp_port, _split_rtsp, _text
 
 
@@ -514,12 +514,18 @@ def build_http_digest_authorization(
 
 
 def _http_post_pinned(endpoint: dict, payload: bytes, headers: dict[str, str], timeout_sec: float) -> tuple[int, dict[str, str], bytes]:
-    req_headers = {"Host": f"{endpoint['hostname']}:{endpoint['port']}", **headers}
-    # Local LAN cameras almost always use self-signed certificates.
-    conn = _open_pinned_http_connection(
-        endpoint["scheme"], endpoint["ip"], endpoint["port"],
-        server_hostname=endpoint["hostname"], timeout=timeout_sec, verify_tls=False,
-    )
+    host_header = f"{endpoint['hostname']}:{endpoint['port']}"
+    req_headers = {"Host": host_header, **headers}
+    if endpoint["scheme"] == "https":
+        ctx = ssl.create_default_context()
+        # Local LAN cameras almost always use self-signed certificates.
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            endpoint["ip"], endpoint["port"], timeout=timeout_sec, context=ctx
+        )
+    else:
+        conn = http.client.HTTPConnection(endpoint["ip"], endpoint["port"], timeout=timeout_sec)
     try:
         conn.request("POST", endpoint["path"], body=payload, headers=req_headers)
         resp = conn.getresponse()

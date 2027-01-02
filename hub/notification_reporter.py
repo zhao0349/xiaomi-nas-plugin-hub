@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from shared.plugin_runtime.transport import UnixHTTPConnection as _SharedUnixHTTPConnection
-
 DEFAULT_NOTIFICATION_SOCKET = "/run/xiaomi-plugin-hub/notifications.sock"
 ACTIVE_STATUSES = frozenset({"queued", "running"})
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
@@ -41,9 +39,15 @@ def _sanitize_notification_id(raw_id: str) -> str:
     return _ID_CLEAN_RE.sub("_", str(raw_id or "").strip())[:96]
 
 
-class _UnixHTTPConnection(_SharedUnixHTTPConnection):
+class _UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, socket_path: str, timeout: float = DEFAULT_IO_TIMEOUT_SEC) -> None:
-        super().__init__(socket_path, timeout=timeout)
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._socket_path)
 
 
 def _send_http_post(

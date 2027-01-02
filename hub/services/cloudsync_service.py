@@ -62,23 +62,17 @@ from ..security import (
     atomic_write_private_bytes,
     ensure_private_dir,
     is_forbidden_ssrf_ip,
+    load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
+    sigterm_shutdown_context,
     unwrap_ip_addresses,
 )
-from shared.plugin_runtime.cli_runner import (
-    add_common_plugin_cli_args,
-    normalize_owner_uid,
-    resolve_cli_port,
-    resolve_native_access_and_proxy_token,
-    serve_dual_or_single_http_server,
-)
-from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
-from shared.plugin_runtime.transport import (
-    PinnedHTTPHandler as _SharedPinnedHTTPHandler,
-    PinnedHTTPSHandler as _SharedPinnedHTTPSHandler,
-    connect_pinned_addresses as _shared_connect_pinned_addresses,
-)
+
+try:
+    from .. import log_utils as _cs_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _cs_log_utils = None  # type: ignore[assignment]
 
 
 def _cs_log(
@@ -90,15 +84,15 @@ def _cs_log(
     exc_info: Any = False,
     **fields: Any,
 ) -> None:
-    _shared_log_service_event(
-        provider_id,
-        level,
-        event,
-        persist=persist,
-        exc_info=exc_info,
-        require_persistent_name=True,
-        **fields,
-    )
+    if _cs_log_utils is not None and _cs_log_utils.persistent_log_filename(provider_id):
+        _cs_log_utils.log_event(
+            _cs_log_utils.get_service_logger(provider_id),
+            level,
+            event,
+            persist=persist,
+            exc_info=exc_info,
+            **fields,
+        )
 
 
 VALID_PROVIDERS = ("115sync", "aliyundrivesync")
@@ -2539,29 +2533,42 @@ def _connect_pinned_transfer_socket(
             fail_on_dns_error=True,
         )
 
-    return _shared_connect_pinned_addresses(
-        infos,
-        timeout=timeout,
-        source_address=source_address,
-        empty_error=f"No address info returned for {clean_host!r}",
-    )
+    last_err: OSError | None = None
+    for af, socktype, proto, _canonname, sa in infos:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"No address info returned for {clean_host!r}")
 
 
-class _PinnedHTTPHandler(_SharedPinnedHTTPHandler):
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
     def __init__(
         self,
         debuglevel: int = 0,
         *,
         allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
     ) -> None:
+        super().__init__(debuglevel=debuglevel)
         self.allowed_origins = allowed_origins
-        super().__init__(
-            debuglevel=debuglevel,
-            connection_factory=self._make_connection_cls,
-            proxy_error_factory=lambda: CloudProviderError("provider_error", "禁止通过外部 HTTP 代理转发云盘请求"),
-        )
 
-    def _make_connection_cls(self, req: urllib.request.Request) -> type[http.client.HTTPConnection]:
+    def http_open(self, req: urllib.request.Request) -> Any:
+        if getattr(req, "_tunnel_host", None) or (req.selector and not str(req.selector).startswith("/")):
+            raise CloudProviderError("provider_error", "禁止通过外部 HTTP 代理转发云盘请求")
         allowed = self.allowed_origins
         pinned = getattr(req, "_pinned_transfer_addrs", None)
 
@@ -2581,28 +2588,24 @@ class _PinnedHTTPHandler(_SharedPinnedHTTPHandler):
                     )
                 )
 
-        return _PinnedHTTPConn
+        return self.do_open(_PinnedHTTPConn, req)
 
 
-class _PinnedHTTPSHandler(_SharedPinnedHTTPSHandler):
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(
         self,
-        debuglevel: int = 0,
+        debuglevel: int | None = None,
         context: Any = None,
         check_hostname: bool | None = None,
         *,
         allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
     ) -> None:
+        super().__init__(debuglevel=debuglevel, context=context, check_hostname=check_hostname)
         self.allowed_origins = allowed_origins
-        super().__init__(
-            debuglevel=0 if debuglevel is None else debuglevel,
-            context=context,
-            check_hostname=check_hostname,
-            connection_factory=self._make_connection_cls,
-            proxy_error_factory=lambda: CloudProviderError("provider_error", "禁止通过外部 HTTPS 代理隧道转发云盘请求"),
-        )
 
-    def _make_connection_cls(self, req: urllib.request.Request) -> type[http.client.HTTPSConnection]:
+    def https_open(self, req: urllib.request.Request) -> Any:
+        if getattr(req, "_tunnel_host", None) or (req.selector and not str(req.selector).startswith("/")):
+            raise CloudProviderError("provider_error", "禁止通过外部 HTTPS 代理隧道转发云盘请求")
         allowed = self.allowed_origins
         pinned = getattr(req, "_pinned_transfer_addrs", None)
 
@@ -2622,7 +2625,7 @@ class _PinnedHTTPSHandler(_SharedPinnedHTTPSHandler):
                     )
                 )
 
-        return _PinnedHTTPSConn
+        return self.do_open(_PinnedHTTPSConn, req, context=self._context)
 
 
 class _BlockedNonHttpSchemeHandler(
@@ -10821,24 +10824,55 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
 def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, argv: list[str] | None = None) -> int:
     default_ui_slug = "115-sync" if provider_id == "115sync" else "aliyundrive-sync"
     parser = argparse.ArgumentParser(description=f"Xiaomi NAS First-Party {provider_id} Service")
-    raw_na, _ = add_common_plugin_cli_args(
-        parser,
-        default_socket=default_socket,
-        default_state_dir=f"/data/backup/plugins/{provider_id}/state",
-        default_ui_dir=f"/data/plugin/{default_ui_slug}/current/ui",
-        include_install_state=True,
-        include_dev=True,
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket).strip())
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("STATE_DIR", "").strip() or f"/data/backup/plugins/{provider_id}/state"),
     )
+    parser.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{default_ui_slug}/current/ui"),
+    )
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=None)
+    parser.add_argument("--install-state", type=Path)
+    _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
+    parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
-    args.port = resolve_cli_port(parser, args.port, default_port=default_port)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = default_port
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
     args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
-    owner_uid = normalize_owner_uid(args.user_id)
-    admin_users, proxy_token = resolve_native_access_and_proxy_token(
-        args,
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_na) if _raw_na else None)
+    )
+    admin_users, proxy_token = load_native_access_and_proxy_token(
+        native_access_file=effective_na,
+        proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
-        raw_native_access_env=raw_na,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     defer_workers = not args.dev and (args.install_state is not None or _hub_deploy_in_progress())
@@ -10853,47 +10887,94 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     )
 
     try:
-        return serve_dual_or_single_http_server(
-            use_unix_socket=not args.dev and bool(args.unix_socket),
-            health_thread_name=f"{provider_id}-health",
-            build_unix_gateway=lambda: CloudSyncHTTPServer(
-                args.unix_socket,
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token=None,
-                cgi_proxy_token=proxy_token,
-                socket_group=args.socket_group,
-                require_account_header=bool(admin_users is not None),
-                default_dedicated_socket=default_socket,
-                defer_workers=defer_workers,
-                install_state=args.install_state,
-            ),
-            build_tcp_health=lambda: CloudSyncHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
-            ),
-            build_tcp_single=lambda: CloudSyncHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=args.dev,
-                trusted_proxy=bool(args.dev),
-                proxy_token=None,
-                cgi_proxy_token=None,
-                defer_workers=defer_workers,
-                install_state=args.install_state,
-            ),
-        )
+        with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+                unix_srv: CloudSyncHTTPServer | None = None
+                health_srv: CloudSyncHTTPServer | None = None
+                health_thread: threading.Thread | None = None
+                health_started = False
+                try:
+                    unix_srv = CloudSyncHTTPServer(
+                        args.unix_socket,
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        admin_users=admin_users,
+                        dev=False,
+                        trusted_proxy=True,
+                        proxy_token=None,
+                        cgi_proxy_token=proxy_token,
+                        socket_group=args.socket_group,
+                        require_account_header=bool(admin_users is not None),
+                        default_dedicated_socket=default_socket,
+                        defer_workers=defer_workers,
+                        install_state=args.install_state,
+                    )
+                    health_srv = CloudSyncHTTPServer(
+                        (args.host, args.port),
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        dev=False,
+                        trusted_proxy=False,
+                        health_only=True,
+                    )
+                    health_thread = threading.Thread(
+                        target=health_srv.serve_forever,
+                        name=f"{provider_id}-health",
+                        daemon=True,
+                    )
+                    health_thread.start()
+                    health_started = True
+                    register_active_server(unix_srv)
+                    if not stop_requested.is_set() or dispatched_box[0]:
+                        try:
+                            unix_srv.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                finally:
+                    register_active_server(None)
+                    try:
+                        if unix_srv is not None:
+                            unix_srv.server_close()
+                    finally:
+                        try:
+                            if health_started and health_srv is not None:
+                                health_srv.shutdown()
+                        finally:
+                            try:
+                                if health_started and health_thread is not None:
+                                    health_thread.join(timeout=2.0)
+                            finally:
+                                if health_srv is not None:
+                                    health_srv.server_close()
+                return 0
+
+            srv: CloudSyncHTTPServer | None = None
+            try:
+                srv = CloudSyncHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    dev=args.dev,
+                    trusted_proxy=bool(args.dev),
+                    proxy_token=None,
+                    cgi_proxy_token=None,
+                    defer_workers=defer_workers,
+                    install_state=args.install_state,
+                )
+                register_active_server(srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                if srv is not None:
+                    srv.server_close()
+            return 0
     finally:
         backend.close()

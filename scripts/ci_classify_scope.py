@@ -50,7 +50,6 @@ UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
-    "shared/plugin_runtime/",
 )
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(
@@ -115,7 +114,7 @@ def needs_ui_smoke(path: str) -> bool:
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui", "assets"))
+    return _matches_adapter_subdir(path, ("ui", "assets", "frontend"))
 
 
 def needs_frontend(path: str) -> bool:
@@ -125,7 +124,7 @@ def needs_frontend(path: str) -> bool:
         return True
     if path.startswith(FRONTEND_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui",))
+    return _matches_adapter_subdir(path, ("ui", "frontend"))
 
 
 def classify_validation_scope(

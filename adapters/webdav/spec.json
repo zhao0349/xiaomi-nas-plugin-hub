@@ -34,12 +34,7 @@
     "hub/services/webdav_service.py",
     "hub/services/webdav_share.py",
     "hub/services/webdav_remote.py",
-    "hub/services/webdav_cloud.py",
-    "shared/plugin_runtime/atomic_io.py",
-    "shared/plugin_runtime/logging_helpers.py",
-    "shared/plugin_runtime/transport.py",
-    "shared/plugin_runtime/cli_runner.py",
-    "shared/plugin_runtime/http_server.py"
+    "hub/services/webdav_cloud.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-webdav.service",

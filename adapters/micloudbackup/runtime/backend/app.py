@@ -14,16 +14,22 @@ from typing import Any
 from urllib.parse import parse_qs
 from wsgiref.util import FileWrapper
 
-_mcb_vendor = Path(__file__).resolve().parents[1] / "_vendor"
-if _mcb_vendor.is_dir() and str(_mcb_vendor) not in sys.path:
-    sys.path.insert(0, str(_mcb_vendor))
+_mcb_resolved = Path(__file__).resolve()
+_mcb_candidates = [_mcb_resolved.parents[1] / "_vendor"]
+if len(_mcb_resolved.parents) > 4:
+    _mcb_candidates.append(_mcb_resolved.parents[4])
+for _mcb_cand in _mcb_candidates:
+    if (_mcb_cand / "hub" / "security.py").is_file():
+        if str(_mcb_cand) not in sys.path:
+            sys.path.insert(0, str(_mcb_cand))
+        break
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from shared.plugin_runtime.logging_helpers import (
-    configure_service_logger as _shared_configure_service_logger,
-    get_service_logger as _shared_get_service_logger,
-    log_service_event as _shared_log_service_event,
-)
+
+try:
+    from hub import log_utils as _mcb_log_utils
+except ImportError:  # pragma: no cover - isolated unit tests
+    _mcb_log_utils = None  # type: ignore[assignment]
 
 from auth import MiCloudError, log_login_stage
 from hub.services.xiaomi_e2ee import E2eeError
@@ -34,11 +40,14 @@ MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave a little time to emit logs before syste
 
 
 def _mcb_logger() -> logging.Logger | None:
-    return _shared_get_service_logger("micloudbackup")
+    if _mcb_log_utils is None:
+        return None
+    return _mcb_log_utils.get_service_logger("micloudbackup")
 
 
 def _mcb_log(level: int, event: str, *, persist: bool = False, exc_info: Any = False, **fields: Any) -> None:
-    _shared_log_service_event("micloudbackup", level, event, persist=persist, exc_info=exc_info, **fields)
+    if _mcb_log_utils is not None:
+        _mcb_log_utils.log_event(_mcb_logger(), level, event, persist=persist, exc_info=exc_info, **fields)
 
 
 def _read_json_body(environ: dict[str, Any]) -> dict[str, Any]:
@@ -298,7 +307,9 @@ def create_application(svc: MiCloudBackupService):
 
 
 if os.environ.get("XMHUB_PLUGIN_ID") == "micloudbackup":
-    _logger = _shared_configure_service_logger("micloudbackup")
+    _logger = None
+    if _mcb_log_utils is not None:
+        _logger = _mcb_log_utils.configure_service_logger("micloudbackup")
     _pool_mount = Path(os.environ.get("XMHUB_POOL_MOUNT", "/nas/pool0"))
     _require_mount = os.environ.get("XMHUB_REQUIRE_POOL_MOUNT", "1") != "0"
     _sandbox = DataPoolSandbox(

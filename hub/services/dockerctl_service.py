@@ -85,27 +85,23 @@ from ..security import (
     atomic_write_private_json,
     ensure_private_dir,
     is_forbidden_ssrf_ip,
+    load_native_access_and_proxy_token,
     read_private_json,
+    sigterm_shutdown_context,
     unwrap_ip_addresses,
 )
-from shared.plugin_runtime.cli_runner import (
-    add_common_plugin_cli_args,
-    normalize_owner_uid,
-    resolve_cli_port,
-    resolve_native_access_and_proxy_token,
-    serve_dual_or_single_http_server,
-)
-from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
-from shared.plugin_runtime.transport import (
-    PinnedHTTPSConnection as _SharedPinnedHTTPSConnection,
-    connect_pinned_addresses as _shared_connect_pinned_addresses,
-)
+
+try:
+    from .. import log_utils as _dk_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _dk_log_utils = None  # type: ignore[assignment]
 
 HOST_PRIVILEGE_PENDING_TTL_SEC = PENDING_TTL_SEC
 
 
 def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
-    _shared_log_service_event("dockerctl", level, event, persist=persist, **fields)
+    if _dk_log_utils is not None:
+        _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
 def _upgrade_state_name(state: Any) -> str:
@@ -3168,12 +3164,27 @@ def _connect_pinned_compose_socket(
     timeout: float | None,
     source_address: tuple[str, int] | None = None,
 ) -> socket.socket:
-    return _shared_connect_pinned_addresses(
-        pinned_addrs,
-        timeout=timeout,
-        source_address=source_address,
-        empty_error="未找到可连接的已校验地址",
-    )
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in pinned_addrs:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("未找到可连接的已校验地址")
 
 
 def _sha256_regular_file(path: Path, max_bytes: int = MAX_COMPOSE_DOWNLOAD_BYTES) -> str:
@@ -3412,15 +3423,18 @@ def _open_compose_response(
             dns_resolver=dns_resolver,
         )
 
-        conn = _SharedPinnedHTTPSConnection(
-            host,
-            port,
-            timeout=timeout_sec,
-            context=ssl_ctx,
-            pinned_addresses=pinned_addrs,
-            cancelled=cancelled,
-            empty_error="未找到可连接的已校验地址",
-        )
+        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                if cancelled and cancelled():
+                    raise TimeoutError
+                raw_sock = _connect_pinned_compose_socket(
+                    pinned_addrs,
+                    self.timeout,
+                    self.source_address,
+                )
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+        conn = _PinnedHTTPSConnection(host, port, timeout=timeout_sec, context=ssl_ctx)
         try:
             conn.request("GET", req_target, headers=headers)
             with closing(conn.getresponse()) as resp:
@@ -8828,12 +8842,14 @@ def run_dockerctl_cli(
         return _run_host_privilege_cli(raw_argv[1:], euid_getter=_euid_getter)
 
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party Docker Console")
-    raw_na, _ = add_common_plugin_cli_args(
-        parser,
-        default_socket="/run/xiaomi-dockerctl/http.sock",
-        default_state_dir="/data/backup/plugins/dockerctl/state",
-        default_ui_dir="/data/plugin/dockerctl/current/ui",
-        include_dev=True,
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-dockerctl/http.sock").strip())
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("STATE_DIR", "").strip() or "/data/backup/plugins/dockerctl/state"),
     )
     parser.add_argument(
         "--compose-dir",
@@ -8845,17 +8861,46 @@ def run_dockerctl_cli(
         type=Path,
         default=Path(os.environ.get("COMPOSE_BIN_DIR", "").strip() or "/data/plugin/dockerctl/bin"),
     )
+    parser.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/dockerctl/current/ui"),
+    )
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=None)
+    _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
+    parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
-    args.port = resolve_cli_port(parser, args.port, default_port=9302, env_var="PLUG_PORT")
+    if args.port is None:
+        raw_port = os.environ.get("PLUG_PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PLUG_PORT environment value: {raw_port!r}")
+        else:
+            args.port = 9302
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
     args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
-    owner_uid = normalize_owner_uid(args.user_id)
-    admin_users, proxy_token = resolve_native_access_and_proxy_token(
-        args,
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_na) if _raw_na else None)
+    )
+    admin_users, proxy_token = load_native_access_and_proxy_token(
+        native_access_file=effective_na,
+        proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
-        raw_native_access_env=raw_na,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     backend = DockerCtlBackend(
@@ -8870,42 +8915,89 @@ def run_dockerctl_cli(
     )
 
     try:
-        return serve_dual_or_single_http_server(
-            use_unix_socket=not args.dev and bool(args.unix_socket),
-            health_thread_name="dockerctl-health",
-            build_unix_gateway=lambda: DockerCtlHTTPServer(
-                args.unix_socket,
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token=None,
-                cgi_proxy_token=proxy_token,
-                socket_group=args.socket_group,
-                require_account_header=bool(admin_users is not None),
-            ),
-            build_tcp_health=lambda: DockerCtlHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
-            ),
-            build_tcp_single=lambda: DockerCtlHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=args.dev,
-                trusted_proxy=bool(args.dev),
-                proxy_token=None,
-                cgi_proxy_token=None,
-            ),
-        )
+        with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+                unix_srv: DockerCtlHTTPServer | None = None
+                health_srv: DockerCtlHTTPServer | None = None
+                health_thread: threading.Thread | None = None
+                health_started = False
+                try:
+                    unix_srv = DockerCtlHTTPServer(
+                        args.unix_socket,
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        admin_users=admin_users,
+                        dev=False,
+                        trusted_proxy=True,
+                        proxy_token=None,
+                        cgi_proxy_token=proxy_token,
+                        socket_group=args.socket_group,
+                        require_account_header=bool(admin_users is not None),
+                    )
+                    health_srv = DockerCtlHTTPServer(
+                        (args.host, args.port),
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        dev=False,
+                        trusted_proxy=False,
+                        health_only=True,
+                    )
+                    health_thread = threading.Thread(
+                        target=health_srv.serve_forever,
+                        name="dockerctl-health",
+                        daemon=True,
+                    )
+                    health_thread.start()
+                    health_started = True
+                    register_active_server(unix_srv)
+                    if not stop_requested.is_set() or dispatched_box[0]:
+                        try:
+                            unix_srv.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                finally:
+                    register_active_server(None)
+                    try:
+                        if unix_srv is not None:
+                            unix_srv.server_close()
+                    finally:
+                        try:
+                            if health_started and health_srv is not None:
+                                health_srv.shutdown()
+                        finally:
+                            try:
+                                if health_started and health_thread is not None:
+                                    health_thread.join(timeout=2.0)
+                            finally:
+                                if health_srv is not None:
+                                    health_srv.server_close()
+                return 0
+
+            srv: DockerCtlHTTPServer | None = None
+            try:
+                srv = DockerCtlHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    dev=args.dev,
+                    trusted_proxy=bool(args.dev),
+                    proxy_token=None,
+                    cgi_proxy_token=None,
+                )
+                register_active_server(srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                if srv is not None:
+                    srv.server_close()
+            return 0
     finally:
         backend.close()
