@@ -8,6 +8,7 @@ import {
   type NotificationItem,
 } from '../lib/notificationCenter';
 import { CountBadge } from './CountBadge';
+import './NotificationBell.css';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { SrOnly } from './SrOnly';
 import { useNotificationCenter } from './NotificationCenterProvider';

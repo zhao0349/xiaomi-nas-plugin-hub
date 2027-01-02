@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:demo": "tsc -p demo/tsconfig.json --noEmit",
     "test:unit": "node frontend/scripts/run-unit-tests.mjs",
-    "test:demo": "tsx --test demo/tests/demoRuntime.test.ts",
+    "test:demo": "node demo/scripts/run-demo-tests.mjs",
     "build": "tsc --noEmit && vite build",
     "build:bundle": "vite build",
     "build:demo": "node demo/scripts/build-demo.mjs"

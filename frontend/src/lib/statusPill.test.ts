@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { InteractiveChart, type InteractiveChartProps } from '../components/InteractiveChart.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import { StatusPill, type AccessibleTooltipProps, type StatusPillProps } from '../components/StatusPill.tsx';
+import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import {
   formatChartSliderValueText,
   INITIAL_STATUS_PILL_TOOLTIP_STATE,
   isStatusPillTooltipOpen,
   reduceStatusPillTooltipState,
 } from './statusPillState.ts';
-
-const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 interface FakeTimerEntry {
   callback: () => void;
@@ -283,6 +280,28 @@ test('OfficialAppsMonitor renders abnormal app pills as keyboard-focusable discl
   assert.doesNotMatch(html, /\stitle=/);
 });
 
+test('DockerWorkbench renders visible StatusPill badges for protected, hub-managed, and Compose containers without title attributes', () => {
+  const base = {
+    image: 'example/app:1.0.0', state: 'running', statusText: '运行中',
+    ports: '8080/tcp', cpuPercent: 1.2, memoryText: '64 MB', restartPolicy: 'unless-stopped',
+  } as const;
+  const cases = [
+    [{ ...base, id: 'c-sys', name: 'miot_central', protectedSystem: true }, 'docker-miot-protected-badge', '系统核心', 'title="小米 NAS 系统核心容器，禁止停止或删除"'],
+    [{ ...base, id: 'c-hub', name: 'alist_hub', managedByHub: true }, 'docker-managed-badge-alist_hub', '插件托管', 'title="由 Plugin Hub 托管的容器"'],
+    [{ ...base, id: 'c-compose', name: 'jellyfin_app', composeProject: 'media-stack' }, 'docker-compose-badge-jellyfin_app', 'Compose · media-stack', 'title="属于 Compose 编排栈 media-stack"'],
+  ] as const;
+
+  for (const [container, testId, visibleLabel, forbiddenTitle] of cases) {
+    const html = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [container] } }));
+    const badgeMatch = html.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>([^<]+)</button>`));
+    assert.ok(badgeMatch, `DockerWorkbench must render StatusPill button[data-testid="${testId}"]`);
+    assert.equal(badgeMatch[1], visibleLabel);
+    assert.match(badgeMatch[0], /\btype="button"/);
+    assert.doesNotMatch(badgeMatch[0], /\stitle=/);
+    assert.equal(html.includes(forbiddenTitle), false, `DockerWorkbench must not render ${forbiddenTitle}`);
+  }
+});
+
 test('formatChartSliderValueText appends locked indicator only when pinned', () => {
   const unlocked = formatChartSliderValueText({
     position: 4,
@@ -305,37 +324,140 @@ test('formatChartSliderValueText appends locked indicator only when pinned', () 
   assert.equal(locked, '第 4 / 24 点，14:00，CPU 负载 28%，已锁定');
 });
 
-test('InteractiveChart, OfficialAppsMonitor, and DockerWorkbench use StatusPill with zero title-only status indicators', () => {
-  const chartSrc = fs.readFileSync(path.join(SRC_DIR, 'components/InteractiveChart.tsx'), 'utf8');
-  assert.ok(chartSrc.includes('data-testid="chart-locked-ring"'), 'InteractiveChart must render non-color locked ring');
-  assert.ok(chartSrc.includes('testId="chart-popover-lock-badge"'), 'InteractiveChart must render StatusPill lock badge');
-  assert.ok(chartSrc.includes('<span>已锁定</span>'), 'InteractiveChart must render visible 已锁定 text');
-  assert.equal(chartSrc.includes('title="已锁定采样点"'), false, 'InteractiveChart must not use title-only lock dot');
+function findElementInTree(
+  node: React.ReactNode,
+  predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
+): React.ReactElement<Record<string, unknown>> | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElementInTree(child, predicate);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+  if (!React.isValidElement(node)) {
+    return null;
+  }
+  const el = node as React.ReactElement<Record<string, unknown>>;
+  if (predicate(el)) {
+    return el;
+  }
+  return findElementInTree(el.props.children as React.ReactNode, predicate);
+}
 
-  const officialSrc = fs.readFileSync(path.join(SRC_DIR, 'components/OfficialAppsMonitor.tsx'), 'utf8');
-  assert.equal(officialSrc.includes('title='), false, 'OfficialAppsMonitor must not use title attributes');
-  assert.ok(officialSrc.includes('<StatusPill'), 'OfficialAppsMonitor must use shared StatusPill');
+function mountInteractiveChartHarness(props: InteractiveChartProps) {
+  const slots: unknown[] = [];
+  let cursor = 0;
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = internals.H;
+  const ChartRender = (InteractiveChart as unknown as { type: React.FC<InteractiveChartProps> }).type;
+  let currentTree: React.ReactElement | null = null;
 
-  const dockerSrc = fs.readFileSync(path.join(SRC_DIR, 'workbenches/DockerWorkbench.tsx'), 'utf8');
-  assert.equal(
-    dockerSrc.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'),
-    false,
-    'DockerWorkbench must not hide core protection rule in a title attribute',
+  const render = (): React.ReactElement => {
+    cursor = 0;
+    internals.H = {
+      useId: () => ':chart-test:',
+      useRef: <T,>(initial: T) => {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = { current: initial };
+        }
+        return slots[idx] as { current: T };
+      },
+      useState: <T,>(initial: T | (() => T)) => {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+          slots[idx] = typeof next === 'function' ? (next as (prev: T) => T)(slots[idx] as T) : next;
+          render();
+        };
+        return [slots[idx] as T, setState] as const;
+      },
+      useMemo: <T,>(factory: () => T) => {
+        cursor++;
+        return factory();
+      },
+      useCallback: <T,>(fn: T) => {
+        cursor++;
+        return fn;
+      },
+      useEffect: () => {
+        cursor++;
+      },
+    };
+    try {
+      currentTree = ChartRender(props) as React.ReactElement;
+      return currentTree;
+    } finally {
+      internals.H = prevDispatcher;
+    }
+  };
+
+  render();
+
+  return {
+    getHtml: () => renderToStaticMarkup(currentTree!),
+    pressSliderKey: (key: string) => {
+      const slider = findElementInTree(currentTree, (el) => el.props.role === 'slider');
+      assert.ok(slider, 'InteractiveChart must render an accessible role="slider" element');
+      const onKeyDown = slider.props.onKeyDown as ((event: React.KeyboardEvent<HTMLDivElement>) => void) | undefined;
+      assert.equal(typeof onKeyDown, 'function', 'InteractiveChart slider must attach onKeyDown');
+      onKeyDown?.({ key, preventDefault: () => {} } as React.KeyboardEvent<HTMLDivElement>);
+    },
+  };
+}
+
+test('InteractiveChart locked state renders non-color SVG ring, visible 已锁定 StatusPill text, and zero title attributes', () => {
+  const harness = mountInteractiveChartHarness({
+    points: [
+      { at: 1_700_000_000_000, cpuPercent: 18, memoryPercent: 42, storagePercent: 50, storageUsedBytes: 100_000_000_000, maxTempCelsius: 39, networkBps: 1024, diskIoBps: 2048 },
+      { at: 1_700_000_060_000, cpuPercent: 28, memoryPercent: 44, storagePercent: 51, storageUsedBytes: 100_500_000_000, maxTempCelsius: 41, networkBps: 2048, diskIoBps: 4096 },
+      { at: 1_700_000_120_000, cpuPercent: 35, memoryPercent: 45, storagePercent: 52, storageUsedBytes: 101_000_000_000, maxTempCelsius: 42, networkBps: 4096, diskIoBps: 8192 },
+    ],
+    activeMetric: 'cpuPercent',
+    onMetricChange: () => {},
+  });
+
+  const unlockedHtml = harness.getHtml();
+  assert.match(unlockedHtml, /<svg[^>]*id="historySvg"/);
+  assert.doesNotMatch(unlockedHtml, /data-testid="chart-locked-ring"/);
+  assert.doesNotMatch(unlockedHtml, /data-testid="chart-popover-lock-badge"/);
+  assert.doesNotMatch(unlockedHtml, /\stitle=/);
+
+  // Lock a sample point via keyboard ArrowLeft
+  harness.pressSliderKey('ArrowLeft');
+  const lockedHtml = harness.getHtml();
+
+  // 1. Real SVG non-color locked ring (dashed outer circle around the locked point)
+  const lockedRingMatch = lockedHtml.match(/<circle[^>]*data-testid="chart-locked-ring"[^>]*>/);
+  assert.ok(lockedRingMatch, 'InteractiveChart locked state must render SVG circle[data-testid="chart-locked-ring"]');
+  assert.match(lockedRingMatch[0], /\br="9"/, 'locked ring must be a distinct outer ring (r="9")');
+  assert.match(lockedRingMatch[0], /\bfill="none"/, 'locked ring must be unfilled');
+  assert.match(lockedRingMatch[0], /\bstroke-dasharray="3 2"/, 'locked ring must use a non-color dashed stroke pattern');
+
+  // 2. Real DOM visible lock badge text via StatusPill (without title-only indicators)
+  assert.match(lockedHtml, /data-testid="chart-inspection-popover"/);
+  assert.match(
+    lockedHtml,
+    /<span[^>]*data-testid="chart-popover-lock-badge"[^>]*>[\s\S]*?<span>已锁定<\/span>[\s\S]*?<\/span>/,
+    'InteractiveChart locked popover must render visible 已锁定 text inside StatusPill lock badge',
   );
-  assert.equal(
-    dockerSrc.includes('title="由 Plugin Hub 托管的容器"'),
-    false,
-    'DockerWorkbench must not hide hub-managed description in a title attribute',
-  );
-  assert.equal(
-    dockerSrc.includes('title={`属于 Compose 编排栈 ${container.composeProject}`}'),
-    false,
-    'DockerWorkbench must not hide Compose stack description in a title attribute',
-  );
-  assert.ok(
-    dockerSrc.includes('testId="docker-miot-protected-badge"'),
-    'DockerWorkbench must migrate protected badge to StatusPill',
-  );
+  assert.match(lockedHtml, /aria-valuetext="[^"]*已锁定"/, 'slider aria-valuetext must announce locked state');
+  assert.doesNotMatch(lockedHtml, /\stitle=/, 'InteractiveChart locked state must not use title-only lock tooltips');
+
+  // 3. Escape unlocks and removes both SVG ring and DOM lock badge
+  harness.pressSliderKey('Escape');
+  const afterEscapeHtml = harness.getHtml();
+  assert.doesNotMatch(afterEscapeHtml, /data-testid="chart-locked-ring"/);
+  assert.doesNotMatch(afterEscapeHtml, /data-testid="chart-popover-lock-badge"/);
 });
 
 test('StatusPill preserves pending pointerLeave timer when Tab blurs within 150ms of hover leave', () => {

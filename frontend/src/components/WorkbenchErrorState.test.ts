@@ -11,12 +11,13 @@ import {
   DeviceManagerApp,
   resolveDeviceManagerSummaryValue,
 } from '../DeviceManagerApp.tsx';
+import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import {
-  DownloadWorkbench,
+  normalizeDownloadEngineStatusPayload,
   resolveDownloadEngineBarPresentation,
   resolveDownloadEngineHeaderText,
   resolveDownloadSummaryError,
-} from '../workbenches/DownloadWorkbench.tsx';
+} from '../workbenches/download/model.ts';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import {
   applyMiCloudReadFailure,
@@ -27,7 +28,6 @@ import {
   resolveMiCloudRetryScope,
 } from '../workbenches/micloudbackup/types.ts';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
-import { normalizeDownloadEngineStatusPayload } from '../lib/pluginWorkbenches.ts';
 
 function withProviders(node: React.ReactElement): string {
   return renderToStaticMarkup(
@@ -110,10 +110,10 @@ describe('WorkbenchErrorState', () => {
       }),
     );
     assert.equal((html.match(/role="alert"/g) ?? []).length, 1);
-    assert.match(html, /mcb-load-error-icon/);
+    assert.match(html, /hg-workbench-error-icon/);
     assert.match(html, /无法读取小米云备份状态/);
     assert.match(html, /未能连接到备份服务，现有账号与任务配置未受影响/);
-    assert.match(html, /<p role="alert" class="hg-modal-danger-box mcb-load-error-alert" data-testid="mcb-load-error-message">Synthetic 503 error<\/p>/);
+    assert.match(html, /<p role="alert" class="hg-modal-danger-box hg-workbench-error-alert" data-testid="mcb-load-error-message">Synthetic 503 error<\/p>/);
     assert.match(html, /重新读取/);
   });
 });

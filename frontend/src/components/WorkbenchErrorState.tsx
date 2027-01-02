@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import './WorkbenchErrorState.css';
 
 export type WorkbenchLoadStatus = 'loading' | 'error' | 'ready';
 
@@ -79,15 +80,15 @@ export function WorkbenchErrorState({
           data-testid={testId}
         >
           {icon ? (
-            <div className="mcb-load-error-icon" aria-hidden="true">
+            <div className="hg-workbench-error-icon" aria-hidden="true">
               {icon}
             </div>
           ) : null}
           {title ? <h2>{title}</h2> : null}
-          {description ? <p className="mcb-load-error-desc">{description}</p> : null}
+          {description ? <p className="hg-workbench-error-desc">{description}</p> : null}
           <p
             role="alert"
-            className="hg-modal-danger-box mcb-load-error-alert"
+            className="hg-modal-danger-box hg-workbench-error-alert"
             data-testid={messageTestId}
           >
             {message}

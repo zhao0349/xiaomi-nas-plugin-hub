@@ -5,14 +5,18 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import http.server
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
+import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -456,6 +460,127 @@ class FrontendBuildGateTest(unittest.TestCase):
             + "\n".join(violations),
         )
 
+    def test_plugin_css_isolation_and_minification(self) -> None:
+        """Plugin-specific and Hub-Store-only CSS must not leak across bundles, and emitted CSS must be minified."""
+        all_plugin_ids = ("devicemanager", *STANDALONE_WORKBENCH_PLUGIN_IDS)
+        bundle_css: dict[str, str] = {
+            "hub": (REPO_ROOT / "hub" / "web" / "styles.css").read_text(encoding="utf-8"),
+        }
+        for pid in all_plugin_ids:
+            bundle_css[pid] = (REPO_ROOT / "adapters" / pid / "ui" / "styles.css").read_text(encoding="utf-8")
+
+        # Every emitted styles.css must be minified and free of micro-app-breaking comma pseudo-selectors.
+        for owner, css in bundle_css.items():
+            with self.subTest(bundle=owner):
+                self.assertEqual(
+                    _comma_pseudo_lines(css),
+                    [],
+                    f"Emitted styles.css for {owner} contains comma-separated functional pseudo-classes",
+                )
+                self.assertNotIn("/* ===", css, f"Emitted styles.css for {owner} appears unminified")
+                non_empty_lines = [line for line in css.splitlines() if line.strip()]
+                self.assertLessEqual(
+                    len(non_empty_lines),
+                    20,
+                    f"Emitted styles.css for {owner} has {len(non_empty_lines)} lines; expected minified CSS",
+                )
+
+        self.assertRegex(
+            bundle_css["devicemanager"],
+            r"@media\s*\(\s*max-width:\s*768px\s*\)",
+            "Expected adapters/devicemanager/ui/styles.css to retain the 768px responsive breakpoint",
+        )
+        for marker in (".hg-progress-track-ups-countdown", ".hg-progress-tone-danger-countdown", ".hg-progress-text-danger-countdown"):
+            self.assertIn(marker, bundle_css["devicemanager"], f"Missing UPS countdown class {marker!r} in devicemanager styles.css")
+        for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
+            self.assertIn(".plugin-workbench-mount", bundle_css[pid], f"Missing .plugin-workbench-mount in {pid} styles.css")
+            self.assertIn(".m5c-workbench-mount", bundle_css[pid], f"Missing .m5c-workbench-mount in {pid} styles.css")
+
+        # Shared error/empty state panel styles (.hg-state-panel) are rendered by shared
+        # WorkbenchErrorState.tsx (variant="panel") and must exist in hub AND all 11 standalone plugins.
+        reduced_transparency_re = re.compile(r"@media\s*\(\s*prefers-reduced-transparency:\s*reduce\s*\)\s*\{")
+        for owner, css in bundle_css.items():
+            with self.subTest(shared_state_panel_bundle=owner):
+                self.assertIn(".hg-state-panel{", css, f"Missing base .hg-state-panel rule in {owner} styles.css")
+                self.assertIn(
+                    ":root.no-backdrop-blur .hg-state-panel",
+                    css,
+                    f"Missing Document .no-backdrop-blur .hg-state-panel fallback in {owner} styles.css",
+                )
+                self.assertRegex(
+                    css,
+                    r':root\[data-glass-capability="?fallback"?\]\s+\.hg-state-panel\b',
+                    f"Missing Document data-glass-capability fallback for .hg-state-panel in {owner} styles.css",
+                )
+                self.assertIn(
+                    ":host-context(.no-backdrop-blur) .hg-state-panel",
+                    css,
+                    f"Missing ShadowRoot .no-backdrop-blur .hg-state-panel fallback in {owner} styles.css",
+                )
+                self.assertRegex(
+                    css,
+                    r':host-context\(\[data-glass-capability="?fallback"?\]\)\s+\.hg-state-panel\b',
+                    f"Missing ShadowRoot data-glass-capability fallback for .hg-state-panel in {owner} styles.css",
+                )
+                # Extract every @media (prefers-reduced-transparency: reduce) { ... } block body.
+                rt_bodies: list[str] = []
+                for m in reduced_transparency_re.finditer(css):
+                    depth, idx = 1, m.end()
+                    while idx < len(css) and depth > 0:
+                        if css[idx] == "{":
+                            depth += 1
+                        elif css[idx] == "}":
+                            depth -= 1
+                        idx += 1
+                    rt_bodies.append(css[m.end() : idx - 1])
+                self.assertTrue(
+                    any(".hg-state-panel" in body for body in rt_bodies),
+                    f"Missing prefers-reduced-transparency .hg-state-panel rule in {owner} styles.css",
+                )
+
+        # Prefix / marker ownership: each marker must exist in its owning bundle(s) and nowhere else.
+        ownership_rules: tuple[tuple[set[str], tuple[str, ...]], ...] = (
+            ({"dockerctl"}, (".hg-docker-", ".hg-docker-container-row", ".hg-docker-topology-card")),
+            ({"qbittorrent", "motrix"}, (".hg-dl-", ".hg-dl-task-card", ".hg-dl-status-badge")),
+            ({"nvr"}, (".hg-nvr-", ".hg-nvr-live-root", ".hg-nvr-playback-root")),
+            (
+                {"devicemanager"},
+                (
+                    ".hg-dm-drives-grid",
+                    ".hg-dm-sensor-columns",
+                    ".hg-dm-freshness-tag",
+                    ".hg-ups-panel",
+                    ".hg-chart-shell",
+                ),
+            ),
+            (
+                {"hub"},
+                (
+                    ".hg-plugin-grid",
+                    ".hg-plugin-card",
+                    ".hg-storage-accordion",
+                    ".managed-plugin-host",
+                    ".hg-official-",
+                    ".hg-coexistence-",
+                ),
+            ),
+        )
+        for allowed_owners, markers in ownership_rules:
+            for owner, css in bundle_css.items():
+                for marker in markers:
+                    if owner in allowed_owners:
+                        self.assertIn(
+                            marker,
+                            css,
+                            f"Expected owning bundle {owner} styles.css to include {marker!r}",
+                        )
+                    else:
+                        self.assertNotIn(
+                            marker,
+                            css,
+                            f"Foreign CSS marker {marker!r} leaked into {owner} styles.css",
+                        )
+
     def test_css_gate_distinguishes_nested_lists_from_chained_selectors(self) -> None:
         self.assertEqual(_comma_pseudo_lines(".a:not(\n :disabled,\n [aria-disabled]) {}"), [1])
         self.assertEqual(_comma_pseudo_lines(".a:has(:not(:disabled), .b) {}"), [1])
@@ -636,6 +761,151 @@ class FrontendBuildGateTest(unittest.TestCase):
             with self.subTest(screen=screen, error=expected_error):
                 errors = validate_expected_inner_checks([{"name": screen, "audit": {"innerChecks": probes}}])
                 self.assertTrue(any(e.startswith(f"{screen}: {expected_error}") for e in errors), errors)
+
+    def test_standalone_state_panel_css_dom_regression(self) -> None:
+        """Verify generated standalone styles.css styles .hg-state-panel and UPS countdown ProgressBar in Document/ShadowRoot."""
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Chromium standalone CSS DOM regression")
+        from scripts.check_picker_interactions import _terminate_process
+        from scripts.chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
+
+        standalone_css = (REPO_ROOT / "adapters" / "micloudbackup" / "ui" / "styles.css").read_bytes()
+        dm_css = (REPO_ROOT / "adapters" / "devicemanager" / "ui" / "styles.css").read_bytes()
+        self.assertNotIn(b".hg-plugin-card", standalone_css)
+        countdown_markup = (
+            "<div class='hg-progress-wrap'><div class='hg-progress-meta'>"
+            "<span class='hg-progress-value hg-progress-text-danger-countdown'>00:45</span></div>"
+            "<div class='hg-progress-track hg-progress-track-ups-countdown'>"
+            "<div class='hg-progress-fill hg-progress-tone-danger-countdown' style='width:50%'></div></div></div>"
+        )
+        fixture_html = (
+            "<!doctype html><html lang='zh-CN' data-theme='light'><head><meta charset='utf-8'>"
+            "<link rel='stylesheet' href='/styles.css'></head><body>"
+            "<section id='docPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>"
+            f"<div id='docCountdown'>{countdown_markup}</div>"
+            "<div id='shadowHost' data-theme='light'></div><div id='dmShadowHost' data-theme='light'></div>"
+            "<script>"
+            "const mk=(id,href,html)=>{const h=document.getElementById(id),sr=h.attachShadow({mode:'open'});"
+            "const l=document.createElement('link');l.rel='stylesheet';l.href=href;"
+            "const ready=new Promise((res,rej)=>{l.onload=()=>res(true);l.onerror=()=>rej(new Error('css load failed'));});"
+            "const w=document.createElement('div');w.innerHTML=html;sr.append(l,...w.childNodes);return ready;};"
+            "window.__shadowReady=Promise.all(["
+            "mk('shadowHost','/styles.css',`<section id='shadowPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>`),"
+            f"mk('dmShadowHost','/dm-styles.css',`<div id='shadowCountdown'>{countdown_markup}</div>`)]);"
+            "</script></body></html>"
+        ).encode("utf-8")
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                routes = {"/styles.css": (standalone_css, "text/css; charset=utf-8"), "/dm-styles.css": (dm_css, "text/css; charset=utf-8")}
+                body, ctype = routes.get(self.path, (fixture_html, "text/html; charset=utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with ExitStack() as stack:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            prof = stack.enter_context(chrome_profile_dir(prefix="state-panel-css-"))
+            proc = subprocess.Popen(
+                [
+                    find_chromium_binary(), "--headless=new", "--remote-debugging-port=0",
+                    "--remote-allow-origins=*", f"--user-data-dir={prof}", "--no-first-run",
+                    "--no-default-browser-check", "--disable-gpu", "--no-sandbox", "about:blank",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            stack.callback(_terminate_process, proc)
+            port_file, deadline, ws_url = prof / "DevToolsActivePort", time.time() + 30.0, ""
+            while time.time() < deadline and proc.poll() is None and not ws_url:
+                if port_file.is_file():
+                    lines = port_file.read_text(encoding="utf-8").splitlines()
+                    if lines and lines[0].strip().isdigit():
+                        try:
+                            with no_proxy.open(f"http://127.0.0.1:{lines[0].strip()}/json/list", timeout=2.0) as resp:
+                                targets = [t for t in json.loads(resp.read().decode("utf-8")) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                                if targets:
+                                    ws_url = str(targets[0]["webSocketDebuggerUrl"])
+                        except Exception:
+                            pass
+                if not ws_url:
+                    time.sleep(0.05)
+            self.assertTrue(ws_url, "Timed out waiting for headless Chromium CDP target")
+            cdp = CDPClient(ws_url)
+            stack.callback(cdp.close)
+            for method, params in (("Page.enable", None), ("Runtime.enable", None), ("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})):
+                cdp.call(method, params)
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not cdp.eval_js("document.readyState === 'complete' && !!document.getElementById('dmShadowHost')?.shadowRoot?.getElementById('shadowCountdown')"):
+                time.sleep(0.05)
+            cdp.eval_js("window.__shadowReady")
+
+            read_styles_js = """(() => {
+              const probe = (root, expr) => { const el = document.createElement('div'); el.style.background = expr; root.appendChild(el); const bg = getComputedStyle(el).backgroundColor; el.remove(); return bg; };
+              const sr = document.getElementById('shadowHost').shadowRoot, dmSr = document.getElementById('dmShadowHost').shadowRoot;
+              const snap = (el, root) => { const cs = getComputedStyle(el); return { padding: cs.padding, borderRadius: cs.borderRadius, borderTopWidth: cs.borderTopWidth, textAlign: cs.textAlign, backgroundColor: cs.backgroundColor, color: cs.color, backdropFilter: cs.backdropFilter, glass1: probe(root, 'var(--surface-glass-1)'), glass1Fallback: probe(root, 'var(--surface-glass-1-fallback)'), textSecondary: probe(root, 'var(--text-secondary)') }; };
+              const snapCd = (wrap, root) => ({ trackHeight: getComputedStyle(wrap.querySelector('.hg-progress-track-ups-countdown')).height, fillBgImage: getComputedStyle(wrap.querySelector('.hg-progress-tone-danger-countdown')).backgroundImage, textColor: getComputedStyle(wrap.querySelector('.hg-progress-text-danger-countdown')).color, dangerText: probe(root, 'var(--status-danger-text)') });
+              return { doc: snap(document.getElementById('docPanel'), document.body), shadow: snap(sr.getElementById('shadowPanel'), sr), docCd: snapCd(document.getElementById('docCountdown'), document.body), dmShadowCd: snapCd(dmSr.getElementById('shadowCountdown'), dmSr) };
+            })()"""
+
+            for theme in ("light", "dark"):
+                cdp.call("Emulation.setEmulatedMedia", {"features": []})
+                cdp.eval_js(
+                    f"document.documentElement.dataset.theme={json.dumps(theme)};"
+                    f"document.getElementById('shadowHost').dataset.theme={json.dumps(theme)};"
+                    f"document.getElementById('dmShadowHost').dataset.theme={json.dumps(theme)};"
+                    "document.documentElement.classList.remove('no-backdrop-blur');"
+                    "document.documentElement.removeAttribute('data-glass-capability');"
+                )
+                base = cdp.eval_js(read_styles_js)
+                for surface in ("doc", "shadow"):
+                    s = base[surface]
+                    self.assertEqual((s["padding"], s["borderRadius"], s["borderTopWidth"], s["textAlign"]), ("36px 24px", "18px", "1px", "center"), (theme, surface, s))
+                    self.assertEqual((s["color"], s["backgroundColor"]), (s["textSecondary"], s["glass1"]), (theme, surface, s))
+                    self.assertNotEqual(s["glass1"], s["glass1Fallback"], (theme, surface, s))
+                for cd_surface in ("docCd", "dmShadowCd"):
+                    cd = base[cd_surface]
+                    self.assertEqual(cd["trackHeight"], "10px", (theme, cd_surface, cd))
+                    self.assertTrue(cd["fillBgImage"].startswith("linear-gradient("), (theme, cd_surface, cd))
+                    self.assertEqual(cd["textColor"], cd["dangerText"], (theme, cd_surface, cd))
+
+                # 1) .no-backdrop-blur fallback, 2) data-glass-capability="fallback", 3) prefers-reduced-transparency: reduce
+                for mode, setup_js, features in (
+                    ("no-backdrop-blur", "document.documentElement.classList.add('no-backdrop-blur');", []),
+                    ("glass-capability-fallback", "document.documentElement.classList.remove('no-backdrop-blur');document.documentElement.setAttribute('data-glass-capability','fallback');", []),
+                    ("reduced-transparency", "document.documentElement.removeAttribute('data-glass-capability');", [{"name": "prefers-reduced-transparency", "value": "reduce"}]),
+                ):
+                    cdp.eval_js(setup_js)
+                    cdp.call("Emulation.setEmulatedMedia", {"features": features})
+                    res = cdp.eval_js(read_styles_js)
+                    for surface in ("doc", "shadow"):
+                        self.assertEqual((res[surface]["backgroundColor"], res[surface]["backdropFilter"]), (res[surface]["glass1Fallback"], "none"), (theme, mode, surface, res[surface]))
+
+    def test_ignore_css_loader_node22_minor_fallback(self) -> None:
+        loader_path = REPO_ROOT / "frontend" / "scripts" / "ignore-css-loader.mjs"
+        src = loader_path.read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"import\s*\{[^}]*\bregisterHooks\b[^}]*\}\s*from\s*['\"]node:module['\"]")
+        script = (
+            "import * as m from 'node:module'; import assert from 'node:assert/strict';"
+            "import { installIgnoreCssLoader } from './frontend/scripts/ignore-css-loader.mjs';"
+            "let regUrl = null; const req1 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req1, registerHooks: undefined, register: (u) => { regUrl = u; } }), 'register');"
+            "assert.equal(typeof req1.extensions['.css'], 'function'); assert.ok(regUrl?.startsWith('data:text/javascript;base64,'));"
+            "const req2 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req2, registerHooks: undefined, register: undefined }), 'requireExtensions');"
+            "m.register(regUrl); const css = await import('./frontend/src/components/ToastBanner.css');"
+            "assert.deepEqual(css.default, {});"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

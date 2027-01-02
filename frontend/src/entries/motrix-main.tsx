@@ -1,5 +1,6 @@
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench';
 import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import '../workbenches/DownloadWorkbench.css';
 
 mountStandaloneWorkbench(
   {
