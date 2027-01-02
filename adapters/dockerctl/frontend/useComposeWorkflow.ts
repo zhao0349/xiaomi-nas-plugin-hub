@@ -4,9 +4,7 @@ import {
   extractActiveOperationFromPayload,
   type OperationSnapshot,
 } from '../../../frontend/src/lib/operationState';
-import {
-  parseHostPrivilegeConfirmPayload,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+import { parseHostPrivilegeConfirmPayload } from './hostPrivilegeModel';
 import {
   formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,

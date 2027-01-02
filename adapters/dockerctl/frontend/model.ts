@@ -6,7 +6,7 @@ import {
   type DockerComposeDigestTrustSource,
   type DockerHostPrivilegeFinding,
   type DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from './hostPrivilegeModel';
 import {
   normalizeDockerNetworksPayload,
   normalizeDockerVolumesPayload,

@@ -7,10 +7,8 @@ import {
   type DockerImageItem,
   type DockerImageSortOrder,
 } from '../../../adapters/dockerctl/frontend/model';
-import {
-  buildHostPrivilegeChallengeTriplet,
-  type DockerHostPrivilegeStatus,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/hostPrivilegeChallenge';
+import type { DockerHostPrivilegeStatus } from '../../../adapters/dockerctl/frontend/hostPrivilegeModel';
 import type {
   DockerNetworkItem,
   DockerVolumeItem,

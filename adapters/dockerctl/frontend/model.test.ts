@@ -38,12 +38,14 @@ import {
   computeChallengeRemainingSec,
   computeHostPrivilegePendingDeadlineMs,
   computeHostPrivilegePendingRemainingSec,
+  normalizeDockerHostPrivilegeChallenge,
+} from '../../../frontend/src/lib/hostPrivilegeChallenge.ts';
+import {
   isHostPrivilegeChallengeInvalidatedError,
   needsNewComposeDigestConfirmation,
-  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   parseHostPrivilegeConfirmPayload,
-} from '../../../frontend/src/lib/pluginWorkbenches.ts';
+} from './hostPrivilegeModel.ts';
 import { computeScrollTargetTop } from '../../../frontend/src/lib/pickerState.ts';
 import { HostPrivilegeModals } from './HostPrivilegeModals.tsx';
 import { DockerWorkbench } from './DockerWorkbench.tsx';
