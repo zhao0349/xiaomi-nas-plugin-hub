@@ -43,8 +43,12 @@
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
    - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；根目录 `eslint.config.mjs` 通过 ESLint 9 与 `eslint-plugin-react-hooks` 覆盖 `frontend/src`、`adapters/*/frontend`、`demo/src`、`demo/tests`、`vite.config.mts` 及构建/测试脚本（同时保持 `adapters/*/ui` 构建产物排除），本地运行 `npm run lint`（`eslint . --max-warnings=0`）即可复现 CI 静态检查。
-   - `tsconfig.json`、`frontend/scripts/run-unit-tests.mjs` 与 `frontend/scripts/check-prohibited-aria-labels.mjs` 同步覆盖 `frontend/src` 与插件就近前端源根 `adapters/*/frontend`；`demo/` 仍由 `npm run test:demo` 与 `demo/tsconfig.json` 独立校验，现有生产构建入口与产物路径保持不变。
-   - `tests/test_frontend_build_gate.py` 会依次执行 `npm run lint`、`npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
+   - `tsconfig.json`、`frontend/scripts/run-unit-tests.mjs` 与 `frontend/scripts/check-prohibited-aria-labels.mjs` 同步覆盖 `frontend/src` 与插件就近前端源根 `adapters/*/frontend`；`demo/` 仍由 `npm run test:demo` 与 `demo/tsconfig.json` 独立校验。
+   - **前端入口、产物与资源指纹统一合同（`vite.config.mts`）**：
+     - Hub 市场入口固定为 `frontend/src/main.tsx`，产出 `hub/web/assets/hub-store.js`、`hub/web/styles.css`（共享底座样式 + Hub 专用样式）与 `hub/web/assets/react.LICENSE.txt`，并对 `hub/web/index.html`（`theme-init.js`、`navigation.js`、`app.js`、`assets/hub-store.js`、`styles.css`、`icon.png`）与 `hub/web/webapp-shell.html`（`theme-init.js`、`styles.css`、`webapp-shell.css`、`webapp-shell.js`）写入 `?v=<sha256[:16]>` 资源指纹。
+     - 11 款插件现行入口位于 `frontend/src/devicemanager-main.tsx` 及 `frontend/src/entries/<id>-main.tsx`，独立产出 `adapters/<id>/ui/assets/<id>.js`、按需代码拆分块 `adapters/<id>/ui/assets/chunks/*.js`、`styles.css`（仅共享底座 + 该插件自身导入样式）、`theme-init.js`、品牌图标（`icon.svg` 或 `motrix` 的 `icon.png`）与 `assets/react.LICENSE.txt`，并同步更新 `adapters/<id>/ui/index.html` 中的 `?v=<sha256[:16]>` 资源指纹。
+     - 后续插件前端按阶段迁入 `adapters/<id>/frontend/` 时，构建入口统一迁至 `adapters/<id>/frontend/main.tsx` 并在同一次变更中移除旧 `frontend/src/...` 入口（双入口并存会触发构建失败），`adapters/<id>/ui/` 的产物布局、独立性与 HTML 资源指纹合同保持不变。
+   - `tests/test_frontend_build_gate.py` 会依次执行 `npm run lint`、`npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致；`tests/test_frontend_entry_contract.py` 通过小型合成源根持续验收 `adapters/<id>/frontend/main.tsx` 的构建产物、资源指纹及在线/离线 Demo 合同。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
    - 设备管家 `2s` 实时快照（`/api/live`）与 `15s` 详情轮询（`/api/details`）分别维护递增请求序号（Request Sequence ID），只丢弃各通道内已被新请求超越的旧回包，不用易受 NTP 校时回拨影响的墙上时钟（`sampledAtMs`）做丢包依据。
@@ -63,7 +67,7 @@
 
 在线演示站与离线单文件体验包（`demo/`）定位于实时更新、长期维护（由 [`.github/workflows/deploy-demo-pages.yml`](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段校验并在合入 `main` 后自动发布）。虽然大多数常规组件与内联逻辑修改会自动带入演示站，但涉及到样式入口、静态资源、接口契约与外链跳转的深层改动无法仅靠自动构建闭环。凡涉及 `frontend/` 或前端所消费接口契约的 PR，合并前须在同一次 PR 内完成以下同步复查，避免长期积压后再集中补修：
 
-1. **新增样式表与静态资源**：新增独立 `.css`（尤其仅由插件市场引入的样式文件）须同步在 `demo/src/main.tsx` 导入；新增图标或静态图片须同步核对 `demo/src/shims/demoAssets.ts` 与 `resolveDemoImageDataUrl` 映射，确认在线站与离线单文件包均无样式丢失或裂图。
+1. **新增样式表与静态资源**：新增独立 `.css`（尤其仅由插件市场引入的样式文件）须同步在 `demo/src/main.tsx` 导入；新增图标或静态图片须同步核对 `demo/src/shims/demoAssets.ts` 与 `resolveDemoImageDataUrl` 映射，确认在线站（`demo/dist/site/`）与离线单文件包（`demo/dist/offline/index.html` 及 `xiaomi-nas-plugin-hub-demo-offline.zip`）均无样式丢失或裂图。后续插件前端迁至 `adapters/<id>/frontend/` 后，同步更新 `demo/src/DemoApp.tsx` 与 `demo/src/main.tsx` 的导入路径即可；`demo/scripts/build-demo.mjs` 已对 `frontend/src`、`adapters/*/frontend` 与 `demo/` 统一生效 `navigation` / `webApps` / `nvrPlayer` / `nvrAudioDecoder` 与 `*.svg?inline` shim。
 2. **接口契约、字段与元数据**：前端新增或变更的 API 路由、返回字段、错误状态、版本号与原生入口键（`xmhub<id>`），须同步更新 `demo/src/mocks/` 中对应的内存 Mock，并补充或更新 `demo/tests/demoRuntime.test.ts` 的回归校验。
 3. **外链、下载与新窗口跳转**：新增或改动的 `<a href>`、文件下载、`window.open`、自定义 URI 协议或局域网端口跳转，须逐项确认在 GitHub Pages 在线站与本地 `file://` 离线体验包中的可达性——公开可达资源（如仓库地址、真实已发布附件、`data:` / `blob:` 导出）保持直达；依赖真实 NAS 本地端口、容器服务、宿主机协议或模拟账号的入口须在 `demo/src/runtime/installDemoRuntime.ts` 中合理拦截，提供清晰说明或站内模拟预览，避免 404 与超时死链。
 4. **隔离底线与本地验证**：演示逻辑、Mock 数据与提示文案须严格留在 `demo/` 内，严禁引入正式产物（`hub/web/`、`adapters/*/ui/`）。命中上述任意一项时，合并前运行 `npm run lint && npm run typecheck:demo && npm run build:demo && npm run test:demo`，并在浏览器中核验受影响的在线与离线交互。
