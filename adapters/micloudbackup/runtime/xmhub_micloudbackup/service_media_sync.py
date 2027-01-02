@@ -59,18 +59,12 @@ from xmhub_micloudbackup.structured_io import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     MAX_ITEM_ATTEMPTS,
     _compute_progress_percent,
+    _svc,
     _task_root_paths,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceMediaSyncMixin:

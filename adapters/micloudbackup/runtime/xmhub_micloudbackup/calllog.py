@@ -9,11 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-import time
 import urllib.parse
 from typing import Any
 
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError, unwrap_api_payload
+from shared.plugin_families.xiaomi_account.common import _millis
 from shared.plugin_families.xiaomi_account.e2ee import decrypt_e2ee_text
 from xmhub_micloudbackup.gallery import TaskCancelledError
 from xmhub_micloudbackup.structured_io import (
@@ -34,10 +34,6 @@ CALL_TYPE_LABELS: dict[str, str] = {
     "blocked": "拦截",
     "voicemail": "语音信箱",
 }
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
 
 
 def list_calllogs(

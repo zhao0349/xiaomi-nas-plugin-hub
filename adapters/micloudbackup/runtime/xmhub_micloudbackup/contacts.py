@@ -18,12 +18,12 @@ import quopri
 import re
 import stat as _stat
 import threading
-import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
+from shared.plugin_families.xiaomi_account.common import _millis
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from xmhub_micloudbackup.gallery import ItemDeletedOnCloudError, TaskCancelledError
 from hub.security import DataPoolSandbox
@@ -38,10 +38,6 @@ from xmhub_micloudbackup.structured_io import (
 )
 
 _SNAPSHOT_NAME_RE = re.compile(r"^contacts_(\d{8}_\d{6})(?:_(\d+))?\.(vcf|json)$")
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
 
 
 def fetch_contacts_initdata(

@@ -68,9 +68,6 @@ from xmhub_micloudbackup.structured_io import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     _recompute_verify_counts,
     MAX_VERIFY_CLOUD_PROBES,
@@ -81,11 +78,8 @@ from xmhub_micloudbackup.service_helpers import (
     _compute_progress_percent,
     _infer_media_type,
     _now_ts,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceVerifyMixin:

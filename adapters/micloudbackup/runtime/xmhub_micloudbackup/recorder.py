@@ -14,12 +14,12 @@ import json
 import math
 import re
 import threading
-import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
+from shared.plugin_families.xiaomi_account.common import _millis
 from xmhub_micloudbackup.audio_meta import backfill_mp3_id3v23_file, write_recorder_sidecar
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from xmhub_micloudbackup.gallery import (
@@ -63,10 +63,6 @@ _EXT_MIME_MAP = {
 }
 _TS14_RE = re.compile(r"^\d{14}$")
 _MAX_SAFE_INT_MS = 9_007_199_254_740_991
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
 
 
 def _safe_ms(raw: Any) -> int:

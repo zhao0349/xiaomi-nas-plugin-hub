@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
-import sys
 import threading
 import time
 import urllib.error
@@ -21,6 +20,7 @@ from shared.plugin_families.xiaomi_account.e2ee import E2eeError, calc_block_iv,
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError
 from xmhub_micloudbackup.gallery_staging import (
     _chunk_size,
+    _gmod,
     TEMP_STAGING_DIR_NAME,
     _choose_copy_path,
     _choose_final_path,
@@ -40,10 +40,6 @@ KSS_BLOCK_SIZE = 4 * 1024 * 1024
 _RESUMABLE_ERROR_CODES = frozenset(
     {"BLOCK_DOWNLOAD_FAILED", "BLOCK_HTTP_ERROR", "BLOCK_SHA1_MISMATCH", "BLOCK_NO_URL"}
 )
-
-
-def _gmod() -> Any:
-    return sys.modules.get("xmhub_micloudbackup.gallery")
 
 
 class _BlockAbortedError(RuntimeError):
@@ -103,11 +99,6 @@ class _RateLimiter:
                 abort_event.wait(sleep_sec)
             else:
                 time.sleep(sleep_sec)
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
-
 
 
 def _expand_block_download_urls(urls: list[Any]) -> list[str]:

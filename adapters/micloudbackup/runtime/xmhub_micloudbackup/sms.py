@@ -20,6 +20,7 @@ from typing import Any
 from collections.abc import Callable, Iterator
 
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError, unwrap_api_payload
+from shared.plugin_families.xiaomi_account.common import _millis
 from shared.plugin_families.xiaomi_account.e2ee import decrypt_e2ee_text
 from xmhub_micloudbackup.gallery import TaskCancelledError
 from xmhub_micloudbackup.paths import drive_smb_name_key
@@ -33,10 +34,6 @@ from xmhub_micloudbackup.structured_io import (
     sanitize_structured_name,
     strip_encrypt_info,
 )
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
 
 
 def _require_sms_data(st: int, payload: Any, msg: str) -> dict[str, Any]:

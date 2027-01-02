@@ -44,9 +44,6 @@ from xmhub_micloudbackup.ledger import AccountLedger
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     _DrivePathClaims,
     _compute_progress_percent,
@@ -56,10 +53,6 @@ from xmhub_micloudbackup.service_helpers import (
     _is_preserved_rebuild_failure_row,
     _shared_drive_paths,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceDriveJobMixin:

@@ -75,19 +75,13 @@ from xmhub_micloudbackup.structured_io import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     _classify_note_folder,
     _compute_progress_percent,
     _is_strict_subpath,
     _smb_path_segments_key,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceNotesSyncMixin:

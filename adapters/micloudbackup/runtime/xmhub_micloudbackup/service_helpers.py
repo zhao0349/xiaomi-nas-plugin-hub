@@ -11,6 +11,7 @@ import collections
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
@@ -501,6 +502,10 @@ def _compute_progress_percent(
     if current_file_total > 0 and current_file_bytes > 0:
         file_frac = min(0.99, current_file_bytes / current_file_total)
     return round(min(99.5, ((processed + file_frac) / total_items) * 100.0), 1)
+
+
+def _svc() -> Any:
+    return sys.modules["xmhub_micloudbackup.service"]
 
 
 def _now_ts() -> int:

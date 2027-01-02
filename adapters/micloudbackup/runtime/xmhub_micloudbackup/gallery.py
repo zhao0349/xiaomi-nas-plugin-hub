@@ -50,9 +50,9 @@ from xmhub_micloudbackup.gallery_staging import (  # noqa: E402, F401
     media_collision_name,
     purge_staging_parts,
 )
+from shared.plugin_families.xiaomi_account.common import _millis  # noqa: E402, F401
 from xmhub_micloudbackup.kss_download import (  # noqa: E402, F401
     _expand_block_download_urls,
-    _millis,
     download_and_decrypt_kss_file,
 )
 

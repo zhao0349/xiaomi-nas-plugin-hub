@@ -70,17 +70,11 @@ from xmhub_micloudbackup.structured_io import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     _compute_progress_percent,
     _now_ts,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceCommsSyncMixin:

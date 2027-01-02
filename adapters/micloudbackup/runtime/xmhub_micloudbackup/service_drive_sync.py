@@ -57,18 +57,12 @@ from xmhub_micloudbackup.paths import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     MAX_ITEM_ATTEMPTS,
     _DrivePathClaims,
     _drive_rel_key,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceDriveSyncMixin:

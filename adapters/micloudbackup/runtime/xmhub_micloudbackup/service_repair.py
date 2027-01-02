@@ -80,9 +80,6 @@ from xmhub_micloudbackup.structured_io import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     STRUCTURED_TASK_TYPES,
     _DrivePathClaims,
@@ -94,11 +91,8 @@ from xmhub_micloudbackup.service_helpers import (
     _is_strict_subpath,
     _shared_drive_paths,
     _smb_path_segments_key,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceRepairMixin:

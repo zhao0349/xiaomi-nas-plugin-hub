@@ -20,7 +20,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any
 from collections.abc import Callable
 
 from xmhub_micloudbackup.auth import MiCloudClient, MiCloudError, unwrap_api_payload
+from shared.plugin_families.xiaomi_account.common import _millis
 from shared.plugin_families.xiaomi_account.e2ee import E2eeError, decrypt_e2ee_text_with_key, unwrap_record_key
 from xmhub_micloudbackup.gallery import (
     ItemDeletedOnCloudError,
@@ -69,10 +69,6 @@ _IMG_MIME_EXT = {
     "audio/amr": ".amr",
     "audio/wav": ".wav",
 }
-
-
-def _millis() -> int:
-    return int(time.time() * 1000)
 
 
 def _raise_for_note_error(st: int, code: int | None, msg: str) -> None:

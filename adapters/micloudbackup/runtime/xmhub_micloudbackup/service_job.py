@@ -46,9 +46,6 @@ from xmhub_micloudbackup.paths import (
 
 
 
-import sys
-
-
 from xmhub_micloudbackup.service_helpers import (
     STRUCTURED_TASK_TYPES,
     _compute_progress_percent,
@@ -57,11 +54,8 @@ from xmhub_micloudbackup.service_helpers import (
     _is_preserved_rebuild_failure_row,
     _now_ts,
     _parse_failed_item_json,
+    _svc,
 )
-
-
-def _svc() -> Any:
-    return sys.modules["xmhub_micloudbackup.service"]
 
 
 class ServiceJobMixin:

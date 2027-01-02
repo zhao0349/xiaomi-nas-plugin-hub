@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-import sys
-import time
 from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
-from xmhub_micloudbackup.ledger_rebuild import RebuildLedgerScope, _relative_parts
+from xmhub_micloudbackup.ledger_rebuild import RebuildLedgerScope, _ltime, _relative_parts
 from xmhub_micloudbackup.paths import drive_smb_name_key
 
 MAX_RUNS_RETAINED = 200
@@ -19,11 +17,6 @@ _SHA1_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
 REBUILD_CONFLICT_CODES = frozenset({"REBUILD_CONFLICT", "REBUILD_TYPE_CONFLICT", "REBUILD_UNKNOWN_DIGEST"})
 _REBUILD_CONFLICT_ACTIONS = ("keep_cloud", "keep_local", "keep_both")
 _REBUILD_REPORT_NAME = re.compile(r"rebuild-local-only-[0-9]{8}-[0-9]{6}\.txt\Z")
-
-
-def _ltime() -> Any:
-    mod = sys.modules.get("xmhub_micloudbackup.ledger")
-    return getattr(mod, "time", time) if mod is not None else time
 
 
 class AccountLedgerDriveRunsMixin:
