@@ -412,7 +412,7 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
 
     targets: set[str] = set()
 
-    def resolve_module(name: str) -> str | None:
+    def resolve_module(name: str, from_module: str = "") -> str | None:
         if not name:
             return None
         parts = name.split(".")
@@ -420,6 +420,9 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
             cand = ".".join(parts[:i])
             if cand in mod_to_path:
                 return mod_to_path[cand]
+        # Outside the repo index, only stdlib imports are available to the runtime.
+        if path.startswith("shared/plugin_runtime/") and parts[0] not in sys.stdlib_module_names:
+            return from_module or name
         return None
 
     for node in ast.walk(tree):
@@ -443,7 +446,7 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
                 if alias.name == "*":
                     continue
                 full = f"{base_mod}.{alias.name}" if base_mod else alias.name
-                resolved = resolve_module(full)
+                resolved = resolve_module(full, from_module=base_mod)
                 if resolved and resolved != path:
                     targets.add(resolved)
                     matched_any_alias = True

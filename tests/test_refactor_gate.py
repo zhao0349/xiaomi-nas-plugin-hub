@@ -355,7 +355,10 @@ class RefactorGateTest(unittest.TestCase):
 
         self._write("shared/__init__.py", "")
         self._write("shared/plugin_families/__init__.py", "")
-        self._write("shared/plugin_runtime/util.py", "from . import common\n")
+        self._write(
+            "shared/plugin_runtime/util.py",
+            "from __future__ import annotations\nimport json\nfrom http import client\nfrom . import common\n",
+        )
         self._write("shared/plugin_runtime/common.py", "")
         self._write("hub/main.py", "from shared.plugin_runtime import util\n")
         for family, members in families.items():
@@ -389,6 +392,7 @@ class RefactorGateTest(unittest.TestCase):
         self._write(
             runtime,
             "import hub.private, hub.log_utils, adapters.motrix.runtime.server, plugin_sdk.client\n"
+            "import sample_dependency as dep\nfrom another_package.client import Client\n"
             "from shared.plugin_families.cloudsync import engine\n",
         )
         self._write(
@@ -407,6 +411,8 @@ class RefactorGateTest(unittest.TestCase):
             (runtime, "hub/log_utils.py"),
             (runtime, "adapters/motrix/runtime/server.py"),
             (runtime, "plugin_sdk/client.py"),
+            (runtime, "sample_dependency"),
+            (runtime, "another_package.client"),
             (runtime, cloud),
             (cloud, "hub/private.py"),
             (cloud, "adapters/aliyundrivesync/runtime/server.py"),
