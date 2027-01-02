@@ -121,13 +121,12 @@ def pack(project, out, key):
         shutil.copyfile(project / "icon.png", stage / "icon")
         sdk = resources.files("plugin_sdk")
         (runtime / "sdk_http.py").write_bytes(sdk.joinpath("runtime.py").read_bytes())
-        vendor_hub = runtime / "_vendor" / "hub"
-        vendor_hub.mkdir(parents=True, exist_ok=True)
-        (vendor_hub / "__init__.py").write_text("", encoding="utf-8")
+        vendor_dir = runtime / "_vendor"
+        vendor_dir.mkdir(parents=True, exist_ok=True)
         http_delivery_src = resources.files("hub").joinpath("http_delivery.py")
         if not http_delivery_src.is_file():
             http_delivery_src = Path(__file__).resolve().parents[1] / "hub" / "http_delivery.py"
-        (vendor_hub / "http_delivery.py").write_bytes(http_delivery_src.read_bytes())
+        (vendor_dir / "_xmhub_http_delivery.py").write_bytes(http_delivery_src.read_bytes())
         for name in ("LICENSE", "COPYING.md"):
             notice = sdk.joinpath(name)
             if not notice.is_file():

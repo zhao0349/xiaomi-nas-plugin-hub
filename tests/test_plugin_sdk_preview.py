@@ -280,3 +280,81 @@ class PluginSdkPreviewTests(unittest.TestCase):
                 self.assertNotIn("KeyboardInterrupt", stderr)
                 self.assertIn("event=service_started", stderr)
                 self.assertIn("event=service_stopped", stderr)
+
+    def test_wsgi_preview_allows_backend_hub_module_and_package(self) -> None:
+        import gzip
+
+        for case in ("module", "package"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as scratch:
+                plugin_id = f"hub-dev-{case}"
+                project = self._init_project(Path(scratch), template="wsgi", plugin_id=plugin_id)
+                if case == "module":
+                    expected_hub_file = (project / "backend" / "hub.py").resolve()
+                    expected_hub_file.write_text(
+                        "CUSTOM_ATTR = 'from-plugin-hub-module'\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    hub_pkg = project / "backend" / "hub"
+                    hub_pkg.mkdir()
+                    expected_hub_file = (hub_pkg / "__init__.py").resolve()
+                    expected_hub_file.write_text(
+                        "from .sub import CUSTOM_ATTR\n",
+                        encoding="utf-8",
+                    )
+                    (hub_pkg / "sub.py").write_text(
+                        "CUSTOM_ATTR = 'from-plugin-hub-package'\n",
+                        encoding="utf-8",
+                    )
+                (project / "backend" / "scripts.py").write_text(
+                    "SCRIPTS_MARKER = 'from-plugin-scripts'\n",
+                    encoding="utf-8",
+                )
+                (project / "backend" / "app.py").write_text(
+                    textwrap.dedent(
+                        """
+                        import json
+                        import hub
+                        import scripts
+
+                        def application(environ, start_response):
+                            payload = json.dumps({
+                                "attr": hub.CUSTOM_ATTR,
+                                "hubFile": hub.__file__,
+                                "scriptsMarker": scripts.SCRIPTS_MARKER,
+                            }).encode("utf-8")
+                            start_response(
+                                "200 OK",
+                                [("Content-Type", "application/json"), ("Content-Length", str(len(payload)))],
+                            )
+                            return [payload]
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                large_js = ("console.log('preview-gzip-check');\n" * 120).encode("utf-8")
+                (project / "ui" / "bundle.js").write_bytes(large_js)
+
+                with self._dev_server(project) as (host, proc):
+                    status, body = self._request(host, "GET", "/api/hub-check")
+                    self.assertEqual(status, 200)
+                    payload = json.loads(body.decode("utf-8"))
+                    self.assertEqual(payload["attr"], f"from-plugin-hub-{case}")
+                    self.assertEqual(Path(payload["hubFile"]).resolve(), expected_hub_file)
+                    self.assertEqual(payload["scriptsMarker"], "from-plugin-scripts")
+
+                    conn = http.client.HTTPConnection(host, timeout=5)
+                    try:
+                        conn.request("GET", "/bundle.js", headers={"Accept-Encoding": "gzip"})
+                        resp = conn.getresponse()
+                        asset_body = resp.read()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+                        self.assertEqual(gzip.decompress(asset_body), large_js)
+                    finally:
+                        conn.close()
+
+                    proc.send_signal(signal.SIGINT)
+                    _, stderr = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                    self.assertNotIn("Traceback", stderr)

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import secrets
+import sys
 
 from .runtime import Request, ThreadedWSGIServer, plugin_application, response, run_server
 
@@ -11,6 +12,9 @@ def preview(project: Path, port: int):
 
     project = project.resolve()
     plugin = project_manifest(project)["id"]
+    for name in list(sys.modules):
+        if name in {"hub", "scripts"} or name.startswith(("hub.", "scripts.")):
+            sys.modules.pop(name, None)
     for key, name in (("XMHUB_DATA_DIR", "data"), ("XMHUB_STATE_DIR", "state")):
         os.environ[key] = str(project / ".xmhub-dev" / name)
     owner, token = "u10001", secrets.token_urlsafe(32)

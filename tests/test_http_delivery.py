@@ -1022,8 +1022,9 @@ class PluginSdkRuntimeHttpDeliveryTest(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(envelope.read("package.zip"))) as bundle:
                     names = set(bundle.namelist())
                     self.assertIn("runtime/sdk_http.py", names)
-                    self.assertIn("runtime/_vendor/hub/__init__.py", names)
-                    self.assertIn("runtime/_vendor/hub/http_delivery.py", names)
+                    self.assertIn("runtime/_vendor/_xmhub_http_delivery.py", names)
+                    self.assertNotIn("runtime/_vendor/hub/__init__.py", names)
+                    self.assertNotIn("runtime/_vendor/hub/http_delivery.py", names)
                     bundle.extractall(extract_dir)
 
             isolated_runtime = extract_dir / "runtime"
@@ -1034,7 +1035,10 @@ class PluginSdkRuntimeHttpDeliveryTest(unittest.TestCase):
                 "sys.path.insert(0, str(rt))",
                 "sdk = importlib.import_module('sdk_http')",
                 "assert sdk._http_delivery is not None",
-                "assert pathlib.Path(sdk._http_delivery.__file__).resolve().is_relative_to(rt / '_vendor')",
+                "assert sdk._http_delivery.__name__ == '_xmhub_sdk_http_delivery', sdk._http_delivery.__name__",
+                "assert pathlib.Path(sdk._http_delivery.__file__).resolve() == (rt / '_vendor' / '_xmhub_http_delivery.py').resolve()",
+                "assert 'hub' not in sys.modules, list(sys.modules)",
+                "assert not any(pathlib.Path(p).resolve() == (rt / '_vendor').resolve() for p in sys.path if p), sys.path",
                 "app = sdk.plugin_application('sample', 'u10001', 'tok', rt / 'ui', None)",
                 "st, hdrs = [], {}",
                 "def sr(s, h):",
@@ -1067,6 +1071,126 @@ class PluginSdkRuntimeHttpDeliveryTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("ISOLATED_OK", res.stdout)
+
+    def test_plugin_sdk_isolated_runtime_does_not_shadow_backend_hub_module(self) -> None:
+        import subprocess
+        import zipfile
+        from scripts.build_plugin_sdk import build
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk_pyz = root / "xmhub-plugin.pyz"
+            build(sdk_pyz)
+            project = root / "hub-plugin"
+            project.mkdir()
+            cli = [sys.executable, "-X", "utf8", str(sdk_pyz)]
+            subprocess.run(
+                [
+                    *cli, "init", ".", "--template", "wsgi", "--id", "hub-plugin",
+                    "--plugin-id", "59022", "--port", "19892", "--author", "Example",
+                    "--source", "https://github.com/example/hub-plugin",
+                ],
+                cwd=project,
+                check=True,
+                capture_output=True,
+            )
+            (project / "backend" / "hub.py").write_text(
+                "CUSTOM_MARKER = 'third-party-hub-module'\n",
+                encoding="utf-8",
+            )
+            (project / "backend" / "app.py").write_text(
+                "\n".join([
+                    "import json",
+                    "import hub",
+                    "",
+                    "def application(environ, start_response):",
+                    "    payload = json.dumps({'marker': hub.CUSTOM_MARKER, 'file': hub.__file__}).encode('utf-8')",
+                    "    start_response('200 OK', [('Content-Type', 'application/json'), ('Content-Length', str(len(payload)))])",
+                    "    return [payload]",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [*cli, "pack", ".", "--unsigned", "--out", "out"],
+                cwd=project,
+                check=True,
+                capture_output=True,
+            )
+            mihub = project / "out" / "hub-plugin-0.1.0.mihub"
+            extract_dir = root / "unpacked"
+            with zipfile.ZipFile(mihub) as envelope:
+                with zipfile.ZipFile(io.BytesIO(envelope.read("package.zip"))) as bundle:
+                    bundle.extractall(extract_dir)
+
+            isolated_runtime = extract_dir / "runtime"
+            probe = "\n".join([
+                "import importlib, json, pathlib, sys",
+                "rt = pathlib.Path(sys.argv[1]).resolve()",
+                "sys.path.insert(0, str(rt))",
+                "sdk = importlib.import_module('sdk_http')",
+                "assert sdk._http_delivery is not None",
+                "assert 'hub' not in sys.modules",
+                "backend_app, defer_update, _, _ = sdk.load_backend(rt)",
+                "app = sdk.plugin_application('hub-plugin', 'u10001', 'tok', rt / 'ui', backend_app, defer_update=defer_update)",
+                "st = []",
+                "def sr(s, h):",
+                "    st.append(s)",
+                "env = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/plugin/u10001/hub-plugin/api/check', "
+                "'QUERY_STRING': '', 'HTTP_X_XIAOMI_AUTHENTICATED_USER': 'u10001', 'HTTP_X_XIAOMI_PROXY_TOKEN': 'tok'}",
+                "body = b''.join(app(env, sr))",
+                "assert st[-1] == '200 OK', st",
+                "data = json.loads(body.decode('utf-8'))",
+                "assert data['marker'] == 'third-party-hub-module', data",
+                "assert pathlib.Path(data['file']).resolve() == (rt / 'backend' / 'hub.py').resolve(), data",
+                "print('BACKEND_HUB_OK')",
+            ])
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", probe, str(isolated_runtime)],
+                cwd=isolated_runtime,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("BACKEND_HUB_OK", res.stdout)
+
+    def test_plugin_sdk_first_party_vendor_hub_layout_loads_privately(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "runtime"
+            vendor_hub = runtime_dir / "_vendor" / "hub"
+            vendor_hub.mkdir(parents=True)
+            (runtime_dir / "sdk_http.py").write_bytes((REPO_ROOT / "plugin_sdk" / "runtime.py").read_bytes())
+            (vendor_hub / "__init__.py").write_text("", encoding="utf-8")
+            (vendor_hub / "http_delivery.py").write_bytes((REPO_ROOT / "hub" / "http_delivery.py").read_bytes())
+
+            probe = "\n".join([
+                "import importlib, pathlib, sys",
+                "rt = pathlib.Path(sys.argv[1]).resolve()",
+                "sys.path.insert(0, str(rt))",
+                "sdk = importlib.import_module('sdk_http')",
+                "assert sdk._http_delivery is not None",
+                "assert sdk._http_delivery.__name__ == '_xmhub_sdk_http_delivery', sdk._http_delivery.__name__",
+                "assert pathlib.Path(sdk._http_delivery.__file__).resolve() == (rt / '_vendor' / 'hub' / 'http_delivery.py').resolve()",
+                "assert 'hub' not in sys.modules, list(sys.modules)",
+                "assert not any(pathlib.Path(p).resolve() == (rt / '_vendor').resolve() for p in sys.path if p), sys.path",
+                "print('FIRST_PARTY_VENDOR_OK')",
+            ])
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", probe, str(runtime_dir)],
+                cwd=runtime_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("FIRST_PARTY_VENDOR_OK", res.stdout)
 
     def test_plugin_sdk_oversized_static_asset_streams_without_buffering_or_gzip(self) -> None:
         import base64
