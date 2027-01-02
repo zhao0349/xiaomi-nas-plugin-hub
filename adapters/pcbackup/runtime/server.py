@@ -6,17 +6,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_resolved = Path(__file__).resolve()
-_candidates = [_resolved.parent / "_vendor"]
-if len(_resolved.parents) > 3:
-    _candidates.append(_resolved.parents[3])
-for candidate in _candidates:
-    if (candidate / "hub" / "services" / "pcbackup_service.py").is_file():
-        if str(candidate) not in sys.path:
-            sys.path.insert(0, str(candidate))
-        break
+_RUNTIME_DIR = Path(__file__).resolve().parent
+for _candidate in (_RUNTIME_DIR, _RUNTIME_DIR / "_vendor"):
+    _candidate_str = str(_candidate)
+    if _candidate.is_dir() and _candidate_str not in sys.path:
+        sys.path.insert(0, _candidate_str)
 
-from hub.services.pcbackup_service import run_pcbackup_cli
+from xmhub_pcbackup.cli import run_pcbackup_cli
 
 
 def main(argv: list[str] | None = None) -> int:
