@@ -450,7 +450,10 @@ def verify_release_catalog(
                     "backend/gallery.py",
                     "backend/ledger.py",
                     "backend/paths.py",
+                    "backend/repair_verify.py",
                     "backend/service.py",
+                    "backend/sync_runner.py",
+                    "backend/task_store.py",
                 ):
                     if not (stage / "runtime" / name).is_file():
                         raise VerificationError(f"MiCloudBackup runtime missing {name}")

@@ -34,7 +34,8 @@ BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
+    return_names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
+    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "task_store", "sync_runner", "repair_verify", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -49,7 +50,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
             sys.modules[name] = mod
             spec.loader.exec_module(mod)
             loaded[name] = mod
-        return tuple(loaded[name] for name in names)
+        return tuple(loaded[name] for name in return_names)
     finally:
         sys.path[:] = saved_path
         for name in names:
