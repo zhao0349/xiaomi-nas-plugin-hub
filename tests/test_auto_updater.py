@@ -32,7 +32,7 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
-from hub.services.cloudsync_service import CloudSyncBackend
+from shared.plugin_families.cloudsync import CloudSyncBackend
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from adapters.nvr.runtime.xmhub_nvr import NvrHTTPServer
@@ -40,7 +40,7 @@ from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from adapters.webdav.runtime.xmhub_webdav import WebdavBackend
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 from hub.version import HUB_VERSION, parse_version
-from plugin_sdk import runtime as sdk_runtime
+from plugin_sdk import runtime as sdk_rt
 from scripts import prepare_catalog_branch, publish_signed_release
 from scripts.build_bootstrap import BOOTSTRAP_PATHS, build_archive
 from tests._helpers import (
@@ -1042,7 +1042,7 @@ class PluginHealthzContractTests(unittest.TestCase):
 
             # plugin_sdk WSGI runtime tracks activity & defer_update hook.
             sdk_busy = [False]
-            app = sdk_runtime.plugin_application(
+            app = sdk_rt.plugin_application(
                 "sampleext",
                 "u10001",
                 "sdk-tok",

@@ -14,13 +14,35 @@
   "iconName": "aliyundrive-sync.icon",
   "runtime": {
     "runtime/server.py": "server.py",
+    "runtime/xmhub_aliyundrivesync": "xmhub_aliyundrivesync",
     "ui": "ui"
   },
   "vendorModules": [
     "hub/log_utils.py",
-    "hub/http_delivery.py",
-    "hub/security.py",
-    "hub/services/cloudsync_service.py"
+    "shared/plugin_runtime/auth_primitives.py",
+    "shared/plugin_runtime/errors.py",
+    "shared/plugin_runtime/http_delivery.py",
+    "shared/plugin_runtime/http_handler.py",
+    "shared/plugin_runtime/http_server.py",
+    "shared/plugin_runtime/private_io.py",
+    "shared/plugin_runtime/sandbox.py",
+    "shared/plugin_runtime/socket_lifecycle.py",
+    "shared/plugin_runtime/ssrf.py",
+    "shared/plugin_families/cloudsync/backend.py",
+    "shared/plugin_families/cloudsync/backend_auth.py",
+    "shared/plugin_families/cloudsync/backend_storage.py",
+    "shared/plugin_families/cloudsync/backend_tasks.py",
+    "shared/plugin_families/cloudsync/bidirectional.py",
+    "shared/plugin_families/cloudsync/files.py",
+    "shared/plugin_families/cloudsync/gateway.py",
+    "shared/plugin_families/cloudsync/http_server.py",
+    "shared/plugin_families/cloudsync/io_guard.py",
+    "shared/plugin_families/cloudsync/ledger.py",
+    "shared/plugin_families/cloudsync/policy.py",
+    "shared/plugin_families/cloudsync/transfer_engine.py",
+    "shared/plugin_families/cloudsync/transport.py",
+    "shared/plugin_runtime/__init__.py",
+    "shared/plugin_families/cloudsync/__init__.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-aliyundrive-sync.service",
@@ -56,7 +78,8 @@
   "verification": {
     "forbiddenRuntimeFiles": [
       "cloudsync-state.json"
-    ]
+    ],
+    "requireVendoredSecurity": false
   },
   "registry": {
     "icon": "/icon/aliyundrive-sync.icon?v=0.1.14",

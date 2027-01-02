@@ -38,7 +38,7 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
-from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from shared.plugin_families.cloudsync import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime import xmhub_nvr as nvr
@@ -48,10 +48,10 @@ from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_diges
 
 
 def _load_devicemanager_module() -> Any:
-    spec = importlib.util.spec_from_file_location("ui_smoke_dm_server", REPO_ROOT / "adapters/devicemanager/runtime/server.py")
+    spec = importlib.util.spec_from_file_location("ui_smoke_dm", REPO_ROOT / "adapters/devicemanager/runtime/server.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["ui_smoke_dm_server"] = mod
+    sys.modules["ui_smoke_dm"] = mod
     spec.loader.exec_module(mod)
     return mod
 

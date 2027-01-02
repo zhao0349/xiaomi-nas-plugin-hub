@@ -390,7 +390,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/pcbackup/ui/styles.css",
             "hub/web/index.html",
             "hub/services/xiaomi_crypto.py",
-            "hub/services/cloudsync_service.py",
+            "shared/plugin_families/cloudsync/backend.py",
             "tests/pcbackup/test_backend_sync_core.py",
             "scripts/ci_classify_scope.py",
             ".github/workflows/ci.yml",
