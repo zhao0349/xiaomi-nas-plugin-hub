@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hmac
 import importlib
+import importlib.resources
+import importlib.util
 import json
 import mimetypes
 import os
@@ -15,6 +17,7 @@ import stat
 import sys
 import threading
 import time
+import types
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 from wsgiref.util import FileWrapper
 
@@ -25,24 +28,60 @@ _EXT_KV_RE = re.compile(
 )
 _EXT_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
 _EXT_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
+_HTTP_DELIVERY_MODULE_NAME = "_xmhub_sdk_http_delivery"
 
 
 def _load_http_delivery():
-    """Load shared hub/http_delivery.py from runtime/_vendor or the repo root in development."""
+    """Load shared http_delivery.py under a private module name without binding top-level `hub`."""
     resolved = Path(__file__).resolve()
-    candidates = [resolved.parent / "_vendor"]
+    candidates = [
+        resolved.parent / "_vendor" / "_xmhub_http_delivery.py",
+        resolved.parent / "_vendor" / "hub" / "http_delivery.py",
+    ]
     if len(resolved.parents) > 1:
-        candidates.append(resolved.parents[1])
+        candidates.append(resolved.parents[1] / "hub" / "http_delivery.py")
     for cand in candidates:
-        if (cand / "hub" / "http_delivery.py").is_file():
-            if str(cand) not in sys.path:
-                sys.path.insert(0, str(cand))
-            break
-    try:
-        from hub import http_delivery
-    except ImportError:
-        return None
-    return http_delivery
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location(_HTTP_DELIVERY_MODULE_NAME, cand)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[_HTTP_DELIVERY_MODULE_NAME] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(_HTTP_DELIVERY_MODULE_NAME, None)
+                    raise
+                return mod
+
+    source_bytes: bytes | None = None
+    loader = globals().get("__loader__")
+    if loader is not None and hasattr(loader, "get_data"):
+        try:
+            source_bytes = loader.get_data("hub/http_delivery.py")
+        except OSError:
+            source_bytes = None
+    if source_bytes is None:
+        try:
+            res = importlib.resources.files("hub").joinpath("http_delivery.py")
+            if res.is_file():
+                source_bytes = res.read_bytes()
+        except (ImportError, OSError, TypeError, AttributeError):
+            source_bytes = None
+    if source_bytes is not None:
+        mod = types.ModuleType(_HTTP_DELIVERY_MODULE_NAME)
+        mod.__file__ = (
+            str(resolved.parents[1] / "hub" / "http_delivery.py")
+            if len(resolved.parents) > 1
+            else "hub/http_delivery.py"
+        )
+        sys.modules[_HTTP_DELIVERY_MODULE_NAME] = mod
+        try:
+            exec(compile(source_bytes, mod.__file__, "exec"), mod.__dict__)
+        except Exception:
+            sys.modules.pop(_HTTP_DELIVERY_MODULE_NAME, None)
+            raise
+        return mod
+    return None
 
 
 _http_delivery = _load_http_delivery()
