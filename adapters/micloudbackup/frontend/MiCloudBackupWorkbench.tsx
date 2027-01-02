@@ -1,36 +1,33 @@
-import { AdaptivePicker } from '../components/AdaptivePicker';
-import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
-import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../../../frontend/src/components/ConfirmActionModal';
+import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
 import {
   WorkbenchErrorState,
   resolveWorkbenchViewState,
   type WorkbenchLoadStatus,
-} from '../components/WorkbenchErrorState';
+} from '../../../frontend/src/components/WorkbenchErrorState';
 import {
   SegmentedControl,
   SegmentedTabPanel,
   segmentedPanelId,
   segmentedTabId,
-} from '../components/SegmentedControl';
-import './micloudbackup/micloudbackup.css';
-import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
-import { AccountsTabPanel } from './micloudbackup/AccountsTabPanel';
-import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
-import { mcbPost } from './micloudbackup/client';
-import { FailedItemsModal, restoreFailedModalFallbackFocus } from './micloudbackup/FailedItemsModal';
+} from '../../../frontend/src/components/SegmentedControl';
+import './micloudbackup.css';
+import { AccountLoginModal, E2eeUnlockModal } from './AccountModals';
+import { AccountsTabPanel } from './AccountsTabPanel';
+import { BatchManageTasksModal } from './BatchManageTasksModal';
+import { mcbPost } from './client';
+import { FailedItemsModal, restoreFailedModalFallbackFocus } from './FailedItemsModal';
 import {
   resolveVerifyModalTriggerElementId,
   shouldMarkVerifySessionSubmitted,
-} from './micloudbackup/runRecovery';
-import { RunsTabPanel } from './micloudbackup/RunsTabPanel';
-import { TaskModal } from './micloudbackup/TaskModal';
-import { TasksTabPanel } from './micloudbackup/TasksTabPanel';
-import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
-import {
-  type MiCloudAccountSummary,
-  type MiCloudTaskSummary,
-} from './micloudbackup/types';
-import { useMiCloudBackupWorkbench, type MainTab } from './micloudbackup/useMiCloudBackupWorkbench';
+} from './runRecovery';
+import { RunsTabPanel } from './RunsTabPanel';
+import { TaskModal } from './TaskModal';
+import { TasksTabPanel } from './TasksTabPanel';
+import { computeLatestVerifyRunMarker, VerifyModal } from './VerifyModal';
+import { type MiCloudAccountSummary, type MiCloudTaskSummary } from './types';
+import { useMiCloudBackupWorkbench, type MainTab } from './useMiCloudBackupWorkbench';
 
 function AccountUserIcon() {
   return (

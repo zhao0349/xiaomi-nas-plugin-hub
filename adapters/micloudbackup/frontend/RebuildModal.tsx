@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
 import { mcbPost, MiCloudApiError } from './client';
 
 interface Props {

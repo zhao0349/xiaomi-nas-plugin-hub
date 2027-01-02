@@ -1,4 +1,4 @@
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
 import { DEFAULT_RECORDER_CATEGORIES } from './taskModalOptions';
 import type { TaskModalController } from './useTaskModalController';
 

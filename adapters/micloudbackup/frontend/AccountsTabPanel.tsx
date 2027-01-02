@@ -1,4 +1,4 @@
-import { ProgressBar } from '../../components/ProgressBar';
+import { ProgressBar } from '../../../frontend/src/components/ProgressBar';
 import {
   formatBytes,
   formatTimestamp,

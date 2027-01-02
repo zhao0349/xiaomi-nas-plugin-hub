@@ -1,5 +1,5 @@
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassNumberInput } from '../../../frontend/src/components/HyperGlassNumberInput';
 import { taskTypeLabel } from './types';
 import type { TaskModalController } from './useTaskModalController';
 

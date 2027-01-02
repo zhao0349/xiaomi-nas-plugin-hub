@@ -1,8 +1,12 @@
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { SegmentedControl } from '../../components/SegmentedControl';
-import { navigateRadioCards } from '../../lib/pickerState';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { SegmentedControl } from '../../../frontend/src/components/SegmentedControl';
+import { navigateRadioCards } from '../../../frontend/src/lib/pickerState';
 import { DRIVE_SYNC_MODE_OPTIONS } from './taskModalOptions';
-import { driveSyncModeDesc, driveSyncModeLabel, type MiCloudDriveScope } from './types';
+import {
+  driveSyncModeDesc,
+  driveSyncModeLabel,
+  type MiCloudDriveScope,
+} from './types';
 import type { TaskModalController } from './useTaskModalController';
 
 export function TaskModalDriveScopeSection({ ctrl }: { ctrl: TaskModalController }) {

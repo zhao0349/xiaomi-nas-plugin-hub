@@ -1,4 +1,4 @@
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
 import type { TaskModalController } from './useTaskModalController';
 
 export function TaskModalGalleryScopeSection({ ctrl }: { ctrl: TaskModalController }) {

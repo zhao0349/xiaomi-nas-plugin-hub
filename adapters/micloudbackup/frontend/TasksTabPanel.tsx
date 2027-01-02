@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
-import { ProgressBar } from '../../components/ProgressBar';
-import { SegmentedControl } from '../../components/SegmentedControl';
+import { ProgressBar } from '../../../frontend/src/components/ProgressBar';
+import { SegmentedControl } from '../../../frontend/src/components/SegmentedControl';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
 import { TaskRunStatus } from './TaskRunStatus';
 import {

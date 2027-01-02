@@ -1,11 +1,11 @@
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { FolderBrowserModal } from '../../components/FolderBrowserModal';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
-import { ScrollableRegion } from '../../components/ScrollableRegion';
-import { TimePicker } from '../../components/TimePicker';
-import { navigateRadioCards } from '../../lib/pickerState';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { FolderBrowserModal } from '../../../frontend/src/components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../../../frontend/src/components/HyperGlassCheckbox';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../../../frontend/src/components/HyperGlassNumberInput';
+import { ScrollableRegion } from '../../../frontend/src/components/ScrollableRegion';
+import { TimePicker } from '../../../frontend/src/components/TimePicker';
+import { navigateRadioCards } from '../../../frontend/src/lib/pickerState';
 import { RebuildModal } from './RebuildModal';
 import { formatOverlapLabelPreview } from './overlap';
 import {
@@ -17,7 +17,6 @@ import {
   SCHEDULE_OPTIONS,
   TASK_TYPE_CARD_OPTIONS,
   expandsMediaFilter,
-  isPrivateDirectoryNotEmptyMessage,
   type TaskModalProps,
 } from './taskModalOptions';
 import { TaskModalDriveAdvancedSection, TaskModalDriveScopeSection } from './TaskModalDriveSection';
@@ -27,7 +26,7 @@ import { TaskModalStructuredAdvancedSection, TaskModalStructuredScopeSection } f
 import { taskTypeLabel } from './types';
 import { useTaskModalController } from './useTaskModalController';
 
-export { isPrivateDirectoryNotEmptyMessage, type TaskModalProps };
+export type { TaskModalProps };
 
 export function TaskModal(props: TaskModalProps) {
   const { isOpen, onSwitchToEditTask, onClose, onSaved, onRebuildSubmitted } = props;

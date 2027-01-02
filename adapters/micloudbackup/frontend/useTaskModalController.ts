@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { focusIfLost } from '../../components/useModalKeyboardFocus';
-import { focusFirstInvalidField } from '../../lib/useFormValidation';
+import { focusIfLost } from '../../../frontend/src/components/useModalKeyboardFocus';
+import { focusFirstInvalidField } from '../../../frontend/src/lib/useFormValidation';
 import {
   MAX_SUBFOLDER_NAME_CHARS,
   MAX_SUBFOLDER_NAME_UTF8_BYTES,
   validateCreateSubfolderInput,
-} from '../../lib/folderBrowserState';
+} from '../../../frontend/src/lib/folderBrowserState';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import {
   computeDirectoryConflicts,

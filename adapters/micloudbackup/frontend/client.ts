@@ -3,7 +3,7 @@ import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
-} from '../../lib/workbenchClient';
+} from '../../../frontend/src/lib/workbenchClient';
 
 export class MiCloudApiError extends Error {
   readonly code: string | null;

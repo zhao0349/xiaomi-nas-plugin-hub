@@ -57,8 +57,6 @@ def _load_mcb_modules() -> tuple[Any, ...]:
         return tuple(loaded[name] for name in names)
     finally:
         sys.path[:] = saved_path
-        for name in ("rebuild_provider_plan", "rebuild_provider_conflicts"):
-            sys.modules.pop(name, None)
         for name in names:
             prev = saved_mods[name]
             if prev is None:

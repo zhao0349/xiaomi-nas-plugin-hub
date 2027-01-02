@@ -1,12 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
 import './FailedItemsModal.css';
-import { ScrollableRegion } from '../../components/ScrollableRegion';
-import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
+import { ScrollableRegion } from '../../../frontend/src/components/ScrollableRegion';
+import { focusIfLost, hasOpenTransientModalLayer } from '../../../frontend/src/components/useModalKeyboardFocus';
 import { mcbGet, mcbPost } from './client';
+import { formatFailedItemRecoveryHint } from './recoveryGuidance';
 import {
-  formatFailedItemRecoveryHint,
   formatTimestamp,
   type MiCloudFailedItem,
   type MiCloudTaskSummary,

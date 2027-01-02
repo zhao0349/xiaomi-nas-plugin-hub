@@ -9,7 +9,7 @@ import { formatDiagnosticsBytes } from './diagnosticsClient.ts';
 import { formatStorageCapacity } from './nvrState.ts';
 import { formatStorageBytes } from './pluginCardState.ts';
 import { resolveDownloadTaskCardModel } from '../workbenches/download/model.ts';
-import { formatBytes as formatMiCloudBytes } from '../workbenches/micloudbackup/types.ts';
+import { formatBytes as formatMiCloudBytes } from '../../../adapters/micloudbackup/frontend/types.ts';
 
 const KIB = 1024;
 const MIB = 1024 ** 2;

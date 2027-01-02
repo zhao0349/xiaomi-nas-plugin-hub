@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassModal } from '../../../frontend/src/components/HyperGlassModal';
 import './AccountModals.css';
-import { ScrollableRegion } from '../../components/ScrollableRegion';
-import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
-import { buildFieldAriaProps } from '../../lib/useFormValidation';
+import { ScrollableRegion } from '../../../frontend/src/components/ScrollableRegion';
+import { focusIfUninterrupted, getActiveElementInRoot } from '../../../frontend/src/components/useModalKeyboardFocus';
+import { buildFieldAriaProps } from '../../../frontend/src/lib/useFormValidation';
 import {
   closeReservedXiaomiAuthPopup,
   getXiaomiQrPresentation,
@@ -26,8 +26,8 @@ import {
   XiaomiLoginRedirectPanel,
   type PopupWindowHandle,
   type XiaomiLoginTab,
-} from '../../components/XiaomiAccountLoginModal';
-import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
+} from '../../../frontend/src/components/XiaomiAccountLoginModal';
+import { detectFrontendHostChannel, type FrontendHostChannel } from '../../../frontend/src/lib/navigation';
 import {
   LoginRequestGate,
   passwordAttemptRecovery,
@@ -37,7 +37,7 @@ import {
   type TwofaStatusResp as SharedTwofaStatusResp,
   type XiaomiCredentialFocusTarget,
   type XiaomiCredentialLoginEndpoints,
-} from '../../lib/xiaomiLoginFlow';
+} from '../../../frontend/src/lib/xiaomiLoginFlow';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import type { MiCloudAccountSummary } from './types';
 

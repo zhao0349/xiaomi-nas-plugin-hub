@@ -1,18 +1,17 @@
 import type { ReactNode } from 'react';
-import { AdaptivePicker } from '../../components/AdaptivePicker';
-import { SegmentedControl } from '../../components/SegmentedControl';
-import { SrOnly } from '../../components/SrOnly';
+import { AdaptivePicker } from '../../../frontend/src/components/AdaptivePicker';
+import { SegmentedControl } from '../../../frontend/src/components/SegmentedControl';
+import { SrOnly } from '../../../frontend/src/components/SrOnly';
 import { resolveRunRowActionState } from './runRecovery';
+import { shouldAllowRunMessageExpand, type MiCloudRunStatusFilter } from './filters';
+import { runStatusMeta } from './recoveryGuidance';
 import {
   formatBytes,
   formatCompactTimestamp,
   formatIsoTimestamp,
   formatTimestamp,
-  runStatusMeta,
-  shouldAllowRunMessageExpand,
   triggerLabel,
   type MiCloudRunRecord,
-  type MiCloudRunStatusFilter,
 } from './types';
 import type { MiCloudBackupWorkbenchController } from './useMiCloudBackupWorkbench';
 

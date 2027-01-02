@@ -1,4 +1,5 @@
-import { runStatusMeta, type MiCloudTaskSummary } from './types';
+import { runStatusMeta } from './recoveryGuidance';
+import { type MiCloudTaskSummary } from './types';
 
 export function TaskRunStatus({ task, onInspect }: {
   task: Pick<MiCloudTaskSummary, 'id' | 'runtimeState' | 'lastRunStatus' | 'failedCount'>;

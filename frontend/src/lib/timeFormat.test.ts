@@ -8,7 +8,7 @@ import { formatClockDuration, formatUnixTimestamp } from './timeFormat';
 import {
   formatCompactTimestamp as formatMiCloudCompactTimestamp,
   formatTimestamp as formatMiCloudTimestamp,
-} from '../workbenches/micloudbackup/types';
+} from '../../../adapters/micloudbackup/frontend/types';
 import { formatMediaClock } from '../workbenches/nvr/NvrPlayerControls';
 
 test('formatUnixTimestamp preserves date boundaries, negative/pre-epoch option, out-of-range NaN behavior, and type guards', () => {

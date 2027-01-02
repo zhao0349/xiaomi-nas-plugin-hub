@@ -1,5 +1,5 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-import { parseTaskLimit } from '../../../frontend/src/workbenches/micloudbackup/types';
+import { parseTaskLimit } from '../../../adapters/micloudbackup/frontend/types';
 
 type RebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
 interface RebuildEntry {
