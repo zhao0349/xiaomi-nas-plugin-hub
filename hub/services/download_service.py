@@ -92,6 +92,7 @@ MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_CANCELLED_PENDING_ENTRIES = 1024
 MAX_BATCH_ITEMS = 50
 MAX_TORRENT_FILE_BYTES = 2 * 1024 * 1024
+MAX_TORRENT_EMBEDDED_ENDPOINTS = 128
 MAX_TORRENT_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_BATCH_URI_REQUEST_BYTES = 256 * 1024
 MAX_SPEED_SCHEDULE_WINDOWS = 168
@@ -525,6 +526,8 @@ def _bencode_decode_at(data: bytes, offset: int, depth: int = 0) -> tuple[Any, i
             key, cur, _ = _bencode_decode_at(data, cur, depth + 1)
             if not isinstance(key, bytes):
                 raise ValueError("bencode dict key must be bytes")
+            if key in mapping:
+                raise ValueError("duplicate bencode dict key")
             val_start = cur
             val, cur, _ = _bencode_decode_at(data, cur, depth + 1)
             if depth == 0 and key == b"info":
@@ -548,7 +551,165 @@ def _bencode_decode_at(data: bytes, offset: int, depth: int = 0) -> tuple[Any, i
     raise ValueError("unexpected bencode token")
 
 
-def _parse_torrent_metadata(raw_bytes: bytes) -> tuple[str | None, str | None]:
+_TORRENT_TRACKER_SCHEMES = ("http", "https", "udp", "ws", "wss")
+_TORRENT_WEBSEED_SCHEMES = ("http", "https")
+
+
+def _decode_torrent_endpoint_text(raw_val: Any, field_name: str) -> str:
+    if not isinstance(raw_val, bytes):
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            f"种子文件 {field_name} 字段类型无效",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    try:
+        decoded = raw_val.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            f"种子文件 {field_name} 字段包含无效 UTF-8 编码",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            f"种子文件 {field_name} 字段包含非法控制字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    trimmed = decoded.strip()
+    if len(trimmed) > 2048:
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            f"种子文件 {field_name} 字段超出长度上限",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return trimmed
+
+
+def _validate_torrent_embedded_endpoints(root: dict[bytes, Any], *, resolve_dns: bool = False) -> None:
+    inspected_count = 0
+    validated_cache: set[tuple[tuple[str, ...], str]] = set()
+
+    def _consume_budget(count: int = 1) -> None:
+        nonlocal inspected_count
+        inspected_count += count
+        if inspected_count > MAX_TORRENT_EMBEDDED_ENDPOINTS:
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                f"种子文件内嵌地址数量超出上限（最多 {MAX_TORRENT_EMBEDDED_ENDPOINTS} 条）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+    def _check_url(url: str, allowed_schemes: tuple[str, ...]) -> None:
+        if not url:
+            return
+        cache_key = (allowed_schemes, url)
+        if cache_key in validated_cache:
+            return
+        _assert_public_host(url, resolve_dns=resolve_dns, allowed_schemes=allowed_schemes)
+        validated_cache.add(cache_key)
+
+    if b"announce" in root:
+        _consume_budget()
+        announce_url = _decode_torrent_endpoint_text(root[b"announce"], "announce")
+        _check_url(announce_url, _TORRENT_TRACKER_SCHEMES)
+
+    if b"announce-list" in root:
+        raw_announce_list = root[b"announce-list"]
+        if not isinstance(raw_announce_list, list):
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                "种子文件 announce-list 字段必须为列表",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if len(raw_announce_list) > MAX_TORRENT_EMBEDDED_ENDPOINTS:
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                f"种子文件内嵌地址数量超出上限（最多 {MAX_TORRENT_EMBEDDED_ENDPOINTS} 条）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        for tier in raw_announce_list:
+            if not isinstance(tier, list):
+                raise SecurityBoundaryError(
+                    "INVALID_TORRENT_FILE",
+                    "种子文件 announce-list 分组条目必须为列表",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            for entry in tier:
+                _consume_budget()
+                tracker_url = _decode_torrent_endpoint_text(entry, "announce-list")
+                _check_url(tracker_url, _TORRENT_TRACKER_SCHEMES)
+
+    if b"url-list" in root:
+        raw_url_list = root[b"url-list"]
+        if isinstance(raw_url_list, bytes):
+            _consume_budget()
+            webseed_url = _decode_torrent_endpoint_text(raw_url_list, "url-list")
+            _check_url(webseed_url, _TORRENT_WEBSEED_SCHEMES)
+        elif isinstance(raw_url_list, list):
+            for entry in raw_url_list:
+                _consume_budget()
+                webseed_url = _decode_torrent_endpoint_text(entry, "url-list")
+                _check_url(webseed_url, _TORRENT_WEBSEED_SCHEMES)
+        else:
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                "种子文件 url-list 字段类型无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+    if b"httpseeds" in root:
+        raw_httpseeds = root[b"httpseeds"]
+        if not isinstance(raw_httpseeds, list):
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                "种子文件 httpseeds 字段必须为列表",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        for entry in raw_httpseeds:
+            _consume_budget()
+            seed_url = _decode_torrent_endpoint_text(entry, "httpseeds")
+            _check_url(seed_url, _TORRENT_WEBSEED_SCHEMES)
+
+    if b"nodes" in root:
+        raw_nodes = root[b"nodes"]
+        if not isinstance(raw_nodes, list):
+            raise SecurityBoundaryError(
+                "INVALID_TORRENT_FILE",
+                "种子文件 nodes 字段必须为列表",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        for entry in raw_nodes:
+            _consume_budget()
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise SecurityBoundaryError(
+                    "INVALID_TORRENT_FILE",
+                    "种子文件 nodes 条目必须为 [host, port] 二元组",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_host, raw_port = entry
+            host_str = _decode_torrent_endpoint_text(raw_host, "nodes")
+            if not host_str or any(ch in host_str for ch in "/?#@ \t"):
+                raise SecurityBoundaryError(
+                    "INVALID_TORRENT_FILE",
+                    "种子文件 nodes 主机名格式无效",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+                raise SecurityBoundaryError(
+                    "INVALID_TORRENT_FILE",
+                    "种子文件 nodes 端口超出合法范围",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            formatted_host = (
+                f"[{host_str}]"
+                if ":" in host_str and not (host_str.startswith("[") and host_str.endswith("]"))
+                else host_str
+            )
+            _check_url(f"http://{formatted_host}:{raw_port}", ("http",))
+
+
+def _parse_torrent_metadata(raw_bytes: bytes, *, resolve_dns: bool = False) -> tuple[str | None, str | None]:
     """Validate bencoded .torrent payload and return (info_hash_hex, embedded_name)."""
     if not raw_bytes or len(raw_bytes) > MAX_TORRENT_FILE_BYTES:
         raise SecurityBoundaryError(
@@ -583,6 +744,7 @@ def _parse_torrent_metadata(raw_bytes: bytes) -> tuple[str | None, str | None]:
             "种子文件缺少必需的 info 元数据字典",
             int(HTTPStatus.BAD_REQUEST),
         )
+    _validate_torrent_embedded_endpoints(root, resolve_dns=resolve_dns)
     info_hash = hashlib.sha1(raw_bytes[info_span[0] : info_span[1]]).hexdigest().lower()
     raw_name = info.get(b"name.utf-8") or info.get(b"name")
     embedded_name: str | None = None
@@ -5134,7 +5296,7 @@ class DownloadBackend:
         save_path: str,
         fallback_index: int = 1,
     ) -> dict[str, Any]:
-        info_hash, embedded_name = _parse_torrent_metadata(torrent_bytes)
+        info_hash, embedded_name = _parse_torrent_metadata(torrent_bytes, resolve_dns=True)
         norm_save_path, host_save_dir = self.sandbox.normalize_logical_and_host_path(save_path)
         safe_filename = _sanitize_torrent_filename(filename, fallback_index=fallback_index)
         stem_fallback = safe_filename[:-8] if safe_filename.lower().endswith(".torrent") else safe_filename
