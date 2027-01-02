@@ -13,16 +13,33 @@
   "runtime": {
     "licenses": "licenses",
     "runtime/server.py": "server.py",
+    "runtime/xmhub_qbittorrent": "xmhub_qbittorrent",
     "ui": "ui"
   },
   "vendorModules": [
     "hub/log_utils.py",
-    "hub/download_labels.py",
     "hub/http_delivery.py",
-    "hub/security.py",
     "hub/notification_reporter.py",
-    "hub/operations.py",
-    "hub/services/download_service.py"
+    "shared/plugin_runtime/download_labels.py",
+    "shared/plugin_runtime/operations.py",
+    "shared/plugin_runtime/sandbox.py",
+    "shared/plugin_runtime/security_io.py",
+    "shared/plugin_runtime/zero_trust_auth.py",
+    "shared/plugin_runtime/zero_trust_handler.py",
+    "shared/plugin_runtime/zero_trust_server.py",
+    "shared/plugin_families/downloader/__init__.py",
+    "shared/plugin_families/downloader/backend.py",
+    "shared/plugin_families/downloader/cancel_reconcile.py",
+    "shared/plugin_families/downloader/cleanup.py",
+    "shared/plugin_families/downloader/driver_protocol.py",
+    "shared/plugin_families/downloader/engine_ops.py",
+    "shared/plugin_families/downloader/http_server.py",
+    "shared/plugin_families/downloader/managed_engine.py",
+    "shared/plugin_families/downloader/manifest.py",
+    "shared/plugin_families/downloader/reconcile.py",
+    "shared/plugin_families/downloader/task_create.py",
+    "shared/plugin_families/downloader/task_mutate.py",
+    "shared/plugin_families/downloader/validation.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-qbittorrent.service",
@@ -58,6 +75,12 @@
     "persistent": true
   },
   "verification": {
+    "requireVendoredSecurity": false,
+    "requiredRuntimeFiles": [
+      "_vendor/shared/plugin_runtime/security_io.py",
+      "_vendor/shared/plugin_runtime/zero_trust_server.py",
+      "_vendor/shared/plugin_runtime/zero_trust_handler.py"
+    ],
     "forbiddenRuntimeFiles": [
       "qbittorrent-webui-credentials.json"
     ]

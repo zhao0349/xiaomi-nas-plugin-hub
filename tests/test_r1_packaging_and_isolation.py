@@ -34,7 +34,6 @@ from tests._helpers import REPO_ROOT, full_catalog_fixture
 # Keep legacy vendorModules ownership assertions tied to the registered families.
 FAMILY_SHARED_HUB_SERVICES: dict[str, str] = {
     "hub/services/cloudsync_service.py": "cloudsync",
-    "hub/services/download_service.py": "downloader",
     "hub/services/xiaomi_auth.py": "xiaomi_account",
 }
 
@@ -88,6 +87,26 @@ def _collect_transitive_hub_imports(plugin_id: str, spec: dict[str, Any], py_fil
     roots = sorted(p for p in py_files if p.startswith(f"adapters/{plugin_id}/runtime/"))
     if spec.get("entry") == {"type": "unix-http"}:
         roots.append("plugin_sdk/runtime.py")
+    runtime_prefix = f"adapters/{plugin_id}/runtime/"
+    pkg_name = plugin_backend_package_name(plugin_id)
+
+    def _resolve_module(mod_name: str) -> set[str]:
+        parts = mod_name.split(".")
+        candidates: set[str] = set()
+        if parts[0] == pkg_name:
+            base = runtime_prefix + "/".join(parts)
+            candidates.add(base + ".py")
+            candidates.add(base + "/__init__.py")
+        elif parts[0] == "hub" and len(parts) >= 2:
+            idx = 3 if parts[1] == "services" and len(parts) >= 3 else 2
+            candidates.add("/".join(parts[:idx]) + ".py")
+        elif parts[0] == "shared" and len(parts) >= 2:
+            base = "/".join(parts)
+            candidates.add(base + ".py")
+            candidates.add(base + "/__init__.py")
+            for idx in range(2, len(parts)):
+                candidates.add("/".join(parts[:idx]) + "/__init__.py")
+        return {c for c in candidates if c in py_files}
 
     def _direct_hub_imports(rel_path: str) -> set[str]:
         tree = ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"), filename=rel_path)
@@ -95,43 +114,35 @@ def _collect_transitive_hub_imports(plugin_id: str, spec: dict[str, Any], py_fil
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.startswith("hub."):
-                        parts = alias.name.split(".")
-                        idx = 3 if parts[1] == "services" and len(parts) >= 3 else 2
-                        deps.add("/".join(parts[:idx]) + ".py")
+                    deps.update(_resolve_module(alias.name))
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if node.level > 0 and rel_path.startswith("hub/"):
-                    pkg = rel_path[:-3].split("/")[:-1]
+                if node.level > 0:
+                    pkg = rel_path[:-12].split("/") if rel_path.endswith("/__init__.py") else rel_path[:-3].split("/")[:-1]
                     up = node.level - 1
                     base = pkg[: max(0, len(pkg) - up)] if up > 0 else pkg
-                    mod = ".".join(base + ([mod] if mod else []))
-                if mod == "hub":
-                    for alias in node.names:
-                        deps.add(f"hub/{alias.name}.py")
-                elif mod == "hub.services":
-                    for alias in node.names:
-                        deps.add(f"hub/services/{alias.name}.py")
-                elif mod.startswith("hub."):
-                    parts = mod.split(".")
-                    if parts[1] == "services" and len(parts) >= 3:
-                        deps.add(f"hub/services/{parts[2]}.py")
-                    else:
-                        deps.add(f"hub/{parts[1]}.py")
-        return {d for d in deps if d in py_files and d != rel_path}
+                    full_parts = base + (mod.split(".") if mod else [])
+                    mod = ".".join(full_parts[3:] if full_parts[:3] == ["adapters", plugin_id, "runtime"] else full_parts)
+                if mod:
+                    deps.update(_resolve_module(mod))
+                for alias in node.names:
+                    if alias.name != "*":
+                        target = f"{mod}.{alias.name}" if mod else alias.name
+                        deps.update(_resolve_module(target))
+        return {d for d in deps if d != rel_path}
 
     visited = set(roots)
     queue = list(roots)
-    used_hub: set[str] = set()
+    used_vendor: set[str] = set()
     while queue:
         cur = queue.pop(0)
         for dep in _direct_hub_imports(cur):
-            if dep.startswith("hub/"):
-                used_hub.add(dep)
+            if dep.startswith(("hub/", "shared/")):
+                used_vendor.add(dep)
             if dep not in visited:
                 visited.add(dep)
                 queue.append(dep)
-    return used_hub
+    return used_vendor
 
 
 def _unix_http_get(socket_path: Path, path: str, timeout: float = 2.0) -> tuple[int, str]:
@@ -234,7 +245,7 @@ class R1OwnershipAndPackagingContractTest(unittest.TestCase):
     def test_eleven_plugins_vendor_modules_match_exact_transitive_imports_and_family_boundaries(self) -> None:
         py_files = {
             p.relative_to(REPO_ROOT).as_posix()
-            for root_name in ("hub", "adapters", "plugin_sdk")
+            for root_name in ("hub", "adapters", "plugin_sdk", "shared")
             for p in (REPO_ROOT / root_name).rglob("*.py")
         }
         for pid in ALL_PLUGIN_IDS:

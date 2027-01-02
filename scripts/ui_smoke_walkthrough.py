@@ -40,7 +40,9 @@ from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer
-from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+import adapters.motrix.runtime.xmhub_motrix  # noqa: F401
+import adapters.qbittorrent.runtime.xmhub_qbittorrent  # noqa: F401
+from shared.plugin_families.downloader import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime import xmhub_nvr as nvr
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from adapters.webdav.runtime import xmhub_webdav as wd
@@ -1730,8 +1732,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             return 0, "", ""
 
         dk_notifier = HubNotificationReporter("dockerctl", "Docker 控制台", tcp_address=notif_addr)
-        notif_reporters.append(dk_notifier)
-        dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0, notification_reporter=dk_notifier), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
+        dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0, notification_reporter=dk_notifier), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", **kw_proxy)
         pcb_b = pcb.PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
         pairing_doc = pcb_b.create_pairing(nas_url="https://127.0.0.1:18443", cert_sha256="b" * 64, label="Smoke")
         import base64 as _b64
@@ -1742,7 +1743,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             authorized_sources=[{"sourceId": "src-studio", "displayName": "Workspace", "displayPath": r"D:\Workspace", "available": True, "revoked": False}],
         )
         pcb_b.create_job(device_id=exch_doc["deviceId"], source_id="src-studio", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
-        pcb_srv = pcb.PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
+        pcb_srv = pcb.PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
         finish_webdav_copy = threading.Event()
 
         def walkthrough_rclone(_binary, args, **_kwargs):
@@ -1756,24 +1757,22 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
         wd_srv = wd.WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
         qb_driver = WalkthroughDownloadDriver()
         qb_notifier = HubNotificationReporter("qbittorrent", "qBittorrent", tcp_address=notif_addr)
-        notif_reporters.append(qb_notifier)
         qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver, notification_reporter=qb_notifier)
         active_task = qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
         qb_b.create_task(source_uri="https://mirrors.example.org/missing-check/ArchLinux-2026.torrent", save_path="/nas/pool0/u10001/data/Documents")
-        qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui", **kw_proxy)
+        qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", **kw_proxy)
         mx_notifier = HubNotificationReporter("motrix", "Motrix", tcp_address=notif_addr)
-        notif_reporters.append(mx_notifier)
         mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver(), notification_reporter=mx_notifier)
-        mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
+        mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters/motrix/ui", **kw_proxy)
         gw_115 = WalkthroughCloudGateway("115sync")
-        c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
-        ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
+        c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters/115sync/ui", **kw_proxy)
+        ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", **kw_proxy)
         nvr_sandbox = DataPoolSandbox(pool_mount, "u10001", require_ready=True)
         nvr_engine = nvr.ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
         nvr_notifier = HubNotificationReporter("nvr", "摄像头录像", tcp_address=notif_addr)
-        notif_reporters.append(nvr_notifier)
+        notif_reporters.extend((dk_notifier, qb_notifier, mx_notifier, nvr_notifier))
         nvr_media = nvr.NvrMedia(nvr_engine, nvr_sandbox, notification_reporter=nvr_notifier)
-        nvr_srv = nvr.NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
+        nvr_srv = nvr.NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters/nvr/ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
         for rep in reversed(notif_reporters):
