@@ -639,5 +639,148 @@ class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class UiSmokeMenuReadinessTest(unittest.TestCase):
+    def test_choose_menu_item_waits_for_disabled_to_enabled_and_clicks_once(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary is unavailable")
+
+        from scripts.ui_smoke_session import BrowserWalkthroughSession
+
+        driver_js = r"""
+const readline = require('readline');
+const vm = require('vm');
+
+const makeButton = (id, { connected = true, disabled = false } = {}) => ({
+  id,
+  isConnected: connected,
+  hidden: false,
+  disabled,
+  ariaDisabled: null,
+  style: { display: 'inline-flex', visibility: 'visible', pointerEvents: 'auto' },
+  rawClicks: 0,
+  effectiveClicks: 0,
+  disabledPolls: 0,
+  enabledPolls: 0,
+  getAttribute(name) { return name === 'aria-disabled' ? this.ariaDisabled : null; },
+  matches(sel) { return sel === ':disabled' ? Boolean(this.disabled) : false; },
+  getClientRects() { return this.isConnected ? [{ width: 120, height: 32 }] : []; },
+  getBoundingClientRect() { return this.isConnected ? { width: 120, height: 32 } : { width: 0, height: 0 }; },
+  click() {
+    this.rawClicks += 1;
+    if (this.disabled || this.ariaDisabled === 'true') return;
+    this.effectiveClicks += 1;
+    if (typeof this.onClick === 'function') this.onClick();
+  },
+});
+
+const trigger = makeButton('hg-card-menu-trigger-dockerctl', { connected: true, disabled: true });
+const item = makeButton('hg-projection-toggle-dockerctl', { connected: false, disabled: true });
+let triggerPollCount = 0;
+let itemPollCount = 0;
+
+trigger.onClick = () => {
+  item.isConnected = true;
+};
+
+const ctx = vm.createContext({
+  window: { getComputedStyle: (el) => el.style },
+  document: {
+    getElementById(id) {
+      if (id === trigger.id) return trigger;
+      if (id === item.id) return item;
+      return null;
+    },
+  },
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.op === 'snapshot') {
+    process.stdout.write(JSON.stringify({
+      trigger: { rawClicks: trigger.rawClicks, effectiveClicks: trigger.effectiveClicks, disabledPolls: trigger.disabledPolls, enabledPolls: trigger.enabledPolls },
+      item: { rawClicks: item.rawClicks, effectiveClicks: item.effectiveClicks, disabledPolls: item.disabledPolls, enabledPolls: item.enabledPolls },
+    }) + '\n');
+    return;
+  }
+  const expr = String(req.expr || '');
+  const isPredicate = expr.includes('getClientRects');
+  if (isPredicate && expr.includes(trigger.id)) {
+    triggerPollCount += 1;
+    if (triggerPollCount >= 2) trigger.disabled = false;
+    if (trigger.disabled) trigger.disabledPolls += 1; else trigger.enabledPolls += 1;
+  } else if (isPredicate && expr.includes(item.id) && item.isConnected) {
+    itemPollCount += 1;
+    if (itemPollCount >= 3) item.disabled = false;
+    if (item.disabled) item.disabledPolls += 1; else item.enabledPolls += 1;
+  }
+  const value = vm.runInContext(expr, ctx);
+  process.stdout.write(JSON.stringify({ value: value === undefined ? null : value }) + '\n');
+});
+"""
+        proc = subprocess.Popen(
+            [node_bin, "-e", driver_js],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def rpc(payload: dict[str, object]) -> dict[str, object]:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                err = proc.stderr.read() if proc.stderr else ""
+                self.fail(f"node harness exited unexpectedly: {err}")
+            return json.loads(line)
+
+        class _NodeEvalCDP(FakeCDPClient):
+            def eval_js(self, expr: str, await_promise: bool = True) -> object:
+                del await_promise
+                return rpc({"op": "eval", "expr": expr})["value"]
+
+            def wait_until(
+                self,
+                predicate_js: str,
+                timeout: float = 12.0,
+                *,
+                poll_interval: float = 0.02,
+                description: str | None = None,
+            ) -> bool:
+                del timeout, poll_interval
+                for _ in range(10):
+                    if self.eval_js(predicate_js):
+                        return True
+                raise TimeoutError(description or predicate_js)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                session = BrowserWalkthroughSession(
+                    cdp=_NodeEvalCDP(),  # type: ignore[arg-type]
+                    output_dir=Path(tmp),
+                    capture_screenshots=False,
+                    audit_probe_js="({})",
+                    inner_check_validator=lambda _entries: [],
+                )
+                session.checked_menu_keys.add("hg-card-menu-trigger-dockerctl")
+                session.choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-projection-toggle-dockerctl")
+            snap = rpc({"op": "snapshot"})
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertEqual(snap["trigger"], {"rawClicks": 1, "effectiveClicks": 1, "disabledPolls": 1, "enabledPolls": 1})
+        self.assertEqual(snap["item"], {"rawClicks": 1, "effectiveClicks": 1, "disabledPolls": 2, "enabledPolls": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

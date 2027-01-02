@@ -128,11 +128,26 @@ class BrowserWalkthroughSession:
         self.wait_u(f"{trigger}.getAttribute('aria-expanded') === 'false' && document.activeElement === {trigger}", 4.0)
         self.checked_menu_keys.add(trigger_id)
 
+    @staticmethod
+    def _element_clickable_js(element_id: str) -> str:
+        return f"""(() => {{
+            const el = document.getElementById({json.dumps(element_id)});
+            if (!el || !el.isConnected || el.hidden || el.disabled) return false;
+            if (el.getAttribute('aria-disabled') === 'true') return false;
+            if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
+            const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (style && (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none')) return false;
+            const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+            return el.getClientRects().length > 0 && (!rect || (rect.width > 0 && rect.height > 0));
+        }})()"""
+
     def choose_menu_item(self, trigger_id: str, item_id: str) -> None:
         self.check_menu_keys(trigger_id)
-        self.cdp.eval_js(f"document.getElementById({json.dumps(trigger_id)}).click()")
+        trigger = f"document.getElementById({json.dumps(trigger_id)})"
+        self.wait_u(self._element_clickable_js(trigger_id))
+        self.cdp.eval_js(f"{trigger}.click()")
         item = f"document.getElementById({json.dumps(item_id)})"
-        self.wait_u(f"Boolean({item}?.getClientRects().length)")
+        self.wait_u(self._element_clickable_js(item_id))
         self.cdp.eval_js(f"{item}.click()")
 
     def picker_fills_viewport(self, test_id: str) -> bool:
