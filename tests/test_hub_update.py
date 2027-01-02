@@ -15,7 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hub import stable_release, updater
-from hub.deploy import TRUSTED_PUBLIC_KEY_POSIX, deploy_install
+from hub.deploy import deploy_install
+from hub.fs_primitives import TRUSTED_PUBLIC_KEY_POSIX
 from hub.installer import HubInstaller
 from hub.signing import ensure_signing_key, sign_detached
 from hub.version import HUB_VERSION, parse_version

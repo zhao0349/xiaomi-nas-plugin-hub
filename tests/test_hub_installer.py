@@ -26,23 +26,14 @@ from unittest.mock import patch
 
 import hub.installer as installer_mod
 from hub import cli as hub_cli
-from hub.installer import (
-    DEFAULT_HUB_RESTORE_TEMPLATE,
-    HUB_RESTORE_TEMPLATE_PATH,
-    HubError,
-    HubInstaller,
-    _link_or_copy_dir,
-)
+from hub.fs_primitives import HubError
+from hub.installer import DEFAULT_HUB_RESTORE_TEMPLATE, HUB_RESTORE_TEMPLATE_PATH, HubInstaller, _link_or_copy_dir
 from hub.manifest import compare_semver, load_verified_catalog, validate_manifest
 from hub.registry import RegistryCoordinator, RegistryError
 from hub.server import HubWebServer
 from hub.signing import (
-    SignatureError,
-    ensure_signing_key,
-    public_key_der_sha256,
-    sha256_digest,
-    validate_rel_posix_path,
-    extract_verified_bundle,
+    SignatureError, ensure_signing_key, extract_verified_bundle,
+    public_key_der_sha256, sha256_digest, validate_rel_posix_path,
 )
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle, main as build_catalog_cli
 from scripts import verify_release
@@ -817,7 +808,7 @@ class HubInstallerTest(unittest.TestCase):
                 if target == dst and Path(source).name == "new":
                     raise OSError(errno.EIO, "rename failed")
                 return replace(source, target)
-            for failure in (patch.object(installer_mod, "_copy_tree_or_file", side_effect=partial_copy),
+            for failure in (patch("hub.fs_primitives._copy_tree_or_file", side_effect=partial_copy),
                             patch.object(os, "replace", side_effect=fail_rename)):
                 with failure, self.assertRaises(OSError):
                     installer_mod._replace_tree_or_file(src, dst, snapshot=True)

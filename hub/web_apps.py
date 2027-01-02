@@ -27,9 +27,9 @@ from typing import Any
 from collections.abc import Callable, Collection, Iterable, Mapping
 
 from . import log_utils
-from .installer import HubError
+from .fs_primitives import HubError, _mkdir_traversable as _mkdir_mode
 from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
-from .native_entry import _norm_uid
+from .native_paths import _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
@@ -353,22 +353,6 @@ def normalize_entry_path(raw: Any) -> str:
     if any(seg in (".", "..") for seg in cleaned.split("/") if seg):
         raise WebAppError("入口路径不允许包含上级目录跳转", code="INVALID_ENTRY_PATH", status_code=400)
     return cleaned
-
-
-def _mkdir_mode(dir_path: Path, mode: int) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-    for part in reversed(missing):
-        part.mkdir(mode=mode, exist_ok=True)
-        try:
-            os.chmod(part, mode)
-        except OSError:
-            pass
 
 
 def _safe_child_path(base_dir: Path, filename: str) -> Path:

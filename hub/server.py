@@ -27,10 +27,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
-from . import http_delivery, log_utils, native_entry
-from . import diagnostics_v2
+from . import diagnostics_v2, http_delivery, log_utils
 from .auto_updater import AutoUpdater
-from .deploy import DeployError, _deploy_lock
+from .deploy_lock import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
     MAX_LOG_WINDOW_MINUTES,
@@ -43,7 +42,8 @@ from .diagnostics import (
 from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
-from .installer import HubError, HubInstaller
+from .fs_primitives import HubError
+from .installer import HubInstaller
 from .manifest import (
     MAX_PACKAGE_BYTES,
     PLUGIN_ID_RE,
@@ -62,11 +62,8 @@ from .signing import find_openssl
 from .update_center import UpdateCenter
 from .updater import HubUpdater
 from .version import HUB_VERSION
-from .native_entry import (
-    UnixConnection,
-    WEBAPP_PROXY_SOCKET,
-    _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
-)
+from .native_entry import _load_bridged_app_runtime, page_request
+from .native_paths import UnixConnection, WEBAPP_PROXY_SOCKET, _norm_uid, hub_log_dir, hub_log_settings_path, plugin_socket_path
 from .nvr_transport import relay as relay_media_stream, revoke_native_media
 from .web_apps import (
     WEB_APP_COOKIE_PREFIX,
@@ -473,27 +470,20 @@ class HubWebServer(ThreadingHTTPServer):
         self.admin_users = normalize_admin_users(admin_users, self.user_id)
         self.require_account_header = require_account_header
         self.health_only = health_only
-        self.logger: logging.Logger | None = (
-            None
-            if health_only
-            else (
-                shared_security_from.logger
-                if shared_security_from is not None
-                else (
-                    logger
-                    if logger is not None
-                    else (
-                        getattr(installer, "logger", None)
-                        or log_utils.configure_service_logger(
-                            "hub",
-                            root=installer.root,
-                            default_log_dir=native_entry.hub_log_dir(installer.root),
-                            settings_path=native_entry.hub_log_settings_path(installer.root),
-                        )
-                    )
-                )
+        self.logger: logging.Logger | None
+        if health_only:
+            self.logger = None
+        elif shared_security_from is not None:
+            self.logger = shared_security_from.logger
+        elif logger is not None:
+            self.logger = logger
+        else:
+            self.logger = getattr(installer, "logger", None) or log_utils.configure_service_logger(
+                "hub",
+                root=installer.root,
+                default_log_dir=hub_log_dir(installer.root),
+                settings_path=hub_log_settings_path(installer.root),
             )
-        )
         self.base_path = base_path
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
@@ -2524,7 +2514,7 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
     def _handle_log_settings(self, *, mutate: bool) -> None:
         if not self._require_auth(mutate=mutate):
             return
-        path = native_entry.hub_log_settings_path(self.hub_server.installer.root)
+        path = hub_log_settings_path(self.hub_server.installer.root)
         if mutate:
             try:
                 body = self._read_strict_json_dict(max_bytes=1024, allowed_keys=set(log_utils.LOG_SETTINGS_DEFAULTS),
@@ -3911,8 +3901,8 @@ def main(argv: list[str] | None = None) -> int:
     hub_logger = log_utils.configure_service_logger(
         "hub",
         root=args.root,
-        default_log_dir=native_entry.hub_log_dir(args.root),
-        settings_path=native_entry.hub_log_settings_path(args.root),
+        default_log_dir=hub_log_dir(args.root),
+        settings_path=hub_log_settings_path(args.root),
     )
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
@@ -3921,6 +3911,7 @@ def main(argv: list[str] | None = None) -> int:
         root=args.root,
         execute_system=True,
         logger=hub_logger,
+        on_install_failure=diagnostics_v2.record_initial_install_failure,
     )
     session_signing_key = load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
 

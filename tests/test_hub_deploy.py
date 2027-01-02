@@ -18,9 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub import deploy as deploy_mod
-from hub import native_entry
-from hub.installer import HubError, HubInstaller
+from hub import deploy as deploy_mod, fs_primitives, native_entry, native_paths
+from hub.fs_primitives import HubError
+from hub.installer import HubInstaller
 from hub.log_utils import HUB_OWN_LOG_SERVICES, persistent_log_filename
 from hub.security import LanAuthManager
 from hub.signing import sha256_digest
@@ -102,7 +102,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertIn("deploy.sh repair", stale_check["summary"])
 
     def test_bootstrap_requires_trust_source_and_rejects_tampering(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", None):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", None):
             work = Path(tmp)
             root = work / "nas"
             root.mkdir()
@@ -158,7 +158,7 @@ class HubDeployTest(unittest.TestCase):
 
     def test_embedded_fingerprint_authenticates_first_install(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.object(
-            deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1,
+            fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1,
         ):
             root = Path(tmp)
             with self.assertRaises(deploy_mod.DeployError) as mismatch:
@@ -171,7 +171,7 @@ class HubDeployTest(unittest.TestCase):
                 initial_password_reader=lambda: "Initial test password",
             )
             self.assertEqual(installed["trustAnchor"]["action"], "pinned")
-            anchor = root / deploy_mod.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
+            anchor = root / fs_primitives.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
             self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
 
     def test_self_built_catalog_key_pinning_reuse_and_rotation(self) -> None:
@@ -183,14 +183,14 @@ class HubDeployTest(unittest.TestCase):
                 initial_password_reader=lambda: "Initial test password",
             )
             self.assertEqual(installed["trustAnchor"]["action"], "pinned")
-            anchor = root / deploy_mod.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
+            anchor = root / fs_primitives.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
             self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
             repeated = deploy_mod.deploy_install(
                 user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root, trust_catalog_key=True,
             )
             self.assertEqual(repeated["trustAnchor"]["action"], "reused")
 
-            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+            with patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
                 upgrade = deploy_mod.deploy_upgrade(user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root)
                 self.assertEqual(upgrade["trustAnchor"]["action"], "reused")
                 self.assertEqual(upgrade["trustAnchor"]["sha256"], self._fp_v2)
@@ -215,7 +215,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
 
             legacy = HubInstaller(self._cat_v2_newkey, anchor, "u10001", root, execute_system=False)
-            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+            with patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
                 legacy.install("demoapp")  # Explicitly trusted market, distinct from the original author.
                 info = legacy.plugin_info("demoapp")
                 self.assertEqual((info["signatureStatus"], info["marketPackageAvailable"]), ("thirdParty", True))
@@ -238,7 +238,7 @@ class HubDeployTest(unittest.TestCase):
             market = HubInstaller(self._cat_v1, anchor, "u10001", root, execute_system=False)
             info = market.plugin_info("demoapp")
             self.assertEqual((info["signatureStatus"], info["marketPackageAvailable"]), ("official", False))
-            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+            with patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
                 self.assertEqual(market.plugin_info("demoapp")["signatureStatus"], "thirdParty")
             with self.assertRaises(HubError) as mismatch:
                 market.install("demoapp")
@@ -308,7 +308,7 @@ class HubDeployTest(unittest.TestCase):
                 original_auth = auth_file.read_bytes()
 
                 # Subsequent install reuses pinned anchor automatically & is idempotent
-                with patch.object(deploy_mod.native_entry, "SOURCE", root / deploy_mod.CURRENT_POSIX.lstrip("/")):
+                with patch.object(native_paths, "SOURCE", root / deploy_mod.CURRENT_POSIX.lstrip("/")):
                     res2 = deploy_mod.deploy_install(
                         user_id="u10001",
                         catalog_dir=self._cat_v1,
@@ -454,7 +454,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(key_differs.exception.code, "TRUST_ANCHOR_MISMATCH")
 
             # Rotation requires an explicit trust source
-            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v2), \
+            with patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v2), \
                     self.assertRaises(deploy_mod.DeployError) as rot_no_src:
                 deploy_mod.deploy_upgrade(
                     user_id="u10001",
@@ -584,7 +584,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
             self.assertTrue(stale_repair_dir.is_dir())
 
-            with patch.object(deploy_mod.native_entry, "SOURCE", Path(tmp) / "different-checkout"):
+            with patch.object(native_paths, "SOURCE", Path(tmp) / "different-checkout"):
                 rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
             self.assertTrue(rep["ok"])
             entry = json.loads((hub_root / "native-entry.json").read_text(encoding="utf-8"))
@@ -795,7 +795,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertFalse((tamper_root / "data/plugin/plugin-hub/trusted-repository-public.pem").exists())
 
     def test_trust_anchor_path_matches_public_key_constant(self) -> None:
-        self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, deploy_mod.TRUSTED_PUBLIC_KEY_POSIX)
+        self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, fs_primitives.TRUSTED_PUBLIC_KEY_POSIX)
         self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, f"{deploy_mod.HUB_BASE_POSIX}/trusted-repository-public.pem")
 
     def test_deploy_install_and_rollback_restore_pool_hotplug_hook(self) -> None:
@@ -1009,13 +1009,13 @@ logging.shutdown()
 
             # Missing catalog/ beside SOURCE raises CATALOG_REQUIRED
             with self.assertRaises(deploy_mod.DeployError) as cat_exc:
-                with patch.object(deploy_mod.native_entry, "SOURCE", work / "no-catalog"):
+                with patch.object(native_paths, "SOURCE", work / "no-catalog"):
                     deploy_mod._resolve_cli_catalog(None)
             self.assertEqual(cat_exc.exception.code, "CATALOG_REQUIRED")
 
             human_out = io.StringIO()
-            with patch.object(deploy_mod.native_entry, "SOURCE", unpacked), \
-                    patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1), \
+            with patch.object(native_paths, "SOURCE", unpacked), \
+                    patch.object(fs_primitives, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1), \
                     patch.object(deploy_mod.native_entry, "install", return_value=None), \
                     patch.object(sys, "stdin", io.StringIO("auto-detected-password-123\n")), \
                     contextlib.redirect_stdout(human_out):

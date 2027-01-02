@@ -16,10 +16,11 @@ from typing import Any
 from collections.abc import Callable
 
 from . import log_utils
-from .installer import HubError
+from .deploy_lock import _deploy_lock
+from .fs_primitives import HubError
 from .manifest import compare_semver
 from .market_sources import OFFICIAL
-from .native_entry import UnixConnection, plugin_socket_path
+from .native_paths import UnixConnection, plugin_socket_path
 from .operations import ACTIVE_OP_STATUSES, OperationConflictError
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .version import HUB_VERSION, parse_version
@@ -891,8 +892,6 @@ class AutoUpdater:
     def _acquire_deploy_lock(self):
         if self._deploy_lock_factory is not None:
             return self._deploy_lock_factory(self.installer.root)
-        from .server import _deploy_lock
-
         return _deploy_lock(self.installer.root)
 
     def _schedule_next_check_locked(self, now: float) -> None:

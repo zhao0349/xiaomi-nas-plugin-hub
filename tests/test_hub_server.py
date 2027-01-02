@@ -29,35 +29,22 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from hub import deploy as deploy_mod
-from hub import log_utils
-from hub.deploy import _deploy_lock
-from hub.installer import HubError, HubInstaller
-from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
+from hub import deploy as deploy_mod, log_utils
+from hub.deploy_lock import _deploy_lock
+from hub.fs_primitives import HubError
+from hub.installer import HubInstaller
+from hub.native_entry import page_request
+from hub.native_paths import hub_log_settings_path, plugin_socket_path
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import (
-    BoundedRevocationStore,
-    DataPoolSandbox,
-    LanAuthManager,
-    LoginRateLimiter,
-    SecurityBoundaryError,
-    ZeroTrustPluginHTTPServer,
-    ZeroTrustPluginRequestHandler,
-    atomic_write_private_json,
-    load_native_access_and_proxy_token,
-    read_private_json,
-    read_regular_file_bytes,
+    BoundedRevocationStore, DataPoolSandbox, LanAuthManager, LoginRateLimiter,
+    SecurityBoundaryError, ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler,
+    atomic_write_private_json, load_native_access_and_proxy_token,
+    read_private_json, read_regular_file_bytes,
 )
 from hub.server import (
-    DEFAULT_LAN_TLS_HOST,
-    DEFAULT_LAN_TLS_PORT,
-    HubRequestHandler,
-    HubUnixWebServer,
-    HubWebServer,
-    create_lan_ssl_context,
-    ensure_lan_tls_certificate,
-    prepare_unix_socket_path,
-    resolve_socket_gid,
+    DEFAULT_LAN_TLS_HOST, DEFAULT_LAN_TLS_PORT, HubRequestHandler, HubUnixWebServer, HubWebServer,
+    create_lan_ssl_context, ensure_lan_tls_certificate, prepare_unix_socket_path, resolve_socket_gid,
 )
 from hub.services import cloudsync_service, dockerctl_service, download_service, webdav_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer

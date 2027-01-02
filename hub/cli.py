@@ -10,15 +10,21 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import log_utils, native_entry
-from . import diagnostics_v2
-from .deploy import DeployError, _deploy_lock
+from . import diagnostics_v2, log_utils
+from .deploy_lock import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
     MAX_LOG_WINDOW_MINUTES,
     MIN_LOG_WINDOW_MINUTES,
     collect_diagnostics,
 )
+from .distribution import PluginDistribution
+from .fs_primitives import HubError, _atomic_write_file_bytes
+from .installer import HubInstaller
+from .native_paths import hub_log_dir, hub_log_settings_path
+from .registry import RegistryError
+from .security import SecurityBoundaryError
+from .signing import SignatureError
 
 
 def _parse_window_minutes(raw: str) -> int:
@@ -28,10 +34,6 @@ def _parse_window_minutes(raw: str) -> int:
             "--window-minutes must be 0 or between 5 and 1440"
         )
     return val
-from .installer import HubError, HubInstaller, _atomic_write_file_bytes
-from .registry import RegistryError
-from .security import SecurityBoundaryError
-from .signing import SignatureError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,15 +219,15 @@ def main(argv: list[str] | None = None) -> int:
             cli_logger = log_utils.configure_service_logger(
                 "hub-restore",
                 root=args.root,
-                default_log_dir=native_entry.hub_log_dir(args.root),
-                settings_path=native_entry.hub_log_settings_path(args.root),
+                default_log_dir=hub_log_dir(args.root),
+                settings_path=hub_log_settings_path(args.root),
             )
         elif args.command in ("install", "uninstall", "clean-data"):
             cli_logger = log_utils.configure_service_logger(
                 "hub",
                 root=args.root,
-                default_log_dir=native_entry.hub_log_dir(args.root),
-                settings_path=native_entry.hub_log_settings_path(args.root),
+                default_log_dir=hub_log_dir(args.root),
+                settings_path=hub_log_settings_path(args.root),
             )
 
         installer = HubInstaller(
@@ -235,10 +237,14 @@ def main(argv: list[str] | None = None) -> int:
             root=args.root,
             execute_system=not args.no_system and args.root == Path("/"),
             logger=cli_logger,
+            on_install_failure=diagnostics_v2.record_initial_install_failure,
         )
         if args.command == "install":
             with _deploy_lock(installer.root):
-                result = installer.install(args.package_id, clean_mode=clean_mode)
+                if args.catalog_dir is None:
+                    result = PluginDistribution(installer).install_online(args.package_id, clean_mode=clean_mode)
+                else:
+                    result = installer.install(args.package_id, clean_mode=clean_mode)
         elif args.command == "uninstall":
             with _deploy_lock(installer.root):
                 result = installer.uninstall(args.package_id, clean_mode=clean_mode)
@@ -251,8 +257,6 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command in ("status", "info"):
             catalog = None
             if args.catalog_dir is None:
-                from .distribution import PluginDistribution
-
                 catalog, _ = PluginDistribution(installer).catalog()
             if args.command == "status":
                 result = {"ok": True, "catalog": installer.catalog_status(verified_catalog=catalog)}
