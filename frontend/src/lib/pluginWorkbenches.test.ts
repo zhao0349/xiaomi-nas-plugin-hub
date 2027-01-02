@@ -96,6 +96,7 @@ import {
   filterRunsByAccount,
   filterRunsByStatus,
   filterTasksByAccount,
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
   formatIsoTimestamp,
@@ -107,6 +108,7 @@ import {
   realtimeStatusMeta,
   runStatusMeta,
   recorderCategoryLabel,
+  resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
   shouldAllowRunMessageExpand,
   taskTypeLabel,
@@ -270,7 +272,7 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal(stepWheelIndex(5, 0, -1), 0);
   assert.equal(stepWheelIndex(5, 2, 1), 3);
 
-  let draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
+  const draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
   assert.equal(cancelMobilePickerDraft(draft).committedValue, '1h');
   assert.equal(confirmMobilePickerDraft(draft).committedValue, '24h');
 
@@ -3126,6 +3128,46 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
     formatBatchTaskActionToast('delete', { succeeded: 0, skippedActive: 0, failed: 1 }),
     '删除失败（1 个任务未能删除）',
   );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', { succeeded: 1, skippedActive: 0, failed: 0 }),
+    '已将 1 个任务加入失败项重试队列',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 1,
+      skippedActive: 1,
+      failed: 0,
+      skippedNoFailed: 2,
+      skippedRebuildPending: 1,
+    }),
+    '已将 1 个任务加入失败项重试队列，1 个已在运行或排队中，2 个无失败项已跳过，1 个待完成重建已跳过',
+  );
+  assert.equal(
+    formatBatchTaskActionToast('retry_failed', {
+      succeeded: 0,
+      skippedActive: 0,
+      failed: 0,
+      skippedNoFailed: 2,
+    }),
+    '2 个无失败项已跳过',
+  );
+
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 1 }),
+    { label: '上次运行成功', tone: 'warning' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'succeeded', failedCount: 0 }),
+    { label: '成功', tone: 'success' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'running', lastRunStatus: 'succeeded', failedCount: 2 }),
+    { label: '运行中', tone: 'primary' },
+  );
+  assert.deepEqual(
+    resolveBatchTaskStatusMeta({ runtimeState: 'idle', lastRunStatus: 'partial', failedCount: 1 }),
+    { label: '部分失败', tone: 'warning' },
+  );
 
   const toolbarMetrics = {
     fullLeftWidth: 215,
@@ -3140,6 +3182,61 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(resolveBatchToolbarMode(344, toolbarMetrics), 'collapse-both');
   assert.equal(resolveBatchToolbarMode(0, toolbarMetrics), 'full');
   assert.equal(resolveBatchToolbarMode(Number.NaN, toolbarMetrics), 'full');
+
+  const narrowToolbarMetrics = {
+    fullLeftWidth: 280,
+    compactLeftWidth: 159,
+    fullRightWidth: 310,
+    compactRightWidth: 159,
+    minGap: 8,
+  };
+  assert.equal(resolveBatchToolbarMode(348, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(326, narrowToolbarMetrics), 'collapse-both');
+  assert.equal(resolveBatchToolbarMode(325, narrowToolbarMetrics), 'stack-compact');
+  assert.equal(resolveBatchToolbarMode(278, narrowToolbarMetrics), 'stack-compact');
+
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'retry_failed' }),
+    { outcome: 'queued' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({
+      queued: false,
+      skipped: true,
+      rebuildPending: true,
+      reason: 'rebuild_pending',
+      mode: 'retry_failed',
+    }),
+    { outcome: 'skipped_rebuild_pending' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyRunning: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.deepEqual(
+    classifyBatchRetryFailedResponse({ queued: false, alreadyQueued: true }),
+    { outcome: 'skipped_active' },
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true, mode: 'rebuild_sync' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: true }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ mode: 'retry_failed' }).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({}).outcome,
+    'failed',
+  );
+  assert.equal(
+    classifyBatchRetryFailedResponse({ queued: false }).outcome,
+    'failed',
+  );
 });
 
 test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {

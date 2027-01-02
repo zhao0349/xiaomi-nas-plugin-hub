@@ -144,7 +144,7 @@ class MiniNode {
       },
       stopPropagation() {},
     };
-    let current: MiniNode | null = this;
+    let current: MiniNode | null = event.target;
     while (current) {
       for (const listener of current.listeners.click ?? []) {
         listener(event);

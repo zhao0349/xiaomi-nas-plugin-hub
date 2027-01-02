@@ -200,6 +200,7 @@ export function AccountLoginModal({
     setQrDataUrl('');
     setRedirectUrl('');
     setQrStatus('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account login credential hook deps; defer auth/account semantics to dedicated review.
   }, [stopQrPolling, cred.resetForms]);
 
   // Invalidate on the commit that closes or retargets the dialog, before any
@@ -209,6 +210,7 @@ export function AccountLoginModal({
     stopQrPolling(true);
     cred.stopPushPolling();
     cred.cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account login cleanup hook deps; defer auth/account semantics to dedicated review.
   }, [isOpen, reloginAccount?.accountId, stopQrPolling, cred.cancelRequests, cred.stopPushPolling, cred.cancelPasswordFlowRemote]);
 
   useEffect(() => {
