@@ -61,6 +61,8 @@ UI_SMOKE_DIRS = (
     "assets/icons/",
     "hub/",
     "adapters/dockerctl/runtime/",
+    "adapters/pcbackup/runtime/",
+    "adapters/webdav/runtime/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
 )
