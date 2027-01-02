@@ -28,4 +28,4 @@ Motrix 工作台接收公开 HTTP(S) 文件直链与 BT 磁力链，通过 NAS �
 
 从引擎面板部署时，`POST /api/engine/deploy` 可返回 202，用 `/api/engine/operations?id=…` 查看终态，再读取 `/api/engine/status`。启动、停止与卸载均检查本插件的容器所有权。卸载引擎会保留下载数据和引擎配置；“删除任务并清理文件”是对所选任务单独操作。NAT 是宿主机的共享设置，两款下载插件均可读取，改变开关需要二次确认。
 
-服务单元定义见 [motrix-web-proxy.service](../adapters/motrix/motrix-web-proxy.service)。HTTPS 直链下载与文件权限的实机覆盖见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)，磁力链适配与 RPC 异常路径测试见[后端测试](../tests/test_download_backend.py)。
+服务单元定义见 [motrix-web-proxy.service](../adapters/motrix/motrix-web-proxy.service)。HTTPS 直链下载与文件权限的实机覆盖见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)，磁力链适配与 RPC 异常路径测试见[驱动与校验测试](../tests/test_download_validation_and_drivers.py)。

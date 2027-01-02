@@ -28,4 +28,4 @@ qBittorrent 工作台支持 BT 磁力链与公开 HTTP(S) 种子文件链接（H
 
 从受管引擎面板部署、启动、停止或卸载。部署返回 202 时，使用操作 ID 查询 `/api/engine/operations?id=…`。部署冲突返回 429，存在进度记录时可接续跟踪 `activeOperation`。已有同名外部容器会阻止接管，移除受管容器会保留引擎配置和机主数据。网桥 NAT 变更需要单独确认。
 
-服务单元定义见 [xiaomi-qbittorrent.service](../adapters/qbittorrent/xiaomi-qbittorrent.service)。带 HTTPS Web Seed 的 BitTorrent 任务与文件权限实测见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)，种子去重与选择性下载测试见[后端测试](../tests/test_download_backend.py)。
+服务单元定义见 [xiaomi-qbittorrent.service](../adapters/qbittorrent/xiaomi-qbittorrent.service)。带 HTTPS Web Seed 的 BitTorrent 任务与文件权限实测见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)，种子去重与选择性下载测试见[取消与核验测试](../tests/test_download_cancel_and_verify.py)。
