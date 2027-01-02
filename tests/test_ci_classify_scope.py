@@ -65,6 +65,7 @@ class CiClassifyScopeTest(unittest.TestCase):
 
     def test_ui_and_frontend_paths_trigger_expected_classifiers(self) -> None:
         both_paths = (
+            "frontend/src/App.tsx",
             "hub/web/index.html",
             "hub/web/assets/hub-store.js",
             "adapters/nvr/ui/index.html",
@@ -72,6 +73,11 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/motrix/assets/motrix.png",
             "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
             "assets/icons/pluginhub.png",
+            "package.json",
+            "package-lock.json",
+            ".nvmrc",
+            "tsconfig.json",
+            "vite.config.mts",
             ".github/workflows/ci.yml",
             "scripts/chromium_cdp.py",
             "scripts/ci_classify_scope.py",
@@ -144,26 +150,20 @@ class CiClassifyScopeTest(unittest.TestCase):
 
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
-            "frontend/src/App.tsx",
+            "tests/test_frontend_build_gate.py",
+            "scripts/check_picker_interactions.py",
+            "eslint.config.mjs",
+            "eslint.config.js",
+            "eslint.config.cjs",
+            "adapters/songloft/ui/index.html",
+            "adapters/micloudbackup/ui/index.html",
+            "adapters/micloudbackup/ui/styles.css",
             "frontend/src/workbenches/micloudbackup/BatchManageTasksModal.tsx",
             "frontend/src/workbenches/songloft/AccountPanel.tsx",
             "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
             "frontend/src/workbenches/SongloftWorkbench.tsx",
             "frontend/src/lib/formatBytes.test.ts",
             "frontend/src/components/AdaptivePicker.test.tsx",
-            ".nvmrc",
-            "package.json",
-            "package-lock.json",
-            "tsconfig.json",
-            "vite.config.mts",
-            "eslint.config.mjs",
-            "eslint.config.js",
-            "eslint.config.cjs",
-            "tests/test_frontend_build_gate.py",
-            "scripts/check_picker_interactions.py",
-            "adapters/songloft/ui/index.html",
-            "adapters/micloudbackup/ui/index.html",
-            "adapters/micloudbackup/ui/styles.css",
         )
         for path in frontend_only_paths:
             with self.subTest(path=path):
@@ -174,9 +174,10 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
-    def test_python_and_e2e_path_classification_rules(self) -> None:
-        # Pure frontend source, Node/Vite/ESLint config, and non-CI workflows
-        # skip verify-python, verify-ui-smoke, and verify-e2e.
+    def test_python_and_e2e_shadow_path_classification_rules(self) -> None:
+        # Pure frontend source and Node/Vite/ESLint config have shadow
+        # python_needed=False and e2e_needed=False while keeping main's
+        # existing frontend_needed and ui_smoke_needed semantics intact.
         pure_frontend_and_node_paths = (
             "frontend/src/App.tsx",
             "frontend/src/lib/formatBytes.test.ts",
@@ -191,12 +192,21 @@ class CiClassifyScopeTest(unittest.TestCase):
             with self.subTest(pure_frontend=path):
                 self.assertTrue(needs_frontend(path))
                 self.assertFalse(needs_python(path))
-                self.assertFalse(needs_ui_smoke(path))
+                self.assertFalse(needs_e2e(path))
+
+        # Workflows directly inspected by Python unit tests must stay inside
+        # python_needed (test_release_command.py reads release.yml;
+        # test_ci_classify_scope.py reads windows-companion.yml).
+        workflow_tested_by_python = (
+            ".github/workflows/release.yml",
+            ".github/workflows/windows-companion.yml",
+        )
+        for path in workflow_tested_by_python:
+            with self.subTest(tested_workflow=path):
+                self.assertTrue(needs_python(path))
                 self.assertFalse(needs_e2e(path))
 
         non_ci_workflow_paths = (
-            ".github/workflows/release.yml",
-            ".github/workflows/windows-companion.yml",
             ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-merge.yml",
             ".github/dependabot.yml",
@@ -209,10 +219,14 @@ class CiClassifyScopeTest(unittest.TestCase):
                 self.assertFalse(needs_ui_smoke(path))
                 self.assertFalse(needs_frontend(path))
 
-        # Committed UI bundles skip verify-python but keep verify-frontend,
-        # verify-e2e (catalog/bundle packaging), and verify-ui-smoke (for mounted plugins).
+        # Committed UI bundles stay inside python_needed (test_native_entry.py +
+        # hub_bridge.cjs, test_hub_server.py, and test_nvr_backend.py read or
+        # mount them), as well as verify-frontend, verify-e2e, and (for mounted
+        # plugins) verify-ui-smoke.
         mounted_bundle_paths = (
             "hub/web/index.html",
+            "hub/web/app.js",
+            "hub/web/navigation.js",
             "hub/web/assets/hub-store.js",
             "hub/web/styles.css",
             "adapters/nvr/ui/index.html",
@@ -220,7 +234,7 @@ class CiClassifyScopeTest(unittest.TestCase):
         )
         for path in mounted_bundle_paths:
             with self.subTest(mounted_bundle=path):
-                self.assertFalse(needs_python(path))
+                self.assertTrue(needs_python(path))
                 self.assertTrue(needs_frontend(path))
                 self.assertTrue(needs_ui_smoke(path))
                 self.assertTrue(needs_e2e(path))
@@ -232,12 +246,12 @@ class CiClassifyScopeTest(unittest.TestCase):
         )
         for path in unmounted_bundle_paths:
             with self.subTest(unmounted_bundle=path):
-                self.assertFalse(needs_python(path))
+                self.assertTrue(needs_python(path))
                 self.assertTrue(needs_frontend(path))
                 self.assertFalse(needs_ui_smoke(path))
                 self.assertTrue(needs_e2e(path))
 
-        # Standalone Python tests and lint config trigger verify-python without verify-e2e.
+        # Standalone Python tests and lint config trigger python_needed without e2e_needed.
         python_only_paths = (
             "tests/test_ci_classify_scope.py",
             "tests/test_pcbackup_backend.py",
@@ -254,7 +268,7 @@ class CiClassifyScopeTest(unittest.TestCase):
                 self.assertFalse(needs_e2e(path))
 
         # Backend Python, plugin_sdk/, companion/, E2E scripts/tests, and CI workflow
-        # trigger both verify-python and verify-e2e.
+        # trigger both python_needed and e2e_needed.
         python_and_e2e_paths = (
             "hub/server.py",
             "hub/cli.py",
@@ -287,7 +301,7 @@ class CiClassifyScopeTest(unittest.TestCase):
                 self.assertTrue(needs_python(path), f"Expected {path} to trigger python_needed")
                 self.assertTrue(needs_e2e(path), f"Expected {path} to trigger e2e_needed")
 
-        # Pure frontend PR scope check.
+        # Pure frontend PR scope check (keeps main's ui_smoke_needed=True).
         frontend_pr = classify_validation_scope(
             event_name="pull_request",
             ref_name="refs/pull/101/merge",
@@ -300,13 +314,14 @@ class CiClassifyScopeTest(unittest.TestCase):
                 "windows_needed": False,
                 "python_needed": False,
                 "e2e_needed": False,
-                "ui_smoke_needed": False,
+                "ui_smoke_needed": True,
                 "frontend_needed": True,
                 "force_full": False,
             },
         )
 
-        # Committed UI bundle PR scope check.
+        # Committed UI bundle PR scope check keeps python_needed=True to preserve
+        # test_native_entry.py / hub_bridge.cjs / test_hub_server.py / test_nvr_backend.py.
         bundle_pr = classify_validation_scope(
             event_name="pull_request",
             ref_name="refs/pull/102/merge",
@@ -317,7 +332,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             bundle_pr,
             {
                 "windows_needed": False,
-                "python_needed": False,
+                "python_needed": True,
                 "e2e_needed": True,
                 "ui_smoke_needed": True,
                 "frontend_needed": True,
@@ -539,8 +554,8 @@ class CiClassifyScopeTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("Python required: True", proc.stdout)
-            self.assertIn("E2E required: True", proc.stdout)
+            self.assertIn("Python required (shadow): True", proc.stdout)
+            self.assertIn("E2E required (shadow): True", proc.stdout)
             self.assertIn("Frontend required: False", proc.stdout)
             outputs = dict(
                 line.split("=", 1)
@@ -603,20 +618,12 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("workflow_dispatch", ui_smoke_block)
         self.assertIn("refs/heads/main", ui_smoke_block)
 
-        # Strict path gating for verify-python and verify-e2e, expanded privacy
-        # scan in changes, conditional Chromium browser-UI tests in
-        # verify-frontend, and fail-closed aggregator checks in verify.
-        self.assertIn("python_needed: ${{ steps.validation_scope.outputs.python_needed }}", ci_text)
-        self.assertIn("e2e_needed: ${{ steps.validation_scope.outputs.e2e_needed }}", ci_text)
-        self.assertIn("needs.changes.outputs.python_needed != 'false'", ci_text)
-        self.assertIn("needs.changes.outputs.e2e_needed != 'false'", ci_text)
-        self.assertIn("steps.validation_scope.outputs.e2e_needed == 'false'", ci_text)
-        self.assertIn("needs.changes.outputs.python_needed == 'false'", ci_text)
-        self.assertIn("tests.test_micloudbackup_load_error_recovery", ci_text)
-        self.assertIn("tests.test_download_load_errors", ci_text)
-        self.assertIn("tests.test_download_channel_errors", ci_text)
-        self.assertIn("python_required = force_full or os.environ.get(\"PYTHON_NEEDED\") != \"false\"", ci_text)
-        self.assertIn("e2e_required = force_full or os.environ.get(\"E2E_NEEDED\") != \"false\"", ci_text)
+        # Active CI keeps the full main check scope until reproducible
+        # multi-scenario GitHub Actions evidence proves speedup and zero
+        # coverage loss: verify-python and verify-e2e are NOT skipped.
+        self.assertNotIn("needs.changes.outputs.python_needed != 'false'", ci_text)
+        self.assertNotIn("needs.changes.outputs.e2e_needed != 'false'", ci_text)
+        self.assertIn('for job in ("changes", "verify-python", "verify-e2e"):', ci_text)
         self.assertIn("name: Unit Tests, Link Check & Offline Catalog E2E", ci_text)
         self.assertNotIn("\n    paths:", ci_text)
         self.assertNotIn("\n    paths-ignore:", ci_text)

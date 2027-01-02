@@ -28,12 +28,17 @@ except ImportError:  # pragma: no cover - direct script execution
 UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
+        ".nvmrc",
         "adapters/devicemanager/runtime/server.py",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
+        "package.json",
+        "package-lock.json",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "scripts/ui_smoke_walkthrough.py",
         "tests/webapp_shell_copy.html",
+        "tsconfig.json",
+        "vite.config.mts",
     }
 )
 
@@ -41,6 +46,7 @@ UI_SMOKE_FILES = frozenset(
 # backends under hub/. Only modules outside its runtime import closure are
 # excluded below.
 UI_SMOKE_DIRS = (
+    "frontend/",
     "assets/icons/",
     "hub/",
 )
@@ -92,17 +98,22 @@ FRONTEND_DIRS = (
     "assets/icons/",
 )
 
-# Positive trigger rules for verify-python (Ruff + 4-shard unittest discovery).
-# Pure frontend source, Node/Vite/ESLint configs, committed UI bundles
-# (hub/web/, adapters/*/ui/), assets/icons/, and non-CI workflows skip
-# verify-python; when verify-python is skipped, verify-frontend runs the three
-# Chromium browser-UI regression test modules directly.
+# Shadow/observation-only candidate trigger rules for verify-python (Ruff +
+# 4-shard unittest discovery). Active CI in .github/workflows/ci.yml keeps the
+# full main check scope until reproducible multi-scenario GitHub Actions
+# evidence proves both speedup and zero coverage loss.
+# Keep hub/web/, adapters/*/ui/, release.yml, and windows-companion.yml inside
+# Python scope because Python tests (test_native_entry.py + hub_bridge.cjs,
+# test_hub_server.py, test_nvr_backend.py, test_release_command.py,
+# test_ci_classify_scope.py) directly read or mount those files.
 PYTHON_FILES = frozenset(
     {
         ".gitattributes",
         ".github/release-signing.pub",
         ".github/requirements-lint.txt",
         ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/windows-companion.yml",
         "COPYING.md",
         "LICENSE",
         "install.sh",
@@ -112,7 +123,9 @@ PYTHON_FILES = frozenset(
 )
 
 PYTHON_DIRS = (
+    "adapters/",
     "companion/",
+    "hub/",
     "plugin_sdk/",
     "scripts/",
     "tests/",
@@ -186,13 +199,7 @@ def needs_frontend(path: str) -> bool:
 def needs_python(path: str) -> bool:
     if path in PYTHON_FILES:
         return True
-    if path.startswith(PYTHON_DIRS):
-        return True
-    if path.startswith("hub/"):
-        return not path.startswith("hub/web/")
-    if path.startswith("adapters/"):
-        return not _matches_adapter_subdir(path, ("ui",))
-    return False
+    return path.startswith(PYTHON_DIRS)
 
 
 def needs_e2e(path: str) -> bool:
@@ -292,8 +299,8 @@ def main() -> int:
 
     print(
         f"Windows required: {result['windows_needed']}; "
-        f"Python required: {result['python_needed']}; "
-        f"E2E required: {result['e2e_needed']}; "
+        f"Python required (shadow): {result['python_needed']}; "
+        f"E2E required (shadow): {result['e2e_needed']}; "
         f"UI smoke required: {result['ui_smoke_needed']}; "
         f"Frontend required: {result['frontend_needed']}; "
         f"force full: {result['force_full']}"
