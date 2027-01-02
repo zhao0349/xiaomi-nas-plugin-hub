@@ -44,12 +44,14 @@ UI_SMOKE_FILES = frozenset(
 )
 
 # scripts/ui_smoke_walkthrough.py runs the real offline Hub & plugin service
-# backends under hub/. Only modules outside its runtime import closure are
-# excluded below.
+# backends under hub/, shared/, and adapters/*/runtime/. Only modules outside
+# its runtime import closure are excluded below.
 UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "shared/plugin_runtime/",
+    "shared/plugin_families/",
 )
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(
@@ -114,7 +116,7 @@ def needs_ui_smoke(path: str) -> bool:
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
-    return _matches_adapter_subdir(path, ("ui", "assets"))
+    return _matches_adapter_subdir(path, ("ui", "assets", "runtime"))
 
 
 def needs_frontend(path: str) -> bool:

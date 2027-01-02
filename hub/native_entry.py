@@ -1135,8 +1135,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
                 os.chmod(d, 0o755)
             except OSError:
                 pass
-    # The payload contains only project sources and the already verified public catalog.
-    for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
+    for directory in ('hub', 'shared/plugin_runtime', 'adapters/hub-store', 'adapters/hub-restore'):
         source = source_root / directory
         dst_dir = runtime / directory
         _mkdir_traversable(dst_dir.parent, 0o755)
@@ -1144,11 +1143,11 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             shutil.copytree(source, dst_dir, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns('services', '__pycache__', '*.pyc', '*.pyo'))
         _chmod_public_tree(dst_dir)
-    if (runtime / 'adapters').is_dir() and not (runtime / 'adapters').is_symlink():
-        try:
-            os.chmod(runtime / 'adapters', 0o755)
-        except OSError:
-            pass
+    for parent in ('adapters', 'shared'):
+        p = runtime / parent
+        if p.is_dir() and not p.is_symlink():
+            try: os.chmod(p, 0o755)
+            except OSError: pass
     from .installer import _atomic_write_file_bytes
 
     deploy_sh_src = source_root / 'scripts' / 'deploy.sh'

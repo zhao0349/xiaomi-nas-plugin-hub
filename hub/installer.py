@@ -1385,14 +1385,10 @@ class HubInstaller:
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
             shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
             shutil.copy2(HUB_PACKAGE_DIR / "official-release-key.sha256", hub_pkg_dst)
-            web_src = HUB_PACKAGE_DIR / "web"
-            if web_src.is_dir():
-                shutil.copytree(
-                    web_src,
-                    hub_pkg_dst / "web",
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
+            for rel in ("hub/web", "shared/plugin_runtime"):
+                src = HUB_PACKAGE_DIR.parent / rel
+                if src.is_dir():
+                    shutil.copytree(src, hub_release / rel, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
             prev_web_config = current_hub_pkg / "web" / "config"
             dst_web_config = hub_pkg_dst / "web" / "config"
             if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():

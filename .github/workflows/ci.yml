@@ -235,7 +235,7 @@ jobs:
 
       - name: Run Python lint (Ruff)
         if: ${{ matrix.shard == 1 }}
-        run: ruff check hub scripts companion plugin_sdk tests
+        run: ruff check hub shared scripts companion plugin_sdk tests
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -298,18 +298,29 @@ jobs:
               if cwd not in sys.path:
                   sys.path.insert(0, cwd)
 
-              discovered = unittest.TestLoader().discover(start_dir)
+              loader = unittest.TestLoader()
+              discovered = loader.discover(start_dir)
+              suites = [discovered]
+              if start_dir == "tests":
+                  extra_test_dirs = [
+                      *sorted(p for p in Path("adapters").glob("*/tests") if p.is_dir()),
+                      *(p for p in (Path("shared/tests"), Path("shared/plugin_runtime/tests")) if p.is_dir()),
+                      *sorted(p for p in Path("shared/plugin_families").glob("*/tests") if p.is_dir()),
+                  ]
+                  for extra_dir in extra_test_dirs:
+                      suites.append(loader.discover(str(extra_dir), top_level_dir=cwd))
               groups = {}
               discovered_ids = []
               excluded_count = 0
-              for test in iter_tests(discovered):
-                  mod = test.__class__.__module__
-                  if mod in EXCLUDED_MODULES:
-                      excluded_count += 1
-                      continue
-                  key = group_key(test)
-                  groups.setdefault(key, []).append(test)
-                  discovered_ids.append(test.id())
+              for suite in suites:
+                  for test in iter_tests(suite):
+                      mod = test.__class__.__module__
+                      if mod in EXCLUDED_MODULES:
+                          excluded_count += 1
+                          continue
+                      key = group_key(test)
+                      groups.setdefault(key, []).append(test)
+                      discovered_ids.append(test.id())
 
               if excluded_count == 0 and start_dir == "tests":
                   raise SystemExit(

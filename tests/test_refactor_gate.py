@@ -402,6 +402,71 @@ class RefactorGateTest(unittest.TestCase):
         code_tip = self._commit("c2 within approved exception")
         self.assertEqual(gate.evaluate_first_parent_chain(self.repo, policy_tip, code_tip), [])
 
+    def test_shared_runtime_family_boundaries_and_unique_adapter_packages(self) -> None:
+        self._write("hub/__init__.py", "")
+        self._write("hub/log_utils.py", "def log(): pass\n")
+        self._write("hub/operations.py", "def op(): pass\n")
+        self._write("hub/security.py", "class LanAuthManager: pass\n")
+        self._write("hub/server.py", "X = 1\n")
+        self._write("shared/__init__.py", "")
+        self._write("shared/plugin_runtime/__init__.py", "")
+        self._write("shared/plugin_runtime/sandbox.py", "from hub import log_utils\n")
+        self._write("shared/plugin_families/__init__.py", "")
+        self._write("shared/plugin_families/cloudsync/__init__.py", "")
+        self._write("shared/plugin_families/cloudsync/engine.py", "from shared.plugin_runtime import sandbox\n")
+        self._write("shared/plugin_families/downloader/__init__.py", "")
+        self._write("shared/plugin_families/downloader/engine.py", "from hub import operations\n")
+        self._write("adapters/115sync/runtime/xmhub_115sync/__init__.py", "")
+        self._write("adapters/115sync/runtime/xmhub_115sync/app.py", "from shared.plugin_families.cloudsync import engine\n")
+        self._write("adapters/115sync/spec.json", json.dumps({
+            "vendorModules": ["shared/plugin_runtime/sandbox.py", "shared/plugin_families/cloudsync/engine.py"]
+        }))
+        self._write("adapters/dockerctl/runtime/xmhub_dockerctl/__init__.py", "")
+        self._write("adapters/dockerctl/runtime/xmhub_dockerctl/app.py", "from hub import operations\n")
+        base = self._commit("base shared layout")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, base), [])
+
+        # 1. Valid shared/plugin_runtime and registered family imports pass.
+        self._write("adapters/115sync/runtime/xmhub_115sync/app.py",
+                    "from shared.plugin_runtime import sandbox\nfrom shared.plugin_families.cloudsync import engine\n")
+        self._write("adapters/dockerctl/spec.json", json.dumps({
+            "vendorModules": ["shared/plugin_runtime/sandbox.py", "hub/root_approval.py"]
+        }))
+        ok_commit = self._commit("valid shared edges")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, ok_commit), [])
+
+        # 2. shared/plugin_runtime importing Hub-private hub/security.py is blocked.
+        _git(self.repo, "checkout", "-B", "bad-runtime", base)
+        self._write("shared/plugin_runtime/sandbox.py", "from hub import security\n")
+        c_rt = self._commit("runtime imports private hub")
+        errors = gate.evaluate_refs(self.repo, base, c_rt)
+        self.assertTrue(any("shared/plugin_runtime/sandbox.py -> hub/security.py" in e for e in errors))
+
+        # 3. Non-member plugin importing/vendoring a family, and Hub importing a family, are blocked.
+        _git(self.repo, "checkout", "-B", "bad-family", base)
+        self._write("adapters/dockerctl/runtime/xmhub_dockerctl/app.py", "from shared.plugin_families.cloudsync import engine\n")
+        self._write("adapters/dockerctl/spec.json", json.dumps({"vendorModules": ["shared/plugin_families/downloader/engine.py"]}))
+        self._write("hub/server.py", "from shared.plugin_families.cloudsync import engine\n")
+        c_fam = self._commit("forbidden family edges")
+        errors = gate.evaluate_refs(self.repo, base, c_fam)
+        self.assertTrue(any("adapters/dockerctl/runtime/xmhub_dockerctl/app.py -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
+        self.assertTrue(any("adapters/dockerctl/spec.json -> shared/plugin_families/downloader/engine.py" in e for e in errors))
+        self.assertTrue(any("hub/server.py -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
+
+        # 4. Cross-plugin import via unique package name xmhub_115sync is statically caught.
+        _git(self.repo, "checkout", "-B", "bad-pkg", base)
+        self._write("adapters/dockerctl/runtime/xmhub_dockerctl/app.py", "import xmhub_115sync.app\n")
+        c_pkg = self._commit("cross plugin unique pkg")
+        errors = gate.evaluate_refs(self.repo, base, c_pkg)
+        self.assertTrue(any("adapters/dockerctl/runtime/xmhub_dockerctl/app.py -> adapters/115sync/runtime/xmhub_115sync/app.py" in e for e in errors))
+
+        # 5. New adapter dependency on hub/security.py remains blocked.
+        _git(self.repo, "checkout", "-B", "bad-sec", base)
+        self._write("adapters/dockerctl/runtime/xmhub_dockerctl/app.py", "from hub import security\n")
+        c_sec = self._commit("adapter imports hub.security")
+        errors = gate.evaluate_refs(self.repo, base, c_sec)
+        self.assertTrue(any("adapters/dockerctl/runtime/xmhub_dockerctl/app.py -> hub/security.py" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

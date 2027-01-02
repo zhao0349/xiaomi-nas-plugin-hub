@@ -74,12 +74,33 @@ LICENSE_FILE_RE = re.compile(
 TEST_NAME_RE = re.compile(r"(?:^test_.*\.py$|\.(?:test|spec)\.[^.]+$)")
 WILDCARD_CHARS = ("*", "?", "[")
 
-# Narrow shared primitives in hub/ explicitly allowed for plugins.
+# Narrow shared primitives and cross-layer contracts in hub/ explicitly allowed for plugins.
+# hub/security.py is intentionally excluded: Hub-private LAN auth stays private to hub/,
+# while plugin-consumed security primitives live in shared/plugin_runtime/.
 ALLOWED_PLUGIN_HUB_MODULES = frozenset({
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/notification_reporter.py",
+    "hub/operations.py",
+    "hub/download_labels.py",
+    "hub/root_approval.py",
+    "hub/download_bridge.py",
+    "hub/nvr_transport.py",
 })
+
+# Registered sibling plugin families under shared/plugin_families/<family>/ and their allowed member plugins.
+REGISTERED_PLUGIN_FAMILIES: dict[str, frozenset[str]] = {
+    "cloudsync": frozenset({"115sync", "aliyundrivesync"}),
+    "downloader": frozenset({"qbittorrent", "motrix"}),
+    "xiaomi_account": frozenset({"micloudbackup", "songloft"}),
+}
+
+ADAPTER_PACKAGE_PREFIX = "xmhub_"
+
+
+def adapter_package_name(plugin_id: str) -> str:
+    """Return the deterministic Python package name for an adapter backend (e.g. 115sync -> xmhub_115sync)."""
+    return f"{ADAPTER_PACKAGE_PREFIX}{plugin_id.replace('-', '_')}"
 
 
 @dataclass(frozen=True)
@@ -421,17 +442,47 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
     return targets, None
 
 
+def _shared_family_name(path: str) -> str | None:
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == "shared" and parts[1] == "plugin_families" and parts[2] != "__init__.py":
+        return parts[2]
+    return None
+
+
 def _is_forbidden_edge(source: str, target: str) -> bool:
-    # Hub core or plugin_sdk must never depend on hub/services/ or adapters/.
+    # Hub core or plugin_sdk must never depend on hub/services/, adapters/, or plugin families.
     if (source.startswith("hub/") and not source.startswith("hub/services/")) or source.startswith("plugin_sdk/"):
-        return target.startswith(("hub/services/", "adapters/"))
+        return target.startswith(("hub/services/", "adapters/", "shared/plugin_families/"))
 
     # Legacy hub/services/ must never depend on adapters/.
     if source.startswith("hub/services/"):
         return target.startswith("adapters/")
 
+    # shared/plugin_runtime/ holds narrow host+plugin primitives and must not depend on
+    # Hub-private modules, hub/services/, adapters/, or shared/plugin_families/.
+    if source.startswith("shared/plugin_runtime/"):
+        if target.startswith(("hub/services/", "adapters/", "shared/plugin_families/")):
+            return True
+        if target.startswith("hub/"):
+            return target not in ALLOWED_PLUGIN_HUB_MODULES
+        return False
+
+    # shared/plugin_families/<family>/ may depend on itself, shared/plugin_runtime/,
+    # and allowlisted Hub shared modules; never on adapters/, hub/services/, other families, or Hub-private modules.
+    if source.startswith("shared/plugin_families/"):
+        src_family = _shared_family_name(source)
+        if target.startswith(("hub/services/", "adapters/")):
+            return True
+        if target.startswith("hub/"):
+            return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/plugin_families/"):
+            dst_family = _shared_family_name(target)
+            return dst_family is not None and dst_family != src_family
+        return False
+
     # Plugins (adapters/<plugin>/*) must not depend on other plugins, hub/services/,
-    # or private hub/ modules outside the explicit shared allowlist.
+    # private hub/ modules outside the explicit shared allowlist, unregistered families,
+    # or arbitrary shared/ paths.
     if source.startswith("adapters/"):
         plugin = source.split("/")[1]
         if target.startswith("adapters/"):
@@ -440,6 +491,16 @@ def _is_forbidden_edge(source: str, target: str) -> bool:
             return True
         if target.startswith("hub/"):
             return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/plugin_runtime/"):
+            return False
+        if target.startswith("shared/plugin_families/"):
+            family = _shared_family_name(target)
+            if family is None:
+                return True
+            members = REGISTERED_PLUGIN_FAMILIES.get(family)
+            return members is None or plugin not in members
+        if target.startswith("shared/"):
+            return True
 
     return False
 
@@ -502,6 +563,14 @@ def _collect_boundary_violations(
         if mod.endswith(".__init__"):
             mod = mod[:-9]
         mod_to_path[mod] = p
+        parts = p.split("/")
+        if len(parts) >= 5 and parts[0] == "adapters" and parts[2] == "runtime":
+            pkg = adapter_package_name(parts[1])
+            if parts[3] == pkg:
+                short_mod = ".".join(parts[3:])[:-3]
+                if short_mod.endswith(".__init__"):
+                    short_mod = short_mod[:-9]
+                mod_to_path[short_mod] = p
 
     adj: dict[str, set[str]] = {}
     violations: set[tuple[str, str, str]] = set()
@@ -616,7 +685,7 @@ def evaluate_refs(
     for new_service in sorted(cand_services - base_services):
         errors.append(
             f"Forbidden new file under hub/services/: {new_service}. "
-            "Place plugin backend modules under adapters/<plugin>/runtime/backend/ instead."
+            "Place plugin backend modules under adapters/<plugin>/runtime/xmhub_<plugin>/ instead."
         )
 
     base_violations, base_parse_errors = _collect_boundary_violations(base_tree, all_blobs)
