@@ -1,4 +1,4 @@
-import { isOperationActive, type OperationSnapshot } from './operationState';
+import { isOperationActive, type OperationSnapshot } from '../../../frontend/src/lib/operationState';
 
 function latestOperationSnapshot(known: OperationSnapshot | undefined, incoming: OperationSnapshot): OperationSnapshot {
   if (known && isOperationActive(incoming) && (!isOperationActive(known) || known.updatedAtMs > incoming.updatedAtMs)) {
