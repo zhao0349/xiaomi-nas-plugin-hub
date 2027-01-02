@@ -60,6 +60,7 @@ UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "scripts/ui_smoke/",
     SHARED_PLUGIN_RUNTIME_DIR,
     *SHARED_PLUGIN_FAMILY_DIRS,
 )
@@ -111,6 +112,7 @@ FRONTEND_DIRS = (
     "frontend/",
     "hub/web/",
     "assets/icons/",
+    "scripts/picker_checks/",
 )
 
 
