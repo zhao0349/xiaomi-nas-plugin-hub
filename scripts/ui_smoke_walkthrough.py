@@ -38,7 +38,7 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
-from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from adapters.aliyundrivesync.runtime import xmhub_aliyundrivesync as cs
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime import xmhub_nvr as nvr
@@ -219,7 +219,7 @@ class WalkthroughCloudGateway:
 
     def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
         if not app_id or "invalid" in app_id:
-            raise CloudProviderError("invalid_app_id", "此 App ID 不可用")
+            raise cs.CloudProviderError("invalid_app_id", "此 App ID 不可用")
         self._seq += 1
         qr = f"https://qrcode.115.com/scan/{app_id}-{self._seq}" if provider_id == "115sync" else f"https://openapi.alipan.com/qr/{app_id}-{self._seq}"
         return {"qrCodeToken": f"{provider_id}-walk-tok-{self._seq}", "qrUrl": qr, "expiresInSec": 300}
@@ -1766,8 +1766,8 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
         mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver(), notification_reporter=mx_notifier)
         mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
         gw_115 = WalkthroughCloudGateway("115sync")
-        c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
-        ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
+        c115_srv = cs.CloudSyncHTTPServer(("127.0.0.1", 0), backend=cs.CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
+        ali_srv = cs.CloudSyncHTTPServer(("127.0.0.1", 0), backend=cs.CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
         nvr_sandbox = DataPoolSandbox(pool_mount, "u10001", require_ready=True)
         nvr_engine = nvr.ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
         nvr_notifier = HubNotificationReporter("nvr", "摄像头录像", tcp_address=notif_addr)

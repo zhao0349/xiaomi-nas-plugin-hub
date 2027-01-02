@@ -6,26 +6,17 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_resolved = Path(__file__).resolve()
-_candidates = [_resolved.parent / "_vendor"]
-if len(_resolved.parents) > 3:
-    _candidates.append(_resolved.parents[3])
-for candidate in _candidates:
-    if (candidate / "hub" / "services" / "cloudsync_service.py").is_file():
-        if str(candidate) not in sys.path:
-            sys.path.insert(0, str(candidate))
-        break
+_runtime_dir = Path(__file__).resolve().parent
+_vendor_dir = _runtime_dir / "_vendor"
+for candidate in (_runtime_dir, _vendor_dir):
+    if candidate.is_dir() and str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
 
-from hub.services.cloudsync_service import run_cloudsync_cli
+from xmhub_115sync import run_115sync_cli
 
 
 def main(argv: list[str] | None = None) -> int:
-    return run_cloudsync_cli(
-        provider_id="115sync",
-        default_port=18115,
-        default_socket="/run/xiaomi-115-sync/http.sock",
-        argv=argv,
-    )
+    return run_115sync_cli(argv=argv)
 
 
 if __name__ == "__main__":

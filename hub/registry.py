@@ -27,22 +27,6 @@ class RegistryError(RuntimeError):
     """Raised when registry validation, conflict checks, or locking fails."""
 
 
-def mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-    for new_dir in reversed(missing):
-        new_dir.mkdir(mode=mode, exist_ok=True)
-        try:
-            os.chmod(new_dir, mode)
-        except OSError:
-            pass
-
-
 def atomic_write_json(target: Path, payload: Any, mode: int = 0o644) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     try:

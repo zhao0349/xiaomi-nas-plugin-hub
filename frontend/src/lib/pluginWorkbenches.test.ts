@@ -3122,8 +3122,7 @@ test('CloudSync cross-layer history contract: real Python get_task_history() 21 
   const pyScript = `
 import json, tempfile
 from pathlib import Path
-from hub.services.cloudsync_service import CloudSyncBackend, CloudProviderGateway
-
+from tests.helpers.cloudsync_fixtures import CloudSyncBackend, CloudProviderGateway
 class _StubGw(CloudProviderGateway):
     def verify_and_start_device_auth(self, provider_id, app_id):
         return {"qrCodeToken": "q1", "qrUrl": "https://example.invalid/q1", "expiresInSec": 300}
@@ -3132,7 +3131,7 @@ class _StubGw(CloudProviderGateway):
     def probe_account_health(self, provider_id, app_id, access_token):
         return {"ok": True}
     def execute_resumable_sync(self, **kw):
-        return {"completed": True, "transferredBytes": 0}
+        return {"completed":True,"transferredBytes":0}
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)

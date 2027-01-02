@@ -14,13 +14,32 @@
   "iconName": "115-sync.icon",
   "runtime": {
     "runtime/server.py": "server.py",
+    "runtime/xmhub_115sync": "xmhub_115sync",
     "ui": "ui"
   },
   "vendorModules": [
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/security.py",
-    "hub/services/cloudsync_service.py"
+    "shared/plugin_families/cloudsync/__init__.py",
+    "shared/plugin_families/cloudsync/backend.py",
+    "shared/plugin_families/cloudsync/backend_auth.py",
+    "shared/plugin_families/cloudsync/backend_cleanup.py",
+    "shared/plugin_families/cloudsync/backend_core.py",
+    "shared/plugin_families/cloudsync/backend_history.py",
+    "shared/plugin_families/cloudsync/backend_tasks.py",
+    "shared/plugin_families/cloudsync/backend_transfer.py",
+    "shared/plugin_families/cloudsync/bidirectional.py",
+    "shared/plugin_families/cloudsync/filters.py",
+    "shared/plugin_families/cloudsync/gateway.py",
+    "shared/plugin_families/cloudsync/http_server.py",
+    "shared/plugin_families/cloudsync/io_guard.py",
+    "shared/plugin_families/cloudsync/ledger.py",
+    "shared/plugin_families/cloudsync/private_io.py",
+    "shared/plugin_families/cloudsync/provider_registry.py",
+    "shared/plugin_families/cloudsync/security_bridge.py",
+    "shared/plugin_families/cloudsync/transfer_fs.py",
+    "shared/plugin_families/cloudsync/transfer_http.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-115-sync.service",

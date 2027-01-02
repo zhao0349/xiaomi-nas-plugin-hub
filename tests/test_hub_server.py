@@ -59,8 +59,8 @@ from hub.server import (
     prepare_unix_socket_path,
     resolve_socket_gid,
 )
-from hub.services import cloudsync_service, download_service
-from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from hub.services import download_service
+from adapters.aliyundrivesync.runtime import xmhub_aliyundrivesync as cs
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer, http_server as dk_http
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
@@ -115,7 +115,7 @@ class _SlowGateHandler(ZeroTrustPluginRequestHandler):
 class _LoopbackCloudGateway:
     def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, str | int]:
         if not app_id or "invalid" in app_id:
-            raise CloudProviderError("invalid_app_id", "invalid app id")
+            raise cs.CloudProviderError("invalid_app_id", "invalid app id")
         return {"qrCodeToken": f"{provider_id}-tok-1", "qrUrl": f"https://example.invalid/qr/{provider_id}", "expiresInSec": 300}
 
     def poll_device_auth(self, provider_id: str, app_id: str, qr_code_token: str) -> dict[str, str]:
@@ -794,7 +794,7 @@ class HubServerTest(unittest.TestCase):
                 (dk_http, "DockerCtlHTTPServer", lambda: dk_http.run_dockerctl_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dk"), "--compose-dir", str(root / "dkc"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (wd.http_server, "WebdavHTTPServer", lambda: wd.run_webdav_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "wd"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (download_service, "DownloadHTTPServer", lambda: download_service.run_download_cli("qbittorrent", 19305, "/run/qb.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "qb"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
-                (cloudsync_service, "CloudSyncHTTPServer", lambda: cloudsync_service.run_cloudsync_cli("115sync", 19306, "/run/115.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "115"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
+                (cs, "CloudSyncHTTPServer", lambda: cs.run_cloudsync_cli("115sync", 19306, "/run/115.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "115"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
             ):
                 with self.subTest(service=cls_name):
                     captured: list[Any] = []
@@ -1273,8 +1273,8 @@ class HubServerTest(unittest.TestCase):
                     ("webdav", self._start_managed_plugin_server(stack, make_backend=lambda _rep: wd.WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: wd.WebdavHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Webdav-Session", "/api/status", "/api/tasks"),
                     ("qbittorrent", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
                     ("motrix", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("motrix", "Motrix", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
-                    ("115sync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-115sync-Session", "/api/status", "/api/appid/verify"),
-                    ("aliyundrivesync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
+                    ("115sync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: cs.CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: cs.CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-115sync-Session", "/api/status", "/api/appid/verify"),
+                    ("aliyundrivesync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: cs.CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: cs.CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
                 ]
                 mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
                 for pid, s, sess_hdr, read_ep, write_ep in servers:

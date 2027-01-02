@@ -32,7 +32,7 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
-from hub.services.cloudsync_service import CloudSyncBackend
+from adapters.aliyundrivesync.runtime import xmhub_aliyundrivesync as _cs
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from adapters.nvr.runtime.xmhub_nvr import NvrHTTPServer
@@ -875,7 +875,7 @@ class PluginHealthzContractTests(unittest.TestCase):
                 pc_backend._active_transfer_calls = 1
             self.assertTrue(pc_backend.update_readiness()[0])
 
-            # DockerCtl / Download / CloudSync / WebDAV / NVR readiness checks.
+            # Readiness checks.
             dk_rep = HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False)
             self.addCleanup(dk_rep.close, 2.0)
             dk = DockerCtlBackend(
@@ -920,7 +920,7 @@ class PluginHealthzContractTests(unittest.TestCase):
                 dl._engine_op_order.append("dl-op-1")
             self.assertTrue(dl.update_readiness()[0])
 
-            cs = CloudSyncBackend(
+            cs = _cs.CloudSyncBackend(
                 provider_id="115sync",
                 state_dir=root / "cs-state",
                 pool_mount=pool,

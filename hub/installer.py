@@ -45,7 +45,7 @@ from .native_entry import (
     socket_bridge_enabled,
 )
 from .version import HUB_VERSION
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app, mkdir_traversable
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
@@ -411,6 +411,22 @@ class HubError(RuntimeError):
 DEFAULT_DOCKER_BIN = "/data/docker/docker"
 
 
+def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+
 def validate_rfc1918_ipv4_cidr(raw_cidr: Any) -> str | None:
     """Validate and canonicalize an RFC1918 IPv4 subnet CIDR (prefix /8../30)."""
     if not isinstance(raw_cidr, str):
@@ -433,7 +449,7 @@ def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -
     """Atomically write a regular file via a same-directory temp file without altering parent perms."""
     if path.is_symlink():
         raise HubError(f"Refusing symlink target path: {path}")
-    mkdir_traversable(path.parent, 0o755)
+    _mkdir_traversable(path.parent, 0o755)
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -543,7 +559,7 @@ def _copy_tree_or_file(src: Path, dst: Path, *, snapshot: bool) -> None:
 
 
 def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
-    mkdir_traversable(dst.parent, 0o755)
+    _mkdir_traversable(dst.parent, 0o755)
     # Finish the copy on the destination filesystem before touching the live path.
     stage = Path(tempfile.mkdtemp(prefix=".hub-copy-", dir=dst.parent))
     new, old = stage / "new", stage / "previous"
@@ -578,7 +594,7 @@ def _remove_path(target: Path) -> None:
 
 
 def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
-    mkdir_traversable(link_path.parent, 0o755)
+    _mkdir_traversable(link_path.parent, 0o755)
     tmp_link = link_path.parent / f".{link_path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     try:
         tmp_link.symlink_to(target_dir, target_is_directory=True)
@@ -665,7 +681,7 @@ class HubInstaller:
         )
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
-        mkdir_traversable(self.hub_root, 0o755)
+        _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
         self.retained_dir = self.hub_root / "retained-data"
         self.security_state_dir = self.hub_root / "security"
@@ -1364,7 +1380,7 @@ class HubInstaller:
         if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
             hub_release = self.hub_root / "releases" / f"hub-{op_id}"
             hub_pkg_dst = hub_release / "hub"
-            mkdir_traversable(hub_pkg_dst, 0o755)
+            _mkdir_traversable(hub_pkg_dst, 0o755)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
             shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
@@ -1380,7 +1396,7 @@ class HubInstaller:
             prev_web_config = current_hub_pkg / "web" / "config"
             dst_web_config = hub_pkg_dst / "web" / "config"
             if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
-                mkdir_traversable(dst_web_config.parent, 0o755)
+                _mkdir_traversable(dst_web_config.parent, 0o755)
                 shutil.copy2(prev_web_config, dst_web_config)
             raw_cron = (
                 HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -1398,7 +1414,7 @@ class HubInstaller:
                 else DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
             )
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
-            mkdir_traversable(deployed_tpl.parent, 0o755)
+            _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             (deployed_tpl.parent / "xiaomi-plugin-hub-restore.cron").write_bytes(
                 raw_cron.replace("\r\n", "\n").encode("utf-8")
@@ -1550,7 +1566,7 @@ class HubInstaller:
         """
         if release_root.is_symlink():
             raise HubError(f"Refusing symlink plugin release root: {release_root}")
-        mkdir_traversable(release_root, 0o755)
+        _mkdir_traversable(release_root, 0o755)
 
         allowed_users: list[str] = [self.user_id]
         hub_na = self.hub_root / "native-access.json"
@@ -2109,8 +2125,8 @@ class HubInstaller:
         op_id = f"{int(time.time() * 1000)}-{os.getpid()}"
         staging_root = self.hub_root / "staging"
         backups_root = self.hub_root / "backups"
-        mkdir_traversable(staging_root, 0o700)
-        mkdir_traversable(backups_root, 0o700)
+        _mkdir_traversable(staging_root, 0o700)
+        _mkdir_traversable(backups_root, 0o700)
         staging_dir = staging_root / op_id
         backup_dir = backups_root / op_id
         staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -2995,7 +3011,7 @@ class HubInstaller:
         fallback_icon = (self.hub_root / "installed-icons" if manifest.get("entry") else self.catalog_dir / "icons") / f"{plugin_id}.png"
         if not fallback_icon.is_file() or fallback_icon.is_symlink():
             return
-        mkdir_traversable(icon_target.parent, 0o755)
+        _mkdir_traversable(icon_target.parent, 0o755)
         shutil.copyfile(fallback_icon, icon_target)
         try:
             os.chmod(icon_target, 0o644)
@@ -3060,7 +3076,7 @@ class HubInstaller:
             sync_card_icon_to_www(self.hub_root, self.root, card)
             projections[card["key"]] = build_web_app_projection_descriptor(card)
 
-        mkdir_traversable(self.hub_root, 0o755)
+        _mkdir_traversable(self.hub_root, 0o755)
         document = {**projections, "desktopLaunchers": desktop_launchers} if desktop_launchers else projections
         atomic_write_json(self.native_projections_file, document, mode=0o644)
         return projections
