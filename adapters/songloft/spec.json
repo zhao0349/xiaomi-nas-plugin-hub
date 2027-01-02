@@ -18,11 +18,6 @@
   "vendorModules": [
     "hub/log_utils.py",
     "hub/http_delivery.py",
-    "shared/plugin_runtime/__init__.py",
-    "shared/plugin_runtime/security_io.py",
-    "shared/plugin_runtime/sandbox.py",
-    "shared/plugin_runtime/http_server.py",
-    "shared/plugin_runtime/http_handler.py",
     "hub/security.py",
     "hub/services/xiaomi_auth.py"
   ],

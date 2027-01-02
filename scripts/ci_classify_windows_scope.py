@@ -38,8 +38,6 @@ def needs_windows(path: str) -> bool:
         return True
     if path.startswith("adapters/pcbackup/"):
         return not path.startswith("adapters/pcbackup/ui/")
-    if path.startswith("shared/plugin_runtime/"):
-        return True
     # Shared Hub core modules & metadata under hub/ (excluding hub/web/
     # and unrelated plugin services under hub/services/).
     if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):

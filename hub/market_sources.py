@@ -35,7 +35,7 @@ from .mirror_transport import (
     race_verified_metadata,
     validate_github_mirrors,
 )
-from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json, safe_child_path
+from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 
 OFFICIAL = "official"
@@ -302,7 +302,7 @@ class MarketSources:
                 return {"schemaVersion": 1, "packages": []}, None
             catalog = None
             with suppress(*SOURCE_ERRORS):
-                data = read_private_json(safe_child_path(self.directory, f"{source.id}.json"), max_bytes=3 * 1024 * 1024)
+                data = read_private_json(self.directory / (source.id + ".json"), max_bytes=3 * 1024 * 1024)
                 if data is not None:
                     with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                         catalog = self._verify(Path(tmp), source, *(base64.b64decode(s, validate=True) for s in data))

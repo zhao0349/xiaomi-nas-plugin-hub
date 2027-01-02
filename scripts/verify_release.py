@@ -134,8 +134,9 @@ def _smoke_verify_vendored_runtime(
     entry: str = "server.py",
 ) -> None:
     runtime_dir = stage / "runtime"
+    vendor_dir = runtime_dir / "_vendor"
     entry_py = runtime_dir / entry
-    if not entry_py.is_file():
+    if not (vendor_dir.is_dir() and entry_py.is_file()):
         return
     repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
     smoke_script = (
@@ -567,18 +568,11 @@ def verify_release_catalog(
                 raise VerificationError(f"Socket bridge flag mismatch in {pkg['bundle']}")
             if manifest.get("firstPartySocketBridge") is True:
                 required = ["runtime/server.py", "runtime/ui/index.html", "ui/index.html"]
+                if verification.get("requireVendoredSecurity", True) is not False:
+                    required.append("runtime/_vendor/hub/security.py")
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
-                if verification.get("requireVendoredSecurity", True) is not False:
-                    has_shared_runtime = (stage / "runtime/_vendor/shared/plugin_runtime/http_server.py").is_file()
-                    has_legacy_security = (stage / "runtime/_vendor/hub/security.py").is_file()
-                    if not (has_shared_runtime or has_legacy_security):
-                        raise VerificationError(
-                            "First-party runtime missing runtime/_vendor/hub/security.py "
-                            "or runtime/_vendor/shared/plugin_runtime/http_server.py "
-                            f"in {pkg['bundle']}"
-                        )
             for rel_runtime in verification.get("requiredRuntimeFiles", ()):
                 if not (stage / "runtime" / rel_runtime).is_file():
                     raise VerificationError(f"{pkg_id} runtime missing {rel_runtime}")

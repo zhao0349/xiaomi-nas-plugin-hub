@@ -64,7 +64,7 @@ from ..security import (
     is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
     read_private_json,
-    read_regular_file_bytes, safe_child_path,
+    read_regular_file_bytes,
     sigterm_shutdown_context,
     unwrap_ip_addresses,
 )
@@ -7734,12 +7734,14 @@ class CloudSyncBackend:
             return self._public_task_view(task)
 
     def _task_history_path(self, account_id: str, task_id: str) -> Path:
-        acct_dir = safe_child_path(self.state_dir / "accounts", self._account_storage_slug(account_id))
-        return safe_child_path(acct_dir / "history", f"{re.sub(r'[^A-Za-z0-9._-]', '_', task_id)}.history.json")
+        acct_slug = self._account_storage_slug(account_id)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
+        return self.state_dir / "accounts" / acct_slug / "history" / f"{safe_tid}.history.json"
 
     def _task_baseline_path(self, account_id: str, task_id: str) -> Path:
-        acct_dir = safe_child_path(self.state_dir / "accounts", self._account_storage_slug(account_id))
-        return safe_child_path(acct_dir / "baselines", f"{re.sub(r'[^A-Za-z0-9._-]', '_', task_id)}.baseline.json")
+        acct_slug = self._account_storage_slug(account_id)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
+        return self.state_dir / "accounts" / acct_slug / "baselines" / f"{safe_tid}.baseline.json"
 
     def _discard_task_history_buffer_locked(self, account_id: str, task_id: str | None = None) -> None:
         if task_id is None:
@@ -8954,8 +8956,7 @@ class CloudSyncBackend:
                 else:
                     digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
                     safe_key = f"{(cleaned[:56] or 'upload')}-{digest}"
-                acct_dir = safe_child_path(backend_ref.state_dir / "accounts", acct_slug)
-                return safe_child_path(acct_dir / "partials", f"{task_id}-{safe_key}.upload-session.json")
+                return backend_ref.state_dir / "accounts" / acct_slug / "partials" / f"{task_id}-{safe_key}.upload-session.json"
 
             class _BackendJobIoGuard(TransferIoGuard):
                 @contextlib.contextmanager
@@ -9192,9 +9193,16 @@ class CloudSyncBackend:
                     with backend_ref._lock:
                         if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                             return None
-                        acct_dir = safe_child_path(backend_ref.state_dir / "accounts", acct_slug)
-                        m_path = safe_child_path(acct_dir / "manifests", f"{task_id}-{manifest_key}.manifest.json")
-                        loaded = _read_bounded_private_json(m_path, default=None, max_bytes=self.max_state_bytes)
+                        m_path = (
+                            backend_ref.state_dir
+                            / "accounts"
+                            / acct_slug
+                            / "manifests"
+                            / f"{task_id}-{manifest_key}.manifest.json"
+                        )
+                        loaded = _read_bounded_private_json(
+                            m_path, default=None, max_bytes=self.max_state_bytes
+                        )
                         return loaded if isinstance(loaded, dict) else None
 
                 def _save_manifest_doc(

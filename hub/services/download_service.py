@@ -62,7 +62,7 @@ from ..security import (
     is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
     read_private_json,
-    read_regular_file_bytes, safe_child_path,
+    read_regular_file_bytes,
     resolve_data_owner_ids,
     sigterm_shutdown_context,
     unwrap_ip_addresses,
@@ -2905,13 +2905,10 @@ class DownloadBackend:
             if has_pending:
                 self._stop_event.wait(self._reconcile_poll_sec)
 
-    def _task_artifact_file(self, base_dir: Path, task_id: str) -> Path:
+    def _task_snapshot_file(self, task_id: str) -> Path:
         if not SAFE_TASK_ID_RE.fullmatch(task_id):
             raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        return safe_child_path(base_dir, f"{task_id}.json")
-
-    def _task_snapshot_file(self, task_id: str) -> Path:
-        return self._task_artifact_file(self.snapshots_dir, task_id)
+        return self.snapshots_dir / f"{task_id}.json"
 
     def _save_task_snapshot_locked(
         self,
@@ -2970,7 +2967,9 @@ class DownloadBackend:
                 self._delete_task_artifacts_locked(tid)
 
     def _task_verified_file(self, task_id: str) -> Path:
-        return self._task_artifact_file(self.verified_dir, task_id)
+        if not SAFE_TASK_ID_RE.fullmatch(task_id):
+            raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.verified_dir / f"{task_id}.json"
 
     def _save_task_verified_stats_locked(
         self,
@@ -3122,7 +3121,9 @@ class DownloadBackend:
                 "engineCompleted": bool(first.get("engineCompleted") or stopped.get("engineCompleted"))}
 
     def _task_cleanup_manifest_file(self, task_id: str) -> Path:
-        return self._task_artifact_file(self.cleanup_manifests_dir, task_id)
+        if not SAFE_TASK_ID_RE.fullmatch(task_id):
+            raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.cleanup_manifests_dir / f"{task_id}.json"
 
     def _save_task_cleanup_manifest_locked(
         self,

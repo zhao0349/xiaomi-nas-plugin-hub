@@ -16,7 +16,6 @@ from hub import log_utils, security
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
-from shared.plugin_runtime import security_io
 
 
 class NvrEngineTest(unittest.TestCase):
@@ -316,7 +315,7 @@ class NvrEngineTest(unittest.TestCase):
         directory = Mock()
         directory.parent.name = "u01"
         directory.lstat.return_value = Mock(st_mode=0o41770, st_gid=37666, st_uid=100)
-        with patch.object(security_io, "pwd", Mock()) as pwd, patch.object(os, "getgrouplist", create=True,
+        with patch.object(security, "pwd", Mock()) as pwd, patch.object(os, "getgrouplist", create=True,
                                                                          return_value=[37666,901,902]) as groups:
             pwd.getpwnam.return_value = pwd.getpwuid.return_value = account
             self.assertEqual((37666,37666,[37666,901,902]), security.resolve_data_owner_identity(directory))

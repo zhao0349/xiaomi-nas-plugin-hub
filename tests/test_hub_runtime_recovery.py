@@ -367,7 +367,7 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             pool=Path(tmp)
             sandbox=DataPoolSandbox(pool_mount=pool, owner_id="u10001", require_mount=True,
                                    mount_checker=lambda _:True)
-            with patch("hub.security.os.geteuid", return_value=0), patch("shared.plugin_runtime.sandbox.resolve_data_owner_ids",return_value=None):
+            with patch("hub.security.os.geteuid", return_value=0), patch("hub.security.resolve_data_owner_ids",return_value=None):
                 with self.assertRaisesRegex(SecurityBoundaryError, "无法确认"):
                     sandbox.ensure_host_dir("/nas/pool0/u10001/data/photos")
             self.assertFalse((pool/"u10001").exists())
