@@ -429,10 +429,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Run frontend build, unit test gate, and picker checks
-        env:
-          RUN_PICKER_INTERACTIONS: "1"
+      - name: Run frontend build and unit test gate
         run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
+
+      - name: Run picker and modal interaction checks
+        run: python3 -X utf8 scripts/check_picker_interactions.py
 
   verify-ui-smoke:
     name: UI 4-Environment Smoke Walkthrough & Accessibility

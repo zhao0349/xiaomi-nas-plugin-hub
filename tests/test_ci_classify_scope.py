@@ -432,7 +432,8 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
-        # Picker checks run concurrently inside verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
+        # Picker checks run in verify-frontend (either directly or concurrently via RUN_PICKER_INTERACTIONS=1);
+        # verify-ui-smoke has no Node/npm setup and gates screenshots.
         verify_frontend_match = re.search(
             r"^  verify-frontend:\n(.*?)(?=^  \S|\Z)",
             ci_text,
@@ -441,10 +442,15 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIsNotNone(verify_frontend_match, "Could not locate verify-frontend job in ci.yml")
         assert verify_frontend_match is not None
         verify_frontend_block = verify_frontend_match.group(1)
-        self.assertIn('RUN_PICKER_INTERACTIONS: "1"', verify_frontend_block)
         self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", verify_frontend_block)
-        gate_text = (REPO_ROOT / "tests" / "test_frontend_build_gate.py").read_text(encoding="utf-8")
-        self.assertIn("scripts/check_picker_interactions.py", gate_text)
+        runner_text = (REPO_ROOT / "tests" / "helpers" / "frontend_gate_runner.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/check_picker_interactions.py", runner_text)
+        has_direct_picker = "python3 -X utf8 scripts/check_picker_interactions.py" in verify_frontend_block
+        has_concurrent_picker = 'RUN_PICKER_INTERACTIONS: "1"' in verify_frontend_block
+        self.assertTrue(
+            has_direct_picker or has_concurrent_picker,
+            "verify-frontend must invoke scripts/check_picker_interactions.py directly or via RUN_PICKER_INTERACTIONS: \"1\"",
+        )
         self.assertIn("--capture-screenshots", ci_text)
         ui_smoke_match = re.search(
             r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",
