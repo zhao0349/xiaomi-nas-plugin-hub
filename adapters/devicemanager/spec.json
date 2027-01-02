@@ -12,6 +12,7 @@
   "iconName": "xiaomi-device-manager.icon",
   "runtime": {
     "runtime/server.py": "server.py",
+    "runtime/xmhub_devicemanager": "xmhub_devicemanager",
     "ui": "ui"
   },
   "vendorModules": [
@@ -71,9 +72,6 @@
   },
   "logging": {
     "persistent": true
-  },
-  "verification": {
-    "requireVendoredSecurity": false
   },
   "registry": {
     "icon": "/icon/xiaomi-device-manager.icon?v=1.0.4",

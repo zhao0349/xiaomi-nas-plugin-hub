@@ -20,20 +20,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from adapters.devicemanager.runtime import xmhub_devicemanager as dm_server
 from hub import http_delivery
 from hub.installer import HubInstaller
 from hub.native_entry import page_request
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubWebServer
-
-import importlib.util
-
-_DM_SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
-_dm_spec = importlib.util.spec_from_file_location("dm_server_http_delivery_test", _DM_SERVER_PATH)
-assert _dm_spec and _dm_spec.loader
-dm_server = importlib.util.module_from_spec(_dm_spec)
-sys.modules[_dm_spec.name] = dm_server
-_dm_spec.loader.exec_module(dm_server)
 
 
 def _request(

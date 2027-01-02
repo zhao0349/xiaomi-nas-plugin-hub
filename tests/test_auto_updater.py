@@ -42,6 +42,7 @@ from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_diges
 from hub.version import HUB_VERSION, parse_version
 from plugin_sdk import runtime as sdk_runtime
 from scripts import prepare_catalog_branch, publish_signed_release
+from adapters.devicemanager.runtime import xmhub_devicemanager as dm
 from scripts.build_bootstrap import BOOTSTRAP_PATHS, build_archive
 from tests._helpers import (
     FakeClock,
@@ -51,18 +52,6 @@ from tests._helpers import (
     json_request,
     start_test_server,
 )
-
-
-def _load_dm_module():
-    path = REPO_ROOT / "adapters/devicemanager/runtime/server.py"
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("test_dm_auto_update_mod", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["test_dm_auto_update_mod"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _sample_icon_bytes() -> bytes:
@@ -968,7 +957,6 @@ class PluginHealthzContractTests(unittest.TestCase):
             self.assertFalse(nvr_srv.update_readiness()[0])
 
     def test_devicemanager_plugin_sdk_and_songloft_readiness(self) -> None:
-        dm = _load_dm_module()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ui_dir = root / "dm-ui"

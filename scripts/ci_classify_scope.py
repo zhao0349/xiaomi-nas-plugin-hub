@@ -31,7 +31,6 @@ UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
         ".nvmrc",
-        "adapters/devicemanager/runtime/server.py",
         "adapters/nvr/runtime/server.py",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
@@ -58,6 +57,7 @@ SHARED_PLUGIN_FAMILY_DIRS = (
 # backends under hub/ and future shared runtime / family roots. Only modules
 # outside its runtime import closure are excluded below.
 UI_SMOKE_DIRS = (
+    "adapters/devicemanager/runtime/",
     "adapters/nvr/runtime/xmhub_nvr/",
     "frontend/",
     "assets/icons/",
