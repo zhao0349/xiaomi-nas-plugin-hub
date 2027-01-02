@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 import uuid
 import xml.etree.ElementTree as ET
 
-from hub.security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 from .nvr_engine import _invalid, _resolved_host, _rtsp_port, _split_rtsp, _text
 
 

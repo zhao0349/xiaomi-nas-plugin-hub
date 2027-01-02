@@ -11,15 +11,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from hub import diagnostics, log_utils
-from hub.download_bridge import sanitize_export_filename
-from hub.notification_reporter import HubNotificationReporter
-from hub.security import SecurityBoundaryError
+from hub import diagnostics
+from shared.plugin_runtime import log_utils
+from shared.plugin_runtime.download_bridge import sanitize_export_filename
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.security import SecurityBoundaryError
 from hub.services import dockerctl_service as docker
 from hub.services import cloudsync_service as cloud
 from hub.services import download_service as download
 from hub.services.download_service import _container_path_to_host_path
-from hub.root_approval import RootApprovalStore
+from shared.plugin_runtime.root_approval import RootApprovalStore
 
 
 class PluginRuntimeLimitsTest(unittest.TestCase):
@@ -430,7 +431,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         b._persist_locked.assert_called_once_with()
 
     def test_resource_risk_checks_include_same_resolved_path_as_admission(self):
-        from hub.security import DataPoolSandbox
+        from shared.plugin_runtime.security import DataPoolSandbox
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); pool=root/"pool"; (pool/"u10001"/"data").mkdir(parents=True)
             alias=root/"shared"; alias.symlink_to(pool/"u10001",target_is_directory=True)

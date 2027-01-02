@@ -17,10 +17,11 @@ from typing import BinaryIO
 from auth import MiCloudError
 from drive import _ensure_staging_dir
 from gallery import TEMP_STAGING_DIR_NAME, _apply_owner_mode, _publish_verified_file
-from hub.security import (
+from shared.plugin_runtime.security import (
     DataPoolSandbox, FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE,
-    RESERVED_INTERNAL_DIR_NAMES, WINDOWS_FORBIDDEN_NAME_CHARS_RE,
+    WINDOWS_FORBIDDEN_NAME_CHARS_RE,
     WINDOWS_RESERVED_DEVICE_NAMES,
+    is_reserved_internal_dir_name,
 )
 from paths import RESERVED_HIDDEN_PREFIXES, drive_disambiguated_segment, drive_smb_name_key
 from structured_io import open_regular_read
@@ -134,7 +135,7 @@ def _parts(rel_path: str) -> tuple[str, ...]:
             or "\\" in segment or WINDOWS_FORBIDDEN_NAME_CHARS_RE.search(segment)
             or FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE.search(segment)
             or segment.split(".", 1)[0].rstrip().upper() in WINDOWS_RESERVED_DEVICE_NAMES
-            or segment.casefold() in RESERVED_INTERNAL_DIR_NAMES
+            or is_reserved_internal_dir_name(segment)
             or segment.casefold().startswith(RESERVED_HIDDEN_PREFIXES)
             or len(segment.encode("utf-8")) > 255
         ):

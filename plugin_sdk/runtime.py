@@ -34,12 +34,12 @@ def _load_http_delivery():
     if len(resolved.parents) > 1:
         candidates.append(resolved.parents[1])
     for cand in candidates:
-        if (cand / "hub" / "http_delivery.py").is_file():
+        if (cand / "shared" / "plugin_runtime" / "http_delivery.py").is_file():
             if str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))
             break
     try:
-        from hub import http_delivery
+        from shared.plugin_runtime import http_delivery
     except ImportError:
         return None
     return http_delivery

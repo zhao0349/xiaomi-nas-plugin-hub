@@ -378,7 +378,7 @@ class PcBackupCompanionTest(unittest.TestCase):
                     self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
 
     def test_certificate_leaf_fingerprint_matches_comment_and_chain(self):
-        from hub.security import leaf_certificate_sha256
+        from shared.plugin_runtime.security import leaf_certificate_sha256
         from hub.native_entry import _read_lan_tls_cert_sha256
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

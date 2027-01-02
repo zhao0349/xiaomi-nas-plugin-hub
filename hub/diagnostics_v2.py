@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Iterator
 from urllib.parse import parse_qs, urlencode
 
 from . import diagnostics as legacy
-from .log_utils import HUB_CORE_LOG_FILENAMES, log_event
+from shared.plugin_runtime.log_utils import HUB_CORE_LOG_FILENAMES, log_event
 import logging
 from .manifest import PLUGIN_ID_RE, resolve_manifest_diagnostics, resolve_manifest_logging
 

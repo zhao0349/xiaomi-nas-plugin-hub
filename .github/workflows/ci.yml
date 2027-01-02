@@ -206,7 +206,11 @@ jobs:
 
       - name: Run Python lint (Ruff)
         if: ${{ matrix.shard == 1 }}
-        run: ruff check hub scripts companion plugin_sdk tests
+        run: ruff check hub shared scripts companion plugin_sdk tests
+
+      - name: Run dependency-direction boundary gate
+        if: ${{ matrix.shard == 1 }}
+        run: python3 -X utf8 scripts/check_dependency_boundaries.py
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7

@@ -15,13 +15,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from hub.download_bridge import (
+from shared.plugin_runtime.download_bridge import (
     build_download_bridge_capabilities,
     sanitize_export_filename,
     stage_export_file,
 )
-from hub.nvr_transport import native_media_epoch
-from hub.security import (
+from shared.plugin_runtime.media_relay import native_media_epoch
+from shared.plugin_runtime.security import (
     DEFAULT_CSP, DataPoolSandbox, SecurityBoundaryError, ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler, extract_cookie_value, load_native_access_and_proxy_token,
     read_private_json, sigterm_shutdown_context,

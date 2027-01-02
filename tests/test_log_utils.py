@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from hub import log_utils
-from hub.security import atomic_write_private_json
+from shared.plugin_runtime import log_utils
+from shared.plugin_runtime.security import atomic_write_private_json
 
 
 class LogUtilsTest(unittest.TestCase):

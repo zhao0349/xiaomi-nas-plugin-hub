@@ -30,7 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 from hub import cli as hub_cli
 from hub import deploy as deploy_mod
 from hub import diagnostics as diag_mod
-from hub import download_bridge as dl_bridge_mod
+from shared.plugin_runtime import download_bridge as dl_bridge_mod
 from hub.developer_mode import DeveloperModeStore
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
@@ -330,7 +330,7 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertTrue(mock_out.write.called)
 
     def test_micloud_credential_fields_share_emit_and_export_redaction(self) -> None:
-        from hub.log_utils import redact_secrets
+        from shared.plugin_runtime.log_utils import redact_secrets
 
         fields = ("serviceToken=fixture_alpha ssecurity=fixture_beta passToken=fixture_gamma "
                   "trust_device_auth_token=fixture_delta lanPassword=fixture_epsilon "
@@ -1120,7 +1120,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         import logging
         import time
 
-        from hub import log_utils
+        from shared.plugin_runtime import log_utils
         from tests.test_micloudbackup_backend import auth, mcb_app, service, DataPoolSandbox
 
         private_marker = "SYNTHETIC_NEVER_LOG_VALUE"
@@ -1255,7 +1255,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         import logging
         from urllib.parse import urlsplit
 
-        from hub import log_utils
+        from shared.plugin_runtime import log_utils
         from tests.test_micloudbackup_backend import auth
 
         stream = io.StringIO()
@@ -1329,7 +1329,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         import logging
         from urllib.parse import urlsplit
 
-        from hub import log_utils
+        from shared.plugin_runtime import log_utils
         from tests.test_micloudbackup_backend import auth
 
         stream = io.StringIO()

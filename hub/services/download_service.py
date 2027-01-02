@@ -40,9 +40,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 from collections.abc import Callable
 
-from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
-from ..notification_reporter import HubNotificationReporter
-from ..operations import (
+from shared.plugin_runtime.download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
     OperationConflictError,
@@ -51,7 +51,7 @@ from ..operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-from ..security import (
+from shared.plugin_runtime.security import (
     DataPoolSandbox,
     WINDOWS_RESERVED_DEVICE_NAMES,
     SecurityBoundaryError,
@@ -69,7 +69,7 @@ from ..security import (
 )
 
 try:
-    from .. import log_utils as _dl_log_utils
+    from shared.plugin_runtime import log_utils as _dl_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dl_log_utils = None  # type: ignore[assignment]
 

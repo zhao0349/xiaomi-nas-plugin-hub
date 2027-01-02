@@ -24,8 +24,8 @@ from unittest.mock import Mock, patch
 from hub import auto_updater as au_mod
 from hub.auto_updater import AutoUpdater
 from hub.cli import main as cli_main
-from hub.operations import HubOperationCoordinator
-from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
+from shared.plugin_runtime.operations import HubOperationCoordinator
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.server import HubRequestHandler, HubWebServer
 from hub.updater import HubUpdater, _unpack, HubUpdateError
 from hub.deploy import DeployError
@@ -41,11 +41,11 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX command supervision")
     def test_timeout_cleans_only_the_launched_command_group(self):
         import subprocess
-        from hub.operations import run_streaming_command
+        from shared.plugin_runtime.operations import run_streaming_command
         proc = Mock(pid=123, stdout=None, stderr=None)
         proc.wait.side_effect = [subprocess.TimeoutExpired("tool", 1), 0]
-        with (patch("hub.operations.subprocess.Popen", return_value=proc) as launch,
-              patch("hub.operations.os.killpg") as stop):
+        with (patch("shared.plugin_runtime.operations.subprocess.Popen", return_value=proc) as launch,
+              patch("shared.plugin_runtime.operations.os.killpg") as stop):
             with self.assertRaises(SecurityBoundaryError):
                 run_streaming_command(["fixture"], timeout_sec=1)
         self.assertTrue(launch.call_args.kwargs["start_new_session"])
@@ -367,7 +367,7 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             pool=Path(tmp)
             sandbox=DataPoolSandbox(pool_mount=pool, owner_id="u10001", require_mount=True,
                                    mount_checker=lambda _:True)
-            with patch("hub.security.os.geteuid", return_value=0), patch("hub.security.resolve_data_owner_ids",return_value=None):
+            with patch("shared.plugin_runtime.sandbox.os.geteuid", return_value=0), patch("shared.plugin_runtime.sandbox.resolve_data_owner_ids",return_value=None):
                 with self.assertRaisesRegex(SecurityBoundaryError, "无法确认"):
                     sandbox.ensure_host_dir("/nas/pool0/u10001/data/photos")
             self.assertFalse((pool/"u10001").exists())
@@ -382,7 +382,7 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             @contextlib.contextmanager
             def fake_scan(_):
                 yield iter([plain_file]*4001+[directory])
-            with patch("hub.security.os.scandir",side_effect=fake_scan):
+            with patch("shared.plugin_runtime.sandbox.os.scandir",side_effect=fake_scan):
                 self.assertIn("/nas/pool0/u10001/data/photos",sandbox.list_directories())
 
     def test_isolated_cli_root_never_enables_system_commands(self):
@@ -470,7 +470,7 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             @contextlib.contextmanager
             def fake_scan(_):
                 yield iter([plain]*32769)
-            with patch("hub.security.os.scandir",side_effect=fake_scan):
+            with patch("shared.plugin_runtime.sandbox.os.scandir",side_effect=fake_scan):
                 with self.assertRaisesRegex(SecurityBoundaryError,"目录包含过多文件"):
                     sandbox.list_directories(sandbox.default_logical_root)
 

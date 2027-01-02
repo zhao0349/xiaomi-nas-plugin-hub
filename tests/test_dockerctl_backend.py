@@ -27,10 +27,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from hub.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
-from hub.operations import DockerPullProgressParser
-from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
+from shared.plugin_runtime.operations import DockerPullProgressParser
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.services import dockerctl_service
 from hub.services.docker_container_upgrade import (
     DockerEngineApiError,
@@ -640,7 +640,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             kv1_bytes = (kill_cmp / "media" / "compose.yaml").read_bytes()
             worker_code = (
                 "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
-                "from hub.notification_reporter import HubNotificationReporter\n"
+                "from shared.plugin_runtime.notification_reporter import HubNotificationReporter\n"
                 "ready = Path(sys.argv[1])\n"
                 "def hang(argv, _t):\n"
                 "    if '-f' in argv and 'up' in argv:\n"

@@ -21,7 +21,7 @@ FILES = (
     "plugin_sdk/templates/index.html", "plugin_sdk/templates/static.js", "plugin_sdk/templates/wsgi.js",
     "plugin_sdk/templates/app.py", "plugin_sdk/templates/icon.png",
     "plugin_sdk/templates/gitignore.txt", "plugin_sdk/templates/README.md.tmpl", CALLER_TEMPLATE,
-    "hub/http_delivery.py", "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",
+    "shared/plugin_runtime/http_delivery.py", "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",
 )
 MAPPED_FILES: tuple[tuple[str, str], ...] = (
     ("LICENSE", "plugin_sdk/LICENSE"),
@@ -56,7 +56,7 @@ def build(output: Path, *, source: Path = ROOT, commit: str | None = None,
                 write(CALLER_MEMBER, data.replace(b"__SDK_VERSION__", release_version.encode("ascii")))
             else:
                 write(name, data)
-        for package in ("hub", "scripts"):
+        for package in ("hub", "scripts", "shared", "shared/plugin_runtime"):
             write(package + "/__init__.py", b"")
         write("__main__.py", b"from plugin_sdk.cli import main\nmain()\n")
         for src_path, archive_name in MAPPED_FILES:

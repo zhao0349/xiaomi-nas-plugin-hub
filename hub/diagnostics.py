@@ -30,14 +30,14 @@ from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
-from .log_utils import (HUB_CORE_LOG_FILENAMES,
+from shared.plugin_runtime.log_utils import (HUB_CORE_LOG_FILENAMES,
                         SECRET_FIELD_PATTERN, redact_secret_fields, redact_url_queries)
 from .manifest import (LEGACY_V16_MANIFEST_FALLBACKS, PLUGIN_ID_RE,
                        RESERVED_FIRST_PARTY_PROJECTION_KEYS, load_verified_catalog,
                        resolve_manifest_bridge, resolve_manifest_diagnostics,
                        resolve_manifest_logging, validate_github_mirrors, validate_manifest)
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from shared.plugin_runtime.security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 from .version import HUB_VERSION
 

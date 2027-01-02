@@ -49,6 +49,7 @@ UI_SMOKE_DIRS = (
     "frontend/",
     "assets/icons/",
     "hub/",
+    "shared/",
 )
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(

@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from hub.security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 from hub.services import nvr_onvif
 
 

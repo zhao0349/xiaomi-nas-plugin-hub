@@ -14,7 +14,7 @@ from typing import Any
 from collections.abc import Callable, Mapping
 
 from .registry import atomic_write_json
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from shared.plugin_runtime.security import SecurityBoundaryError, read_regular_file_bytes
 
 DOCKER_MOUNT_GUARD_STATE_POSIX = "/run/xiaomi-plugin-hub-docker-mount-guard.json"
 DOCKER_DAEMON_JSON_POSIX = "/tmp/dockerd/daemon.json"

@@ -20,9 +20,9 @@ import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
-from . import log_utils
+from shared.plugin_runtime import log_utils
 from .docker_mount_guard import check_and_correct_docker_mount
 from .manifest import (
     CATEGORY_LABELS,
@@ -46,7 +46,7 @@ from .native_entry import (
 )
 from .version import HUB_VERSION
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from shared.plugin_runtime.security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
     extract_verified_bundle,
@@ -378,7 +378,7 @@ DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 RequiresMountsFor=/data
 After=local-fs.target network-online.target
-Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service xiaomi-nvr.service
+Before=nginx.service
 ConditionPathExists=/data/plugin/plugin-hub/current
 
 [Service]
@@ -1366,7 +1366,12 @@ class HubInstaller:
             .replace("__URL_USER_ID__", self.uid_num)
         )
 
-    def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
+    def _deploy_hub_restore_runtime(
+        self,
+        op_id: str,
+        *,
+        pending_manifest: Mapping[str, Any] | None = None,
+    ) -> Path | None:
         """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
         hub_current = self.hub_root / "current"
         current_hub_pkg = hub_current / "hub"
@@ -1385,6 +1390,21 @@ class HubInstaller:
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
             shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
             shutil.copy2(HUB_PACKAGE_DIR / "official-release-key.sha256", hub_pkg_dst)
+            shared_rt_src = HUB_PACKAGE_DIR.parent / "shared" / "plugin_runtime"
+            if shared_rt_src.is_dir():
+                shared_pkg_dst = hub_release / "shared"
+                _mkdir_traversable(shared_pkg_dst, 0o755)
+                shared_init_src = HUB_PACKAGE_DIR.parent / "shared" / "__init__.py"
+                if shared_init_src.is_file() and not shared_init_src.is_symlink():
+                    shutil.copy2(shared_init_src, shared_pkg_dst / "__init__.py")
+                else:
+                    (shared_pkg_dst / "__init__.py").write_text("", encoding="utf-8")
+                shutil.copytree(
+                    shared_rt_src,
+                    shared_pkg_dst / "plugin_runtime",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
                 shutil.copytree(
@@ -1474,6 +1494,7 @@ class HubInstaller:
 
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         extra_before_units: list[str] = []
+        installed_manifests: list[dict[str, Any]] = []
         if self.state_dir.is_dir() and not self.state_dir.is_symlink():
             for st_path in sorted(self.state_dir.glob("*.json")):
                 if st_path.is_symlink() or not st_path.is_file():
@@ -1482,12 +1503,22 @@ class HubInstaller:
                     st_data = self._read_state_file(st_path)
                     st_manifest = st_data.get("manifest")
                     if isinstance(st_manifest, dict) and st_data.get("managed") is True:
+                        installed_manifests.append(st_manifest)
                         lc = resolve_manifest_lifecycle(st_manifest, plugin_id=st_manifest.get("id"))
                         unit_name = st_manifest.get("service")
                         if lc["bootRestoreBefore"] and isinstance(unit_name, str) and unit_name not in extra_before_units:
                             extra_before_units.append(unit_name)
                 except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                     continue
+        if isinstance(pending_manifest, Mapping):
+            pending_dict = dict(pending_manifest)
+            pending_id = pending_dict.get("id")
+            installed_manifests = [m for m in installed_manifests if m.get("id") != pending_id]
+            installed_manifests.append(pending_dict)
+            lc = resolve_manifest_lifecycle(pending_dict, plugin_id=pending_id if isinstance(pending_id, str) else None)
+            unit_name = pending_dict.get("service")
+            if lc["bootRestoreBefore"] and isinstance(unit_name, str) and unit_name not in extra_before_units:
+                extra_before_units.append(unit_name)
         if extra_before_units:
             def _append_before(match: re.Match[str]) -> str:
                 existing = match.group(1).split()
@@ -1496,6 +1527,14 @@ class HubInstaller:
             rendered_unit = re.sub(r"^Before=(.+)$", _append_before, rendered_unit, count=1, flags=re.M)
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
+        native_nginx_target = self._host("/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf")
+        if native_nginx_target.is_file() and not native_nginx_target.is_symlink():
+            from .native_entry import render_nginx
+            _atomic_write_file_bytes(
+                native_nginx_target,
+                render_nginx(self.user_id, manifests=installed_manifests).encode("utf-8"),
+                mode=0o644,
+            )
         raw_cron_tpl = (
             HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
             if HUB_BOOT_CRON_TEMPLATE_PATH.is_file()
@@ -2275,7 +2314,7 @@ class HubInstaller:
                             _remove_path(host_p)
                             cleaned_posix.append(posix_p)
 
-                created_hub_release = self._deploy_hub_restore_runtime(op_id)
+                created_hub_release = self._deploy_hub_restore_runtime(op_id, pending_manifest=manifest)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
                 failure_stage = "install_requirements"
@@ -2663,6 +2702,7 @@ class HubInstaller:
         else:
             self._remove_retained_files(package_id)
         self.sync_native_projections()
+        self._deploy_hub_restore_runtime(f"uninstall-{package_id}")
 
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
@@ -3294,7 +3334,7 @@ class HubInstaller:
         docker_exe = self._resolve_docker_bin()
         if not docker_exe:
             return {"present": False, "name": cname, "unavailable": True}
-        from .download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+        from shared.plugin_runtime.download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 
         try:
             proc = subprocess.run(

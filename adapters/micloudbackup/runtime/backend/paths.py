@@ -19,13 +19,14 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
 
-from hub.security import (
+from shared.plugin_runtime.security import (
     MAX_SUBFOLDER_NAME_CHARS,
     MAX_SUBFOLDER_NAME_UTF8_BYTES,
     RESERVED_INTERNAL_DIR_NAMES,
     WINDOWS_RESERVED_DEVICE_NAMES,
     DataPoolSandbox,
     SecurityBoundaryError,
+    is_reserved_internal_dir_name,
     validate_subfolder_name,
 )
 
@@ -97,7 +98,7 @@ def validate_private_album_target(
             "生效目录名不能为 . 或 ..",
             int(HTTPStatus.BAD_REQUEST),
         )
-    if effective_name in RESERVED_INTERNAL_DIR_NAMES or any(
+    if is_reserved_internal_dir_name(effective_name) or any(
         effective_name.lower().startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES
     ):
         raise SecurityBoundaryError(
@@ -158,7 +159,7 @@ def sanitize_album_dir_name(name: str, album_id: str) -> str:
         cleaned = cleaned[:-1].rstrip(" .")
     if cleaned.startswith("."):
         cleaned = cleaned.lstrip(".") or f"album_{safe_aid}"
-    if cleaned in RESERVED_INTERNAL_DIR_NAMES:
+    if is_reserved_internal_dir_name(cleaned):
         cleaned = f"{cleaned}_{safe_aid[-4:]}"
     try:
         validate_subfolder_name(cleaned)
@@ -302,7 +303,7 @@ def sanitize_drive_segment(name: str, node_id: str, *, is_root_child: bool = Fal
         return f"folder_{safe_nid}"
     lower = cleaned.lower()
     if (
-        cleaned in RESERVED_INTERNAL_DIR_NAMES
+        is_reserved_internal_dir_name(cleaned)
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
         or (is_root_child and lower == DRIVE_HISTORY_DIR_NAME.lower())
     ):
@@ -345,7 +346,7 @@ def sanitize_drive_filename(name: str, file_id: str, *, is_root_child: bool = Fa
         cleaned = (stem or f"file_{safe_fid[-8:]}") + ext
     lower = cleaned.lower()
     if (
-        cleaned in RESERVED_INTERNAL_DIR_NAMES
+        is_reserved_internal_dir_name(cleaned)
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
         or (is_root_child and lower == DRIVE_HISTORY_DIR_NAME.lower())
     ):

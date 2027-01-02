@@ -28,7 +28,7 @@ from gallery import (
     _apply_owner_mode,
     download_and_decrypt_kss_file,
 )
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime.security import DataPoolSandbox
 from paths import RECORDER_CATEGORY_LABELS, VALID_RECORDER_CATEGORIES, sanitize_media_filename
 
 RECORDER_CLOUD_DELETED_CODES = frozenset({50202, 50050})

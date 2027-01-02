@@ -10,7 +10,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import log_utils, native_entry
+from shared.plugin_runtime import log_utils
+from . import native_entry
 from . import diagnostics_v2
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
@@ -30,7 +31,7 @@ def _parse_window_minutes(raw: str) -> int:
     return val
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes
 from .registry import RegistryError
-from .security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 from .signing import SignatureError
 
 

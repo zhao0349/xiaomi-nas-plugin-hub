@@ -108,7 +108,7 @@ class CiClassifyScopeTest(unittest.TestCase):
     def test_offline_ui_backends_and_walkthrough_paths_trigger_ui_smoke_without_frontend(self) -> None:
         ui_smoke_only_paths = (
             "hub/server.py",
-            "hub/http_delivery.py",
+            "shared/plugin_runtime/http_delivery.py",
             "hub/web_apps.py",
             "hub/webapp_proxy.py",
             "hub/diagnostics_v2.py",
@@ -178,7 +178,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/server.py",
             "hub/installer.py",
             "hub/signing.py",
-            "hub/security.py",
+            "shared/plugin_runtime/security.py",
             "hub/services/__init__.py",
             "hub/services/pcbackup_service.py",
             "hub/VERSION",

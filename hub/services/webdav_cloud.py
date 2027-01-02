@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from http import HTTPStatus
 
-from ..security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 
 
 DAV_PROVIDERS = {"webdav", "openlist"}

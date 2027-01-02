@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from . import log_utils
+from shared.plugin_runtime import log_utils
 from .installer import HubError
 from .manifest import compare_semver
 from .market_sources import OFFICIAL
 from .native_entry import UnixConnection, plugin_socket_path
-from .operations import ACTIVE_OP_STATUSES, OperationConflictError
-from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
+from shared.plugin_runtime.operations import ACTIVE_OP_STATUSES, OperationConflictError
+from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .version import HUB_VERSION, parse_version
 
 CONFIG_FILENAME = "auto-update-config.json"

@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-from . import log_utils
+from shared.plugin_runtime import log_utils
 from .installer import HubError
 from .manifest import PLUGIN_ID_RE, compare_semver
 from .market_sources import OFFICIAL
-from .operations import OperationConflictError
-from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
+from shared.plugin_runtime.operations import OperationConflictError
+from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .version import HUB_VERSION, parse_version
 
 IGNORES_FILENAME = "update-ignores.json"

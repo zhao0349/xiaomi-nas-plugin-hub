@@ -31,9 +31,9 @@ from hub.auto_updater import AutoUpdater, HostLoadSampler, IdleProfile, probe_pl
 from hub.deploy import deploy_install
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
-from hub.notification_reporter import HubNotificationReporter
-from hub.operations import HubOperationCoordinator
-from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.operations import HubOperationCoordinator
+from shared.plugin_runtime.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
 from hub.services.dockerctl_service import DockerCtlBackend

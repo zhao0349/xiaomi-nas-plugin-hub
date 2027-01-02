@@ -66,7 +66,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
 
 
 auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
-from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
 class _FastSqliteCursor(sqlite3.Cursor):
@@ -5742,7 +5742,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
     def test_drive_reservation_reconciliation_and_invalid_device_name(self) -> None:
         import drive
-        from hub.security import validate_subfolder_name
+        from shared.plugin_runtime.security import validate_subfolder_name
 
         def node(nid, parent, name, kind="file"):
             return {"id": nid, "parentId": parent, "name": name, "type": kind,

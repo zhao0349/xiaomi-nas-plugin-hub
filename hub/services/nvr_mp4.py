@@ -5,7 +5,7 @@ import os
 import stat
 from threading import Lock
 
-from ..security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 
 
 MAX_BOXES = 2048

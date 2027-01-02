@@ -28,7 +28,7 @@ from gallery import (
     _file_sha1,
     _publish_verified_file,
 )
-from hub.security import (
+from shared.plugin_runtime.security import (
     FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE,
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -36,7 +36,7 @@ from hub.security import (
 )
 from paths import (
     RESERVED_HIDDEN_PREFIXES,
-    RESERVED_INTERNAL_DIR_NAMES,
+    is_reserved_internal_dir_name,
     _drive_device_name,
     _is_windows_reserved_name,
     _safe_local_datetime_from_ms,
@@ -584,7 +584,7 @@ def sanitize_structured_name(
     lower = cleaned.lower()
     reserved_lower = {r.lower() for r in reserved_names}
     if (
-        cleaned in RESERVED_INTERNAL_DIR_NAMES
+        is_reserved_internal_dir_name(cleaned)
         or lower in reserved_lower
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
     ):

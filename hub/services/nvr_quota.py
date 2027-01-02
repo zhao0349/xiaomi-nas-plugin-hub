@@ -11,10 +11,10 @@ import sqlite3
 import stat
 from typing import Any, Callable
 
-from ..security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 
 try:
-    from .. import log_utils as _log_utils
+    from shared.plugin_runtime import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

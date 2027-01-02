@@ -13,14 +13,14 @@ _sl_candidates = [_sl_resolved.parents[1] / "_vendor"]
 if len(_sl_resolved.parents) > 4:
     _sl_candidates.append(_sl_resolved.parents[4])
 for _sl_cand in _sl_candidates:
-    if (_sl_cand / "hub" / "security.py").is_file():
+    if (_sl_cand / "shared" / "plugin_runtime" / "security.py").is_file():
         if str(_sl_cand) not in sys.path:
             sys.path.insert(0, str(_sl_cand))
         break
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.xiaomi_auth import XiaomiAuthError, log_login_stage
 try:
-    from hub import log_utils as _songloft_log_utils
+    from shared.plugin_runtime import log_utils as _songloft_log_utils
 except ImportError:  # pragma: no cover - isolated backend test fallback
     _songloft_log_utils = None  # type: ignore[assignment]
 from engine import Engine

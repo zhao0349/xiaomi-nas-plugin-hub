@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime.security import DataPoolSandbox
 
 if __package__:
     from . import test_micloudbackup_backend as fixture

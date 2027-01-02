@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
 
-from hub.security import SecurityBoundaryError, atomic_write_private_bytes
+from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_bytes
 from hub.services import cloudsync_service as cs_mod
 from hub.services.cloudsync_service import (
     AliyunDriveOpenTransferAdapter,

@@ -21,7 +21,7 @@ from typing import Any
 from collections.abc import Callable
 from urllib.parse import unquote
 
-from .security import (
+from shared.plugin_runtime.security import (
     atomic_write_private_bytes,
     ensure_private_dir,
     prepare_unix_socket_path,
@@ -29,7 +29,7 @@ from .security import (
 )
 
 try:
-    from . import log_utils
+    from shared.plugin_runtime import log_utils
 except ImportError:  # pragma: no cover - optional when notifications.py is isolated
     log_utils = None  # type: ignore[assignment]
 

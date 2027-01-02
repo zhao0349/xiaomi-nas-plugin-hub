@@ -17,7 +17,7 @@ import re
 import threading
 from tempfile import TemporaryDirectory
 
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime.security import DataPoolSandbox
 from ledger import AccountLedger
 from paths import drive_disambiguated_segment, drive_smb_name_key
 from notes import note_xml_to_markdown, stage_verified_attachment

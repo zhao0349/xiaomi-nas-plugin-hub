@@ -36,9 +36,9 @@ from scripts.chromium_cdp import CDPClient, find_chromium_binary
 from hub.diagnostics import build_diagnostics_filename
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
-from hub.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer

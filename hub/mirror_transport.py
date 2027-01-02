@@ -30,7 +30,7 @@ from .manifest import (
     parse_github_mirrors_input as parse_github_mirrors_input,
     validate_github_mirrors,
 )
-from .security import SecurityBoundaryError
+from shared.plugin_runtime.security import SecurityBoundaryError
 from .signing import SignatureError
 from .version import HUB_VERSION
 

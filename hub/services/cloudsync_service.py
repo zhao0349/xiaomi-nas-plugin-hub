@@ -54,7 +54,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol
 
-from ..security import (
+from shared.plugin_runtime.security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -70,7 +70,7 @@ from ..security import (
 )
 
 try:
-    from .. import log_utils as _cs_log_utils
+    from shared.plugin_runtime import log_utils as _cs_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _cs_log_utils = None  # type: ignore[assignment]
 

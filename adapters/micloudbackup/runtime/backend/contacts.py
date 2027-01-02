@@ -26,7 +26,7 @@ from collections.abc import Callable
 
 from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from gallery import ItemDeletedOnCloudError, TaskCancelledError
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime.security import DataPoolSandbox
 from structured_io import (
     atomic_write_bytes_file,
     normalize_phone_keys,

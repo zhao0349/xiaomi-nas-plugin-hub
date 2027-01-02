@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 _resolved = Path(__file__).resolve()
+if str(_resolved.parent) not in sys.path:
+    sys.path.insert(0, str(_resolved.parent))
 _candidates = [_resolved.parent / "_vendor"]
 if len(_resolved.parents) > 3:
     _candidates.append(_resolved.parents[3])

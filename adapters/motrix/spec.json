@@ -16,12 +16,16 @@
     "ui": "ui"
   },
   "vendorModules": [
-    "hub/log_utils.py",
-    "hub/download_labels.py",
-    "hub/http_delivery.py",
-    "hub/security.py",
-    "hub/notification_reporter.py",
-    "hub/operations.py",
+    "shared/plugin_runtime/log_utils.py",
+    "shared/plugin_runtime/download_labels.py",
+    "shared/plugin_runtime/http_delivery.py",
+    "shared/plugin_runtime/file_safety.py",
+    "shared/plugin_runtime/sandbox.py",
+    "shared/plugin_runtime/zero_trust_server.py",
+    "shared/plugin_runtime/zero_trust_handler.py",
+    "shared/plugin_runtime/security.py",
+    "shared/plugin_runtime/notification_reporter.py",
+    "shared/plugin_runtime/operations.py",
     "hub/services/download_service.py"
   ],
   "ui": "ui",

@@ -26,7 +26,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
-from hub.security import (
+from shared.plugin_runtime.security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_bytes,
     atomic_write_private_json, ensure_private_dir, read_private_json,
     resolve_data_owner_identity,
@@ -37,7 +37,7 @@ from .nvr_recording_rules import changed_rules, native_schedule
 from .nvr_sqlite import NvrSqliteBridgePool, open_nvr_sqlite
 
 try:
-    from .. import log_utils as _log_utils
+    from shared.plugin_runtime import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

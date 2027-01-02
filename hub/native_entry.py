@@ -16,10 +16,10 @@ from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NamedTuple
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-from .log_utils import HUB_CORE_LOG_FILENAMES, HUB_OWN_LOG_SERVICES, cleanup_service_logs
+from shared.plugin_runtime.log_utils import HUB_CORE_LOG_FILENAMES, HUB_OWN_LOG_SERVICES, cleanup_service_logs
 from .manifest import (
     LEGACY_V16_MANIFEST_FALLBACKS,
     MAX_PACKAGE_BYTES,
@@ -28,9 +28,10 @@ from .manifest import (
     RESERVED_FIRST_PARTY_PROJECTION_KEYS,
     resolve_manifest_bridge,
     resolve_manifest_lan_routing,
+    resolve_manifest_lifecycle,
 )
 from .registry import atomic_write_json
-from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
+from shared.plugin_runtime.security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
 from .version import HUB_VERSION
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
@@ -392,7 +393,43 @@ def entry_descriptor(version: str = HUB_VERSION) -> dict:
     }
 
 
-def render_nginx(user_id: str) -> str:
+def _load_installed_manifests(state_dir: Path | None) -> list[dict[str, Any]]:
+    """Load installed plugin manifests from Hub state directory, sorted by plugin ID."""
+    if state_dir is None or state_dir.is_symlink() or not state_dir.is_dir():
+        return []
+    manifests: list[dict[str, Any]] = []
+    for st_path in sorted(state_dir.glob('*.json')):
+        if st_path.is_symlink() or not st_path.is_file():
+            continue
+        try:
+            raw = read_regular_file_bytes(st_path, max_bytes=262144)
+            st_data = json.loads(raw.decode('utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+            continue
+        if not isinstance(st_data, dict) or st_data.get('managed') is not True:
+            continue
+        st_manifest = st_data.get('manifest')
+        if isinstance(st_manifest, dict) and isinstance(st_manifest.get('id'), str):
+            manifests.append(st_manifest)
+    manifests.sort(key=lambda m: str(m.get('id') or ''))
+    return manifests
+
+
+def _derive_media_session_cookie(session_cookie: str, app_id: str) -> str:
+    if session_cookie.endswith('_session'):
+        return session_cookie[: -len('_session')] + '_media_session'
+    if session_cookie:
+        return f'{session_cookie}_media'
+    safe_id = re.sub(r'[^a-z0-9_]', '_', app_id.lower())
+    return f'xiaomi_{safe_id}_media_session'
+
+
+def render_nginx(
+    user_id: str,
+    *,
+    state_dir: Path | None = None,
+    manifests: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
     if not re.fullmatch(r'u[0-9]+', user_id):
         raise ValueError('Expected a NAS user ID in u<number> form')
     runtime = f'{BASE}/current/adapters/hub-store'
@@ -412,29 +449,67 @@ def render_nginx(user_id: str) -> str:
         EXTERNAL_PROJECTION_PATTERN,
         WEB_APP_PROJECTION_PATTERN,
     ))
-    # This include lives in server context. Do not rely on an http-level map
-    # being present in the firmware. Pass only headers needed for playback.
-    blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/media/ {{
-    set $nvr_upgrade "";
-    set $nvr_connection close;
-    if ($http_upgrade ~* ^websocket$) {{ set $nvr_upgrade websocket; set $nvr_connection upgrade; }}
+    installed_manifests = (
+        sorted(
+            (dict(m) for m in manifests if isinstance(m, Mapping)),
+            key=lambda m: str(m.get('id') or ''),
+        )
+        if manifests is not None
+        else _load_installed_manifests(state_dir)
+    )
+    extra_timeout_routes: list[tuple[str, int]] = []
+    for manifest in installed_manifests:
+        app_id = str(manifest.get('id') or '').strip()
+        if not app_id or not PLUGIN_ID_RE.fullmatch(app_id):
+            continue
+        bridge = resolve_manifest_bridge(manifest, app_id=app_id)
+        lan = resolve_manifest_lan_routing(manifest, app_id=app_id)
+        proj_key = bridge.get('projectionKey') if isinstance(bridge, dict) else None
+        prefix_alt = (
+            f'pluginhub/apps/{app_id}|{proj_key}'
+            if isinstance(proj_key, str) and proj_key
+            else f'pluginhub/apps/{app_id}'
+        )
+        media_relay = lan.get('mediaRelay') if isinstance(lan, dict) else None
+        socket_path = bridge.get('socketPath') if isinstance(bridge, dict) else None
+        if isinstance(media_relay, dict) and isinstance(socket_path, str) and socket_path:
+            path_prefix = str(media_relay.get('pathPrefix') or '')
+            if path_prefix.startswith('/') and path_prefix.endswith('/'):
+                var_prefix = re.sub(r'[^a-z0-9_]', '_', app_id.lower())
+                sess_cookie = str(bridge.get('sessionCookie') or '')
+                media_cookie = _derive_media_session_cookie(sess_cookie, app_id)
+                # This include lives in server context. Do not rely on an http-level map
+                # being present in the firmware. Pass only headers needed for playback.
+                escaped_prefix = re.escape(path_prefix).replace(r'\-', '-')
+                blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/(?:{prefix_alt}){escaped_prefix} {{
+    set ${var_prefix}_upgrade "";
+    set ${var_prefix}_connection close;
+    if ($http_upgrade ~* ^websocket$) {{ set ${var_prefix}_upgrade websocket; set ${var_prefix}_connection upgrade; }}
     proxy_pass_request_headers off;
     proxy_pass_request_body off;
     proxy_set_header Host localhost;
-    proxy_set_header Cookie "xiaomi_nvr_media_session=$cookie_xiaomi_nvr_media_session";
+    proxy_set_header Cookie "{media_cookie}=$cookie_{media_cookie}";
     proxy_set_header Range $http_range;
-    proxy_set_header Upgrade $nvr_upgrade;
-    proxy_set_header Connection $nvr_connection;
+    proxy_set_header Upgrade ${var_prefix}_upgrade;
+    proxy_set_header Connection ${var_prefix}_connection;
     proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
     proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
     proxy_http_version 1.1;
     proxy_buffering off;
     proxy_read_timeout 300s;
     proxy_intercept_errors on;
-    error_page 502 504 =403 /__xmhub_nvr_unavailable;
-    proxy_pass http://unix:/run/xiaomi-nvr/http.sock;
+    error_page 502 504 =403 /__xmhub_{var_prefix}_unavailable;
+    proxy_pass http://unix:{socket_path};
 }}
-location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
+location = /__xmhub_{var_prefix}_unavailable {{ internal; return 403; }}''')
+        route_timeouts = bridge.get('routeTimeouts') if isinstance(bridge, dict) else None
+        if isinstance(route_timeouts, dict):
+            for route_path, timeout_sec in sorted(route_timeouts.items()):
+                if isinstance(route_path, str) and isinstance(timeout_sec, int) and timeout_sec > 90:
+                    escaped_route = re.escape(route_path).replace(r'\-', '-')
+                    extra_timeout_routes.append(
+                        (f'^/plugin/u?{user_id[1:]}/(?:{prefix_alt}){escaped_route}$', timeout_sec + 15)
+                    )
     # Static single reverse-proxy rule for all custom Docker/loopback Web apps (zero reload on CRUD).
     blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/xmhubweb[0-9]+/app(?:/|$) {{
     set $xmhub_web_upgrade "";
@@ -465,9 +540,9 @@ location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
     client_max_body_size {body_limit};
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}'''
-    # Audio-only MP4 export can outlast an ordinary control request.
     blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/pluginhub/api/install/preview$', 300, str(MAX_PACKAGE_BYTES)))
-    blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/api/recordings/prepare-download$', 1830))
+    for pattern, timeout_sec in extra_timeout_routes:
+        blocks.append(page_location(pattern, timeout_sec))
     blocks.append(page_location(f'^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$', 90))
     return '\n\n'.join(blocks) + '\n'
 
@@ -1125,8 +1200,8 @@ def _managed_target(root: Path, name: str | PurePosixPath) -> Path:
 
 def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None = None) -> None:
     source_root = SOURCE if source_root is None else source_root
-    nginx = render_nginx(user_id)
     base = _managed_target(root, BASE)
+    nginx = render_nginx(user_id, state_dir=base / 'state')
     runtime = base / 'current'
     _mkdir_traversable(runtime, 0o755)
     for d in (base, runtime):
@@ -1136,7 +1211,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             except OSError:
                 pass
     # The payload contains only project sources and the already verified public catalog.
-    for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
+    for directory in ('hub', 'shared/plugin_runtime', 'adapters/hub-store', 'adapters/hub-restore'):
         source = source_root / directory
         dst_dir = runtime / directory
         _mkdir_traversable(dst_dir.parent, 0o755)
@@ -1144,6 +1219,17 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
             shutil.copytree(source, dst_dir, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns('services', '__pycache__', '*.pyc', '*.pyo'))
         _chmod_public_tree(dst_dir)
+    shared_init_src = source_root / 'shared' / '__init__.py'
+    shared_init_dst = runtime / 'shared' / '__init__.py'
+    if shared_init_src.is_file() and not shared_init_src.is_symlink():
+        if not shared_init_dst.exists() or shared_init_src.resolve() != shared_init_dst.resolve():
+            shutil.copy2(shared_init_src, shared_init_dst)
+        os.chmod(shared_init_dst, 0o644)
+    if (runtime / 'shared').is_dir() and not (runtime / 'shared').is_symlink():
+        try:
+            os.chmod(runtime / 'shared', 0o755)
+        except OSError:
+            pass
     if (runtime / 'adapters').is_dir() and not (runtime / 'adapters').is_symlink():
         try:
             os.chmod(runtime / 'adapters', 0o755)
@@ -1255,6 +1341,18 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     restore_service = (source_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
         encoding='utf-8'
     ).replace('__NAS_USER_ID__', user_id)
+    extra_before_units: list[str] = []
+    for st_manifest in _load_installed_manifests(base / 'state'):
+        lc = resolve_manifest_lifecycle(st_manifest, plugin_id=st_manifest.get('id'))
+        unit_name = st_manifest.get('service')
+        if lc['bootRestoreBefore'] and isinstance(unit_name, str) and unit_name not in extra_before_units:
+            extra_before_units.append(unit_name)
+    if extra_before_units:
+        def _append_before(match: re.Match[str]) -> str:
+            existing = match.group(1).split()
+            additions = [u for u in extra_before_units if u not in existing]
+            return 'Before=' + ' '.join((*existing, *additions))
+        restore_service = re.sub(r'^Before=(.+)$', _append_before, restore_service, count=1, flags=re.M)
     boot_cron = (source_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.cron').read_text(encoding='utf-8')
     boot_script = (source_root / 'adapters/hub-restore/boot-restore.sh').read_text(encoding='utf-8')
     pool_hotplug_src = source_root / 'adapters/hub-restore/50.xiaomi-plugin-hub'

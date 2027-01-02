@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from hub.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
 

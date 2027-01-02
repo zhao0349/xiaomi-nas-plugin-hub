@@ -2247,7 +2247,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
     def test_vendors_hub_security_and_preserves_oserror_file_boundaries(self) -> None:
         spec_path = REPO_ROOT / "adapters" / "devicemanager" / "spec.json"
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        self.assertIn("hub/security.py", spec.get("vendorModules", []))
+        self.assertIn("shared/plugin_runtime/security.py", spec.get("vendorModules", []))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

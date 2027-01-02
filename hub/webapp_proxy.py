@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Mapping
 
-from . import log_utils
+from shared.plugin_runtime import log_utils
 from .native_entry import _extract_cookie_value, _norm_uid
-from .security import prepare_unix_socket_path, resolve_socket_gid
+from shared.plugin_runtime.security import prepare_unix_socket_path, resolve_socket_gid
 from .web_apps import (
     WEB_APP_COOKIE_PREFIX,
     WebAppStore,

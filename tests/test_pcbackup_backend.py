@@ -24,7 +24,7 @@ from typing import Any
 from unittest import mock
 
 from hub import native_entry
-from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
+from shared.plugin_runtime.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_service
 from hub.services.pcbackup_service import (
     PcBackupBackend,
@@ -286,7 +286,7 @@ class PcBackupBackendTest(unittest.TestCase):
             os.chmod(pool_mount, 0o750); os.chmod(owner_root, 0o700)
             chmod_targets: list[Path] = []
             orig_chmod = os.chmod
-            with mock.patch("hub.security.os.chmod", side_effect=lambda p, m, *a, **k: (chmod_targets.append(Path(p).resolve()), orig_chmod(p, m, *a, **k))[1]):
+            with mock.patch("shared.plugin_runtime.sandbox.os.chmod", side_effect=lambda p, m, *a, **k: (chmod_targets.append(Path(p).resolve()), orig_chmod(p, m, *a, **k))[1]):
                 b_res = PcBackupBackend(state_dir=root / "res-st", pool_mount=pool_mount, owner_id="u10001", free_space_reader=lambda _p: (100 * 1024**3, 128 * 1024**2), min_free_reserve_bytes=256 * 1024**2)
                 sub_s = b_res.sandbox.ensure_staging_dir("115sync/acct/partials")
             self.assertNotIn(pool_mount.resolve(), chmod_targets)
@@ -423,7 +423,7 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue((t_dir / "node").is_file() and (t_dir / "node.dir.del/c.txt.del").read_bytes() == child_b)
 
     def test_offline_pool_delete_reclaims_staging_and_commit_in_progress_guard(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.security.resolve_data_owner_ids", return_value=(10001, 10001)):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("shared.plugin_runtime.sandbox.resolve_data_owner_ids", return_value=(10001, 10001)):
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)

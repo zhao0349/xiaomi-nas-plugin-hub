@@ -20,10 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub import http_delivery
+from shared.plugin_runtime import http_delivery
 from hub.installer import HubInstaller
 from hub.native_entry import page_request
-from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
+from shared.plugin_runtime.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubWebServer
 
 import importlib.util
@@ -1022,8 +1022,9 @@ class PluginSdkRuntimeHttpDeliveryTest(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(envelope.read("package.zip"))) as bundle:
                     names = set(bundle.namelist())
                     self.assertIn("runtime/sdk_http.py", names)
-                    self.assertIn("runtime/_vendor/hub/__init__.py", names)
-                    self.assertIn("runtime/_vendor/hub/http_delivery.py", names)
+                    self.assertIn("runtime/_vendor/shared/__init__.py", names)
+                    self.assertIn("runtime/_vendor/shared/plugin_runtime/__init__.py", names)
+                    self.assertIn("runtime/_vendor/shared/plugin_runtime/http_delivery.py", names)
                     bundle.extractall(extract_dir)
 
             isolated_runtime = extract_dir / "runtime"

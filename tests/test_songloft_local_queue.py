@@ -18,8 +18,8 @@ BACKEND = REPO_ROOT / "adapters/songloft/runtime/backend"
 PATCHES = REPO_ROOT / "adapters/songloft/patches"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from hub import log_utils
-from hub.security import DataPoolSandbox
+from shared.plugin_runtime import log_utils
+from shared.plugin_runtime.security import DataPoolSandbox
 with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
     import app as songloft_app
     import engine as songloft_engine

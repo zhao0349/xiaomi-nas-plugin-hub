@@ -12,9 +12,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from hub import log_utils, security
-from hub.notification_reporter import HubNotificationReporter
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from shared.plugin_runtime import log_utils, security
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
 
 
@@ -267,7 +267,7 @@ class NvrEngineTest(unittest.TestCase):
         self.assertEqual(4, self.engine.retry_delay)
         self.assertIsNone(self.engine.alert_manager._notifier._thread)
 
-        with patch("hub.notification_reporter._send_http_post", return_value=(False, None)):
+        with patch("shared.plugin_runtime.notification_reporter._send_http_post", return_value=(False, None)):
             default_engine = nvr_engine.ManagedNvrEngine(self.base / "default-state", self.sandbox, self.binary)
             try:
                 default_engine.process = Mock()
@@ -315,7 +315,7 @@ class NvrEngineTest(unittest.TestCase):
         directory = Mock()
         directory.parent.name = "u01"
         directory.lstat.return_value = Mock(st_mode=0o41770, st_gid=37666, st_uid=100)
-        with patch.object(security, "pwd", Mock()) as pwd, patch.object(os, "getgrouplist", create=True,
+        with patch("shared.plugin_runtime.file_safety.pwd", Mock()) as pwd, patch.object(os, "getgrouplist", create=True,
                                                                          return_value=[37666,901,902]) as groups:
             pwd.getpwnam.return_value = pwd.getpwuid.return_value = account
             self.assertEqual((37666,37666,[37666,901,902]), security.resolve_data_owner_identity(directory))

@@ -35,7 +35,7 @@ from .mirror_transport import (
     race_verified_metadata,
     validate_github_mirrors,
 )
-from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
+from shared.plugin_runtime.security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 
 OFFICIAL = "official"

@@ -3,7 +3,7 @@ from __future__ import annotations
 import ipaddress
 import unittest
 
-from hub.security import (
+from shared.plugin_runtime.security import (
     is_forbidden_ssrf_ip,
     unwrap_ip_addresses,
 )

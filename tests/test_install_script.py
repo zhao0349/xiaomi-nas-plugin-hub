@@ -27,7 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from hub.deploy import detect_owner_user_ids
 from hub.installer import HubInstaller
 from hub.manifest import catalog_document, copy_catalog_index
-from hub.security import LanAuthManager
+from hub.lan_auth import LanAuthManager
 from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
 from hub.stable_release import build_stable_release
 from hub.version import HUB_VERSION, parse_version

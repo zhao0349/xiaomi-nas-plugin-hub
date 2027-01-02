@@ -16,9 +16,13 @@
     "ui": "ui"
   },
   "vendorModules": [
-    "hub/log_utils.py",
-    "hub/http_delivery.py",
-    "hub/security.py",
+    "shared/plugin_runtime/log_utils.py",
+    "shared/plugin_runtime/http_delivery.py",
+    "shared/plugin_runtime/file_safety.py",
+    "shared/plugin_runtime/sandbox.py",
+    "shared/plugin_runtime/zero_trust_server.py",
+    "shared/plugin_runtime/zero_trust_handler.py",
+    "shared/plugin_runtime/security.py",
     "hub/services/xiaomi_auth.py"
   ],
   "ui": "ui",

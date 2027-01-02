@@ -33,7 +33,8 @@ from hub.native_entry import (
     render_nginx,
     withdraw,
 )
-from hub.security import LanAuthManager, load_native_access_and_proxy_token, load_or_create_plugin_secret
+from hub.lan_auth import LanAuthManager
+from shared.plugin_runtime.security import load_native_access_and_proxy_token, load_or_create_plugin_secret
 from hub.server import HubRequestHandler, HubWebServer
 from plugin_sdk.runtime import Request, UnixServer, plugin_application
 from scripts.build_catalog import build_catalog
@@ -586,10 +587,16 @@ esac""")
                 self.assertEqual(_sanitize_forwarded_query(fields, app_id="nvr"), fields)
                 self.assertEqual(_sanitize_forwarded_query(fields, app_id="webdav"), "")
                 self.assertEqual(_sanitize_forwarded_query("limit=100&cursor=next-page", app_id="webdav"), "")
-                nginx = render_nginx("u10001")
+                nginx = render_nginx("u10001", state_dir=state_dir)
                 self.assertLess(nginx.index("proxy_pass http://unix:/run/xiaomi-nvr/http.sock"),
                                 nginx.index("SCRIPT_FILENAME", nginx.index("xmhubdevicemanager")))
                 self.assertIn("proxy_pass_request_headers off", nginx)
+                self.assertIn("location ~ ^/plugin/u?10001/(?:pluginhub/apps/nvr|xmhubnvr)/media/", nginx)
+                self.assertIn("location ~ ^/plugin/u?10001/(?:pluginhub/apps/nvr|xmhubnvr)/api/recordings/prepare-download$", nginx)
+                self.assertIn("fastcgi_read_timeout 1830s;", nginx)
+                nginx_without_nvr = render_nginx("u10001")
+                self.assertNotIn("/run/xiaomi-nvr/http.sock", nginx_without_nvr)
+                self.assertNotIn("/api/recordings/prepare-download", nginx_without_nvr)
 
             with self.subTest("js_assets_unmutated_and_business_query_strips_firmware_tokens"):
                 resp.status = 200
@@ -987,7 +994,7 @@ esac""")
             explicit.write_text('{"level":"DEBUG","maxFileMiB":3}', encoding="utf-8")
             code = (
                 "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
-                "from hub.log_utils import configure_service_logger, SafePersistentRotatingHandler; "
+                "from shared.plugin_runtime.log_utils import configure_service_logger, SafePersistentRotatingHandler; "
                 "l=configure_service_logger('dockerctl',root=Path(sys.argv[2])); "
                 "h=next(h for h in l.handlers if isinstance(h,SafePersistentRotatingHandler)); "
                 "print(l.level,h.max_bytes)"
@@ -1004,7 +1011,7 @@ esac""")
             (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/services/dockerctl_service.py"]}), encoding="utf-8")
             inc_cat = work / "inc_cat"
             build_catalog(output_dir=inc_cat, signing_key=signing_key, adapters_root=adapters_v, plugin_ids=["dockerctl"])
-            with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/hub/security.py"):
+            with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/shared/plugin_runtime/security.py"):
                 verify_release_catalog(inc_cat, repo_root=None)
 
     def test_boot_unit_contracts_and_restore_write_ahead_recovery(self) -> None:

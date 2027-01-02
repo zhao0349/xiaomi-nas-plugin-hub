@@ -26,15 +26,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
 
 try:
-    from hub import log_utils as _mcb_log_utils
+    from shared.plugin_runtime import log_utils as _mcb_log_utils
 except ImportError:  # pragma: no cover - isolated tests
     _mcb_log_utils = None  # type: ignore[assignment]
 
 try:
-    from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
+    from shared.plugin_runtime.notification_reporter import HubNotificationReporter as _HubNotificationReporter
 except ImportError:  # pragma: no cover - isolated tests
     _HubNotificationReporter = None  # type: ignore[assignment]
 
@@ -1819,7 +1819,7 @@ class MiCloudBackupService:
 
     def create_storage_dir(self, parent: str, name: str) -> dict[str, Any]:
         canonical_parent, _ = self.sandbox.normalize_logical_and_host_path(parent or self.sandbox.default_logical_root)
-        from hub.security import validate_subfolder_name
+        from shared.plugin_runtime.security import validate_subfolder_name
 
         safe_name = validate_subfolder_name(name)
         target_logical = f"{canonical_parent.rstrip('/')}/{safe_name}"

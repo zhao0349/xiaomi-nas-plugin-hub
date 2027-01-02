@@ -19,15 +19,15 @@ _mcb_candidates = [_mcb_resolved.parents[1] / "_vendor"]
 if len(_mcb_resolved.parents) > 4:
     _mcb_candidates.append(_mcb_resolved.parents[4])
 for _mcb_cand in _mcb_candidates:
-    if (_mcb_cand / "hub" / "security.py").is_file():
+    if (_mcb_cand / "shared" / "plugin_runtime" / "security.py").is_file():
         if str(_mcb_cand) not in sys.path:
             sys.path.insert(0, str(_mcb_cand))
         break
 
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
 
 try:
-    from hub import log_utils as _mcb_log_utils
+    from shared.plugin_runtime import log_utils as _mcb_log_utils
 except ImportError:  # pragma: no cover - isolated unit tests
     _mcb_log_utils = None  # type: ignore[assignment]
 

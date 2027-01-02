@@ -121,13 +121,21 @@ def pack(project, out, key):
         shutil.copyfile(project / "icon.png", stage / "icon")
         sdk = resources.files("plugin_sdk")
         (runtime / "sdk_http.py").write_bytes(sdk.joinpath("runtime.py").read_bytes())
-        vendor_hub = runtime / "_vendor" / "hub"
-        vendor_hub.mkdir(parents=True, exist_ok=True)
-        (vendor_hub / "__init__.py").write_text("", encoding="utf-8")
-        http_delivery_src = resources.files("hub").joinpath("http_delivery.py")
-        if not http_delivery_src.is_file():
-            http_delivery_src = Path(__file__).resolve().parents[1] / "hub" / "http_delivery.py"
-        (vendor_hub / "http_delivery.py").write_bytes(http_delivery_src.read_bytes())
+        vendor_shared = runtime / "_vendor" / "shared"
+        vendor_runtime = vendor_shared / "plugin_runtime"
+        vendor_runtime.mkdir(parents=True, exist_ok=True)
+        (vendor_shared / "__init__.py").write_text("", encoding="utf-8")
+        (vendor_runtime / "__init__.py").write_text("", encoding="utf-8")
+        http_delivery_src = None
+        try:
+            cand = resources.files("shared.plugin_runtime").joinpath("http_delivery.py")
+            if cand.is_file():
+                http_delivery_src = cand
+        except (ModuleNotFoundError, FileNotFoundError):
+            http_delivery_src = None
+        if http_delivery_src is None:
+            http_delivery_src = Path(__file__).resolve().parents[1] / "shared" / "plugin_runtime" / "http_delivery.py"
+        (vendor_runtime / "http_delivery.py").write_bytes(http_delivery_src.read_bytes())
         for name in ("LICENSE", "COPYING.md"):
             notice = sdk.joinpath(name)
             if not notice.is_file():

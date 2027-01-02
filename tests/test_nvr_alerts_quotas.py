@@ -10,8 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from hub.notification_reporter import HubNotificationReporter
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
 from hub.services.nvr_alerts import (
     DEFAULT_ALERT_CONFIG,

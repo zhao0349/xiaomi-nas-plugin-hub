@@ -11,9 +11,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hub.notification_reporter import HubNotificationReporter
+from shared.plugin_runtime.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from shared.plugin_runtime.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_engine import ManagedNvrEngine
 from hub.services.nvr_media import NvrMedia
 from hub.services.nvr_missing_cleanup import MissingRecordingCleanup

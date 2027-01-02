@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
-from . import http_delivery, log_utils, native_entry
+from shared.plugin_runtime import http_delivery, log_utils
+from . import native_entry
 from . import diagnostics_v2
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
@@ -42,7 +43,7 @@ from .diagnostics import (
 )
 from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
-from .download_bridge import build_download_bridge_capabilities, stage_export_file
+from shared.plugin_runtime.download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
 from .manifest import (
     MAX_PACKAGE_BYTES,
@@ -57,7 +58,7 @@ from .notifications import (
     NotificationCenter,
     NotificationValidationError,
 )
-from .operations import HubOperationCoordinator, OperationConflictError
+from shared.plugin_runtime.operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
 from .update_center import UpdateCenter
 from .updater import HubUpdater
@@ -67,7 +68,7 @@ from .native_entry import (
     WEBAPP_PROXY_SOCKET,
     _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
 )
-from .nvr_transport import relay as relay_media_stream, revoke_native_media
+from shared.plugin_runtime.media_relay import relay as relay_media_stream, revoke_native_media
 from .web_apps import (
     WEB_APP_COOKIE_PREFIX,
     WebAppError,
@@ -77,11 +78,13 @@ from .web_apps import (
     web_app_key_valid,
 )
 from .webapp_proxy import WebAppProxyServer
-from .security import (
+from .lan_auth import (
     BoundedRevocationStore,
-    DataPoolSandbox,
     LanAuthManager,
     LoginRateLimiter,
+)
+from shared.plugin_runtime.security import (
+    DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustHttpHandlerMixin,
     account_in_admin_users,
