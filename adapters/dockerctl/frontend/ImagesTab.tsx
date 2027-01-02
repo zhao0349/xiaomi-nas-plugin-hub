@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { HyperGlassIcon } from '../../../frontend/src/components/HyperGlassIcon';
-import { validateDockerImageRef } from '../../../frontend/src/utils/formValidators';
 import type { DockerImageItem } from './model';
 
 export interface ImagesTabProps {
@@ -8,7 +7,10 @@ export interface ImagesTabProps {
   liveSnapshotLoaded: boolean;
   mutationBusy: boolean;
   activePullOrComposeKind: string | null;
-  onPullImage: (imageRef: string) => Promise<boolean>;
+  pullInput: string;
+  pullImageError: string | null;
+  onChangePullInput: (value: string) => void;
+  onPullImage: () => void;
   onRequestRemoveImage: (img: DockerImageItem, imageRowKey: string) => void;
 }
 
@@ -17,26 +19,13 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
   liveSnapshotLoaded,
   mutationBusy,
   activePullOrComposeKind,
+  pullInput,
+  pullImageError,
+  onChangePullInput,
   onPullImage,
   onRequestRemoveImage,
 }) => {
-  const [pullInput, setPullInput] = useState('');
-  const [pullImageError, setPullImageError] = useState<string | null>(null);
   const hasActiveOp = Boolean(activePullOrComposeKind);
-
-  const handlePull = async () => {
-    const trimmed = pullInput.trim();
-    const imageCheck = validateDockerImageRef(trimmed);
-    if (!imageCheck.valid) {
-      setPullImageError(imageCheck.message);
-      return;
-    }
-    setPullImageError(null);
-    const ok = await onPullImage(trimmed);
-    if (ok) {
-      setPullInput('');
-    }
-  };
 
   return (
     <>
@@ -50,18 +39,13 @@ export const ImagesTab: React.FC<ImagesTabProps> = ({
           placeholder="输入镜像名称与标签（如 lscr.io/linuxserver/transmission:latest）"
           value={pullInput}
           disabled={hasActiveOp || mutationBusy}
-          onChange={(e) => {
-            setPullInput(e.target.value);
-            if (pullImageError) {
-              setPullImageError(null);
-            }
-          }}
+          onChange={(e) => onChangePullInput(e.target.value)}
         />
         <button
           type="button"
           className="hg-btn hg-btn-primary"
           disabled={!pullInput.trim() || hasActiveOp || mutationBusy}
-          onClick={() => void handlePull()}
+          onClick={onPullImage}
           data-testid="docker-pull-image-btn"
         >
           <HyperGlassIcon name="download-install" size={15} />

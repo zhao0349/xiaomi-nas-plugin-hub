@@ -372,16 +372,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     recordIncomingOperation,
   });
 
-  const {
-    displayedContainers,
-    visibleSelectedIds,
-    handleRestartPolicyChange,
-    handleToggleContainerState,
-    handleRecoverPendingUpgrade,
-    handleBatchContainerAction,
-    handlePullImage,
-    handleRemoveImage,
-  } = useContainerImageActions({
+  const imageActions = useContainerImageActions({
     containers,
     setContainers,
     containerStackFilter,
@@ -399,6 +390,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     recordIncomingOperation,
     handleOpenProtectedRestartModal,
   });
+  const { displayedContainers, visibleSelectedIds, resetPullImageDraft } = imageActions;
 
   const prevInitialLiveSnapshotRef = useRef(initialLiveSnapshot);
   useEffect(() => {
@@ -424,6 +416,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setLoadStatus(initialLiveSnapshot !== null ? 'ready' : 'loading');
     setOverviewError(null);
     setSelectedIds([]);
+    resetPullImageDraft();
     overviewControllerRef.current?.abort();
     overviewControllerRef.current = null;
     imagesControllerRef.current?.abort();
@@ -454,6 +447,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     resetContainerActionModals,
     resetHostPrivilegeState,
     resetOperationsState,
+    resetPullImageDraft,
     resetTopologyModals,
     setStatusNotice,
   ]);
@@ -590,7 +584,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           void handleOpenHostPrivilegeRevokeModal(triggerId)
         }
         pendingContainerUpgrades={pendingContainerUpgrades}
-        onRecoverPendingUpgrade={(tx, action) => void handleRecoverPendingUpgrade(tx, action)}
+        onRecoverPendingUpgrade={(tx, action) => void imageActions.handleRecoverPendingUpgrade(tx, action)}
         unconfirmedComposeDeployments={unconfirmedComposeDeployments}
       />
 
@@ -644,7 +638,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   type="button"
                   className="hg-btn hg-btn-sm"
                   disabled={mutationBusy}
-                  onClick={() => void handleBatchContainerAction('start')}
+                  onClick={() => void imageActions.handleBatchContainerAction('start')}
                 >
                   启动所选 ({visibleSelectedIds.length})
                 </button>
@@ -652,7 +646,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   type="button"
                   className="hg-btn hg-btn-sm"
                   disabled={mutationBusy}
-                  onClick={() => void handleBatchContainerAction('stop')}
+                  onClick={() => void imageActions.handleBatchContainerAction('stop')}
                 >
                   停止所选
                 </button>
@@ -660,7 +654,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   type="button"
                   className="hg-btn hg-btn-sm"
                   disabled={mutationBusy}
-                  onClick={() => void handleBatchContainerAction('restart')}
+                  onClick={() => void imageActions.handleBatchContainerAction('restart')}
                 >
                   重启所选
                 </button>
@@ -705,11 +699,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               onManageComposeStack={(stackName) =>
                 void loadComposeStackDetail(stackName, { switchTab: true })
               }
-              onToggleContainerState={(container) => void handleToggleContainerState(container)}
+              onToggleContainerState={(container) => void imageActions.handleToggleContainerState(container)}
               onOpenProtectedRestart={handleOpenProtectedRestartModal}
               onOpenUpgrade={handleOpenUpgradeModal}
               onOpenRemoveContainer={handleOpenRemoveContainerModal}
-              onRestartPolicyChange={(id, next) => void handleRestartPolicyChange(id, next)}
+              onRestartPolicyChange={(id, next) => void imageActions.handleRestartPolicyChange(id, next)}
             />
           ) : null}
         </div>
@@ -729,7 +723,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               liveSnapshotLoaded={liveSnapshotLoaded}
               mutationBusy={mutationBusy}
               activePullOrComposeKind={activePullOrComposeOp?.kind ?? null}
-              onPullImage={handlePullImage}
+              pullInput={imageActions.pullInput}
+              pullImageError={imageActions.pullImageError}
+              onChangePullInput={imageActions.handleChangePullInput}
+              onPullImage={() => void imageActions.handlePullImage()}
               onRequestRemoveImage={(img, imageRowKey) => {
                 const ref =
                   img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
@@ -742,7 +739,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   confirmLabel: '确认删除镜像',
                   busyLabel: '正在删除镜像…',
                   triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
-                  onConfirm: () => handleRemoveImage(img),
+                  onConfirm: () => imageActions.handleRemoveImage(img),
                 });
               }}
             />

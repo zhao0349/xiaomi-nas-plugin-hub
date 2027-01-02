@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   extractActiveOperationFromPayload,
   type OperationSnapshot,
@@ -63,6 +63,19 @@ export function useContainerImageActions(options: UseContainerImageActionsOption
     recordIncomingOperation,
     handleOpenProtectedRestartModal,
   } = options;
+
+  const [pullInput, setPullInput] = useState('');
+  const [pullImageError, setPullImageError] = useState<string | null>(null);
+
+  const handleChangePullInput = useCallback((nextValue: string) => {
+    setPullInput(nextValue);
+    setPullImageError((prev) => (prev ? null : prev));
+  }, []);
+
+  const resetPullImageDraft = useCallback(() => {
+    setPullInput('');
+    setPullImageError(null);
+  }, []);
 
   const handleRestartPolicyChange = async (id: string, nextPolicy: DockerRestartPolicy) => {
     const target = containers.find((c) => c.id === id);
@@ -249,16 +262,18 @@ export function useContainerImageActions(options: UseContainerImageActionsOption
     }
   };
 
-  const handlePullImage = async (imageRef: string): Promise<boolean> => {
-    const trimmed = imageRef.trim();
+  const handlePullImage = async () => {
+    const trimmed = pullInput.trim();
     const imageCheck = validateDockerImageRef(trimmed);
     if (!imageCheck.valid) {
-      return false;
+      setPullImageError(imageCheck.message);
+      return;
     }
+    setPullImageError(null);
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(formatBackendUnavailableMessage(`拉取镜像 ${trimmed}`));
-      return false;
+      return;
     }
     setMutationBusy(true);
     setStatusNotice(`正在拉取镜像 ${trimmed}…`);
@@ -280,20 +295,21 @@ export function useContainerImageActions(options: UseContainerImageActionsOption
           scheduleNotificationRefresh();
         }
         setStatusNotice(res.error || '拉取镜像失败');
-        return false;
+        return;
       }
       if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
         const acceptedOp = extractActiveOperationFromPayload(res.data);
         if (acceptedOp) {
           recordIncomingOperation(acceptedOp);
         }
+        setPullInput('');
         setStatusNotice(`已转入后台拉取镜像：${trimmed}`);
-        return true;
+        return;
       }
+      setPullInput('');
       scheduleNotificationRefresh();
       await fetchLiveImages({ clearNoticeOnSuccess: false });
       setStatusNotice(`已完成镜像拉取：${res.data.pulledImage || trimmed}`);
-      return true;
     } finally {
       setMutationBusy(false);
     }
@@ -337,6 +353,10 @@ export function useContainerImageActions(options: UseContainerImageActionsOption
   return {
     displayedContainers,
     visibleSelectedIds,
+    pullInput,
+    pullImageError,
+    handleChangePullInput,
+    resetPullImageDraft,
     handleRestartPolicyChange,
     handleToggleContainerState,
     handleRecoverPendingUpgrade,
