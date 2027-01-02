@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -142,6 +143,7 @@ class RefactorGateTest(unittest.TestCase):
 
         # Excluded generated Vite outputs, lockfiles, licenses, and upstream ViBe code pass.
         self._write("hub/web/styles.css", self._lines(2000, prefix="/* css */ "))
+        self._write("adapters/dockerctl/ui/styles.css", self._lines(1500, prefix="/* css */ "))
         self._write("adapters/dockerctl/ui/assets/dockerctl.js", "a" * 80000 + "\n")
         self._write("adapters/nvr/ui/assets/chunks/hls-1234.js", "b" * 80000 + "\n")
         self._write("package-lock.json", self._lines(3000, prefix="{} // "))
@@ -165,6 +167,34 @@ class RefactorGateTest(unittest.TestCase):
         self.assertTrue(any("hub/web/app.js" in e for e in errors))
         self.assertTrue(any("adapters/dockerctl/ui/custom.js" in e for e in errors))
         self.assertTrue(any("adapters/songloft/licenses/BUILD.md" in e and "limit 500" in e for e in errors))
+
+    def test_vite_built_plugins_match_vite_config_and_non_vite_adapters_are_measured(self) -> None:
+        vite_text = (gate.REPO_ROOT / "vite.config.mts").read_text(encoding="utf-8")
+        plugins_block = re.search(r"const plugins\s*=\s*\[(.*?)\];", vite_text, flags=re.S)
+        self.assertIsNotNone(plugins_block, "Could not locate const plugins in vite.config.mts")
+        assert plugins_block is not None
+        vite_plugins = frozenset(re.findall(r'["\']([^"\']+)["\']', plugins_block.group(1)))
+        self.assertEqual(gate.VITE_BUILT_PLUGINS, vite_plugins)
+
+        # Synthetic non-Vite standalone adapter CSS/JS must remain subject to line and byte limits.
+        self._write("README.md", "# Base\n")
+        base = self._commit("base")
+
+        synthetic_css = "".join(f".rule-{i:04d} {{ color: #112233; padding: 12px 16px; margin: 4px 8px; display: block; }}\n" for i in range(1001))
+        self.assertGreater(len(synthetic_css.encode("utf-8")), gate.DEFAULT_MAX_BYTES)
+        self.assertFalse(gate.is_excluded_path("adapters/standalone/ui/styles.css"))
+        self.assertFalse(gate.is_excluded_path("adapters/standalone/ui/theme-init.js"))
+        self.assertFalse(gate.is_excluded_path("adapters/standalone/ui/assets/standalone.js"))
+
+        self._write("adapters/standalone/ui/styles.css", synthetic_css)
+        self._write("adapters/standalone/ui/assets/standalone.js", self._lines(1001, prefix="// "))
+        self._write("adapters/standalone/ui/theme-init.js", self._lines(1001, prefix="// "))
+        bad = self._commit("non-vite adapter handwritten assets")
+        errors = gate.evaluate_refs(self.repo, base, bad)
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("adapters/standalone/ui/styles.css" in e and "lines 1001 > limit 1000" in e and "bytes" in e for e in errors))
+        self.assertTrue(any("adapters/standalone/ui/assets/standalone.js" in e for e in errors))
+        self.assertTrue(any("adapters/standalone/ui/theme-init.js" in e for e in errors))
 
     def test_first_parent_chain_preserves_tightened_intermediate_baseline(self) -> None:
         self._write("hub/big.py", self._lines(1200))
@@ -311,6 +341,66 @@ class RefactorGateTest(unittest.TestCase):
         self._write("hub/target.py", self._lines(1250))
         followup_ok = self._commit("within base exception")
         self.assertEqual(gate.evaluate_refs(self.repo, policy_commit, followup_ok), [])
+
+    def test_first_parent_chain_enforces_batch_level_exception_governance(self) -> None:
+        self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
+        self._write("hub/target.py", self._lines(100))
+        base = self._commit("base")
+
+        # 1. Split self-exemption across two commits in one refactor push batch:
+        #    commit 1 adds exception, commit 2 grows hub/target.py -> rejected by batch policy & size ratchet.
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {
+                    "hub/target.py": {"max_lines": 1500, "max_bytes": 90000, "reason": "batch self-exempt"}
+                },
+            }),
+        )
+        self._commit("c1 add exception")
+        self._write("hub/target.py", self._lines(1200))
+        split_tip = self._commit("c2 grow target")
+        errors = gate.evaluate_first_parent_chain(self.repo, base, split_tip)
+        self.assertTrue(any("Size ratchet failed for hub/target.py" in e for e in errors))
+        self.assertTrue(any("Self-serving exception rejected" in e and "hub/target.py" in e for e in errors))
+
+        # 2. Reverse-order split self-exemption (commit 1 edits target within limits, commit 2 adds exception) -> rejected.
+        _git(self.repo, "checkout", "-B", "reverse-split", base)
+        self._write("hub/target.py", self._lines(120))
+        self._commit("c1 edit target")
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {
+                    "hub/target.py": {"max_lines": 1500, "max_bytes": 90000, "reason": "reverse self-exempt"}
+                },
+            }),
+        )
+        reverse_tip = self._commit("c2 add exception")
+        errors = gate.evaluate_first_parent_chain(self.repo, base, reverse_tip)
+        self.assertTrue(any("Self-serving exception rejected" in e and "hub/target.py" in e for e in errors))
+
+        # 3. Separate policy-only push passes, and a subsequent multi-commit push honors the base-approved exception.
+        _git(self.repo, "checkout", "-B", "approved-policy", base)
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {
+                    "hub/target.py": {"max_lines": 1300, "max_bytes": 90000, "reason": "maintainer approved"}
+                },
+            }),
+        )
+        policy_tip = self._commit("dedicated policy push")
+        self.assertEqual(gate.evaluate_first_parent_chain(self.repo, base, policy_tip), [])
+
+        self._write("hub/target.py", self._lines(1150))
+        self._commit("c1 within approved exception")
+        self._write("hub/target.py", self._lines(1250))
+        code_tip = self._commit("c2 within approved exception")
+        self.assertEqual(gate.evaluate_first_parent_chain(self.repo, policy_tip, code_tip), [])
 
 
 if __name__ == "__main__":

@@ -36,6 +36,22 @@ EXCLUDED_PREFIXES = (
     "scripts/nvr-motion-eval/vibe/",
 )
 
+# Explicit plugin UI build targets declared in vite.config.mts.
+# Keep this list in sync with vite.config.mts rather than exempting arbitrary adapters.
+VITE_BUILT_PLUGINS = frozenset({
+    "115sync",
+    "aliyundrivesync",
+    "devicemanager",
+    "dockerctl",
+    "micloudbackup",
+    "motrix",
+    "nvr",
+    "pcbackup",
+    "qbittorrent",
+    "songloft",
+    "webdav",
+})
+
 VITE_PLUGIN_UI_RE = re.compile(
     r"^adapters/([^/]+)/ui/(?:"
     r"styles\.css"
@@ -163,7 +179,7 @@ def is_excluded_path(path: str) -> bool:
     match = VITE_PLUGIN_UI_RE.match(path)
     if match:
         plugin_id, entry_name = match.group(1), match.group(2)
-        if entry_name is None or entry_name == plugin_id:
+        if plugin_id in VITE_BUILT_PLUGINS and (entry_name is None or entry_name == plugin_id):
             return True
     return False
 
@@ -526,7 +542,14 @@ def _collect_boundary_violations(
     return violations, parse_errors
 
 
-def evaluate_refs(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
+def evaluate_refs(
+    repo: Path,
+    base_ref: str,
+    cand_ref: str,
+    *,
+    policy_base_exceptions: dict[str, ExceptionEntry] | None = None,
+    changed_paths_out: set[str] | None = None,
+) -> list[str]:
     base_tree = _ls_tree(repo, base_ref)
     cand_tree = _ls_tree(repo, cand_ref)
     renames = _find_renames(repo, base_ref, cand_ref)
@@ -550,6 +573,8 @@ def evaluate_refs(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
                     base_oids.add(base_entry.oid)
                 elif path in renames and renames[path] in base_tree:
                     base_oids.add(base_tree[renames[path]].oid)
+    if changed_paths_out is not None:
+        changed_paths_out.update(changed_paths)
 
     for path, entry in base_tree.items():
         if _is_boundary_py(path) or _is_adapter_spec(path):
@@ -565,6 +590,9 @@ def evaluate_refs(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
 
     base_exceptions, base_exc_errors = _parse_exceptions(base_exc_bytes, f"base ({base_ref})")
     cand_exceptions, cand_exc_errors = _parse_exceptions(cand_exc_bytes, f"candidate ({cand_ref})")
+    effective_base_exceptions = (
+        policy_base_exceptions if policy_base_exceptions is not None else base_exceptions
+    )
 
     errors: list[str] = []
     errors.extend(base_exc_errors)
@@ -578,7 +606,7 @@ def evaluate_refs(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
             renames=renames,
             base_blobs=all_blobs,
             cand_blobs=all_blobs,
-            base_exceptions=base_exceptions,
+            base_exceptions=effective_base_exceptions,
         )
     )
 
@@ -655,6 +683,19 @@ def _first_parent_pairs(repo: Path, base_ref: str, cand_ref: str) -> list[tuple[
     return pairs
 
 
+def _read_file_at_ref(repo: Path, ref: str, rel_path: str) -> bytes | None:
+    proc = subprocess.run(
+        ["git", "show", f"{ref}:{rel_path}"],
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
 def evaluate_first_parent_chain(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
     pairs = _first_parent_pairs(repo, base_ref, cand_ref)
     if not pairs:
@@ -662,11 +703,41 @@ def evaluate_first_parent_chain(repo: Path, base_ref: str, cand_ref: str) -> lis
     if len(pairs) == 1:
         return evaluate_refs(repo, pairs[0][0], pairs[0][1])
 
+    batch_base_ref = pairs[0][0]
+    batch_cand_ref = pairs[-1][1]
+    batch_base_exceptions, _ = _parse_exceptions(
+        _read_file_at_ref(repo, batch_base_ref, EXCEPTIONS_REL_PATH),
+        f"base ({batch_base_ref})",
+    )
+    batch_cand_exceptions, _ = _parse_exceptions(
+        _read_file_at_ref(repo, batch_cand_ref, EXCEPTIONS_REL_PATH),
+        f"candidate ({batch_cand_ref})",
+    )
+
     errors: list[str] = []
+    batch_changed_paths: set[str] = set()
     for prev_ref, next_ref in pairs:
-        step_errors = evaluate_refs(repo, prev_ref, next_ref)
+        step_changed: set[str] = set()
+        step_errors = evaluate_refs(
+            repo,
+            prev_ref,
+            next_ref,
+            policy_base_exceptions=batch_base_exceptions,
+            changed_paths_out=step_changed,
+        )
+        batch_changed_paths.update(step_changed)
         prefix = f"[{prev_ref[:7]}..{next_ref[:7]}] "
         errors.extend(f"{prefix}{err}" for err in step_errors)
+
+    batch_self_serving = _check_self_serving_exceptions(
+        batch_base_exceptions,
+        batch_cand_exceptions,
+        batch_changed_paths,
+    )
+    batch_prefix = f"[{batch_base_ref[:7]}..{batch_cand_ref[:7]}] "
+    for err in batch_self_serving:
+        if not any(existing.endswith(err) for existing in errors):
+            errors.append(f"{batch_prefix}{err}")
     return errors
 
 
