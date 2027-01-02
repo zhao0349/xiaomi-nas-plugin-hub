@@ -28,10 +28,10 @@ from functools import partial
 from typing import Any
 from collections.abc import Callable, Iterator
 
-try:
-    from hub import log_utils as _auth_log_utils
-except ImportError:  # pragma: no cover - isolated auth harness
-    _auth_log_utils = None  # type: ignore[assignment]
+from shared.plugin_runtime.logging_helpers import get_log_utils as _get_log_utils
+from shared.plugin_runtime.transport import NoRedirectHandler as _NoRedirectHandler
+
+_auth_log_utils = _get_log_utils()
 
 
 class XiaomiAuthError(RuntimeError):
@@ -761,11 +761,6 @@ def _apply_qr_cookies(
 
 def format_cookie_header(cookies: dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        return None
 
 
 def default_http_request(

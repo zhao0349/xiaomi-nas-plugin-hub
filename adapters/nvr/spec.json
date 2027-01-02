@@ -51,7 +51,12 @@
     "hub/services/nvr_missing_cleanup.py",
     "hub/services/nvr_media_process.py",
     "hub/services/nvr_preparations.py",
-    "hub/services/nvr_service.py"
+    "hub/services/nvr_service.py",
+    "shared/plugin_runtime/atomic_io.py",
+    "shared/plugin_runtime/logging_helpers.py",
+    "shared/plugin_runtime/transport.py",
+    "shared/plugin_runtime/cli_runner.py",
+    "shared/plugin_runtime/http_server.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-nvr.service",

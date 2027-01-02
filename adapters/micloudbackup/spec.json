@@ -21,7 +21,12 @@
     "hub/notification_reporter.py",
     "hub/services/xiaomi_auth.py",
     "hub/services/xiaomi_crypto.py",
-    "hub/services/xiaomi_e2ee.py"
+    "hub/services/xiaomi_e2ee.py",
+    "shared/plugin_runtime/atomic_io.py",
+    "shared/plugin_runtime/logging_helpers.py",
+    "shared/plugin_runtime/transport.py",
+    "shared/plugin_runtime/http_server.py",
+    "shared/plugin_runtime/cli_runner.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xmhub-micloudbackup.service",

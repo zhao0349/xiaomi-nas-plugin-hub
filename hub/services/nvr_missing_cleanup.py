@@ -12,20 +12,11 @@ from ..notification_reporter import HubNotificationReporter
 from ..security import SecurityBoundaryError, atomic_write_private_json, read_private_json
 from .nvr_history import RecordingHistory
 
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
 
 
 def _log(level: int, event: str, *, persist: bool = False, **fields: object) -> None:
-    if _log_utils is None:
-        return
-    try:
-        logger = _log_utils.get_service_logger("nvr")
-        _log_utils.log_event(logger, level, event, persist=persist, **fields)
-    except Exception:
-        pass
+    _shared_log_service_event("nvr", level, event, persist=persist, **fields)
 
 
 class MissingRecordingCleanup:

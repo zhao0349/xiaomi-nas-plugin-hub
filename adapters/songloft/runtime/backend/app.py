@@ -8,30 +8,23 @@ from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs
 
-_sl_resolved = Path(__file__).resolve()
-_sl_candidates = [_sl_resolved.parents[1] / "_vendor"]
-if len(_sl_resolved.parents) > 4:
-    _sl_candidates.append(_sl_resolved.parents[4])
-for _sl_cand in _sl_candidates:
-    if (_sl_cand / "hub" / "security.py").is_file():
-        if str(_sl_cand) not in sys.path:
-            sys.path.insert(0, str(_sl_cand))
-        break
+_sl_vendor = Path(__file__).resolve().parents[1] / "_vendor"
+if _sl_vendor.is_dir() and str(_sl_vendor) not in sys.path:
+    sys.path.insert(0, str(_sl_vendor))
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.xiaomi_auth import XiaomiAuthError, log_login_stage
-try:
-    from hub import log_utils as _songloft_log_utils
-except ImportError:  # pragma: no cover - isolated backend test fallback
-    _songloft_log_utils = None  # type: ignore[assignment]
+from shared.plugin_runtime.logging_helpers import (
+    get_service_logger as _shared_get_service_logger,
+    log_service_event as _shared_log_service_event,
+    sanitize_route_path as _shared_sanitize_route_path,
+)
 from engine import Engine
 from dlna import DlnaError
 from songloft_api import ApiError, Songloft
 
 
 def _songloft_logger() -> logging.Logger | None:
-    if _songloft_log_utils is None:
-        return None
-    return _songloft_log_utils.get_service_logger("songloft")
+    return _shared_get_service_logger("songloft")
 
 
 def _songloft_log(
@@ -42,14 +35,11 @@ def _songloft_log(
     exc_info: object = False,
     **fields: object,
 ) -> None:
-    if _songloft_log_utils is not None:
-        _songloft_log_utils.log_event(_songloft_logger(), level, event, persist=persist, exc_info=exc_info, **fields)
+    _shared_log_service_event("songloft", level, event, persist=persist, exc_info=exc_info, **fields)
 
 
 def _songloft_safe_path(raw_path: object) -> str:
-    if _songloft_log_utils is not None:
-        return _songloft_log_utils.sanitize_route_path(str(raw_path or "/"))
-    return "/"
+    return _shared_sanitize_route_path(str(raw_path or "/"))
 
 
 def read_body(environ, *, max_bytes=16384):

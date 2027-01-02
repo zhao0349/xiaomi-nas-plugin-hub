@@ -192,23 +192,32 @@ def build_plugin_bundle(
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
                 raise RuntimeError(f"spec.json vendorModules for {spec['id']!r} must be a list of relative POSIX paths")
-            hub_pkg_root = (REPO_ROOT / "hub").resolve()
+            allowed_vendor_roots = (
+                (("hub",), (REPO_ROOT / "hub").resolve()),
+                (("shared", "plugin_runtime"), (REPO_ROOT / "shared" / "plugin_runtime").resolve()),
+            )
             vendor_root = stage / "runtime" / "_vendor"
             for mod_rel in vendor_modules:
                 rel_p = validate_rel_posix_path(mod_rel)
-                if rel_p.parts[0] != "hub" or not mod_rel.endswith(".py"):
-                    raise RuntimeError(f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/")
+                matched_root = None
+                for prefix_parts, root_dir in allowed_vendor_roots:
+                    if len(rel_p.parts) > len(prefix_parts) and rel_p.parts[: len(prefix_parts)] == prefix_parts:
+                        matched_root = root_dir
+                        break
+                if matched_root is None or not mod_rel.endswith(".py"):
+                    raise RuntimeError(
+                        f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/ or shared/plugin_runtime/"
+                    )
                 raw_mod = REPO_ROOT / rel_p
                 if raw_mod.is_symlink() or not raw_mod.is_file():
                     raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")
-                if not raw_mod.resolve().is_relative_to(hub_pkg_root):
-                    raise RuntimeError(f"Vendor module {mod_rel!r} escapes hub/ directory")
+                if not raw_mod.resolve().is_relative_to(matched_root):
+                    raise RuntimeError(f"Vendor module {mod_rel!r} escapes allowed vendor directory")
                 dst_mod = vendor_root / rel_p
                 _copy_entry(raw_mod, dst_mod)
-                cur_pkg = vendor_root / "hub"
-                for seg in ("", *rel_p.parts[1:-1]):
-                    if seg:
-                        cur_pkg = cur_pkg / seg
+                cur_pkg = vendor_root
+                for seg in rel_p.parts[:-1]:
+                    cur_pkg = cur_pkg / seg
                     init_py = cur_pkg / "__init__.py"
                     if not init_py.exists():
                         init_py.write_text("", encoding="utf-8")

@@ -30,35 +30,22 @@ import ipaddress
 import secrets
 import shutil
 import socket
-import socketserver
-import stat
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request as _UrlRequest, urlopen as _url_open
 
-_dm_resolved = Path(__file__).resolve()
-_dm_candidates = [_dm_resolved.parent / "_vendor"]
-if len(_dm_resolved.parents) > 3:
-    _dm_candidates.append(_dm_resolved.parents[3])
-for _dm_cand in _dm_candidates:
-    if (_dm_cand / "hub" / "security.py").is_file() or (_dm_cand / "hub" / "log_utils.py").is_file():
-        if str(_dm_cand) not in sys.path:
-            sys.path.insert(0, str(_dm_cand))
-        break
-
-try:
-    from hub import log_utils as _dm_log_utils
-except ImportError:  # pragma: no cover - fallback when vendored log_utils is absent
-    _dm_log_utils = None  # type: ignore[assignment]
+_dm_vendor = Path(__file__).resolve().parent / "_vendor"
+if _dm_vendor.is_dir() and str(_dm_vendor) not in sys.path:
+    sys.path.insert(0, str(_dm_vendor))
 
 try:
     from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
@@ -67,21 +54,33 @@ except ImportError:  # pragma: no cover - fallback when vendored notification_re
 
 from hub import http_delivery as _dm_http_delivery
 from hub.security import (
-    NON_ADMIN_ROLES,
     SecurityBoundaryError,
-    ZeroTrustPluginRequestHandler,
-    account_in_admin_users as _account_in_admin_users,
     ensure_private_dir as _hub_ensure_private_dir,
-    extract_cookie_value as _extract_cookie_value,
-    is_authorized_admin_dn,
-    normalize_admin_users as _normalize_admin_users,
-    prepare_unix_socket_path as _hub_prepare_unix_socket_path,
     read_regular_file_bytes as _hub_read_regular_file_bytes,
+)
+from shared.plugin_runtime.atomic_io import (
+    atomic_write_private_bytes as _shared_atomic_write_private_bytes,
+)
+from shared.plugin_runtime.cli_runner import (
+    add_common_plugin_cli_args as _add_common_plugin_cli_args,
+    normalize_owner_uid as _normalize_owner_uid,
+    resolve_cli_port as _resolve_cli_port,
+    resolve_native_access_and_proxy_token as _resolve_native_access_and_proxy_token,
+    serve_dual_or_single_http_server as _serve_dual_or_single_http_server,
+)
+from shared.plugin_runtime.http_server import (
+    SharedPluginHTTPServer,
+    SharedPluginRequestHandlerMixin,
+    account_in_admin_users as _account_in_admin_users,
+    extract_cookie_value as _extract_cookie_value,
+    prepare_unix_socket_path as _hub_prepare_unix_socket_path,
     read_stream_with_deadline as _read_stream_with_deadline,
-    reject_overloaded_http_request as _reject_overloaded_http_request,
-    resolve_socket_gid,
-    sigterm_shutdown_context as _sigterm_shutdown_context,
-    validate_http_header_part as _validate_http_header_part,
+    resolve_socket_gid as resolve_socket_gid,
+)
+from shared.plugin_runtime.logging_helpers import (
+    configure_service_logger as _configure_service_logger,
+    log_event as _shared_log_event,
+    sanitize_route_path as _shared_sanitize_route_path,
 )
 
 
@@ -94,14 +93,11 @@ def _dm_log(
     exc_info: Any = False,
     **fields: Any,
 ) -> None:
-    if _dm_log_utils is not None and logger is not None:
-        _dm_log_utils.log_event(logger, level, event, persist=persist, exc_info=exc_info, **fields)
+    _shared_log_event(logger, level, event, persist=persist, exc_info=exc_info, **fields)
 
 
 def _dm_safe_route_path(raw_path: str | None) -> str:
-    if _dm_log_utils is not None:
-        return _dm_log_utils.sanitize_route_path(raw_path)
-    return "/"
+    return _shared_sanitize_route_path(raw_path)
 
 
 PLUGIN_VERSION = "1.0.0-hub.18"
@@ -226,57 +222,12 @@ def _read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
 
 
 def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
-    _ensure_private_dir(path.parent)
-    try:
-        existing = os.lstat(path)
-        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
-            raise OSError(f"Refusing to overwrite non-regular target: {path}")
-    except FileNotFoundError:
-        pass
-    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-    if len(tmp_name.encode("utf-8")) > 255:
-        tmp_name = f".dm-{os.getpid()}-{secrets.token_hex(10)}.tmp"
-    tmp_path = path.parent / tmp_name
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+    _shared_atomic_write_private_bytes(
+        path,
+        payload,
+        mode=mode,
+        ensure_parent=_ensure_private_dir,
     )
-    if hasattr(os, "O_BINARY"):
-        flags |= getattr(os, "O_BINARY")
-    fd = os.open(tmp_path, flags, mode)
-    try:
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, payload[written:])
-            if n <= 0:
-                raise OSError("Short write")
-            written += n
-        os.fsync(fd)
-        if os.name != "nt" and hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-    except Exception:
-        os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    try:
-        if os.name == "nt":
-            try:
-                os.chmod(tmp_path, mode)
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-        if os.name == "nt":
-            try:
-                os.chmod(path, mode)
-            except OSError:
-                pass
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600, *, compact: bool = False) -> None:
@@ -3813,8 +3764,7 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
     return base_prefix, sub_path
 
 
-class DeviceManagerHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+class DeviceManagerHTTPServer(SharedPluginHTTPServer):
     DEFAULT_MAX_CONCURRENT_REQUESTS = 16
     DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
@@ -3841,35 +3791,6 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.ui_dir = ui_dir
         self.dev = dev
         self.require_account_header = require_account_header
-        self.health_only = health_only
-        self.logger: logging.Logger | None = (
-            None
-            if health_only
-            else (
-                logger
-                if logger is not None
-                else (
-                    getattr(backend, "logger", None)
-                    or (_dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None)
-                )
-            )
-        )
-        self.proxy_token = proxy_token
-        self.cgi_proxy_token = cgi_proxy_token
-        self.socket_group = socket_group
-        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
-        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
-        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
-        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
-        self._user_activity_lock = threading.Lock()
-        self._last_user_activity_at: float | None = None
-        self._bound_unix_socket = False
-        self._bound_socket_identity: tuple[int, int] | None = None
-        self.static_asset_cache = _dm_http_delivery.StaticAssetCache()
-        raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
-        self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-        self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
-        self.admin_users = _normalize_admin_users(admin_users, self.user_id)
         if not health_only:
             _ensure_private_dir(backend.state_dir)
         self.secret_key = (
@@ -3877,64 +3798,31 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
             if health_only
             else self._load_or_create_secret(backend.state_dir / "session.key")
         )
-        if isinstance(address, (str, Path)):
-            if not hasattr(socket, "AF_UNIX"):
-                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
-            self.is_unix_socket = True
-            self.socket_path: Path | None = Path(address)
-            self.address_family = getattr(socket, "AF_UNIX")
-            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
-            bind_addr: Any = str(self.socket_path)
-        else:
-            self.is_unix_socket = False
-            self.socket_path = None
-            self.trusted_proxy = (
-                (bool(dev) or bool(proxy_token))
-                if trusted_proxy is None
-                else bool(trusted_proxy)
-            )
-            bind_addr = address
-        super().__init__(bind_addr, DeviceManagerRequestHandler)
-
-    def server_bind(self) -> None:
-        if self.is_unix_socket and self.socket_path is not None:
-            gid = resolve_socket_gid(self.socket_group)
-            prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
-            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
-            sock_mode = 0o600 if is_private_socket else 0o660
-            old_umask = os.umask(0o177)
-            try:
-                socketserver.TCPServer.server_bind(self)
-                self._bound_unix_socket = True
-                try:
-                    st_bound = os.lstat(self.socket_path)
-                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
-                except OSError:
-                    self._bound_socket_identity = None
-            finally:
-                os.umask(old_umask)
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(self.socket_path, -1, gid)
-            try:
-                os.chmod(self.socket_path, sock_mode)
-            except OSError:
-                pass
-            self.server_name = "localhost"
-            self.server_port = 0
-        else:
-            super().server_bind()
-
-    def record_user_activity(self, timestamp: float | None = None) -> None:
-        if self.health_only:
-            return
-        ts = float(time.time() if timestamp is None else timestamp)
-        with self._user_activity_lock:
-            self._last_user_activity_at = ts
-
-    @property
-    def last_user_activity_at(self) -> float | None:
-        with self._user_activity_lock:
-            return self._last_user_activity_at
+        effective_trusted_proxy = (
+            trusted_proxy
+            if trusted_proxy is not None
+            else (True if isinstance(address, (str, Path)) else (bool(dev) or bool(proxy_token)))
+        )
+        super().__init__(
+            address,
+            DeviceManagerRequestHandler,
+            plugin_id="devicemanager",
+            user_id=user_id,
+            admin_users=admin_users,
+            dev=dev,
+            trusted_proxy=effective_trusted_proxy,
+            proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
+            socket_group=socket_group,
+            require_account_header=require_account_header,
+            health_only=health_only,
+            default_dedicated_socket=DEFAULT_UNIX_SOCKET,
+            max_concurrent_requests=max_concurrent_requests,
+            request_timeout_sec=request_timeout_sec,
+            slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+            logger=logger if logger is not None else getattr(backend, "logger", None),
+            service_log_fields={"version": PLUGIN_VERSION},
+        )
 
     def update_readiness(self) -> tuple[bool, str]:
         try:
@@ -3943,70 +3831,6 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         except Exception:
             return True, "设备管家状态检查异常，暂推迟更新"
         return False, ""
-
-    def get_request(self) -> tuple[Any, tuple[str, int]]:
-        sock, addr = super().get_request()
-        if not isinstance(addr, tuple) or len(addr) < 2:
-            addr = ("unix", 0)
-        return sock, addr
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
-            _reject_overloaded_http_request(self, request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._request_slots.release()
-            self.shutdown_request(request)
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            try:
-                request.settimeout(self.request_timeout_sec)
-            except OSError:
-                pass
-            super().process_request_thread(request, client_address)
-        finally:
-            self._request_slots.release()
-
-    def serve_forever(self, poll_interval: float = 0.5) -> None:
-        if not self.health_only:
-            _dm_log(
-                self.logger,
-                logging.INFO,
-                "service_started",
-                plugin="devicemanager",
-                version=PLUGIN_VERSION,
-                unix_socket=self.is_unix_socket,
-                persist=True,
-            )
-        try:
-            super().serve_forever(poll_interval=poll_interval)
-        finally:
-            if not self.health_only:
-                _dm_log(
-                    self.logger,
-                    logging.INFO,
-                    "service_stopped",
-                    plugin="devicemanager",
-                    version=PLUGIN_VERSION,
-                    persist=True,
-                )
-
-    def server_close(self) -> None:
-        super().server_close()
-        if self.socket_path is not None and self._bound_unix_socket:
-            try:
-                st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode) and (
-                    self._bound_socket_identity is None
-                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
-                ):
-                    self.socket_path.unlink()
-            except OSError:
-                pass
 
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
@@ -4053,113 +3877,29 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         )
 
 
-class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
+class DeviceManagerRequestHandler(SharedPluginRequestHandlerMixin, BaseHTTPRequestHandler):
     server_version = "XiaomiDeviceManager/1.0"
 
     @property
     def dm_server(self) -> DeviceManagerHTTPServer:
         return self.server  # type: ignore[return-value]
 
-    def address_string(self) -> str:
-        if isinstance(self.client_address, tuple) and self.client_address:
-            return str(self.client_address[0])
-        return "unix"
-
-    def log_message(self, format_str: str, *args: Any) -> None:
-        return
-
-    def _send_bytes(
-        self,
-        status: int,
-        payload: bytes,
-        content_type: str,
-        extra_headers: dict[str, str] | None = None,
-        *,
-        precompressed_gzip: bytes | None = None,
-    ) -> None:
-        safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
-        body_bytes, effective_extra = _dm_http_delivery.negotiate_payload_delivery(
-            int(status),
-            payload,
-            safe_content_type,
-            extra_headers,
-            _dm_http_delivery.handler_header_values(self, "Accept-Encoding"),
-            precompressed_gzip=precompressed_gzip,
-        )
-        safe_extra = [
-            (
-                _validate_http_header_part(k, label="header name"),
-                _validate_http_header_part(v, label="header value"),
-            )
-            for k, v in effective_extra.items()
-        ]
-        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
-        status_int = int(status)
-        bodyless_status = status_int in (204, 304)
-        is_head = getattr(self, "command", "GET") == "HEAD"
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        if not bodyless_status:
-            self.send_header("Content-Length", str(len(body_bytes)))
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
+    def _content_security_policy(self, safe_content_type: str) -> str:
         connect_src = "'self'"
         if safe_content_type.startswith("text/html") and self._current_channel() == "app_proxy":
             pairing = self.dm_server.backend.ups_pairing.status()
             if pairing["paired"]:
                 connect_src += " " + pairing["origin"]
-        self.send_header(
-            "Content-Security-Policy",
-            f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'",
+        return (
+            f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+            f"connect-src {connect_src}; base-uri 'none'; form-action 'self'"
         )
-        for k, v in safe_extra:
-            self.send_header(k, v)
-        try:
-            self.end_headers()
-            if not bodyless_status and not is_head:
-                self.wfile.write(body_bytes)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
-
-    def _logger(self) -> logging.Logger | None:
-        return getattr(getattr(self, "server", None), "logger", None)
-
-    def _send_json(
-        self,
-        status: int,
-        payload: dict[str, Any],
-        extra_headers: dict[str, str] | None = None,
-        *,
-        _skip_error_log: bool = False,
-    ) -> None:
-        if not _skip_error_log and int(status) >= 400 and isinstance(payload, dict):
-            _dm_log(
-                self._logger(),
-                logging.ERROR if int(status) >= 500 else logging.WARNING,
-                "http_api_error",
-                method=getattr(self, "command", "UNKNOWN"),
-                path=_dm_safe_route_path(getattr(self, "path", "/")),
-                status=int(status),
-                error_code=payload.get("errorCode"),
-            )
-        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
 
     def _sign(self, text: str) -> str:
-        return hmac.new(self.dm_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
+        return self._sign_text(text)
 
     def _current_channel(self) -> str:
-        if getattr(self.dm_server, "dev", False):
-            return "dev"
-        if (
-            self.headers.get("X-Xiaomi-Authenticated-User") is not None
-            and self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-            and self._has_valid_cgi_proxy_token()
-        ):
-            return "lan_panel"
-        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
+        return self._current_entrypoint_channel()
 
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
@@ -4183,60 +3923,6 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         }:
             return False
         return _account_in_admin_users(self.dm_server.user_id, self.dm_server.admin_users)
-
-    def _has_valid_proxy_token(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        if not self.dm_server.proxy_token:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        if len(native_vals) != 1:
-            return False
-        provided = native_vals[0].strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(self.dm_server.proxy_token).encode("utf-8"),
-        )
-
-    def _has_valid_cgi_proxy_token(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
-        if not expected:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        lan_vals = self._header_values("X-Xiaomi-LAN-Proxy-Token")
-        if len(native_vals) > 1 or len(lan_vals) > 1:
-            return False
-        if native_vals and lan_vals:
-            return False
-        provided = ((native_vals[0] if native_vals else "") or (lan_vals[0] if lan_vals else "")).strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(expected).encode("utf-8"),
-        )
-
-    def _is_trusted_proxy(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
-            return self._has_valid_cgi_proxy_token()
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.dm_server.proxy_token:
-            return self._has_valid_proxy_token()
-        return True
-
-    def _has_valid_mtls_headers(self) -> bool:
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(
-            dn_hdr,
-            self.dm_server.user_id,
-            self.dm_server.admin_users,
-        )
 
     def _verify_session(self) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
@@ -4272,94 +3958,6 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             "expires": expires,
         }
 
-    def _has_mtls_attempt_headers(self) -> bool:
-        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
-        verify_val = (raw_verify or "").strip().upper()
-        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
-        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
-
-    def _is_trusted_client(self) -> bool:
-        if not self._is_matching_route_user():
-            return False
-        if self.dm_server.dev:
-            return True
-        if not self.dm_server.trusted_proxy:
-            return False
-        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
-        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
-            return False
-        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if raw_account is not None:
-            if not self._has_valid_cgi_proxy_token():
-                return False
-            account = raw_account.strip()
-            if not account or not _account_in_admin_users(account, self.dm_server.admin_users):
-                return False
-            if has_mtls_hdrs:
-                return self._has_valid_mtls_headers()
-            return True
-        if not self._is_trusted_proxy():
-            return False
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
-            return False
-        return self._has_valid_mtls_headers()
-
-    def _has_conflicting_client_identity(self) -> bool:
-        if not self._is_matching_route_user():
-            return True
-        if self.dm_server.dev:
-            return False
-        has_proxy_hdr = (
-            self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-        )
-        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
-            return not self._is_trusted_client()
-        return False
-
-    def _header_values(self, name: str) -> list[str]:
-        return ZeroTrustPluginRequestHandler._header_values(self, name)
-
-    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
-        try:
-            if self._header_values("Transfer-Encoding"):
-                self.close_connection = True
-                return
-            cl_values = self._header_values("Content-Length")
-            if len(cl_values) > 1:
-                self.close_connection = True
-                return
-            if not cl_values:
-                return
-            raw_cl = cl_values[0].strip()
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                self.close_connection = True
-                return
-            length = int(raw_cl)
-            if length == 0:
-                return
-            if length > max_bytes:
-                self.close_connection = True
-                return
-            drained = _read_stream_with_deadline(
-                self.rfile,
-                getattr(self, "connection", None),
-                length,
-                timeout_sec=0.5,
-            )
-            if len(drained) != length:
-                self.close_connection = True
-        except Exception:
-            self.close_connection = True
-
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
         try:
             raw = _read_stream_with_deadline(
@@ -4375,61 +3973,6 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ValueError("Incomplete request body")
         return raw
-
-    def _check_same_origin_headers(self) -> bool:
-        origin_vals = self._header_values("Origin")
-        host_vals = self._header_values("Host")
-        sec_site = self.headers.get("Sec-Fetch-Site", "")
-        if len(origin_vals) > 1 or len(host_vals) > 1:
-            return False
-        raw_origin = origin_vals[0] if origin_vals else ""
-        raw_host = host_vals[0] if host_vals else ""
-        if any(
-            ord(ch) < 32 or ord(ch) == 127
-            for val in (raw_origin, raw_host, sec_site)
-            for ch in val
-        ):
-            return False
-        origin = raw_origin.strip()
-        host = raw_host.strip()
-        sec = sec_site.strip().lower()
-        allow_app_host_origin = (
-            getattr(self, "server", None) is not None and self._current_channel() == "app_proxy"
-        )
-
-        if not allow_app_host_origin:
-            if sec and sec not in ("same-origin", "none"):
-                return False
-            if origin:
-                if origin.lower() == "null":
-                    return False
-                try:
-                    parsed_origin = urlparse(origin)
-                except ValueError:
-                    return False
-                if parsed_origin.scheme.lower() not in ("http", "https") or not parsed_origin.netloc:
-                    return False
-                if not host or parsed_origin.netloc.lower() != host.lower():
-                    return False
-            return True
-
-        if origin and origin.lower() != "null":
-            try:
-                parsed_origin = urlparse(origin)
-            except ValueError:
-                return False
-            scheme = (parsed_origin.scheme or "").lower()
-            if scheme in ("http", "https"):
-                if sec and sec not in ("same-origin", "none"):
-                    return False
-                if not parsed_origin.netloc or not host or parsed_origin.netloc.lower() != host.lower():
-                    return False
-                return True
-            if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9+.-]*$", scheme) or not origin.lower().startswith(f"{scheme}://"):
-                return False
-            return (not sec) or (sec in ("same-origin", "none", "cross-site"))
-
-        return (not sec) or (sec in ("same-origin", "none", "cross-site"))
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
@@ -4994,111 +4537,26 @@ def start_background_workers(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Unified Device Manager")
-    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument(
-        "--unix-socket",
-        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET).strip(),
-        help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
+    raw_native_access_env, _ = _add_common_plugin_cli_args(
+        parser,
+        default_socket=DEFAULT_UNIX_SOCKET,
+        default_socket_group=DEFAULT_SOCKET_GROUP,
+        default_ui_dir=str(Path(__file__).resolve().parent / "ui"),
+        default_state_dir="/data/plugin/xiaomi-device-manager/state",
+        include_dev=True,
     )
-    parser.add_argument(
-        "--socket-group",
-        default=os.environ.get("SOCKET_GROUP", "").strip() or DEFAULT_SOCKET_GROUP,
-        help="Group name or GID granted rw access to the Unix domain socket",
-    )
-    parser.add_argument(
-        "--ui-dir",
-        type=Path,
-        default=Path(
-            os.environ.get("STATIC_DIR", "").strip() or str(Path(__file__).resolve().parent / "ui")
-        ),
-    )
-    parser.add_argument(
-        "--state-dir",
-        type=Path,
-        default=Path(
-            os.environ.get("STATE_DIR", "").strip() or "/data/plugin/xiaomi-device-manager/state"
-        ),
-    )
-    parser.add_argument(
-        "--pool-mount",
-        type=Path,
-        default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"),
-    )
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
-    parser.add_argument("--dev", action="store_true")
-    _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument('--native-access-file', type=Path, default=None)
-    _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
-    parser.add_argument('--proxy-token-file', type=Path, default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None)
     args = parser.parse_args(argv)
-    if args.port is None:
-        raw_port = os.environ.get("PORT", "").strip()
-        if raw_port:
-            try:
-                args.port = int(raw_port)
-            except ValueError:
-                parser.error(f"Invalid PORT environment value: {raw_port!r}")
-        else:
-            args.port = 18080
-    if not (0 <= int(args.port) <= 65535):
-        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.port = _resolve_cli_port(parser, args.port, default_port=18080)
     args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
-    raw_uid = (args.user_id or "").strip() or "u10001"
-    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-    effective_native_access = (
-        args.native_access_file
-        if args.native_access_file is not None
-        else (Path(_raw_native_access) if _raw_native_access else None)
+    owner_uid = _normalize_owner_uid(args.user_id)
+    admin_users, proxy_token = _resolve_native_access_and_proxy_token(
+        args,
+        owner_uid=owner_uid,
+        raw_native_access_env=raw_native_access_env,
     )
-    optional_native_access = args.native_access_file is None and bool(_raw_native_access)
-    admin_users = None
-    na_loaded = False
-    if effective_native_access is not None:
-        na_path = Path(effective_native_access)
-        if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
-            try:
-                access = json.loads(_read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise SystemExit(f"Invalid native access configuration {na_path}: {exc}") from exc
-            if not isinstance(access, dict):
-                raise SystemExit("Native access configuration must be a JSON object")
-            raw_acc_uid = access.get("user_id")
-            if not isinstance(raw_acc_uid, str):
-                raise SystemExit('Native access configuration does not match the service owner')
-            access_uid_raw = raw_acc_uid.strip()
-            access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
-            allowed = access.get("allowed_users")
-            if (
-                not access_uid_raw
-                or access_uid != owner_uid
-                or not isinstance(allowed, list)
-                or not allowed
-                or not all(isinstance(u, str) for u in allowed)
-            ):
-                raise SystemExit('Native access configuration does not match the service owner')
-            admin_users = {u.strip() for u in allowed if u.strip()}
-            if not admin_users:
-                raise SystemExit('Native access configuration has no valid allowed_users')
-            na_loaded = True
 
-    proxy_token: str | None = None
-    explicit_token_path = Path(args.proxy_token_file) if args.proxy_token_file is not None else None
-    candidate_token_path = explicit_token_path
-    if candidate_token_path is None and effective_native_access is not None and na_loaded:
-        candidate_token_path = Path(effective_native_access).parent / "gateway-proxy-token"
-    if candidate_token_path is not None:
-        if explicit_token_path is not None or candidate_token_path.exists() or candidate_token_path.is_symlink():
-            try:
-                tok = _read_regular_file_bytes(candidate_token_path, max_bytes=4096).decode("utf-8").strip()
-            except (OSError, UnicodeDecodeError) as exc:
-                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}") from exc
-            if len(tok) < 20 or not all(0x20 < ord(ch) < 0x7F for ch in tok):
-                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}")
-            proxy_token = tok
-
-    dm_logger = _dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None
+    dm_logger = _configure_service_logger("devicemanager")
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
@@ -5108,103 +4566,65 @@ def main(argv: list[str] | None = None) -> int:
     )
     stop_event = threading.Event()
     worker_threads: list[threading.Thread] = []
-    with _sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+    try:
+        backend.sample_live_snapshot()
+        backend.ups.tick()
+        worker_threads = start_background_workers(backend, stop_event)
+
+        def _make_unix() -> DeviceManagerUnixHTTPServer:
+            return DeviceManagerUnixHTTPServer(
+                args.unix_socket,
+                backend=backend,
+                ui_dir=args.ui_dir,
+                dev=False,
+                user_id=owner_uid,
+                proxy_token=None,
+                cgi_proxy_token=proxy_token,
+                socket_group=args.socket_group,
+                admin_users=admin_users,
+                require_account_header=bool(admin_users is not None),
+            )
+
+        def _make_health() -> DeviceManagerHTTPServer:
+            return DeviceManagerHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                dev=False,
+                user_id=owner_uid,
+                trusted_proxy=False,
+                health_only=True,
+            )
+
+        def _make_tcp() -> DeviceManagerHTTPServer:
+            return DeviceManagerHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                dev=args.dev,
+                user_id=owner_uid,
+                admin_users=admin_users,
+                trusted_proxy=bool(args.dev),
+                proxy_token=None,
+                cgi_proxy_token=None,
+            )
+
+        return _serve_dual_or_single_http_server(
+            use_unix_socket=not args.dev and bool(args.unix_socket),
+            health_thread_name="dm-health-tcp",
+            build_unix_gateway=_make_unix,
+            build_tcp_health=_make_health,
+            build_tcp_single=_make_tcp,
+        )
+    finally:
+        stop_event.set()
+        backend.ups.wakeup_event.set()
+        for wt in worker_threads:
+            wt.join(timeout=3.0)
         try:
-            backend.sample_live_snapshot()
-            backend.ups.tick()
-            worker_threads = start_background_workers(backend, stop_event)
-
-            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-                unix_srv: DeviceManagerUnixHTTPServer | None = None
-                health_srv: DeviceManagerHTTPServer | None = None
-                health_thread: threading.Thread | None = None
-                health_started = False
-                try:
-                    unix_srv = DeviceManagerUnixHTTPServer(
-                        args.unix_socket,
-                        backend=backend,
-                        ui_dir=args.ui_dir,
-                        dev=False,
-                        user_id=owner_uid,
-                        proxy_token=None,
-                        cgi_proxy_token=proxy_token,
-                        socket_group=args.socket_group,
-                        admin_users=admin_users,
-                        require_account_header=bool(admin_users is not None),
-                    )
-                    health_srv = DeviceManagerHTTPServer(
-                        (args.host, args.port),
-                        backend=backend,
-                        ui_dir=args.ui_dir,
-                        dev=False,
-                        user_id=owner_uid,
-                        trusted_proxy=False,
-                        health_only=True,
-                    )
-                    health_thread = threading.Thread(
-                        target=health_srv.serve_forever,
-                        name="dm-health-tcp",
-                        daemon=True,
-                    )
-                    health_thread.start()
-                    health_started = True
-                    register_active_server(unix_srv)
-                    if not stop_requested.is_set() or dispatched_box[0]:
-                        try:
-                            unix_srv.serve_forever()
-                        except KeyboardInterrupt:
-                            pass
-                finally:
-                    register_active_server(None)
-                    try:
-                        if unix_srv is not None:
-                            unix_srv.server_close()
-                    finally:
-                        try:
-                            if health_started and health_srv is not None:
-                                health_srv.shutdown()
-                        finally:
-                            try:
-                                if health_started and health_thread is not None:
-                                    health_thread.join(timeout=2.0)
-                            finally:
-                                if health_srv is not None:
-                                    health_srv.server_close()
-                return 0
-
-            server: DeviceManagerHTTPServer | None = None
-            try:
-                server = DeviceManagerHTTPServer(
-                    (args.host, args.port),
-                    backend=backend,
-                    ui_dir=args.ui_dir,
-                    dev=args.dev,
-                    user_id=owner_uid,
-                    admin_users=admin_users,
-                    trusted_proxy=bool(args.dev),
-                    proxy_token=None,
-                    cgi_proxy_token=None,
-                )
-                register_active_server(server)
-                if not stop_requested.is_set() or dispatched_box[0]:
-                    try:
-                        server.serve_forever()
-                    except KeyboardInterrupt:
-                        pass
-            finally:
-                register_active_server(None)
-                if server is not None:
-                    server.server_close()
-            return 0
+            backend.flush_history(force=True)
         finally:
-            stop_event.set()
-            backend.ups.wakeup_event.set()
-            for wt in worker_threads:
-                wt.join(timeout=3.0)
-            try:
-                backend.flush_history(force=True)
-            finally:
-                backend.close()
+            backend.close()
 
 
 if __name__ == "__main__":

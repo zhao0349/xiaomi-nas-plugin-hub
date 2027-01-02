@@ -14,20 +14,11 @@ import time
 from ..security import SecurityBoundaryError
 from .nvr_media import MAX_COVERAGE_INTERVALS, _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
 
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
 
 
 def _log(level: int, event: str, **fields: object) -> None:
-    if _log_utils is None:
-        return
-    try:
-        logger = _log_utils.get_service_logger("nvr")
-        _log_utils.log_event(logger, level, event, **fields)
-    except Exception:
-        pass
+    _shared_log_service_event("nvr", level, event, **fields)
 
 
 BULK_TTL = 300

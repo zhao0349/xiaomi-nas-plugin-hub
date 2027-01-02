@@ -24,20 +24,11 @@ from ..security import (
     resolve_data_owner_identity,
 )
 
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
 
 
 def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
-    if _log_utils is None:
-        return
-    try:
-        logger = _log_utils.get_service_logger("webdav")
-        _log_utils.log_event(logger, level, event, persist=persist, **fields)
-    except Exception:
-        pass
+    _shared_log_service_event("webdav", level, event, persist=persist, **fields)
 
 
 def _invalid(message: str) -> SecurityBoundaryError:

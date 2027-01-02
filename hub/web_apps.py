@@ -26,6 +26,9 @@ from types import MappingProxyType
 from typing import Any
 from collections.abc import Callable, Collection, Iterable, Mapping
 
+from shared.plugin_runtime.atomic_io import atomic_write_bytes as _shared_atomic_write_bytes
+from shared.plugin_runtime.transport import UnixHTTPConnection as _SharedUnixHTTPConnection
+
 from . import log_utils
 from .installer import HubError
 from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
@@ -390,62 +393,12 @@ def _safe_child_path(base_dir: Path, filename: str) -> Path:
 def _atomic_write_public_bytes(target: Path, payload: bytes, *, mode: int = 0o644) -> None:
     if target.is_symlink():
         raise WebAppError(f"Refusing symlink target: {target}", code="UNSAFE_PATH", status_code=500)
-    _mkdir_mode(target.parent, 0o755)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
+    _shared_atomic_write_bytes(
+        target,
+        payload,
+        mode=mode,
+        ensure_parent=lambda parent: _mkdir_mode(parent, 0o755),
     )
-    tmp_path: Path | None = None
-    fd: int | None = None
-    try:
-        for _ in range(16):
-            cand = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-            try:
-                fd = os.open(str(cand), flags, mode)
-                tmp_path = cand
-                break
-            except FileExistsError:
-                continue
-        if fd is None or tmp_path is None:
-            raise OSError(f"Failed to allocate temp file for {target}")
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, payload[written:])
-            if n <= 0:
-                raise OSError("Short write while persisting icon bytes")
-            written += n
-        os.fsync(fd)
-        if os.name != "nt" and hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-    except Exception:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    try:
-        if os.name == "nt":
-            try:
-                os.chmod(tmp_path, mode)
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-        if os.name == "nt":
-            try:
-                os.chmod(target, mode)
-            except OSError:
-                pass
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def validate_png_bytes(data: bytes) -> tuple[int, int]:
@@ -1243,23 +1196,9 @@ def probe_loopback_target(
     }
 
 
-class _DockerUnixHTTPConnection(http.client.HTTPConnection):
+class _DockerUnixHTTPConnection(_SharedUnixHTTPConnection):
     def __init__(self, socket_path: str, timeout: float = 3.0) -> None:
-        super().__init__("localhost", timeout=timeout)
-        self.socket_path = socket_path
-
-    def connect(self) -> None:
-        af_unix = getattr(socket, "AF_UNIX", None)
-        if af_unix is None:
-            raise OSError("AF_UNIX unavailable")
-        sock = socket.socket(af_unix, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        try:
-            sock.connect(self.socket_path)
-        except Exception:
-            sock.close()
-            raise
-        self.sock = sock
+        super().__init__(socket_path, timeout=timeout)
 
 
 def _default_docker_api_get(socket_path: str, api_path: str, timeout: float = 3.0) -> Any:

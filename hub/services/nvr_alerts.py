@@ -16,19 +16,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ..notification_reporter import HubNotificationReporter
 from ..security import SecurityBoundaryError
-
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
+from shared.plugin_runtime.transport import open_pinned_http_connection as _open_pinned_http_connection
 
 
 def _log(level: int, event: str, *, persist: bool = False, **fields: object) -> None:
-    if _log_utils is None:
-        return
     try:
-        logger = _log_utils.get_service_logger("nvr")
-        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+        _shared_log_service_event("nvr", level, event, persist=persist, **fields)
     except Exception:
         pass
 
@@ -178,19 +172,6 @@ def normalize_alert_config(
     return result
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS connection dialing a pre-validated IP while preserving TLS SNI."""
-
-    def __init__(self, target_ip: str, port: int, server_hostname: str, timeout: float) -> None:
-        context = ssl.create_default_context()
-        super().__init__(target_ip, port=port, timeout=timeout, context=context)
-        self._server_hostname = server_hostname
-
-    def connect(self) -> None:
-        sock = socket.create_connection((self.host, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
-
-
 def _send_webhook_http(url: str, payload: dict[str, Any], *, timeout_sec: float = WEBHOOK_TIMEOUT_SECONDS) -> bool:
     """Re-validate webhook URL at dial time and POST JSON payload with strict timeout."""
     normalized, scheme, port, hostname, target_ip = validate_webhook_url(url)
@@ -207,10 +188,13 @@ def _send_webhook_http(url: str, payload: dict[str, Any], *, timeout_sec: float 
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     conn: http.client.HTTPConnection | None = None
     try:
-        if scheme == "https":
-            conn = _PinnedHTTPSConnection(target_ip, port, hostname, timeout=timeout_sec)
-        else:
-            conn = http.client.HTTPConnection(target_ip, port, timeout=timeout_sec)
+        conn = _open_pinned_http_connection(
+            scheme,
+            target_ip,
+            port,
+            server_hostname=hostname,
+            timeout=timeout_sec,
+        )
         conn.request(
             "POST",
             request_target,

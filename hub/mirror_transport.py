@@ -21,6 +21,11 @@ from typing import Any
 from collections.abc import Callable, Sequence
 from urllib.parse import quote, urljoin, urlsplit
 
+from shared.plugin_runtime.transport import (
+    PinnedHTTPSConnection as _SharedPinnedHTTPSConnection,
+    PinnedHTTPSHandler as _SharedPinnedHTTPSHandler,
+)
+
 from .manifest import (
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_ALLOWED_HOSTS,
@@ -181,7 +186,7 @@ def _assert_public_host(
     _resolve_public_addresses(hostname, 443, error_factory=error_factory)
 
 
-class _PublicHTTPSConnection(http.client.HTTPSConnection):
+class _PublicHTTPSConnection(_SharedPinnedHTTPSConnection):
     """HTTPS connection pinning DNS resolution to verified global public IP addresses."""
 
     def __init__(
@@ -195,6 +200,9 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
         blocksize: int = 8192,
         error_factory: Callable[[str], Exception] | None = None,
     ) -> None:
+        self._error_factory = error_factory or (
+            lambda message: SecurityBoundaryError("UPDATE_REDIRECT_DENIED", message, 502)
+        )
         super().__init__(
             host,
             port=port,
@@ -202,56 +210,25 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
             source_address=source_address,
             context=context,
             blocksize=blocksize,
-        )
-        self._error_factory = error_factory or (
-            lambda message: SecurityBoundaryError("UPDATE_REDIRECT_DENIED", message, 502)
+            address_resolver=self._resolve_public,
+            empty_error="无法连接下载加速源",
         )
 
-    def connect(self) -> None:
-        port = 443 if self.port is None else self.port
+    def _resolve_public(self, host: str, port: int) -> list[tuple[Any, ...]]:
         if port != 443:
             raise self._error_factory("下载加速源仅允许标准 HTTPS 端口。")
-        addresses = _resolve_public_addresses(self.host, port, error_factory=self._error_factory)
-        last_exc: OSError | None = None
-        sock: socket.socket | None = None
-        for family, socktype, protocol, _, address in addresses:
-            candidate = None
-            try:
-                candidate = socket.socket(family, socktype, protocol)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    candidate.settimeout(self.timeout)
-                if self.source_address:
-                    candidate.bind(self.source_address)
-                candidate.connect(address)
-                sock = candidate
-                break
-            except OSError as exc:
-                last_exc = exc
-                if candidate is not None:
-                    with suppress(OSError):
-                        candidate.close()
-        if sock is None:
-            if last_exc is not None:
-                raise last_exc
-            raise OSError("无法连接下载加速源")
-        try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
-        except Exception:
-            with suppress(OSError):
-                sock.close()
-            raise
+        return _resolve_public_addresses(host, port, error_factory=self._error_factory)
 
 
-class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+class _PublicHTTPSHandler(_SharedPinnedHTTPSHandler):
     def __init__(self, *, error_factory: Callable[[str], Exception] | None = None, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
         self._error_factory = error_factory
-
-    def https_open(self, req):
-        return self.do_open(
-            functools.partial(_PublicHTTPSConnection, error_factory=self._error_factory),
-            req,
-            context=self._context,
+        super().__init__(
+            connection_factory=lambda _req: functools.partial(
+                _PublicHTTPSConnection,
+                error_factory=self._error_factory,
+            ),
+            **kwargs,
         )
 
 

@@ -20,7 +20,12 @@
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/security.py",
-    "hub/services/cloudsync_service.py"
+    "hub/services/cloudsync_service.py",
+    "shared/plugin_runtime/atomic_io.py",
+    "shared/plugin_runtime/logging_helpers.py",
+    "shared/plugin_runtime/transport.py",
+    "shared/plugin_runtime/cli_runner.py",
+    "shared/plugin_runtime/http_server.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-115-sync.service",

@@ -337,10 +337,9 @@ class ReleaseCommandTest(unittest.TestCase):
             work = Path(tmp)
             source, remote = work / "src", work / "remote.git"
             source.mkdir()
-            for directory in ("scripts", "hub", "plugin_sdk", "companion", "adapters/devicemanager",
-                              "adapters/dockerctl", "adapters/pcbackup", "adapters/hub-store", "adapters/hub-restore"):
-                shutil.copytree(REPO_ROOT / directory, source / directory,
-                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for d in ("scripts", "hub", "shared", "plugin_sdk", "companion", "adapters/devicemanager",
+                      "adapters/dockerctl", "adapters/pcbackup", "adapters/hub-store", "adapters/hub-restore"):
+                shutil.copytree(REPO_ROOT / d, source / d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             for name in ("LICENSE", "COPYING.md", ".gitattributes", sdk.PUBLISH_WORKFLOW):
                 (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO_ROOT / name, source / name)

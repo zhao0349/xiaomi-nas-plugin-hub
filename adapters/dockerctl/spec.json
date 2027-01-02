@@ -23,7 +23,12 @@
     "hub/notification_reporter.py",
     "hub/operations.py",
     "hub/services/docker_container_upgrade.py",
-    "hub/services/dockerctl_service.py"
+    "hub/services/dockerctl_service.py",
+    "shared/plugin_runtime/atomic_io.py",
+    "shared/plugin_runtime/logging_helpers.py",
+    "shared/plugin_runtime/transport.py",
+    "shared/plugin_runtime/cli_runner.py",
+    "shared/plugin_runtime/http_server.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-dockerctl.service",

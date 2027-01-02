@@ -28,20 +28,11 @@ from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
 from .nvr_sqlite import open_local_sqlite
 
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
 
 
 def _log(level: int, event: str, **fields: object) -> None:
-    if _log_utils is None:
-        return
-    try:
-        logger = _log_utils.get_service_logger("nvr")
-        _log_utils.log_event(logger, level, event, **fields)
-    except Exception:
-        pass
+    _shared_log_service_event("nvr", level, event, **fields)
 
 
 ID = r"[A-Za-z0-9_-]{1,96}"

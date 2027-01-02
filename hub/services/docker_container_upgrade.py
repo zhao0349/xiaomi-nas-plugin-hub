@@ -7,12 +7,13 @@ import http.client
 import json
 import posixpath
 import re
-import socket
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable, Collection
+
+from shared.plugin_runtime.transport import UnixHTTPConnection as _SharedUnixHTTPConnection
 
 from ..security import SecurityBoundaryError
 
@@ -90,23 +91,9 @@ class ContainerUpgradeConfirmationRequired(SecurityBoundaryError):
         }
 
 
-class _UnixHTTPConnection(http.client.HTTPConnection):
+class _UnixHTTPConnection(_SharedUnixHTTPConnection):
     def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
-        super().__init__("localhost", timeout=timeout)
-        self.socket_path = socket_path
-
-    def connect(self) -> None:
-        af_unix = getattr(socket, "AF_UNIX", None)
-        if af_unix is None:
-            raise OSError("AF_UNIX socket is unavailable on this platform")
-        sock = socket.socket(af_unix, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        try:
-            sock.connect(self.socket_path)
-        except Exception:
-            sock.close()
-            raise
-        self.sock = sock
+        super().__init__(socket_path, timeout=timeout)
 
 
 def classify_engine_api_error(

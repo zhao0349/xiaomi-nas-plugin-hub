@@ -11,7 +11,6 @@ import secrets
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,8 +22,12 @@ from hub.download_bridge import (
 from hub.nvr_transport import native_media_epoch
 from hub.security import (
     DEFAULT_CSP, DataPoolSandbox, SecurityBoundaryError, ZeroTrustPluginHTTPServer,
-    ZeroTrustPluginRequestHandler, extract_cookie_value, load_native_access_and_proxy_token,
-    read_private_json, sigterm_shutdown_context,
+    ZeroTrustPluginRequestHandler, extract_cookie_value, read_private_json,
+)
+from shared.plugin_runtime.cli_runner import (
+    add_common_plugin_cli_args,
+    load_native_access_and_proxy_token,
+    serve_dual_or_single_http_server,
 )
 from .nvr_engine import ManagedNvrEngine
 from .nvr_media import NvrMedia
@@ -407,39 +410,48 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Xiaomi NAS NVR gateway")
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
-    parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
-    parser.add_argument("--port", type=int, default=18124)
-    parser.add_argument("--unix-socket", default=SOCKET)
-    parser.add_argument("--socket-group", default="www-data")
-    parser.add_argument("--native-access-file", type=Path)
-    parser.add_argument("--proxy-token-file", type=Path)
-    parser.add_argument("--install-state", type=Path, required=True)
-    parser.add_argument("--state-dir", type=Path, default=Path("/data/backup/plugins/nvr/state"))
-    parser.add_argument("--ui-dir", type=Path, default=Path(os.environ.get("STATIC_DIR", "/data/plugin/nvr/current/ui")))
-    parser.add_argument("--pool-mount", type=Path, default=Path("/nas/pool0"))
+    add_common_plugin_cli_args(
+        parser,
+        default_socket=SOCKET,
+        default_state_dir="/data/backup/plugins/nvr/state",
+        default_ui_dir="/data/plugin/nvr/current/ui",
+        include_dev=False,
+        include_install_state=True,
+        install_state_required=True,
+        host_choices=["127.0.0.1"],
+        default_port=18124,
+    )
     args = parser.parse_args(argv)
     os.umask(0o077)
     sandbox = DataPoolSandbox(args.pool_mount, args.user_id, require_ready=True, require_mount=True)
     owner = sandbox.owner_id
-    admins, token = load_native_access_and_proxy_token(native_access_file=args.native_access_file,
-                                                       proxy_token_file=args.proxy_token_file, owner_uid=owner)
-    with sigterm_shutdown_context() as (stop, register, dispatched), ExitStack() as stack:
-        engine = ManagedNvrEngine(args.state_dir, sandbox, Path("/data/plugin/nvr/current/bin/mibee-nvr"))
-        media = NvrMedia(engine, sandbox)
-        engine.set_locked_ids_provider(media.preparations.locked_recording_ids)
+    admins, token = load_native_access_and_proxy_token(
+        native_access_file=args.native_access_file,
+        proxy_token_file=args.proxy_token_file,
+        owner_uid=owner,
+    )
+    engine = ManagedNvrEngine(args.state_dir, sandbox, Path("/data/plugin/nvr/current/bin/mibee-nvr"))
+    media = NvrMedia(engine, sandbox)
+    engine.set_locked_ids_provider(media.preparations.locked_recording_ids)
+    config = dict(engine=engine, media=media, user_id=owner, install_state=args.install_state)
+
+    def _register_cleanup(stack):
         stack.callback(media.close)
         stack.callback(engine.close)
-        config = dict(engine=engine, media=media, user_id=owner, install_state=args.install_state)
-        gateway = stack.enter_context(NvrHTTPServer(args.unix_socket, **config, ui_dir=args.ui_dir,
-                                                   socket_group=args.socket_group, cgi_proxy_token=token,
-                                                   trusted_proxy=True, admin_users=admins))
-        health = stack.enter_context(NvrHTTPServer((args.host, args.port), **config, health_only=True))
-        threading.Thread(target=health.serve_forever, daemon=True, name="nvr-health").start()
-        stack.callback(health.shutdown)
-        engine.restore()
-        register(gateway)
-        if not stop.is_set() or dispatched[0]:
-            gateway.serve_forever()
-        register(None)
-    return 0
+
+    return serve_dual_or_single_http_server(
+        use_unix_socket=True,
+        health_thread_name="nvr-health",
+        build_unix_gateway=lambda: NvrHTTPServer(
+            args.unix_socket,
+            **config,
+            ui_dir=args.ui_dir,
+            socket_group=args.socket_group,
+            cgi_proxy_token=token,
+            trusted_proxy=True,
+            admin_users=admins,
+        ),
+        build_tcp_health=lambda: NvrHTTPServer((args.host, args.port), **config, health_only=True),
+        before_serve=engine.restore,
+        extra_cleanup=_register_cleanup,
+    )

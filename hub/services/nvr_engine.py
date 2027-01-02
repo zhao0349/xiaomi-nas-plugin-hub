@@ -36,20 +36,11 @@ from .nvr_quota import NvrQuotaPruner
 from .nvr_recording_rules import changed_rules, native_schedule
 from .nvr_sqlite import NvrSqliteBridgePool, open_nvr_sqlite
 
-try:
-    from .. import log_utils as _log_utils
-except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
-    _log_utils = None
+from shared.plugin_runtime.logging_helpers import log_service_event as _shared_log_service_event
 
 
 def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
-    if _log_utils is None:
-        return
-    try:
-        logger = _log_utils.get_service_logger("nvr")
-        _log_utils.log_event(logger, level, event, persist=persist, **fields)
-    except Exception:
-        pass
+    _shared_log_service_event("nvr", level, event, persist=persist, **fields)
 
 
 ENGINE_HOST = "127.0.0.1"

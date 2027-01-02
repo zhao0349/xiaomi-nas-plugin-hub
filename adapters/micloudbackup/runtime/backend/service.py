@@ -28,10 +28,7 @@ from typing import Any
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
 
-try:
-    from hub import log_utils as _mcb_log_utils
-except ImportError:  # pragma: no cover - isolated tests
-    _mcb_log_utils = None  # type: ignore[assignment]
+from shared.plugin_runtime.logging_helpers import get_log_utils as _get_log_utils, log_event as _shared_log_event
 
 try:
     from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
@@ -779,8 +776,8 @@ class MiCloudBackupService:
     def _log(self, level: int, event: str, **fields: Any) -> None:
         if self.logger is None:
             return
-        if _mcb_log_utils is not None:
-            _mcb_log_utils.log_event(self.logger, level, event, **fields)
+        if _get_log_utils() is not None:
+            _shared_log_event(self.logger, level, event, **fields)
             return
         try:
             parts = [f"event={event}"]
