@@ -9,10 +9,7 @@ import {
   segmentedPanelId,
   segmentedTabId,
 } from '../components/SegmentedControl';
-import {
-  EMPTY_NAS_DIRECTORIES,
-  mergeDirectoryOptions,
-} from '../lib/pluginWorkbenches';
+import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import { NvrMediaSessionManager } from '../lib/nvrSession';
 import {
   DEFAULT_NVR_ALERTS_CONFIG,
