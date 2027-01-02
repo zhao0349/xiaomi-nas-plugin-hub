@@ -468,27 +468,6 @@ class CompanionController:
     def _call_with_retry(self, fn: Callable[[], Any], *, job_id: str) -> Any:
         return self._sync_worker.call_with_retry(fn, job_id=job_id)
 
-    def _upload_single_file(
-        self,
-        *,
-        client: PinnedNasClient,
-        job_id: str,
-        session_id: str,
-        root_dir: Path,
-        scanned: ScannedFile,
-        start_offset: int,
-        progress_cb: Callable[[int], None],
-    ) -> None:
-        self._sync_worker.upload_single_file(
-            client=client,
-            job_id=job_id,
-            session_id=session_id,
-            root_dir=root_dir,
-            scanned=scanned,
-            start_offset=start_offset,
-            progress_cb=progress_cb,
-        )
-
     def _run_batch_upload_and_commit(
         self,
         *,
