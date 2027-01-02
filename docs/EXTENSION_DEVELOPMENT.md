@@ -21,7 +21,7 @@
    ```
 
 3. **上传到 NAS 试装**：在开启了开发者模式的 NAS 上打开市场右上角的「自定义安装 → 手动安装」，上传刚才生成的 `.mihub` 包；认真核对页面显示的插件名称、版本、签名状态和安装影响后确认安装，完成后直接从市场卡片点开插件验证效果。
-4. **准备对外发布独立源**。将插件代码推送到 `--source` 所指仓库，按[签名并运行独立软件源](#签名并运行独立软件源)生成并备份本软件源的长期签名密钥。SDK 1.6.1 可手动发布。等 SDK 1.6.5 正式发布并确认标签和附件可用后，单插件仓库也可使用[自动发布流程](#从-github-actions-发布单个插件)。机主端只需开启开发者模式、在「自定义安装 → 自定义源」填入清单 URL 并核对公钥指纹，即可直接订阅和安装；若设备上此前曾用同一 ID 手动装过未签名开发包，须先执行一次默认卸载以清除未签名身份，再从新软件源安装。
+4. **准备对外发布独立源**。将插件代码推送到 `--source` 所指仓库，按[签名并运行独立软件源](#签名并运行独立软件源)生成并备份本软件源的长期签名密钥。SDK 1.6.1 可手动发布。等 SDK 1.6.6 正式发布并确认标签和附件可用后，单插件仓库也可使用[自动发布流程](#从-github-actions-发布单个插件)。机主端只需开启开发者模式、在「自定义安装 → 自定义源」填入清单 URL 并核对公钥指纹，即可直接订阅和安装；若设备上此前曾用同一 ID 手动装过未签名开发包，须先执行一次默认卸载以清除未签名身份，再从新软件源安装。
 
 如果想直接参考完整真实项目，也可以从[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)或[NAS 便笺](https://github.com/zhao0349/xmhub-quicknote)复制代码模板，修改 `plugin.json` 中的身份标识、版本号和注册资源后，直接从第 1 步的 `check` 开始。
 
@@ -35,10 +35,10 @@
   python download_plugin_sdk.py 1.6.1 --output xmhub-plugin.pyz
   ```
 
-  等 `sdk-v1.6.5` 正式发布后，确认该标签下存在 `.github/workflows/publish-extension.yml`，再下载并验签新版本。以下三种查询方式应各自只输出 `1.6.5`，旧版没有这些命令。
+  等 `sdk-v1.6.6` 正式发布后，确认该标签下存在 `.github/workflows/publish-extension.yml`，再下载并验签新版本。以下三种查询方式应各自只输出 `1.6.6`，旧版没有这些命令。
 
   ```sh
-  python download_plugin_sdk.py 1.6.5 --output xmhub-plugin.pyz
+  python download_plugin_sdk.py 1.6.6 --output xmhub-plugin.pyz
   python xmhub-plugin.pyz --version
   python xmhub-plugin.pyz -V
   python xmhub-plugin.pyz version
@@ -149,10 +149,10 @@ python ../xmhub-plugin.pyz catalog dist/garden-search-0.1.0.mihub --key ../sourc
 
 ### 从 GitHub Actions 发布单个插件
 
-请在 SDK 1.6.5 正式发布后启用。先从 [Hub 的发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)进入 `sdk-v1.6.5` 对应的源码，打开该标签源码中的 `.github/workflows/publish-extension.yml`，确认文件存在后，再按[获取 SDK](#获取-sdk)验签这一版的两个附件。若任一条件不满足，请沿用 SDK 1.6.1 和上面的手动流程，不要修改旧标签。
+请在 SDK 1.6.6 正式发布后启用。先从 [Hub 的发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)进入 `sdk-v1.6.6` 对应的源码，打开该标签源码中的 `.github/workflows/publish-extension.yml`，确认文件存在后，再按[获取 SDK](#获取-sdk)验签这一版的两个附件。若任一条件不满足，请沿用 SDK 1.6.1 和上面的手动流程，不要修改旧标签。
 
 1. 用验签后的发行包执行 `init`。`static` 和 `wsgi` 项目都会生成 `.github/workflows/release.yml`。已有项目可在空目录初始化一个模板，只复制这个文件，保留原有的插件身份和软件源公钥。
-2. 确认文件中的 `uses` 固定为 `zhao0349/xiaomi-nas-plugin-hub/.github/workflows/publish-extension.yml@sdk-v1.6.5`，`sdk_version` 为 `'1.6.5'`。升级时同步改动这两处，先检查新标签下的文件和签名附件，不能使用浮动分支。
+2. 确认文件中的 `uses` 固定为 `zhao0349/xiaomi-nas-plugin-hub/.github/workflows/publish-extension.yml@sdk-v1.6.6`，`sdk_version` 为 `'1.6.6'`。升级时同步改动这两处，先检查新标签下的文件和签名附件，不能使用浮动分支。
 3. 在插件仓库的 **Settings → Secrets and variables → Actions** 中配置 `PLUGIN_SOURCE_SIGNING_KEY`，值为本软件源的长期 P-256 私钥。已有源须沿用原密钥。递增 `plugin.json` 的插件版本，合入 `main` 后，选择 **Actions → 发布插件 → Run workflow**，分支选 `main`。
 
 工作流只检出插件仓库，先核对 Hub 发行公钥的指纹、SDK 分离签名和包内版本，再读取插件私钥。它会签名并发布 `.mihub`，匿名回读附件确认一致，最后更新同仓库的 `catalog` 分支。请在 Release 和 `catalog/catalog.json` 核对新版本。中断后可在同一提交重跑，已上传的合法附件会复用。不要用新提交覆盖旧版本。
