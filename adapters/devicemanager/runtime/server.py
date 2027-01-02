@@ -30,19 +30,17 @@ import ipaddress
 import secrets
 import shutil
 import socket
-import socketserver
-import stat
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request as _UrlRequest, urlopen as _url_open
 
 _dm_resolved = Path(__file__).resolve()
@@ -64,24 +62,17 @@ try:
     from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
 except ImportError:  # pragma: no cover - fallback when vendored notification_reporter is absent
     _HubNotificationReporter = None  # type: ignore[assignment]
-
-from hub import http_delivery as _dm_http_delivery
 from hub.security import (
-    NON_ADMIN_ROLES,
     SecurityBoundaryError,
+    ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
-    account_in_admin_users as _account_in_admin_users,
+    atomic_write_private_bytes as _hub_atomic_write_private_bytes,
     ensure_private_dir as _hub_ensure_private_dir,
-    extract_cookie_value as _extract_cookie_value,
-    is_authorized_admin_dn,
-    normalize_admin_users as _normalize_admin_users,
+    load_native_access_and_proxy_token as _load_native_access_and_proxy_token,
     prepare_unix_socket_path as _hub_prepare_unix_socket_path,
     read_regular_file_bytes as _hub_read_regular_file_bytes,
-    read_stream_with_deadline as _read_stream_with_deadline,
-    reject_overloaded_http_request as _reject_overloaded_http_request,
     resolve_socket_gid,
     sigterm_shutdown_context as _sigterm_shutdown_context,
-    validate_http_header_part as _validate_http_header_part,
 )
 
 
@@ -226,57 +217,10 @@ def _read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
 
 
 def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
-    _ensure_private_dir(path.parent)
     try:
-        existing = os.lstat(path)
-        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
-            raise OSError(f"Refusing to overwrite non-regular target: {path}")
-    except FileNotFoundError:
-        pass
-    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-    if len(tmp_name.encode("utf-8")) > 255:
-        tmp_name = f".dm-{os.getpid()}-{secrets.token_hex(10)}.tmp"
-    tmp_path = path.parent / tmp_name
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    if hasattr(os, "O_BINARY"):
-        flags |= getattr(os, "O_BINARY")
-    fd = os.open(tmp_path, flags, mode)
-    try:
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, payload[written:])
-            if n <= 0:
-                raise OSError("Short write")
-            written += n
-        os.fsync(fd)
-        if os.name != "nt" and hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-    except Exception:
-        os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    try:
-        if os.name == "nt":
-            try:
-                os.chmod(tmp_path, mode)
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-        if os.name == "nt":
-            try:
-                os.chmod(path, mode)
-            except OSError:
-                pass
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        _hub_atomic_write_private_bytes(path, payload, mode=mode)
+    except SecurityBoundaryError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600, *, compact: bool = False) -> None:
@@ -3813,11 +3757,7 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
     return base_prefix, sub_path
 
 
-class DeviceManagerHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    DEFAULT_MAX_CONCURRENT_REQUESTS = 16
-    DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
-
+class DeviceManagerHTTPServer(ZeroTrustPluginHTTPServer):
     def __init__(
         self,
         address: tuple[str, int] | str | Path,
@@ -3832,109 +3772,40 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
-        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
-        request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        max_concurrent_requests: int = ZeroTrustPluginHTTPServer.DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = ZeroTrustPluginHTTPServer.DEFAULT_REQUEST_TIMEOUT_SEC,
         slot_acquire_timeout_sec: float = 2.0,
         logger: logging.Logger | None = None,
     ) -> None:
         self.backend = backend
-        self.ui_dir = ui_dir
-        self.dev = dev
-        self.require_account_header = require_account_header
-        self.health_only = health_only
-        self.logger: logging.Logger | None = (
-            None
-            if health_only
-            else (
-                logger
-                if logger is not None
-                else (
-                    getattr(backend, "logger", None)
-                    or (_dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None)
-                )
-            )
-        )
-        self.proxy_token = proxy_token
-        self.cgi_proxy_token = cgi_proxy_token
-        self.socket_group = socket_group
-        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
-        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
-        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
-        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
-        self._user_activity_lock = threading.Lock()
-        self._last_user_activity_at: float | None = None
-        self._bound_unix_socket = False
-        self._bound_socket_identity: tuple[int, int] | None = None
-        self.static_asset_cache = _dm_http_delivery.StaticAssetCache()
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
-        self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-        self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
-        self.admin_users = _normalize_admin_users(admin_users, self.user_id)
-        if not health_only:
-            _ensure_private_dir(backend.state_dir)
-        self.secret_key = (
-            b""
-            if health_only
-            else self._load_or_create_secret(backend.state_dir / "session.key")
+        effective_logger = logger if logger is not None else getattr(backend, "logger", None)
+        super().__init__(
+            address,
+            DeviceManagerRequestHandler,
+            plugin_id="devicemanager",
+            ui_key="devicemanager",
+            cookie_name=COOKIE_NAME,
+            session_header_name="X-DeviceManager-Session",
+            state_dir=backend.state_dir,
+            ui_dir=ui_dir,
+            user_id=raw_uid,
+            admin_users=admin_users,
+            dev=dev,
+            trusted_proxy=trusted_proxy,
+            proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
+            socket_group=socket_group,
+            require_account_header=require_account_header,
+            health_only=health_only,
+            default_dedicated_socket=DEFAULT_UNIX_SOCKET,
+            session_ttl_sec=SESSION_TTL_SECONDS,
+            max_concurrent_requests=max_concurrent_requests,
+            request_timeout_sec=request_timeout_sec,
+            slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+            update_readiness_provider=self.update_readiness,
+            logger=effective_logger,
         )
-        if isinstance(address, (str, Path)):
-            if not hasattr(socket, "AF_UNIX"):
-                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
-            self.is_unix_socket = True
-            self.socket_path: Path | None = Path(address)
-            self.address_family = getattr(socket, "AF_UNIX")
-            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
-            bind_addr: Any = str(self.socket_path)
-        else:
-            self.is_unix_socket = False
-            self.socket_path = None
-            self.trusted_proxy = (
-                (bool(dev) or bool(proxy_token))
-                if trusted_proxy is None
-                else bool(trusted_proxy)
-            )
-            bind_addr = address
-        super().__init__(bind_addr, DeviceManagerRequestHandler)
-
-    def server_bind(self) -> None:
-        if self.is_unix_socket and self.socket_path is not None:
-            gid = resolve_socket_gid(self.socket_group)
-            prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
-            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
-            sock_mode = 0o600 if is_private_socket else 0o660
-            old_umask = os.umask(0o177)
-            try:
-                socketserver.TCPServer.server_bind(self)
-                self._bound_unix_socket = True
-                try:
-                    st_bound = os.lstat(self.socket_path)
-                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
-                except OSError:
-                    self._bound_socket_identity = None
-            finally:
-                os.umask(old_umask)
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(self.socket_path, -1, gid)
-            try:
-                os.chmod(self.socket_path, sock_mode)
-            except OSError:
-                pass
-            self.server_name = "localhost"
-            self.server_port = 0
-        else:
-            super().server_bind()
-
-    def record_user_activity(self, timestamp: float | None = None) -> None:
-        if self.health_only:
-            return
-        ts = float(time.time() if timestamp is None else timestamp)
-        with self._user_activity_lock:
-            self._last_user_activity_at = ts
-
-    @property
-    def last_user_activity_at(self) -> float | None:
-        with self._user_activity_lock:
-            return self._last_user_activity_at
 
     def update_readiness(self) -> tuple[bool, str]:
         try:
@@ -3943,33 +3814,6 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         except Exception:
             return True, "设备管家状态检查异常，暂推迟更新"
         return False, ""
-
-    def get_request(self) -> tuple[Any, tuple[str, int]]:
-        sock, addr = super().get_request()
-        if not isinstance(addr, tuple) or len(addr) < 2:
-            addr = ("unix", 0)
-        return sock, addr
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
-            _reject_overloaded_http_request(self, request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._request_slots.release()
-            self.shutdown_request(request)
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            try:
-                request.settimeout(self.request_timeout_sec)
-            except OSError:
-                pass
-            super().process_request_thread(request, client_address)
-        finally:
-            self._request_slots.release()
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         if not self.health_only:
@@ -3983,7 +3827,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
                 persist=True,
             )
         try:
-            super().serve_forever(poll_interval=poll_interval)
+            ThreadingHTTPServer.serve_forever(self, poll_interval=poll_interval)
         finally:
             if not self.health_only:
                 _dm_log(
@@ -3994,19 +3838,6 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
                     version=PLUGIN_VERSION,
                     persist=True,
                 )
-
-    def server_close(self) -> None:
-        super().server_close()
-        if self.socket_path is not None and self._bound_unix_socket:
-            try:
-                st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode) and (
-                    self._bound_socket_identity is None
-                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
-                ):
-                    self.socket_path.unlink()
-            except OSError:
-                pass
 
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
@@ -4053,383 +3884,30 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         )
 
 
-class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
+class DeviceManagerRequestHandler(ZeroTrustPluginRequestHandler):
     server_version = "XiaomiDeviceManager/1.0"
 
     @property
     def dm_server(self) -> DeviceManagerHTTPServer:
         return self.server  # type: ignore[return-value]
 
-    def address_string(self) -> str:
-        if isinstance(self.client_address, tuple) and self.client_address:
-            return str(self.client_address[0])
-        return "unix"
+    def parse_route(self) -> tuple[str, str, str | None]:
+        return parse_plugin_route(getattr(self, "path", "/"))
 
-    def log_message(self, format_str: str, *args: Any) -> None:
-        return
-
-    def _send_bytes(
-        self,
-        status: int,
-        payload: bytes,
-        content_type: str,
-        extra_headers: dict[str, str] | None = None,
-        *,
-        precompressed_gzip: bytes | None = None,
-    ) -> None:
-        safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
-        body_bytes, effective_extra = _dm_http_delivery.negotiate_payload_delivery(
-            int(status),
-            payload,
-            safe_content_type,
-            extra_headers,
-            _dm_http_delivery.handler_header_values(self, "Accept-Encoding"),
-            precompressed_gzip=precompressed_gzip,
-        )
-        safe_extra = [
-            (
-                _validate_http_header_part(k, label="header name"),
-                _validate_http_header_part(v, label="header value"),
-            )
-            for k, v in effective_extra.items()
-        ]
-        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
-        status_int = int(status)
-        bodyless_status = status_int in (204, 304)
-        is_head = getattr(self, "command", "GET") == "HEAD"
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        if not bodyless_status:
-            self.send_header("Content-Length", str(len(body_bytes)))
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
+    def _content_security_policy(self, content_type: str) -> str:
         connect_src = "'self'"
-        if safe_content_type.startswith("text/html") and self._current_channel() == "app_proxy":
+        if (
+            content_type.startswith("text/html")
+            and getattr(self, "server", None) is not None
+            and self._current_entrypoint_channel() == "app_proxy"
+        ):
             pairing = self.dm_server.backend.ups_pairing.status()
             if pairing["paired"]:
                 connect_src += " " + pairing["origin"]
-        self.send_header(
-            "Content-Security-Policy",
-            f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'",
+        return (
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            f"script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'"
         )
-        for k, v in safe_extra:
-            self.send_header(k, v)
-        try:
-            self.end_headers()
-            if not bodyless_status and not is_head:
-                self.wfile.write(body_bytes)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
-
-    def _logger(self) -> logging.Logger | None:
-        return getattr(getattr(self, "server", None), "logger", None)
-
-    def _send_json(
-        self,
-        status: int,
-        payload: dict[str, Any],
-        extra_headers: dict[str, str] | None = None,
-        *,
-        _skip_error_log: bool = False,
-    ) -> None:
-        if not _skip_error_log and int(status) >= 400 and isinstance(payload, dict):
-            _dm_log(
-                self._logger(),
-                logging.ERROR if int(status) >= 500 else logging.WARNING,
-                "http_api_error",
-                method=getattr(self, "command", "UNKNOWN"),
-                path=_dm_safe_route_path(getattr(self, "path", "/")),
-                status=int(status),
-                error_code=payload.get("errorCode"),
-            )
-        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
-
-    def _sign(self, text: str) -> str:
-        return hmac.new(self.dm_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
-
-    def _current_channel(self) -> str:
-        if getattr(self.dm_server, "dev", False):
-            return "dev"
-        if (
-            self.headers.get("X-Xiaomi-Authenticated-User") is not None
-            and self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-            and self._has_valid_cgi_proxy_token()
-        ):
-            return "lan_panel"
-        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
-
-    def _issue_session(self) -> tuple[str, str]:
-        expires = int(time.time()) + SESSION_TTL_SECONDS
-        channel = self._current_channel()
-        body = f"{expires}.{self.dm_server.user_id}.{channel}.{secrets.token_urlsafe(24)}"
-        token = f"{body}.{self._sign(body)}"
-        csrf = self._sign(f"csrf:{token}")
-        return token, csrf
-
-    def _extract_token(self) -> str | None:
-        hdr = self.headers.get("X-DeviceManager-Session", "").strip()
-        if hdr:
-            return hdr
-        return _extract_cookie_value(self.headers.get("Cookie", ""), COOKIE_NAME)
-
-    def _is_matching_route_user(self) -> bool:
-        _, _, route_user = parse_plugin_route(getattr(self, "path", "/"))
-        if route_user is not None and route_user not in {
-            self.dm_server.user_id,
-            self.dm_server.uid_num,
-        }:
-            return False
-        return _account_in_admin_users(self.dm_server.user_id, self.dm_server.admin_users)
-
-    def _has_valid_proxy_token(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        if not self.dm_server.proxy_token:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        if len(native_vals) != 1:
-            return False
-        provided = native_vals[0].strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(self.dm_server.proxy_token).encode("utf-8"),
-        )
-
-    def _has_valid_cgi_proxy_token(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
-        if not expected:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        lan_vals = self._header_values("X-Xiaomi-LAN-Proxy-Token")
-        if len(native_vals) > 1 or len(lan_vals) > 1:
-            return False
-        if native_vals and lan_vals:
-            return False
-        provided = ((native_vals[0] if native_vals else "") or (lan_vals[0] if lan_vals else "")).strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(expected).encode("utf-8"),
-        )
-
-    def _is_trusted_proxy(self) -> bool:
-        if not self.dm_server.trusted_proxy:
-            return False
-        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
-            return self._has_valid_cgi_proxy_token()
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.dm_server.proxy_token:
-            return self._has_valid_proxy_token()
-        return True
-
-    def _has_valid_mtls_headers(self) -> bool:
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(
-            dn_hdr,
-            self.dm_server.user_id,
-            self.dm_server.admin_users,
-        )
-
-    def _verify_session(self) -> dict[str, Any] | None:
-        if getattr(getattr(self, "server", None), "health_only", False):
-            return None
-        if not self._is_matching_route_user():
-            return None
-        if not self.dm_server.dev and not self._is_trusted_proxy():
-            return None
-        token = self._extract_token()
-        if not token or len(token) > 320 or not token.isascii():
-            return None
-        try:
-            body, sig = token.rsplit(".", 1)
-            parts = body.split(".")
-            if len(parts) != 4:
-                return None
-            expires_str, token_user, channel, _nonce = parts
-            expires = int(expires_str)
-        except (ValueError, TypeError):
-            return None
-        if token_user != self.dm_server.user_id:
-            return None
-        if expires < int(time.time()):
-            return None
-        if not secrets.compare_digest(self._sign(body).encode("utf-8"), sig.encode("utf-8")):
-            return None
-        if channel != self._current_channel():
-            return None
-        return {
-            "token": token,
-            "channel": channel,
-            "csrf": self._sign(f"csrf:{token}"),
-            "expires": expires,
-        }
-
-    def _has_mtls_attempt_headers(self) -> bool:
-        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
-        verify_val = (raw_verify or "").strip().upper()
-        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
-        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
-
-    def _is_trusted_client(self) -> bool:
-        if not self._is_matching_route_user():
-            return False
-        if self.dm_server.dev:
-            return True
-        if not self.dm_server.trusted_proxy:
-            return False
-        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
-        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
-            return False
-        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if raw_account is not None:
-            if not self._has_valid_cgi_proxy_token():
-                return False
-            account = raw_account.strip()
-            if not account or not _account_in_admin_users(account, self.dm_server.admin_users):
-                return False
-            if has_mtls_hdrs:
-                return self._has_valid_mtls_headers()
-            return True
-        if not self._is_trusted_proxy():
-            return False
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
-            return False
-        return self._has_valid_mtls_headers()
-
-    def _has_conflicting_client_identity(self) -> bool:
-        if not self._is_matching_route_user():
-            return True
-        if self.dm_server.dev:
-            return False
-        has_proxy_hdr = (
-            self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-        )
-        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
-            return not self._is_trusted_client()
-        return False
-
-    def _header_values(self, name: str) -> list[str]:
-        return ZeroTrustPluginRequestHandler._header_values(self, name)
-
-    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
-        try:
-            if self._header_values("Transfer-Encoding"):
-                self.close_connection = True
-                return
-            cl_values = self._header_values("Content-Length")
-            if len(cl_values) > 1:
-                self.close_connection = True
-                return
-            if not cl_values:
-                return
-            raw_cl = cl_values[0].strip()
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                self.close_connection = True
-                return
-            length = int(raw_cl)
-            if length == 0:
-                return
-            if length > max_bytes:
-                self.close_connection = True
-                return
-            drained = _read_stream_with_deadline(
-                self.rfile,
-                getattr(self, "connection", None),
-                length,
-                timeout_sec=0.5,
-            )
-            if len(drained) != length:
-                self.close_connection = True
-        except Exception:
-            self.close_connection = True
-
-    def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
-        try:
-            raw = _read_stream_with_deadline(
-                self.rfile,
-                getattr(self, "connection", None),
-                length,
-                timeout_sec=timeout_sec,
-            )
-        except (OSError, TimeoutError) as exc:
-            self.close_connection = True
-            raise ValueError("Failed to read complete request body") from exc
-        if len(raw) != length:
-            self.close_connection = True
-            raise ValueError("Incomplete request body")
-        return raw
-
-    def _check_same_origin_headers(self) -> bool:
-        origin_vals = self._header_values("Origin")
-        host_vals = self._header_values("Host")
-        sec_site = self.headers.get("Sec-Fetch-Site", "")
-        if len(origin_vals) > 1 or len(host_vals) > 1:
-            return False
-        raw_origin = origin_vals[0] if origin_vals else ""
-        raw_host = host_vals[0] if host_vals else ""
-        if any(
-            ord(ch) < 32 or ord(ch) == 127
-            for val in (raw_origin, raw_host, sec_site)
-            for ch in val
-        ):
-            return False
-        origin = raw_origin.strip()
-        host = raw_host.strip()
-        sec = sec_site.strip().lower()
-        allow_app_host_origin = (
-            getattr(self, "server", None) is not None and self._current_channel() == "app_proxy"
-        )
-
-        if not allow_app_host_origin:
-            if sec and sec not in ("same-origin", "none"):
-                return False
-            if origin:
-                if origin.lower() == "null":
-                    return False
-                try:
-                    parsed_origin = urlparse(origin)
-                except ValueError:
-                    return False
-                if parsed_origin.scheme.lower() not in ("http", "https") or not parsed_origin.netloc:
-                    return False
-                if not host or parsed_origin.netloc.lower() != host.lower():
-                    return False
-            return True
-
-        if origin and origin.lower() != "null":
-            try:
-                parsed_origin = urlparse(origin)
-            except ValueError:
-                return False
-            scheme = (parsed_origin.scheme or "").lower()
-            if scheme in ("http", "https"):
-                if sec and sec not in ("same-origin", "none"):
-                    return False
-                if not parsed_origin.netloc or not host or parsed_origin.netloc.lower() != host.lower():
-                    return False
-                return True
-            if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9+.-]*$", scheme) or not origin.lower().startswith(f"{scheme}://"):
-                return False
-            return (not sec) or (sec in ("same-origin", "none", "cross-site"))
-
-        return (not sec) or (sec in ("same-origin", "none", "cross-site"))
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
@@ -4476,454 +3954,342 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "安全令牌无效，请刷新页面后重试"},
                 )
                 return None
-        self.dm_server.record_user_activity()
+        if getattr(self, "server", None) is not None:
+            self.dm_server.record_user_activity()
         return sess
-
-    def _resolve_static(self, rel_path: str) -> Path | None:
-        rel_clean = unquote(rel_path).lstrip("/")
-        if "\x00" in rel_clean:
-            return None
-        try:
-            ui_root = self.dm_server.ui_dir.resolve()
-            candidate = (self.dm_server.ui_dir / rel_clean).resolve()
-            candidate.relative_to(ui_root)
-        except (ValueError, OSError):
-            return None
-        if os.path.normcase(str(candidate)) == os.path.normcase(
-            str((self.dm_server.ui_dir / "index.html").resolve())
-        ):
-            return None
-        return candidate if candidate.is_file() else None
-
-    def _serve_index(self, base_prefix: str) -> None:
-        if self._has_conflicting_client_identity():
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "error": "当前账号无设备管家管理权限"},
-            )
-            return
-        sess = self._verify_session()
-        new_token: str | None = None
-        if sess is None and self._is_trusted_client():
-            new_token, csrf = self._issue_session()
-            sess = {"token": new_token, "csrf": csrf}
-        if sess is None:
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "请从已授权的小米客户端入口打开设备管家"},
-            )
-            return
-
-        index_file = self.dm_server.ui_dir / "index.html"
-        if not index_file.is_file():
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "UI index not found"})
-            return
-
-        html = index_file.read_text(encoding="utf-8")
-        html = html.replace("__CSRF_TOKEN__", str(sess["csrf"])).replace(
-            "__SESSION_TOKEN__", str(sess["token"])
-        )
-        if not self._has_valid_cgi_proxy_token():
-            html = html.replace("__COMMUNITY_BASE_PATH__", base_prefix)
-            html = html.replace("__PLUGIN_MARKET_PATH__", f"/plugin/{self.dm_server.uid_num}/pluginhub/")
-        headers: dict[str, str] = {}
-        if new_token:
-            cookie_path = (base_prefix + "/") if base_prefix else "/"
-            secure_flag = "" if self.dm_server.dev else "; Secure"
-            headers["Set-Cookie"] = (
-                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
-            )
-        self.dm_server.record_user_activity()
-        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
+            super().do_GET()
             return
         try:
-            parsed_raw = urlparse(self.path)
+            urlparse(self.path)
         except ValueError:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
+            super().do_GET()
             return
-        try:
-            base_prefix, sub_path = normalize_plugin_route(self.path)
-            if sub_path == "/healthz":
-                if getattr(getattr(self, "server", None), "health_only", False):
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "service": "xiaomi-device-manager",
-                            "version": PLUGIN_VERSION,
-                        },
-                    )
-                    return
-                defer, reason = self.dm_server.update_readiness()
-                last_act = self.dm_server.last_user_activity_at
-                payload: dict[str, Any] = {
-                    "ok": True,
-                    "service": "xiaomi-device-manager",
-                    "version": PLUGIN_VERSION,
-                    "deferUpdate": defer,
-                    "lastUserActivityAt": int(last_act) if last_act is not None else None,
-                }
-                if defer and reason:
-                    payload["deferReason"] = reason
-                self._send_json(HTTPStatus.OK, payload)
-                return
+        _, sub_path, _ = self.parse_route()
+        if sub_path == "/healthz":
             if getattr(getattr(self, "server", None), "health_only", False):
                 self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "service": "xiaomi-device-manager",
+                        "version": PLUGIN_VERSION,
+                    },
                 )
                 return
-            if base_prefix and parsed_raw.path == base_prefix:
-                if self._has_conflicting_client_identity():
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "error": "当前账号无设备管家管理权限"},
-                    )
-                    return
-                safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
-                redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
-                self._send_bytes(
-                    HTTPStatus.FOUND,
-                    b"",
-                    "text/plain; charset=utf-8",
-                    {"Location": redirect_target},
-                )
-                return
-            if sub_path in ("/", "/index.html"):
-                self._serve_index(base_prefix)
-                return
-            if self.path == "/internal/ups-monitor/sample" and self.dm_server.is_unix_socket:
+            defer, reason = self.dm_server.update_readiness()
+            last_act = self.dm_server.last_user_activity_at
+            payload: dict[str, Any] = {
+                "ok": True,
+                "service": "xiaomi-device-manager",
+                "version": PLUGIN_VERSION,
+                "deferUpdate": defer,
+                "lastUserActivityAt": int(last_act) if last_act is not None else None,
+            }
+            if defer and reason:
+                payload["deferReason"] = reason
+            self._send_json(HTTPStatus.OK, payload)
+            return
+        if (
+            not getattr(getattr(self, "server", None), "health_only", False)
+            and self.path == "/internal/ups-monitor/sample"
+            and self.dm_server.is_unix_socket
+        ):
+            try:
                 keys = self._header_values("X-UPS-Monitor-Key")
                 if len(keys) != 1 or not self.dm_server.backend.ups_pairing.accepts_ticket(keys[0]):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "UPS_TICKET_INVALID"})
                     return
                 self._send_json(HTTPStatus.OK, self.dm_server.backend.ups.watch(None))
-                return
-            if sub_path in ("/api/ups/pairing", "/api/ups/monitor-ticket"):
-                session = self._require_auth()
-                if not session:
-                    return
-                if sub_path == "/api/ups/pairing" and session["channel"] == "lan_panel":
-                    self._send_json(HTTPStatus.OK, self.dm_server.backend.ups_pairing.status())
-                    return
-                if sub_path == "/api/ups/monitor-ticket" and session["channel"] == "app_proxy":
-                    ids = parse_qs(parsed_raw.query, keep_blank_values=True).get("clientId", [])
-                    ticket = self.dm_server.backend.ups_pairing.issue_ticket(ids[0]) if len(ids) == 1 else None
-                    if ticket:
-                        self._send_json(HTTPStatus.OK, ticket)
-                        return
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "UPS_MONITOR_NOT_PAIRED"})
-                    return
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前入口不支持此操作"})
-                return
-            if sub_path == "/api/live":
-                if not self._require_auth(mutate=False):
-                    return
-                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
-                return
-            if sub_path == "/api/ups/watch":
-                if not self._require_auth(mutate=False):
-                    return
-                modes = parse_qs(parsed_raw.query, keep_blank_values=True).get("mode", [])
-                if modes and (len(modes) != 1 or modes[0] not in (*UPS_SUPPLY_MODES, "UNKNOWN")):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的供电模式"})
-                    return
-                self._send_json(HTTPStatus.OK, self.dm_server.backend.ups.watch(modes[0] if modes else None))
-                return
-            if sub_path == "/api/details":
-                if not self._require_auth(mutate=False):
-                    return
-                cursor_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historyCursor", [])
-                history_cursor: str | None = None
-                if cursor_values:
-                    raw_cursor = cursor_values[0] if len(cursor_values) == 1 else ""
-                    if len(cursor_values) != 1 or not HISTORY_CURSOR_RE.fullmatch(raw_cursor):
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historyCursor 参数"})
-                        return
-                    history_cursor = raw_cursor
-                details = (
-                    self.dm_server.backend.get_details()
-                    if history_cursor is None
-                    else self.dm_server.backend.get_details(history_cursor=history_cursor)
+            except Exception:
+                _dm_log(
+                    self._logger(),
+                    logging.ERROR,
+                    "http_unhandled_exception",
+                    method=getattr(self, "command", "GET"),
+                    path=_dm_safe_route_path(getattr(self, "path", "/")),
+                    exc_info=True,
                 )
-                self._send_json(HTTPStatus.OK, details)
-                return
-            if sub_path.startswith("/api/"):
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-                return
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                    _skip_error_log=True,
+                )
+            return
+        super().do_GET()
 
-            static_file = self._resolve_static(sub_path)
-            if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+    def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+        if sub_path in ("/api/ups/pairing", "/api/ups/monitor-ticket"):
+            session = self._require_auth()
+            if not session:
                 return
-        except Exception:
-            _dm_log(
-                self._logger(),
-                logging.ERROR,
-                "http_unhandled_exception",
-                method=getattr(self, "command", "GET"),
-                path=_dm_safe_route_path(getattr(self, "path", "/")),
-                exc_info=True,
+            if sub_path == "/api/ups/pairing" and session["channel"] == "lan_panel":
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.ups_pairing.status())
+                return
+            if sub_path == "/api/ups/monitor-ticket" and session["channel"] == "app_proxy":
+                ids = parse_qs(query, keep_blank_values=True).get("clientId", [])
+                ticket = self.dm_server.backend.ups_pairing.issue_ticket(ids[0]) if len(ids) == 1 else None
+                if ticket:
+                    self._send_json(HTTPStatus.OK, ticket)
+                    return
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "UPS_MONITOR_NOT_PAIRED"})
+                return
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前入口不支持此操作"})
+            return
+        if sub_path == "/api/live":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
+            return
+        if sub_path == "/api/ups/watch":
+            if not self._require_auth(mutate=False):
+                return
+            modes = parse_qs(query, keep_blank_values=True).get("mode", [])
+            if modes and (len(modes) != 1 or modes[0] not in (*UPS_SUPPLY_MODES, "UNKNOWN")):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的供电模式"})
+                return
+            self._send_json(HTTPStatus.OK, self.dm_server.backend.ups.watch(modes[0] if modes else None))
+            return
+        if sub_path == "/api/details":
+            if not self._require_auth(mutate=False):
+                return
+            cursor_values = parse_qs(query, keep_blank_values=True).get("historyCursor", [])
+            history_cursor: str | None = None
+            if cursor_values:
+                raw_cursor = cursor_values[0] if len(cursor_values) == 1 else ""
+                if len(cursor_values) != 1 or not HISTORY_CURSOR_RE.fullmatch(raw_cursor):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historyCursor 参数"})
+                    return
+                history_cursor = raw_cursor
+            details = (
+                self.dm_server.backend.get_details()
+                if history_cursor is None
+                else self.dm_server.backend.get_details(history_cursor=history_cursor)
             )
-            self._send_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
-                _skip_error_log=True,
-            )
+            self._send_json(HTTPStatus.OK, details)
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
     def do_HEAD(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
+            super().do_HEAD()
             return
         try:
             urlparse(self.path)
         except ValueError:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
+            super().do_HEAD()
             return
         if getattr(getattr(self, "server", None), "health_only", False):
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
-            )
+            super().do_HEAD()
             return
-        _, sub_path = normalize_plugin_route(self.path)
-        if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith(("/api/", "/internal/")):
+        _, sub_path, _ = self.parse_route()
+        if sub_path.startswith("/internal/"):
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
             return
-        static_file = self._resolve_static(sub_path)
-        if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        super().do_HEAD()
 
     def do_POST(self) -> None:
-        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
-            self._drain_small_request_body()
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
-            return
-        try:
-            urlparse(self.path)
-        except ValueError:
-            self._drain_small_request_body()
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
-            )
-            return
-        try:
-            if getattr(getattr(self, "server", None), "health_only", False):
+        if getattr(self, "server", None) is None:
+            if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
                 self._drain_small_request_body()
                 self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
                 )
-                return
-            _base_prefix, sub_path = normalize_plugin_route(self.path)
-            if sub_path not in (
-                "/api/ups/policy",
-                "/api/ups/pairing",
-                "/api/smart/test",
-                "/api/smart/schedule",
-                "/api/alerts/rules",
-            ):
-                self._drain_small_request_body()
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-                return
-            sess = self._require_auth(mutate=True)
-            if not sess:
-                return
-            if sub_path == "/api/ups/pairing" and sess["channel"] != "lan_panel":
-                self._drain_small_request_body()
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请通过局域网管理面板修改配对"})
                 return
             try:
-                if self._header_values("Transfer-Encoding"):
-                    self.close_connection = True
-                    raise ValueError("Transfer-Encoding is not supported")
-                cl_values = self._header_values("Content-Length")
-                if len(cl_values) > 1:
-                    self.close_connection = True
-                    raise ValueError("Duplicate Content-Length header")
-                raw_cl = cl_values[0].strip() if cl_values else "0"
-                if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                    self.close_connection = True
-                    raise ValueError("Invalid request body length")
-                length = int(raw_cl)
-                max_body_bytes = 8192 if sub_path in ("/api/smart/schedule", "/api/alerts/rules") else 2048
-                if length <= 0 or length > max_body_bytes:
-                    if length > 0:
-                        self._drain_small_request_body(max_bytes=65536)
-                    self.close_connection = True
-                    raise ValueError("Invalid request body length")
-                raw_body = self._read_exact_body(length, timeout_sec=5.0)
-                try:
-                    body = json.loads(raw_body.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-                    raise ValueError("Invalid JSON request body") from exc
-                if sub_path == "/api/smart/test":
-                    if not isinstance(body, dict):
-                        raise ValueError("Request body must be a JSON object")
-                    unexpected_fields = set(body.keys()) - {"device", "action", "confirmWake"}
-                    if unexpected_fields:
-                        raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
-                    action = body.get("action")
-                    if not isinstance(action, str) or action not in SMART_TEST_ACTIONS:
-                        raise ValueError("Field 'action' must be 'short', 'long', or 'abort'")
-                    confirm_wake = body.get("confirmWake", False)
-                    if not isinstance(confirm_wake, bool):
-                        raise ValueError("Field 'confirmWake' must be a boolean")
-                    if action == "abort":
-                        res = self.dm_server.backend.smart_tests.abort_test(body.get("device"))
-                    else:
-                        res = self.dm_server.backend.smart_tests.start_test(
-                            body.get("device"),
-                            action,
-                            confirm_wake=confirm_wake,
-                            source="manual",
-                        )
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "result": res,
-                            "smartTests": self.dm_server.backend.smart_tests.status(),
-                        },
-                    )
-                    return
-                if sub_path == "/api/smart/schedule":
-                    schedule = self.dm_server.backend.smart_tests.update_schedule(body)
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "schedule": schedule,
-                            "smartTests": self.dm_server.backend.smart_tests.status(),
-                        },
-                    )
-                    return
-                if sub_path == "/api/alerts/rules":
-                    alerts_state = self.dm_server.backend.alerts.update_rules(body)
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "ok": True,
-                            "alerts": alerts_state,
-                        },
-                    )
-                    return
-                if sub_path == "/api/ups/pairing":
-                    result = self.dm_server.backend.ups_pairing.configure(body, self.headers.get("Host", ""))
-                    _dm_log(
-                        self._logger(),
-                        logging.INFO,
-                        "ups_pairing_updated",
-                        paired=result.get("paired"),
-                        persist=True,
-                    )
-                    self._send_json(HTTPStatus.OK, result)
-                    return
-                if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
-                    raise ValueError("Field 'enabled' must be a boolean")
-                unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
+                urlparse(self.path)
+            except ValueError:
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+                )
+                return
+            base_prefix, sub_path, _ = self.parse_route()
+            self.handle_api_post(base_prefix, sub_path)
+            return
+        super().do_POST()
+
+    def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+        if sub_path not in (
+            "/api/ups/policy",
+            "/api/ups/pairing",
+            "/api/smart/test",
+            "/api/smart/schedule",
+            "/api/alerts/rules",
+        ):
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        sess = self._require_auth(mutate=True)
+        if not sess:
+            return
+        if sub_path == "/api/ups/pairing" and sess["channel"] != "lan_panel":
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请通过局域网管理面板修改配对"})
+            return
+        try:
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                raise ValueError("Transfer-Encoding is not supported")
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                raise ValueError("Duplicate Content-Length header")
+            raw_cl = cl_values[0].strip() if cl_values else "0"
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                raise ValueError("Invalid request body length")
+            length = int(raw_cl)
+            max_body_bytes = 8192 if sub_path in ("/api/smart/schedule", "/api/alerts/rules") else 2048
+            if length <= 0 or length > max_body_bytes:
+                if length > 0:
+                    self._drain_small_request_body(max_bytes=65536)
+                self.close_connection = True
+                raise ValueError("Invalid request body length")
+            raw_body = self._read_exact_body(length, timeout_sec=5.0)
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise ValueError("Invalid JSON request body") from exc
+            if sub_path == "/api/smart/test":
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object")
+                unexpected_fields = set(body.keys()) - {"device", "action", "confirmWake"}
                 if unexpected_fields:
                     raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
-                raw_seq = body.get("clientSeq")
-                if raw_seq is not None and (
-                    not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
-                ):
-                    raise ValueError("Field 'clientSeq' must be a positive integer")
-                raw_client_id = body.get("clientId")
-                if raw_client_id is not None and (
-                    not isinstance(raw_client_id, str) or len(raw_client_id) > 128
-                ):
-                    raise ValueError("Field 'clientId' must be a string up to 128 chars")
-                effective_client_id = (
-                    (raw_client_id.strip() if isinstance(raw_client_id, str) else "")
-                    or self.headers.get("X-DeviceManager-Session", "").strip()
-                    or str(sess["token"])
-                )
-                ups_state = self.dm_server.backend.ups.set_policy(
-                    body["enabled"],
-                    client_id=effective_client_id,
-                    client_seq=raw_seq,
-                )
-                if ups_state.get("applied") is False:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {
-                            "ok": False,
-                            "applied": False,
-                            "error": "忽略过期的乱序 UPS 策略请求",
-                            "ups": ups_state,
-                        },
+                action = body.get("action")
+                if not isinstance(action, str) or action not in SMART_TEST_ACTIONS:
+                    raise ValueError("Field 'action' must be 'short', 'long', or 'abort'")
+                confirm_wake = body.get("confirmWake", False)
+                if not isinstance(confirm_wake, bool):
+                    raise ValueError("Field 'confirmWake' must be a boolean")
+                if action == "abort":
+                    res = self.dm_server.backend.smart_tests.abort_test(body.get("device"))
+                else:
+                    res = self.dm_server.backend.smart_tests.start_test(
+                        body.get("device"),
+                        action,
+                        confirm_wake=confirm_wake,
+                        source="manual",
                     )
-                    return
                 self._send_json(
                     HTTPStatus.OK,
-                    {"ok": True, "applied": True, "ups": ups_state},
-                )
-            except StandbyConfirmRequiredError as exc:
-                self._send_json(
-                    HTTPStatus.CONFLICT,
                     {
-                        "ok": False,
-                        "errorCode": "STANDBY_CONFIRM_REQUIRED",
-                        "standby": exc.power_state == "standby",
-                        "powerState": exc.power_state,
-                        "device": exc.device,
-                        "error": str(exc),
+                        "ok": True,
+                        "result": res,
+                        "smartTests": self.dm_server.backend.smart_tests.status(),
                     },
                 )
-            except SmartTestConflictError as exc:
+                return
+            if sub_path == "/api/smart/schedule":
+                schedule = self.dm_server.backend.smart_tests.update_schedule(body)
                 self._send_json(
-                    HTTPStatus.CONFLICT,
+                    HTTPStatus.OK,
                     {
-                        "ok": False,
-                        "errorCode": "SMART_TEST_CONFLICT",
-                        "device": exc.device,
-                        "error": str(exc),
+                        "ok": True,
+                        "schedule": schedule,
+                        "smartTests": self.dm_server.backend.smart_tests.status(),
                     },
                 )
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-            except RuntimeError as exc:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
-            except OSError:
+                return
+            if sub_path == "/api/alerts/rules":
+                alerts_state = self.dm_server.backend.alerts.update_rules(body)
                 self._send_json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"ok": False, "error": ("持久化 UPS 配对失败，配置目录不可写" if sub_path == "/api/ups/pairing"
-                                             else "持久化配置失败，配置目录不可写")},
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "alerts": alerts_state,
+                    },
                 )
-        except Exception:
-            _dm_log(
-                self._logger(),
-                logging.ERROR,
-                "http_unhandled_exception",
-                method=getattr(self, "command", "GET"),
-                path=_dm_safe_route_path(getattr(self, "path", "/")),
-                exc_info=True,
+                return
+            if sub_path == "/api/ups/pairing":
+                result = self.dm_server.backend.ups_pairing.configure(body, self.headers.get("Host", ""))
+                _dm_log(
+                    self._logger(),
+                    logging.INFO,
+                    "ups_pairing_updated",
+                    paired=result.get("paired"),
+                    persist=True,
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+                raise ValueError("Field 'enabled' must be a boolean")
+            unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
+            if unexpected_fields:
+                raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
+            raw_seq = body.get("clientSeq")
+            if raw_seq is not None and (
+                not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
+            ):
+                raise ValueError("Field 'clientSeq' must be a positive integer")
+            raw_client_id = body.get("clientId")
+            if raw_client_id is not None and (
+                not isinstance(raw_client_id, str) or len(raw_client_id) > 128
+            ):
+                raise ValueError("Field 'clientId' must be a string up to 128 chars")
+            effective_client_id = (
+                (raw_client_id.strip() if isinstance(raw_client_id, str) else "")
+                or self.headers.get("X-DeviceManager-Session", "").strip()
+                or str(sess["token"])
             )
+            ups_state = self.dm_server.backend.ups.set_policy(
+                body["enabled"],
+                client_id=effective_client_id,
+                client_seq=raw_seq,
+            )
+            if ups_state.get("applied") is False:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "applied": False,
+                        "error": "忽略过期的乱序 UPS 策略请求",
+                        "ups": ups_state,
+                    },
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "applied": True, "ups": ups_state},
+            )
+        except StandbyConfirmRequiredError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "ok": False,
+                    "errorCode": "STANDBY_CONFIRM_REQUIRED",
+                    "standby": exc.power_state == "standby",
+                    "powerState": exc.power_state,
+                    "device": exc.device,
+                    "error": str(exc),
+                },
+            )
+        except SmartTestConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "ok": False,
+                    "errorCode": "SMART_TEST_CONFLICT",
+                    "device": exc.device,
+                    "error": str(exc),
+                },
+            )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except RuntimeError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except OSError:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
-                _skip_error_log=True,
+                {"ok": False, "error": ("持久化 UPS 配对失败，配置目录不可写" if sub_path == "/api/ups/pairing"
+                                         else "持久化配置失败，配置目录不可写")},
             )
 
 
@@ -5053,50 +4419,12 @@ def main(argv: list[str] | None = None) -> int:
         else (Path(_raw_native_access) if _raw_native_access else None)
     )
     optional_native_access = args.native_access_file is None and bool(_raw_native_access)
-    admin_users = None
-    na_loaded = False
-    if effective_native_access is not None:
-        na_path = Path(effective_native_access)
-        if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
-            try:
-                access = json.loads(_read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise SystemExit(f"Invalid native access configuration {na_path}: {exc}") from exc
-            if not isinstance(access, dict):
-                raise SystemExit("Native access configuration must be a JSON object")
-            raw_acc_uid = access.get("user_id")
-            if not isinstance(raw_acc_uid, str):
-                raise SystemExit('Native access configuration does not match the service owner')
-            access_uid_raw = raw_acc_uid.strip()
-            access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
-            allowed = access.get("allowed_users")
-            if (
-                not access_uid_raw
-                or access_uid != owner_uid
-                or not isinstance(allowed, list)
-                or not allowed
-                or not all(isinstance(u, str) for u in allowed)
-            ):
-                raise SystemExit('Native access configuration does not match the service owner')
-            admin_users = {u.strip() for u in allowed if u.strip()}
-            if not admin_users:
-                raise SystemExit('Native access configuration has no valid allowed_users')
-            na_loaded = True
-
-    proxy_token: str | None = None
-    explicit_token_path = Path(args.proxy_token_file) if args.proxy_token_file is not None else None
-    candidate_token_path = explicit_token_path
-    if candidate_token_path is None and effective_native_access is not None and na_loaded:
-        candidate_token_path = Path(effective_native_access).parent / "gateway-proxy-token"
-    if candidate_token_path is not None:
-        if explicit_token_path is not None or candidate_token_path.exists() or candidate_token_path.is_symlink():
-            try:
-                tok = _read_regular_file_bytes(candidate_token_path, max_bytes=4096).decode("utf-8").strip()
-            except (OSError, UnicodeDecodeError) as exc:
-                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}") from exc
-            if len(tok) < 20 or not all(0x20 < ord(ch) < 0x7F for ch in tok):
-                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}")
-            proxy_token = tok
+    admin_users, proxy_token = _load_native_access_and_proxy_token(
+        native_access_file=effective_native_access,
+        proxy_token_file=args.proxy_token_file,
+        owner_uid=owner_uid,
+        optional_native_access=optional_native_access,
+    )
 
     dm_logger = _dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None
     backend = DeviceMonitorBackend(
