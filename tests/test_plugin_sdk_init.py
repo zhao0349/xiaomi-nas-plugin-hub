@@ -98,6 +98,68 @@ class PluginSdkInitTests(unittest.TestCase):
                 dv_manifest = json.loads(bundle.read("manifest.json"))
                 self.assertEqual((dv_manifest["dataVersion"], dv_manifest["minDataVersion"]), (2, 1))
 
+    def test_plugin_json_rejects_unknown_keys_and_non_object_roots(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            sdk = root / "xmhub-plugin.pyz"
+            build(sdk)
+            cli = [sys.executable, "-X", "utf8", str(sdk)]
+            project = root / "strict"
+            project.mkdir()
+            subprocess.run(
+                [*cli, "init", ".", "--template", "static", "--id", "strict-ext",
+                 "--plugin-id", "59016", "--port", "19886", "--author", "Example",
+                 "--source", "https://github.com/example/strict-ext"],
+                cwd=project, check=True, capture_output=True,
+            )
+            plugin_json = project / "plugin.json"
+            base_meta = json.loads(plugin_json.read_text(encoding="utf-8"))
+
+            # All 16 documented keys (12 required + 4 optional) remain accepted.
+            valid_meta = {
+                **base_meta,
+                "minHubVersion": "1.3.4",
+                "dataVersion": 2,
+                "minDataVersion": 1,
+                "autoUpdate": False,
+                "suppressUpdate": True,
+            }
+            plugin_json.write_text(json.dumps(valid_meta), encoding="utf-8")
+            ok_check = subprocess.run([*cli, "check", "."], cwd=project, capture_output=True, text=True)
+            self.assertEqual(ok_check.returncode, 0, ok_check.stderr)
+            ok_pack = subprocess.run([*cli, "pack", ".", "--unsigned", "--out", "out-ok"],
+                                     cwd=project, capture_output=True, text=True)
+            self.assertEqual(ok_pack.returncode, 0, ok_pack.stderr)
+
+            # Unknown keys and casing/spelling typos are rejected by check and pack.
+            bad_key_cases = [
+                {"autoupdate": False},
+                {"suppress_update": True},
+                {"data_version": 2},
+                {"minDataVersoin": 1},
+                {"$schema": "https://example.com/plugin.schema.json", "extraKey": True},
+            ]
+            for idx, extra in enumerate(bad_key_cases):
+                with self.subTest(extra=extra):
+                    plugin_json.write_text(json.dumps({**base_meta, **extra}), encoding="utf-8")
+                    for args in (["check", "."], ["pack", ".", "--unsigned", "--out", f"out-key-{idx}"]):
+                        result = subprocess.run([*cli, *args], cwd=project, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn("xmhub-plugin: Unsupported plugin.json keys:", result.stderr)
+                        for key in sorted(extra):
+                            self.assertIn(key, result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+
+            # Non-object JSON roots fail cleanly with exit code 1 instead of TypeError.
+            for idx, raw_json in enumerate(("[]", "null", '"text"', "123")):
+                with self.subTest(raw_json=raw_json):
+                    plugin_json.write_text(raw_json, encoding="utf-8")
+                    for args in (["check", "."], ["pack", ".", "--unsigned", "--out", f"out-root-{idx}"]):
+                        result = subprocess.run([*cli, *args], cwd=project, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn("xmhub-plugin: plugin.json must be a JSON object", result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+
     def test_runtime_logs_auth_rejection_and_wsgi_errors_to_stderr_without_hub_files(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
