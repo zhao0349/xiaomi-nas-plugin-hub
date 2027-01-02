@@ -224,6 +224,134 @@ class CiClassifyScopeTest(unittest.TestCase):
             },
         )
 
+    def test_shared_plugin_runtime_and_registered_families_trigger_ci_scopes(self) -> None:
+        from scripts.check_refactor_gate import PLUGIN_FAMILY_MEMBERS
+
+        runtime_paths = (
+            "shared/plugin_runtime/__init__.py",
+            "shared/plugin_runtime/atomic_io.py",
+            "shared/plugin_runtime/transport/http.py",
+        )
+        for path in runtime_paths:
+            with self.subTest(runtime_path=path):
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                self.assertTrue(needs_windows(path), f"Expected {path} to trigger Windows CI")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+        runtime_scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/453/merge",
+            docs_only=False,
+            paths=("shared/plugin_runtime/atomic_io.py",),
+        )
+        self.assertEqual(
+            runtime_scope,
+            {
+                "windows_needed": True,
+                "ui_smoke_needed": True,
+                "frontend_needed": False,
+                "force_full": False,
+            },
+        )
+
+        self.assertEqual(
+            set(PLUGIN_FAMILY_MEMBERS),
+            {"cloudsync", "downloader", "xiaomi_account"},
+        )
+        for family in sorted(PLUGIN_FAMILY_MEMBERS):
+            for path in (
+                f"shared/plugin_families/{family}/__init__.py",
+                f"shared/plugin_families/{family}/engine.py",
+                f"shared/plugin_families/{family}/sub/helper.py",
+            ):
+                with self.subTest(family_path=path):
+                    self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                    self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+                    self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+            family_scope = classify_validation_scope(
+                event_name="pull_request",
+                ref_name="refs/pull/453/merge",
+                docs_only=False,
+                paths=(f"shared/plugin_families/{family}/engine.py",),
+            )
+            self.assertEqual(
+                family_scope,
+                {
+                    "windows_needed": False,
+                    "ui_smoke_needed": True,
+                    "frontend_needed": False,
+                    "force_full": False,
+                },
+            )
+
+        # Unregistered or lookalike shared paths must not spuriously trigger.
+        for path in (
+            "shared/plugin_families/unknown/engine.py",
+            "shared/plugin_families/__init__.py",
+            "shared/plugin_runtime_extra/util.py",
+            "shared/README.md",
+        ):
+            with self.subTest(unregistered_shared=path):
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+                self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+        # Verify CLI subprocess outputs for both Linux and Windows classifiers.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            github_output = tmp_dir / "github_output.txt"
+            env = {
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "REF_NAME": "refs/pull/453/merge",
+                "DOCS_ONLY": "false",
+                "RUNNER_TEMP": str(tmp_dir),
+                "GITHUB_OUTPUT": str(github_output),
+            }
+
+            (tmp_dir / "non-doc-paths").write_bytes(b"shared/plugin_runtime/atomic_io.py\0")
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            win_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(win_outputs, {"windows_needed": "true", "force_full": "false"})
+
+            (tmp_dir / "non-doc-paths").write_bytes(b"shared/plugin_families/cloudsync/engine.py\0")
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            linux_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                linux_outputs,
+                {
+                    "windows_needed": "false",
+                    "ui_smoke_needed": "true",
+                    "frontend_needed": "false",
+                    "force_full": "false",
+                },
+            )
+
     def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
         should_trigger = (
             "companion/pcbackup/app.py",
