@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import socket
 import socketserver
 import stat
@@ -16,19 +18,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
+from urllib.parse import unquote
 
 from .notification_format import (
-    ACTIVE_NOTIFICATION_STATUSES,
-    STATELESS_NOTIFICATION_STATUSES,
-    TERMINAL_NOTIFICATION_STATUSES,
-    VALID_NOTIFICATION_STATUSES,
-    _ID_RE,
-    _OWNER_ID_RE,
-    NotificationValidationError,
-    _parse_notification_fields,
-    _record_sort_key,
-    _require_clean_str,
+    DEFAULT_HUB_OWNER_LABEL,
     build_notification_public_view,
+    format_default_owner_label,
+    format_hub_operation_display_text,
+    notification_sort_key,
 )
 from .security import (
     atomic_write_private_bytes,
@@ -69,11 +66,26 @@ _INTERNAL_ALLOWED_REMOVE_KEYS = frozenset({"id", "ownerPluginId"})
 _INTERNAL_MAX_UPSERT_BYTES = 8192
 _INTERNAL_MAX_CONTROL_BYTES = 2048
 
-_INSTALL_STAGE_TEXT = {
-    "queued": "正在准备",
-    "downloading": "正在下载",
-    "installing": "正在安装",
-}
+ACTIVE_NOTIFICATION_STATUSES = frozenset({"queued", "running"})
+TERMINAL_NOTIFICATION_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
+STATELESS_NOTIFICATION_STATUSES = frozenset({"notice"})
+VALID_NOTIFICATION_STATUSES = (
+    ACTIVE_NOTIFICATION_STATUSES
+    | TERMINAL_NOTIFICATION_STATUSES
+    | STATELESS_NOTIFICATION_STATUSES
+)
+VALID_PROGRESS_MODES = frozenset({"determinate", "indeterminate"})
+ACTIVE_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
+RECOVERY_ACTION_KINDS = frozenset({"hub_open_update_center"})
+VALID_ACTION_KINDS = ACTIVE_ACTION_KINDS | RECOVERY_ACTION_KINDS
+
+_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
+_OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
+_CONTROL_OR_UNSAFE_RE = re.compile(r'[\x00-\x1f\x7f\\<>"]')
+
+
+class NotificationValidationError(ValueError):
+    """Raised when incoming notification payload fails schema or safety checks."""
 
 
 class NotificationActiveError(Exception):
@@ -81,6 +93,197 @@ class NotificationActiveError(Exception):
 
 
 OwnerLivenessProbe = Callable[[str, bool], tuple[bool, bool | None]]
+
+
+def _require_clean_str(
+    value: Any,
+    field: str,
+    *,
+    required: bool = False,
+    max_len: int = 256,
+    default: str = "",
+) -> str:
+    if value is None:
+        if required:
+            raise NotificationValidationError(f"缺少字段 {field}")
+        return default
+    if not isinstance(value, str):
+        raise NotificationValidationError(f"字段 {field} 必须为字符串")
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise NotificationValidationError(f"字段 {field} 不能为空")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def _validate_safe_same_origin_href(raw_href: Any) -> str:
+    if not isinstance(raw_href, str):
+        raise NotificationValidationError("linkAction.href 必须为字符串")
+    href = raw_href.strip()
+    if not href or len(href) > 512:
+        raise NotificationValidationError("linkAction.href 长度无效")
+    if _CONTROL_OR_UNSAFE_RE.search(href):
+        raise NotificationValidationError("linkAction.href 包含非法字符")
+    if not href.startswith("/") or href.startswith("//"):
+        raise NotificationValidationError("linkAction.href 必须为同源绝对路径")
+    path_part = href.split("?", 1)[0].split("#", 1)[0]
+    try:
+        decoded_path = unquote(path_part)
+    except Exception as exc:
+        raise NotificationValidationError("linkAction.href 编码无效") from exc
+    if "\\" in decoded_path or ".." in path_part.split("/") or ".." in decoded_path.split("/"):
+        raise NotificationValidationError("linkAction.href 不允许包含路径穿越片段")
+    return href
+
+
+def _validate_link_action(raw: Any) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise NotificationValidationError("linkAction 必须为对象")
+    allowed = {"label", "href", "download"}
+    extra = set(raw.keys()) - allowed
+    if extra:
+        raise NotificationValidationError(f"linkAction 包含未授权字段: {', '.join(sorted(extra))}")
+    label = _require_clean_str(raw.get("label"), "linkAction.label", required=True, max_len=48)
+    href = _validate_safe_same_origin_href(raw.get("href"))
+    out: dict[str, str] = {"label": label, "href": href}
+    if "download" in raw and raw["download"] is not None:
+        dl = _require_clean_str(raw.get("download"), "linkAction.download", required=False, max_len=128)
+        if dl:
+            if "/" in dl or "\\" in dl or _CONTROL_OR_UNSAFE_RE.search(dl):
+                raise NotificationValidationError("linkAction.download 文件名无效")
+            out["download"] = dl
+    return out
+
+
+def _normalize_lease_ms(
+    raw_lease: Any,
+    *,
+    has_key: bool,
+    status: str,
+    allow_unleased: bool,
+) -> int | None:
+    if status not in ACTIVE_NOTIFICATION_STATUSES:
+        return None
+    if not has_key or raw_lease is None:
+        return None if allow_unleased else DEFAULT_LEASE_MS
+    if isinstance(raw_lease, bool) or not isinstance(raw_lease, (int, float)) or not math.isfinite(raw_lease):
+        raise NotificationValidationError("leaseMs 必须为有限数字")
+    return max(MIN_LEASE_MS, min(MAX_LEASE_MS, int(raw_lease)))
+
+
+def _parse_notification_fields(
+    raw: dict[str, Any],
+    *,
+    allow_unleased: bool | None = None,
+    strict_progress: bool = True,
+) -> dict[str, Any]:
+    nid = _require_clean_str(raw.get("id"), "id", required=True, max_len=96)
+    if not _ID_RE.fullmatch(nid):
+        raise NotificationValidationError("id 格式无效")
+    owner_id = _require_clean_str(raw.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
+    if not _OWNER_ID_RE.fullmatch(owner_id):
+        raise NotificationValidationError("ownerPluginId 格式无效")
+    default_owner_label = format_default_owner_label(owner_id)
+    owner_label = (
+        _require_clean_str(
+            raw.get("ownerLabel"),
+            "ownerLabel",
+            required=False,
+            max_len=64,
+            default=default_owner_label,
+        )
+        or default_owner_label
+    )
+    title = _require_clean_str(raw.get("title"), "title", required=True, max_len=160)
+    status = _require_clean_str(raw.get("status"), "status", required=True, max_len=32)
+    if status not in VALID_NOTIFICATION_STATUSES:
+        raise NotificationValidationError("status 无效")
+    stage = _require_clean_str(raw.get("stage"), "stage", required=False, max_len=120, default="")
+    detail = _require_clean_str(raw.get("detail"), "detail", required=False, max_len=320, default="")
+    error = _require_clean_str(raw.get("error"), "error", required=False, max_len=400, default="") or None
+
+    if status in STATELESS_NOTIFICATION_STATUSES:
+        progress_mode = "indeterminate"
+        pct_val = None
+    else:
+        pct_raw = raw.get("percent")
+        pct_val = None
+        if pct_raw is not None:
+            if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
+                if strict_progress:
+                    raise NotificationValidationError("percent 必须为有限数字")
+            else:
+                pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
+
+        raw_mode = raw.get("progressMode")
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
+                if strict_progress:
+                    raise NotificationValidationError("progressMode 无效")
+                progress_mode = "determinate" if pct_val is not None else "indeterminate"
+            else:
+                progress_mode = raw_mode
+        else:
+            progress_mode = "determinate" if pct_val is not None else "indeterminate"
+        if progress_mode == "determinate" and pct_val is None:
+            progress_mode = "indeterminate"
+        elif progress_mode == "indeterminate":
+            pct_val = None
+
+    action_kind: str | None = None
+    action_target: str | None = None
+    action_kind_raw = raw.get("actionKind")
+    if action_kind_raw is not None:
+        ak = _require_clean_str(action_kind_raw, "actionKind", required=True, max_len=48)
+        if ak not in VALID_ACTION_KINDS:
+            raise NotificationValidationError("actionKind 不受支持")
+        at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
+        if not _ID_RE.fullmatch(at):
+            raise NotificationValidationError("actionTarget 格式无效")
+        if (ak in ACTIVE_ACTION_KINDS and status in ACTIVE_NOTIFICATION_STATUSES) or (
+            ak in RECOVERY_ACTION_KINDS and status in ("failed", "interrupted")
+        ):
+            action_kind = ak
+            action_target = at
+
+    link_action = _validate_link_action(raw.get("linkAction"))
+
+    test_id: str | None = None
+    test_id_raw = raw.get("testId")
+    if test_id_raw is not None:
+        tid = _require_clean_str(test_id_raw, "testId", required=False, max_len=96)
+        if tid:
+            if not _ID_RE.fullmatch(tid):
+                raise NotificationValidationError("testId 格式无效")
+            test_id = tid
+
+    effective_allow_unleased = (owner_id == "hub") if allow_unleased is None else allow_unleased
+    lease_ms = _normalize_lease_ms(
+        raw.get("leaseMs"),
+        has_key="leaseMs" in raw,
+        status=status,
+        allow_unleased=effective_allow_unleased,
+    )
+    return {
+        "id": nid,
+        "ownerPluginId": owner_id,
+        "ownerLabel": owner_label,
+        "title": title,
+        "status": status,
+        "stage": stage,
+        "progressMode": progress_mode,
+        "percent": pct_val,
+        "detail": detail,
+        "error": error,
+        "actionKind": action_kind,
+        "actionTarget": action_target,
+        "linkAction": link_action,
+        "testId": test_id,
+        "leaseMs": lease_ms,
+    }
 
 
 class NotificationCenter:
@@ -159,14 +362,7 @@ class NotificationCenter:
             self._persist_locked()
 
     def _coerce_stored_record(self, raw: dict[str, Any], *, now_ms: int) -> dict[str, Any]:
-        base = _parse_notification_fields(
-            raw,
-            allow_unleased=None,
-            strict_progress=False,
-            default_lease_ms=DEFAULT_LEASE_MS,
-            min_lease_ms=MIN_LEASE_MS,
-            max_lease_ms=MAX_LEASE_MS,
-        )
+        base = _parse_notification_fields(raw, allow_unleased=None, strict_progress=False)
         status = base["status"]
         created_ms = (
             int(raw["createdAtMs"])
@@ -265,9 +461,6 @@ class NotificationCenter:
             payload,
             allow_unleased=allow_unleased,
             strict_progress=True,
-            default_lease_ms=DEFAULT_LEASE_MS,
-            min_lease_ms=MIN_LEASE_MS,
-            max_lease_ms=MAX_LEASE_MS,
         )
         nid = base["id"]
         owner_id = base["ownerPluginId"]
@@ -331,7 +524,7 @@ class NotificationCenter:
         hub_payload = {
             **payload,
             "ownerPluginId": "hub",
-            "ownerLabel": str(payload.get("ownerLabel") or "插件中心"),
+            "ownerLabel": str(payload.get("ownerLabel") or DEFAULT_HUB_OWNER_LABEL),
             "leaseMs": None,
         }
         return self._upsert_internal(hub_payload, allow_unleased=True)
@@ -442,10 +635,14 @@ class NotificationCenter:
             status = "running"
         target = str(op_view.get("target") or "").strip()
         raw_stage = str(op_view.get("stage") or "")
-        raw_detail = str(op_view.get("detail") or "")
+        display = format_hub_operation_display_text(
+            kind=kind,
+            target=target,
+            title=op_view.get("title"),
+            raw_stage=raw_stage,
+            raw_detail=op_view.get("detail"),
+        )
         if kind == "plugin_install":
-            stage = _INSTALL_STAGE_TEXT.get(raw_stage, raw_stage)
-            detail = "" if raw_detail in _INSTALL_STAGE_TEXT else raw_detail
             action_kind = (
                 "hub_cancel_download"
                 if (status in ACTIVE_NOTIFICATION_STATUSES and raw_stage == "downloading")
@@ -453,8 +650,6 @@ class NotificationCenter:
             )
             action_target = op_id if action_kind else None
         else:
-            stage = raw_stage
-            detail = raw_detail
             action_kind = None
             action_target = None
 
@@ -472,17 +667,17 @@ class NotificationCenter:
         payload: dict[str, Any] = {
             "id": notif_id,
             "ownerPluginId": "hub",
-            "ownerLabel": "插件中心",
-            "title": str(op_view.get("title") or target or kind or "后台任务"),
+            "ownerLabel": display["ownerLabel"],
+            "title": display["title"],
             "status": status,
-            "stage": stage,
+            "stage": display["stage"],
             "progressMode": str(op_view.get("progressMode") or "indeterminate"),
             "percent": op_view.get("percent"),
-            "detail": detail,
+            "detail": display["detail"],
             "error": op_view.get("error"),
             "actionKind": action_kind,
             "actionTarget": action_target,
-            "testId": f"hub-operation-card-{target or kind}",
+            "testId": display["testId"],
             "leaseMs": None,
         }
         try:
@@ -562,7 +757,12 @@ class NotificationCenter:
                     if ref_ts > 0 and (now_ms - ref_ts) > self._terminal_retention_ms:
                         continue
                 visible.append(rec)
-            visible.sort(key=_record_sort_key)
+            visible.sort(
+                key=lambda rec: notification_sort_key(
+                    rec,
+                    active_statuses=ACTIVE_NOTIFICATION_STATUSES,
+                )
+            )
             return [build_notification_public_view(rec) for rec in visible]
 
     def start_gc_thread(self) -> None:

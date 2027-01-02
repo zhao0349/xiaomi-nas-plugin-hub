@@ -1,205 +1,82 @@
-"""Unit regression tests for the pure notification text/data-format module hub/notification_format.py."""
+"""Unit regression tests for pure notification display helpers in hub/notification_format.py."""
 
 from __future__ import annotations
 
 import ast
-import math
 import unittest
 from pathlib import Path
 
 from hub import notification_format, notifications
 from hub.notification_format import (
-    NotificationValidationError,
-    _normalize_lease_ms,
-    _parse_notification_fields,
-    _record_sort_key,
-    _require_clean_str,
-    _validate_link_action,
-    _validate_safe_same_origin_href,
+    DEFAULT_HUB_OWNER_LABEL,
+    DEFAULT_OPERATION_TITLE,
+    INSTALL_STAGE_TEXT,
     build_notification_public_view,
+    format_default_owner_label,
+    format_hub_operation_display_text,
+    notification_sort_key,
 )
 
 
-class NotificationFormatTests(unittest.TestCase):
-    def test_require_clean_str_trims_truncates_and_validates(self) -> None:
-        self.assertEqual(_require_clean_str(None, "title", default="fallback"), "fallback")
-        self.assertEqual(_require_clean_str("  hello  ", "title", required=True), "hello")
-        self.assertEqual(_require_clean_str("abcdef", "title", max_len=4), "abcd")
+class NotificationFormatDisplayTests(unittest.TestCase):
+    def test_format_default_owner_label_maps_hub_and_preserves_plugin_id(self) -> None:
+        self.assertEqual(format_default_owner_label("hub"), DEFAULT_HUB_OWNER_LABEL)
+        self.assertEqual(format_default_owner_label("nvr"), "nvr")
+        self.assertEqual(format_default_owner_label("dockerctl"), "dockerctl")
 
-        with self.assertRaises(NotificationValidationError):
-            _require_clean_str(None, "title", required=True)
-        with self.assertRaises(NotificationValidationError):
-            _require_clean_str("   ", "title", required=True)
-        with self.assertRaises(NotificationValidationError):
-            _require_clean_str(123, "title")
-
-    def test_validate_safe_same_origin_href_accepts_relative_and_rejects_unsafe(self) -> None:
-        self.assertEqual(
-            _validate_safe_same_origin_href("  /apps/nvr/media/1/file?download=1#top "),
-            "/apps/nvr/media/1/file?download=1#top",
-        )
-        for bad in (
-            123,
-            "",
-            "   ",
-            "/" + "a" * 512,
-            "https://example.com/a",
-            "//example.com/a",
-            "/apps/../etc/passwd",
-            "/apps/%2e%2e/etc/passwd",
-            "/apps/foo%5cbar",
-            "/apps/foo\nbar",
-            '/apps/foo"bar',
-            "/apps/<script>",
-        ):
-            with self.subTest(bad=bad), self.assertRaises(NotificationValidationError):
-                _validate_safe_same_origin_href(bad)
-
-    def test_validate_link_action_enforces_schema_and_download_filename(self) -> None:
-        self.assertIsNone(_validate_link_action(None))
-        self.assertEqual(
-            _validate_link_action({"label": "下载", "href": "/api/export/1", "download": "report.json"}),
-            {"label": "下载", "href": "/api/export/1", "download": "report.json"},
+    def test_format_hub_operation_display_text_for_install_and_generic_ops(self) -> None:
+        install_display = format_hub_operation_display_text(
+            kind="plugin_install",
+            target="nvr",
+            title="安装 NVR",
+            raw_stage="downloading",
+            raw_detail="downloading",
         )
         self.assertEqual(
-            _validate_link_action({"label": "查看", "href": "/api/export/1", "download": "   "}),
-            {"label": "查看", "href": "/api/export/1"},
-        )
-        for bad in (
-            "not-a-dict",
-            {"label": "下载", "href": "/ok", "extra": "nope"},
-            {"label": "下载", "href": "/ok", "download": "a/b.txt"},
-            {"label": "下载", "href": "/ok", "download": "a\\b.txt"},
-            {"label": "下载", "href": "/ok", "download": "bad\x00name"},
-        ):
-            with self.subTest(bad=bad), self.assertRaises(NotificationValidationError):
-                _validate_link_action(bad)
-
-    def test_normalize_lease_ms_clamps_active_and_clears_inactive(self) -> None:
-        self.assertIsNone(
-            _normalize_lease_ms(30_000, has_key=True, status="succeeded", allow_unleased=False)
-        )
-        self.assertIsNone(
-            _normalize_lease_ms(None, has_key=False, status="running", allow_unleased=True)
-        )
-        self.assertEqual(
-            _normalize_lease_ms(None, has_key=False, status="running", allow_unleased=False),
-            90_000,
-        )
-        self.assertEqual(
-            _normalize_lease_ms(1_000, has_key=True, status="queued", allow_unleased=False),
-            15_000,
-        )
-        self.assertEqual(
-            _normalize_lease_ms(9_999_999, has_key=True, status="running", allow_unleased=False),
-            600_000,
-        )
-        for bad in (True, "30000", math.nan, math.inf):
-            with self.subTest(bad=bad), self.assertRaises(NotificationValidationError):
-                _normalize_lease_ms(bad, has_key=True, status="running", allow_unleased=False)
-
-    def test_parse_notification_fields_progress_actions_and_stateless_notice(self) -> None:
-        parsed_active = _parse_notification_fields(
+            install_display,
             {
-                "id": "hub:dl:1",
-                "ownerPluginId": "hub",
-                "title": "下载固件",
-                "status": "running",
-                "percent": 150.25,
-                "actionKind": "hub_cancel_download",
-                "actionTarget": "dl-1",
-                "testId": "smoke:1",
-            }
-        )
-        self.assertEqual(parsed_active["ownerLabel"], "插件中心")
-        self.assertEqual(parsed_active["progressMode"], "determinate")
-        self.assertEqual(parsed_active["percent"], 100.0)
-        self.assertEqual(parsed_active["actionKind"], "hub_cancel_download")
-        self.assertEqual(parsed_active["actionTarget"], "dl-1")
-        self.assertEqual(parsed_active["testId"], "smoke:1")
-        self.assertIsNone(parsed_active["leaseMs"])
-
-        # Notice status forces indeterminate mode with no percent or lease.
-        parsed_notice = _parse_notification_fields(
-            {
-                "id": "nvr:notice:1",
-                "ownerPluginId": "nvr",
-                "title": "录像提醒",
-                "status": "notice",
-                "progressMode": "determinate",
-                "percent": 50,
-                "leaseMs": 30_000,
-            }
-        )
-        self.assertEqual(parsed_notice["ownerLabel"], "nvr")
-        self.assertEqual(parsed_notice["progressMode"], "indeterminate")
-        self.assertIsNone(parsed_notice["percent"])
-        self.assertIsNone(parsed_notice["leaseMs"])
-
-        # Recovery action kept on failed/interrupted, stripped on active/succeeded.
-        failed = _parse_notification_fields(
-            {
-                "id": "hub:upd:1",
-                "ownerPluginId": "hub",
-                "title": "更新失败",
-                "status": "failed",
-                "actionKind": "hub_open_update_center",
-                "actionTarget": "upd-1",
-            }
-        )
-        self.assertEqual(failed["actionKind"], "hub_open_update_center")
-
-        succeeded = _parse_notification_fields(
-            {
-                "id": "hub:upd:1",
-                "ownerPluginId": "hub",
-                "title": "更新完成",
-                "status": "succeeded",
-                "actionKind": "hub_open_update_center",
-                "actionTarget": "upd-1",
-            }
-        )
-        self.assertIsNone(succeeded["actionKind"])
-        self.assertIsNone(succeeded["actionTarget"])
-
-        # Non-strict reload tolerates malformed percent/progressMode; strict mode rejects.
-        relaxed = _parse_notification_fields(
-            {
-                "id": "nvr:job:2",
-                "ownerPluginId": "nvr",
-                "title": "历史任务",
-                "status": "running",
-                "percent": "bad",
-                "progressMode": "bogus",
+                "ownerLabel": DEFAULT_HUB_OWNER_LABEL,
+                "title": "安装 NVR",
+                "stage": INSTALL_STAGE_TEXT["downloading"],
+                "detail": "",
+                "testId": "hub-operation-card-nvr",
             },
-            strict_progress=False,
         )
-        self.assertEqual(relaxed["progressMode"], "indeterminate")
-        self.assertIsNone(relaxed["percent"])
 
-        with self.assertRaises(NotificationValidationError):
-            _parse_notification_fields(
-                {
-                    "id": "nvr:job:2",
-                    "ownerPluginId": "nvr",
-                    "title": "任务",
-                    "status": "running",
-                    "percent": "bad",
-                },
-                strict_progress=True,
-            )
+        install_with_detail = format_hub_operation_display_text(
+            kind="plugin_install",
+            target="nvr",
+            title="",
+            raw_stage="installing",
+            raw_detail="解压插件包中",
+        )
+        self.assertEqual(install_with_detail["title"], "nvr")
+        self.assertEqual(install_with_detail["stage"], INSTALL_STAGE_TEXT["installing"])
+        self.assertEqual(install_with_detail["detail"], "解压插件包中")
 
-    def test_build_notification_public_view_deep_copies_link_action_and_sort_key_orders_active_first(self) -> None:
+        generic_fallback = format_hub_operation_display_text(
+            kind="",
+            target="",
+            title=None,
+            raw_stage="queued",
+            raw_detail="queued",
+        )
+        self.assertEqual(generic_fallback["title"], DEFAULT_OPERATION_TITLE)
+        self.assertEqual(generic_fallback["stage"], "queued")
+        self.assertEqual(generic_fallback["detail"], "queued")
+        self.assertEqual(generic_fallback["testId"], "hub-operation-card-")
+
+    def test_build_notification_public_view_coerces_defaults_and_deep_copies_link_action(self) -> None:
         src = {
             "id": "nvr:export:1",
             "ownerPluginId": "nvr",
             "ownerLabel": "摄像头录像",
             "title": "导出完成",
             "status": "succeeded",
-            "stage": "done",
-            "progressMode": "determinate",
+            "stage": None,
+            "progressMode": None,
             "percent": 100.0,
-            "detail": "",
+            "detail": None,
             "error": None,
             "actionKind": None,
             "actionTarget": None,
@@ -209,21 +86,42 @@ class NotificationFormatTests(unittest.TestCase):
             "createdAtMs": 1000,
             "updatedAtMs": 2000,
             "finishedAtMs": 2000,
+            "dismissed": False,
+            "lastHeartbeatAtMs": 2000,
         }
         view = build_notification_public_view(src)
+        self.assertEqual(view["stage"], "")
+        self.assertEqual(view["progressMode"], "indeterminate")
+        self.assertEqual(view["detail"], "")
+        self.assertNotIn("dismissed", view)
+        self.assertNotIn("lastHeartbeatAtMs", view)
+
         view["linkAction"]["label"] = "mutated"
         self.assertEqual(src["linkAction"]["label"], "下载")
 
+        no_link = build_notification_public_view({**src, "linkAction": None})
+        self.assertIsNone(no_link["linkAction"])
+
+    def test_notification_sort_key_orders_active_first_then_newest(self) -> None:
         records = [
             {"id": "done-new", "status": "succeeded", "updatedAtMs": 5000, "createdAtMs": 4000},
             {"id": "active-old", "status": "running", "updatedAtMs": 1000, "createdAtMs": 900},
             {"id": "active-new", "status": "queued", "updatedAtMs": 2000, "createdAtMs": 1500},
             {"id": "notice-old", "status": "notice", "updatedAtMs": 5000, "createdAtMs": 3000},
         ]
-        ordered_ids = [r["id"] for r in sorted(records, key=_record_sort_key)]
+        ordered_ids = [r["id"] for r in sorted(records, key=notification_sort_key)]
         self.assertEqual(ordered_ids, ["active-new", "active-old", "done-new", "notice-old"])
 
-    def test_notification_format_is_stdlib_only_and_notifications_has_no_unused_reexports(self) -> None:
+        custom_ordered = [
+            r["id"]
+            for r in sorted(
+                records,
+                key=lambda rec: notification_sort_key(rec, active_statuses={"notice"}),
+            )
+        ]
+        self.assertEqual(custom_ordered[0], "notice-old")
+
+    def test_display_boundary_is_stdlib_only_and_keeps_non_display_in_notifications(self) -> None:
         mod_path = Path(notification_format.__file__)
         tree = ast.parse(mod_path.read_text(encoding="utf-8"))
         imported_modules: set[str] = set()
@@ -235,22 +133,26 @@ class NotificationFormatTests(unittest.TestCase):
                 self.assertEqual(node.level, 0, "hub/notification_format.py must not have relative imports")
                 if node.module:
                     imported_modules.add(node.module.split(".")[0])
-        self.assertEqual(imported_modules, {"__future__", "copy", "math", "re", "typing", "urllib"})
+        self.assertEqual(imported_modules, {"__future__", "collections", "copy", "typing"})
 
-        # Helpers and constants unused by hub/notifications.py must not be forwarded as a compat layer.
-        for internal_only in (
+        # Non-display validation/security/lease duties must remain in hub/notifications.py, not here.
+        for non_display in (
+            "NotificationValidationError",
+            "_require_clean_str",
             "_validate_safe_same_origin_href",
             "_validate_link_action",
             "_normalize_lease_ms",
-            "VALID_PROGRESS_MODES",
-            "ACTIVE_ACTION_KINDS",
-            "RECOVERY_ACTION_KINDS",
-            "VALID_ACTION_KINDS",
-            "_CONTROL_OR_UNSAFE_RE",
+            "_parse_notification_fields",
+            "ACTIVE_NOTIFICATION_STATUSES",
+            "VALID_NOTIFICATION_STATUSES",
         ):
             self.assertFalse(
-                hasattr(notifications, internal_only),
-                f"hub.notifications should not re-export {internal_only}",
+                hasattr(notification_format, non_display),
+                f"hub.notification_format should not own non-display symbol {non_display}",
+            )
+            self.assertTrue(
+                hasattr(notifications, non_display),
+                f"hub.notifications should retain non-display symbol {non_display}",
             )
 
 
