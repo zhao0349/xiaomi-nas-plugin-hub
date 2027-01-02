@@ -13,8 +13,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,15 +22,14 @@ from hub.distribution import PluginDistribution, RAW_CATALOG
 from hub.installer import HubInstaller
 from hub.mirror_transport import (
     CNB_RAW_CATALOG,
-    CNB_REPOSITORY_URL,
     apply_github_mirror_prefix,
     cnb_release_asset_url,
 )
 from hub import log_utils
-from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
 from hub.updater import _asset_url
-from tests._helpers import FakeClock, build_sample_catalog, full_catalog_fixture, json_request, start_test_server
+from tests._helpers import FakeClock, build_sample_catalog, full_catalog_fixture, json_request
+from tests.helpers.hub_core_fixtures import LocalReleaseServer, start_authenticated_hub_server
 
 
 class MarketInstallTest(unittest.TestCase):
@@ -40,59 +38,22 @@ class MarketInstallTest(unittest.TestCase):
         self.pkg = next(p for p in json.loads((catalog / "catalog.json").read_bytes())["packages"]
                         if p["id"] == "devicemanager")
         self.asset = (catalog / "bundles" / self.pkg["assetName"]).read_bytes()
-        self.stall = False
-        self.resume = threading.Event()
-        self.downloads = 0
         release_url = _asset_url(self.pkg["releaseTag"], self.pkg["assetName"])
-        urls = {f"{RAW_CATALOG}/{name}": (catalog / name).read_bytes()
-                for name in ("catalog.json", "catalog.json.sig", self.pkg["icon"])}
-        urls[release_url] = self.asset
-        self.urls = urls
-        fixture = self
-
-        class Release(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path[1:] not in urls:
-                    self.send_error(404)
-                    return
-                payload = urls[self.path[1:]]
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                if self.path[1:] == release_url:
-                    fixture.downloads += 1
-                    if fixture.stall:
-                        self.wfile.write(payload[:1000])
-                        self.wfile.flush()
-                        fixture.resume.wait(8)
-                        return
-                self.wfile.write(payload)
-
-            def log_message(self, *_):
-                pass
-
-        source = ThreadingHTTPServer(("127.0.0.1", 0), Release)
-        start_test_server(source)
-        self.addCleanup(source.server_close)
-        self.addCleanup(source.shutdown)
-        self.addCleanup(self.resume.set)
-        transport = patch("hub.distribution._open_url", side_effect=lambda url: urllib.request.urlopen(
-            f"http://127.0.0.1:{source.server_port}/{url}", timeout=5))
-        transport.start()
-        self.addCleanup(transport.stop)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        self.installer = HubInstaller(root / "data/plugin/plugin-hub/catalog", key, "u10001", root, execute_system=False)
-        self.server = HubWebServer(("127.0.0.1", 0), self.installer, trusted_proxy=False)
-        self.server.lan_auth.reset_password("distribution-test-password")
-        start_test_server(self.server)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.base = f"http://127.0.0.1:{self.server.server_port}"
-        _, auth, _ = json_request(urllib.request.urlopen, self.base + "/api/auth/login",
-                                  {"userId": "u10001", "password": "distribution-test-password"})
-        self.headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+        self.urls = {f"{RAW_CATALOG}/{name}": (catalog / name).read_bytes()
+                     for name in ("catalog.json", "catalog.json.sig", self.pkg["icon"])}
+        self.urls[release_url] = self.asset
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.release = stack.enter_context(LocalReleaseServer(self.urls, release_url=release_url))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        installer = HubInstaller(root / "data/plugin/plugin-hub/catalog", key, "u10001", root, execute_system=False)
+        harness = stack.enter_context(
+            start_authenticated_hub_server(installer, password="distribution-test-password")
+        )
+        self.installer = harness.installer
+        self.server = harness.server
+        self.base = harness.base_url
+        self.headers = harness.headers
 
     def test_login_rejects_corrupt_revocation_state_and_busy_auth(self):
         from hub.security import SecurityBoundaryError
@@ -282,7 +243,7 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(next(p for p in self.settled_catalog()["packages"] if p["id"] == self.pkg["id"])["status"],
                          "not_installed")
         self.assertFalse(self.installer.catalog_dir.exists())
-        self.stall = True
+        self.release.stall = True
         status, pending = self.api("install", {"id": self.pkg["id"], "waitTimeoutSec": 0})
         self.assertEqual(status, 202)
         op_id = pending["operationId"]
@@ -292,13 +253,13 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(terminal["errorCode"], "INSTALL_CANCELLED")
         self.assertEqual(list(self.server.distribution.work.iterdir()), [])
         self.assertEqual(self.installer.installed(), {})
-        self.resume.set()
-        self.stall = False
+        self.release.resume.set()
+        self.release.stall = False
         for attempt in range(2):
             status, installed = self.api("install", {"id": self.pkg["id"]})
             self.assertEqual((status, installed["ok"]), (200, True), installed)
             self.assertEqual(self.installer.installed()[self.pkg["id"]], self.pkg["version"])
-            self.assertEqual(self.downloads, attempt + 2)
+            self.assertEqual(self.release.downloads, attempt + 2)
             self.assertEqual(self.api("uninstall", {"id": self.pkg["id"]})[0], 200)
             self.assertEqual(list(self.server.distribution.work.iterdir()), [])
             self.assertFalse((self.installer.catalog_dir / "bundles").exists())
@@ -344,7 +305,7 @@ class MarketInstallTest(unittest.TestCase):
             finally:
                 finish.set()
             self.wait_for(op["operationId"], lambda view: view["operationStatus"] == "succeeded")
-        self.assertEqual(self.downloads, 0)
+        self.assertEqual(self.release.downloads, 0)
         self.assertEqual(list(self.server.distribution.work.iterdir()), [])
         self.settled_catalog()
         _, detail = self.api("plugin/info?id=" + self.pkg["id"])
