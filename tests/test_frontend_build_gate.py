@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import unittest
@@ -639,7 +638,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         if _skip_frontend_build_gate():
             self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Chromium standalone CSS DOM regression")
         from scripts.check_picker_interactions import _terminate_process
-        from scripts.chromium_cdp import CDPClient, find_chromium_binary
+        from scripts.chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 
         standalone_css = (REPO_ROOT / "adapters" / "micloudbackup" / "ui" / "styles.css").read_bytes()
         self.assertNotIn(b".hg-plugin-card", standalone_css)
@@ -677,7 +676,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             stack.callback(server.server_close)
             stack.callback(server.shutdown)
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            prof = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="state-panel-css-")))
+            prof = stack.enter_context(chrome_profile_dir(prefix="state-panel-css-"))
             proc = subprocess.Popen(
                 [
                     find_chromium_binary(), "--headless=new", "--remote-debugging-port=0",

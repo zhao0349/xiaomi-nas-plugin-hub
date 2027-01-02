@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import shutil
 import socket
 import struct
+import tempfile
+import time
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,24 @@ def find_chromium_binary() -> str:
         if cand.is_file():
             return str(cand)
     raise RuntimeError("No Chromium/Chrome/Edge executable found on this machine")
+
+
+@contextmanager
+def chrome_profile_dir(parent: Path | None = None, *, prefix: str = "chrome-") -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+    try:
+        yield Path(directory.name)
+    finally:
+        # A Chrome helper can still write between scandir and rmdir after the
+        # browser process has been reaped. Retry only removal of this profile.
+        for delay in (0.05, 0.1, 0.2, None):
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY or delay is None:
+                    raise
+                time.sleep(delay)
 
 
 class CDPClient:

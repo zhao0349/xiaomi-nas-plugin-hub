@@ -2,12 +2,14 @@
 """Focused fake-process tests for standalone Chromium cleanup order in test_frontend_build_gate."""
 from __future__ import annotations
 
+import errno
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import scripts.chromium_cdp as chromium_cdp_mod
 import tests.test_frontend_build_gate as build_gate_mod
 
 
@@ -52,21 +54,41 @@ class _FakeOpener:
 
 
 class _RecordingTempDir:
-    def __init__(self, events: list[str], real_tempdir: type[tempfile.TemporaryDirectory[str]], **kwargs: object) -> None:
+    def __init__(
+        self,
+        events: list[str],
+        real_tempdir: type[tempfile.TemporaryDirectory[str]],
+        cleanup_outcomes: list[Exception | None] | None = None,
+        **kwargs: object,
+    ) -> None:
         self._events = events
         self._inner = real_tempdir(**kwargs)
+        self._cleanup_outcomes = list(cleanup_outcomes or ())
+        self.name = self._inner.name
+        self.path = Path(self._inner.name)
 
-    def __enter__(self) -> str:
-        return self._inner.__enter__()
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+    def cleanup(self) -> None:
         self._events.append("tempdir.cleanup")
-        self._inner.__exit__(exc_type, exc, tb)
+        if self._cleanup_outcomes:
+            outcome = self._cleanup_outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+        self._inner.cleanup()
+
+    def force_cleanup(self) -> None:
+        self._inner.cleanup()
 
 
 class FrontendBuildGateChromiumCleanupTest(unittest.TestCase):
-    def _run_with_fake_chrome(self, *, fail_on_navigate: bool = False) -> list[str]:
+    def _run_with_fake_chrome(
+        self,
+        *,
+        fail_on_navigate: bool = False,
+        cleanup_outcomes: list[Exception | None] | None = None,
+    ) -> tuple[list[str], list[float], Path]:
         events: list[str] = []
+        sleeps: list[float] = []
+        recorded_dirs: list[_RecordingTempDir] = []
         fake_proc = _FakeProc(
             events,
             wait_outcomes=[subprocess.TimeoutExpired(cmd="chrome", timeout=5.0), -9],
@@ -118,39 +140,133 @@ class FrontendBuildGateChromiumCleanupTest(unittest.TestCase):
                 events.append("cdp.close")
 
         real_tempdir = tempfile.TemporaryDirectory
+
+        def make_tempdir(**kw: object) -> _RecordingTempDir:
+            td = _RecordingTempDir(events, real_tempdir, cleanup_outcomes=cleanup_outcomes, **kw)
+            recorded_dirs.append(td)
+            return td
+
         case = build_gate_mod.FrontendBuildGateTest("test_standalone_state_panel_css_dom_regression")
-        with (
-            mock.patch.object(build_gate_mod, "_skip_frontend_build_gate", return_value=False),
-            mock.patch("scripts.chromium_cdp.find_chromium_binary", return_value="/usr/bin/fake-chrome"),
-            mock.patch("scripts.chromium_cdp.CDPClient", _FakeCDP),
-            mock.patch.object(build_gate_mod.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(build_gate_mod.urllib.request, "build_opener", return_value=_FakeOpener()),
-            mock.patch.object(
-                build_gate_mod.tempfile,
-                "TemporaryDirectory",
-                side_effect=lambda **kw: _RecordingTempDir(events, real_tempdir, **kw),
-            ),
-        ):
-            if fail_on_navigate:
-                with self.assertRaisesRegex(RuntimeError, "simulated navigate failure"):
+        try:
+            with (
+                mock.patch.object(build_gate_mod, "_skip_frontend_build_gate", return_value=False),
+                mock.patch("scripts.chromium_cdp.find_chromium_binary", return_value="/usr/bin/fake-chrome"),
+                mock.patch("scripts.chromium_cdp.CDPClient", _FakeCDP),
+                mock.patch.object(build_gate_mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(build_gate_mod.urllib.request, "build_opener", return_value=_FakeOpener()),
+                mock.patch.object(chromium_cdp_mod.tempfile, "TemporaryDirectory", side_effect=make_tempdir),
+                mock.patch.object(chromium_cdp_mod.time, "sleep", side_effect=sleeps.append),
+            ):
+                if fail_on_navigate:
+                    with self.assertRaisesRegex(RuntimeError, "simulated navigate failure"):
+                        case.test_standalone_state_panel_css_dom_regression()
+                else:
                     case.test_standalone_state_panel_css_dom_regression()
-            else:
-                case.test_standalone_state_panel_css_dom_regression()
-        return events
+        finally:
+            for td in recorded_dirs:
+                td.force_cleanup()
+        self.assertEqual(len(recorded_dirs), 1)
+        return events, sleeps, recorded_dirs[0].path
 
     def test_standalone_state_panel_cleanup_kills_and_reaps_before_tempdir_cleanup(self) -> None:
-        events = self._run_with_fake_chrome(fail_on_navigate=False)
+        events, sleeps, prof_path = self._run_with_fake_chrome(fail_on_navigate=False)
         self.assertEqual(
             events,
             ["cdp.close", "proc.terminate", "proc.wait(5.0)", "proc.kill", "proc.wait(5.0)", "tempdir.cleanup"],
         )
+        self.assertEqual(sleeps, [])
+        self.assertFalse(prof_path.exists())
 
     def test_standalone_state_panel_cleanup_kills_and_reaps_on_error(self) -> None:
-        events = self._run_with_fake_chrome(fail_on_navigate=True)
+        events, sleeps, prof_path = self._run_with_fake_chrome(fail_on_navigate=True)
         self.assertEqual(
             events,
             ["cdp.close", "proc.terminate", "proc.wait(5.0)", "proc.kill", "proc.wait(5.0)", "tempdir.cleanup"],
         )
+        self.assertEqual(sleeps, [])
+        self.assertFalse(prof_path.exists())
+
+    def test_standalone_state_panel_cleanup_retries_transient_enotempty_after_reap(self) -> None:
+        transient = OSError(errno.ENOTEMPTY, "Directory not empty", "Default")
+        events, sleeps, prof_path = self._run_with_fake_chrome(cleanup_outcomes=[transient, transient, None])
+        self.assertEqual(
+            events,
+            [
+                "cdp.close",
+                "proc.terminate",
+                "proc.wait(5.0)",
+                "proc.kill",
+                "proc.wait(5.0)",
+                "tempdir.cleanup",
+                "tempdir.cleanup",
+                "tempdir.cleanup",
+            ],
+        )
+        self.assertEqual(sleeps, [0.05, 0.1])
+        self.assertFalse(prof_path.exists())
+
+    def test_standalone_state_panel_cleanup_raises_persistent_enotempty(self) -> None:
+        persistent = OSError(errno.ENOTEMPTY, "Directory not empty", "Default")
+        with self.assertRaises(OSError) as caught:
+            self._run_with_fake_chrome(cleanup_outcomes=[persistent] * 4)
+        self.assertIs(caught.exception, persistent)
+
+        # Verify bounded retry count (4 attempts, 3 sleeps) directly on the shared helper.
+        events: list[str] = []
+        sleeps: list[float] = []
+        real_tempdir = tempfile.TemporaryDirectory
+        holder: list[_RecordingTempDir] = []
+
+        def make_tempdir(**kw: object) -> _RecordingTempDir:
+            td = _RecordingTempDir(events, real_tempdir, cleanup_outcomes=[persistent] * 4, **kw)
+            holder.append(td)
+            return td
+
+        try:
+            with (
+                mock.patch.object(chromium_cdp_mod.tempfile, "TemporaryDirectory", side_effect=make_tempdir),
+                mock.patch.object(chromium_cdp_mod.time, "sleep", side_effect=sleeps.append),
+                self.assertRaises(OSError) as direct_caught,
+            ):
+                with chromium_cdp_mod.chrome_profile_dir(prefix="state-panel-css-"):
+                    pass
+            self.assertIs(direct_caught.exception, persistent)
+            self.assertEqual(events, ["tempdir.cleanup"] * 4)
+            self.assertEqual(sleeps, [0.05, 0.1, 0.2])
+        finally:
+            for td in holder:
+                td.force_cleanup()
+
+    def test_standalone_state_panel_cleanup_does_not_retry_non_enotempty(self) -> None:
+        denied = OSError(errno.EACCES, "Permission denied", "Default")
+        events: list[str] = []
+        sleeps: list[float] = []
+        real_tempdir = tempfile.TemporaryDirectory
+        holder: list[_RecordingTempDir] = []
+
+        def make_tempdir(**kw: object) -> _RecordingTempDir:
+            td = _RecordingTempDir(events, real_tempdir, cleanup_outcomes=[denied, None], **kw)
+            holder.append(td)
+            return td
+
+        try:
+            with (
+                mock.patch.object(chromium_cdp_mod.tempfile, "TemporaryDirectory", side_effect=make_tempdir),
+                mock.patch.object(chromium_cdp_mod.time, "sleep", side_effect=sleeps.append),
+                self.assertRaises(OSError) as direct_caught,
+            ):
+                with chromium_cdp_mod.chrome_profile_dir(prefix="state-panel-css-"):
+                    pass
+            self.assertIs(direct_caught.exception, denied)
+            self.assertEqual(events, ["tempdir.cleanup"])
+            self.assertEqual(sleeps, [])
+        finally:
+            for td in holder:
+                td.force_cleanup()
+
+        with self.assertRaises(OSError) as caught:
+            self._run_with_fake_chrome(cleanup_outcomes=[denied])
+        self.assertIs(caught.exception, denied)
 
 
 if __name__ == "__main__":
