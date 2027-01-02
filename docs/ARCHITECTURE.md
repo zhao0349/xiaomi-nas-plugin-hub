@@ -30,7 +30,7 @@
 
 Hub 负责安装、认证、网关、诊断与生命周期管理。依赖门禁只允许插件及已登记业务族新增对三个 Hub 模块的引用，即日志工具 `hub/log_utils.py`、HTTP 资源交付工具 `hub/http_delivery.py` 和通知上报客户端 `hub/notification_reporter.py`。`http_delivery.py` 仍按原路径随 SDK 打包。其他历史依赖按组件和目标模块逐条保留，不能据此扩大使用范围。
 
-下表列出六个未登记的跨层模块及其现有职责。公共接口范围和实现归属均待维护者确认，现有调用、部署和安全边界保持不变。
+下表列出六个未登记的跨层模块及其现有职责。六个模块在 R1 确认暂留现有路径与历史使用范围，不登记为通用公共接口，也不扩大调用方。只有对应的 R2–R6 工作包确需调整时，才按其实际职责单独拆分并验收；现有调用、部署和安全边界保持不变。
 
 | 模块 | 宿主职责 | 插件侧用途与依赖 |
 | --- | --- | --- |
@@ -43,9 +43,10 @@ Hub 负责安装、认证、网关、诊断与生命周期管理。依赖门禁�
 
 打包时遵循以下边界，保持公开 SDK 和发行包结构不变。
 
-- **公共运行时原语（`shared/plugin_runtime/`）** 仅用于宿主与插件确需共用的窄接口，静态依赖限于自身和 Python 标准库。当前 `scripts/build_bootstrap.py` 的归档清单、`hub/native_entry.py` 的安装清单和 `hub/installer.py` 的恢复清单均未包含该目录。宿主首次引用前，须由维护者确认安装、升级、恢复和回退时如何同步部署并验证可导入性。
+- **公共运行时原语（`shared/plugin_runtime/`）** 仅用于宿主与插件确需共用的窄接口，静态依赖限于自身和 Python 标准库。当前尚无实际的宿主消费者，该目录也尚未纳入宿主部署清单。宿主首次实际引用前，必须先确定并完善宿主部署合同，独立验证安装、升级、恢复、回退与可导入性；未完成验收前，不得引入宿主消费者，也不得将该部署能力标记为已实现。
 - **业务族源码共享（`shared/plugin_families/<family>/`）** 仅服务已登记的三组业务族成员——`cloudsync`（`115sync`、`aliyundrivesync`）、`downloader`（`qbittorrent`、`motrix`）和 `xiaomi_account`（`micloudbackup`、`songloft`）。打包时由 `scripts/build_catalog.py` 显式随成员插件打入 `_vendor/`，因此运行期各插件依然完全自包含、彼此无依赖；`scripts/build_bootstrap.py` 会排除 `hub/services/` 和 `shared/plugin_families/`，确保业务族代码不会进入 Hub 引导包。
 - **插件后端唯一包名（`xmhub_<id>`）** 迁入 `adapters/<plugin>/runtime/` 的后端代码统一使用唯一、合法的 Python 包名 `xmhub_<id>`（插件 ID 中的连字符替换为下划线，例如 `115sync` 对应 `xmhub_115sync`），测试文件必须放在 `spec.runtime` 映射目录之外。发布校验 `scripts/verify_release.py` 会对所有包含入口文件的插件包（包括后续不再携带 `_vendor/` 的自包含包）执行 `python -I` 隔离导入冒烟检查。
+- **持久格式与回退兼容**：`115sync` 与 `aliyundrivesync` 保留现有数据版本与回退保护，不将任意降级视为已支持。R5 验收必须覆盖存在尚未压实增量日志的状态，验证实际支持版本之间的升级、回退与数据完整性；不能证明无损的回退不得列为已支持，继续适用既有回退保护。
 
 ## 4. 状态协调与重启恢复机制
 
