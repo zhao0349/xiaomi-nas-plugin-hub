@@ -366,6 +366,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       handle?.destroy();
       playerHandleRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on primitive camera/plan fields so metadata refreshes do not tear down the live stream.
   }, [
     viewMode,
     runtimeCtx,

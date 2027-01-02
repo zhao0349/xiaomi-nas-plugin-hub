@@ -360,9 +360,29 @@ test('ConfirmActionModal wraps error in named ScrollableRegion only when overflo
   };
   doc.createTextNode = (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: doc });
 
+  const prevActEnv = g.IS_REACT_ACT_ENVIRONMENT;
   g.window = win;
   g.document = doc;
   g.ResizeObserver = FakeResizeObserver;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const flushReactWork = async (work: () => void): Promise<void> => {
+    const reactAct = (React as { act?: (callback: () => void | Promise<void>) => Promise<void> }).act;
+    if (typeof reactAct === 'function') {
+      await reactAct(async () => {
+        work();
+      });
+      return;
+    }
+    flushSync(work);
+    // In NODE_ENV=production (used by test_frontend_build_gate.py), React omits act().
+    // Drain microtasks before queueing setImmediate so React 19's microtask-scheduled
+    // root work and passive effects execute ahead of our continuation.
+    for (let turn = 0; turn < 2; turn += 1) {
+      await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
 
   const container = createNode('div');
   body.appendChild(container);
@@ -372,7 +392,7 @@ test('ConfirmActionModal wraps error in named ScrollableRegion only when overflo
     root = createRoot(container as unknown as HTMLElement);
 
     // 1. Short error: single alert container, inner ScrollableRegion has no extra Tab stop or region role.
-    flushSync(() => {
+    await flushReactWork(() => {
       root?.render(
         React.createElement(ConfirmActionModal, {
           isOpen: true,
@@ -402,7 +422,7 @@ test('ConfirmActionModal wraps error in named ScrollableRegion only when overflo
     // 2. Long overflowing error: becomes keyboard-focusable named region ("错误详情") while preserving single alert.
     region.scrollHeight = 420;
     region.clientHeight = 140;
-    flushSync(() => {
+    await flushReactWork(() => {
       resizeCallback?.();
     });
     assert.equal(walk(body, (el) => el.getAttribute('role') === 'alert').length, 1);
@@ -413,7 +433,7 @@ test('ConfirmActionModal wraps error in named ScrollableRegion only when overflo
     // 3. Returns to short non-overflowing error: removes Tab stop and region attributes cleanly.
     region.scrollHeight = 44;
     region.clientHeight = 140;
-    flushSync(() => {
+    await flushReactWork(() => {
       root?.render(
         React.createElement(ConfirmActionModal, {
           isOpen: true,
@@ -427,18 +447,17 @@ test('ConfirmActionModal wraps error in named ScrollableRegion only when overflo
         }),
       );
     });
-    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(region.getAttribute('tabindex'), null);
     assert.equal(region.getAttribute('role'), null);
     assert.equal(region.getAttribute('aria-label'), null);
   } finally {
     if (root) {
-      flushSync(() => {
+      await flushReactWork(() => {
         root?.unmount();
       });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await new Promise<void>((resolve) => setImmediate(resolve));
     }
+    if (prevActEnv === undefined) delete g.IS_REACT_ACT_ENVIRONMENT;
+    else g.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
     if (prevWindow === undefined) delete g.window;
     else g.window = prevWindow;
     if (prevDocument === undefined) delete g.document;

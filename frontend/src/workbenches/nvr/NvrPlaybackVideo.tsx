@@ -73,6 +73,7 @@ export function NvrPlaybackVideo(props: Props) {
 
   useEffect(() => {
     syncPlayState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncPlayState reads latest.current and videoRef; effect is intentionally keyed on playing.
   }, [playing]);
 
   useEffect(() => {

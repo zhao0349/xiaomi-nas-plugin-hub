@@ -1236,6 +1236,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait(f'{select(limit)}.textContent.includes("100")')
         check_focus(limit)
         click_tab('小米云备份视图', '备份任务')
+        wait(f'!!{select(add)} && !{select(add)}.disabled')
         js(f'{select(add)}.click()')
         save = '[data-testid=mcb-task-save-btn]'
         wait(f'!!{select(save)} && !{select(save)}.disabled')
