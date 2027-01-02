@@ -1,4 +1,5 @@
 import type { FormEvent } from 'react';
+import { HyperGlassPasswordInput } from './HyperGlassPasswordInput';
 
 export type LanPasswordView = 'login' | 'reset' | 'setup';
 
@@ -30,7 +31,7 @@ export function LanPasswordPage({ view, busy, error, onSubmit, onCancel }: LanPa
             </div>
             <div>
               <label htmlFor="lan-password" className="hg-field-label">管理密码</label>
-              <input id="lan-password" name="password" type="password" required
+              <HyperGlassPasswordInput id="lan-password" name="password" required
                 className="hg-text-input" autoComplete="current-password" />
             </div>
           </>
@@ -38,12 +39,12 @@ export function LanPasswordPage({ view, busy, error, onSubmit, onCancel }: LanPa
           <>
             <div>
               <label htmlFor="new-lan-password" className="hg-field-label">新密码（至少 12 个字符）</label>
-              <input id="new-lan-password" name="newPassword" type="password" required minLength={12}
+              <HyperGlassPasswordInput id="new-lan-password" name="newPassword" required minLength={12}
                 className="hg-text-input" autoComplete="new-password" autoFocus />
             </div>
             <div>
               <label htmlFor="confirm-lan-password" className="hg-field-label">确认新密码</label>
-              <input id="confirm-lan-password" name="confirmPassword" type="password" required
+              <HyperGlassPasswordInput id="confirm-lan-password" name="confirmPassword" required
                 className="hg-text-input" autoComplete="new-password" />
             </div>
           </>
@@ -54,7 +55,7 @@ export function LanPasswordPage({ view, busy, error, onSubmit, onCancel }: LanPa
           {login ? (busy ? '正在登录…' : '登录') : (busy ? '正在保存…' : '保存新密码')}
         </button>
         {view === 'reset' && (
-          <button type="button" className="hg-btn hg-btn-glass hg-btn-full" onClick={onCancel} disabled={busy}>
+          <button type="button" id="cancelLanPasswordBtn" className="hg-btn hg-btn-glass hg-btn-full" onClick={onCancel} disabled={busy}>
             取消
           </button>
         )}

@@ -5,6 +5,7 @@ import {
   type OfficialAppItem,
 } from '../lib/pluginCardState';
 import { formatOfficialAppsMonitorAnnouncement } from '../lib/liveStatusAnnouncement';
+import { AnimatedPopover } from './AnimatedPopover';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './LiveStatusRegion';
 import { SrOnly } from './SrOnly';
@@ -186,60 +187,59 @@ const OfficialAppsMonitorContent: React.FC<OfficialAppsMonitorContentProps> = ({
               </button>
             </span>
 
-            {popoverOpen ? (
-              <div
-                id="officialAppsNormalPopover"
-                ref={popoverRef}
-                className="hg-official-popover"
-                style={{
-                  // Use the monitor bar as the containing block inside the Xiaomi desktop window.
-                  right: 0, left: 'auto', width: 320, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
-                }}
-                role="region"
-                aria-label="正常运行中的应用列表"
-                data-testid="official-apps-normal-popover"
-              >
-                {officialNormalApps.length > 0 ? (
-                  <>
-                    <div
-                      className="hg-official-popover-head"
-                      data-testid="official-apps-group-official"
-                    >
-                      <span>正常运行中的官方应用（{officialNormalApps.length}）</span>
-                    </div>
-                    <ul className="hg-official-popover-list">
-                      {officialNormalApps.map(renderNormalAppItem)}
-                    </ul>
-                  </>
-                ) : null}
+            <AnimatedPopover
+              isOpen={popoverOpen}
+              id="officialAppsNormalPopover"
+              popoverRef={popoverRef}
+              className="hg-official-popover"
+              style={{
+                // Use the monitor bar as the containing block inside the Xiaomi desktop window.
+                right: 0, left: 'auto', width: 320, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
+              }}
+              role="region"
+              ariaLabel="正常运行中的应用列表"
+              testId="official-apps-normal-popover"
+            >
+              {officialNormalApps.length > 0 ? (
+                <>
+                  <div
+                    className="hg-official-popover-head"
+                    data-testid="official-apps-group-official"
+                  >
+                    <span>正常运行中的官方应用（{officialNormalApps.length}）</span>
+                  </div>
+                  <ul className="hg-official-popover-list">
+                    {officialNormalApps.map(renderNormalAppItem)}
+                  </ul>
+                </>
+              ) : null}
 
-                {otherNormalApps.length > 0 ? (
-                  <>
-                    <div
-                      className={
-                        officialNormalApps.length > 0
-                          ? 'hg-official-popover-head hg-official-popover-subhead'
-                          : 'hg-official-popover-head'
-                      }
-                      data-testid="official-apps-group-other"
-                    >
-                      <span>正常运行中的其他应用（{otherNormalApps.length}）</span>
-                    </div>
-                    <ul className="hg-official-popover-list">
-                      {otherNormalApps.map(renderNormalAppItem)}
-                    </ul>
-                  </>
-                ) : null}
+              {otherNormalApps.length > 0 ? (
+                <>
+                  <div
+                    className={
+                      officialNormalApps.length > 0
+                        ? 'hg-official-popover-head hg-official-popover-subhead'
+                        : 'hg-official-popover-head'
+                    }
+                    data-testid="official-apps-group-other"
+                  >
+                    <span>正常运行中的其他应用（{otherNormalApps.length}）</span>
+                  </div>
+                  <ul className="hg-official-popover-list">
+                    {otherNormalApps.map(renderNormalAppItem)}
+                  </ul>
+                </>
+              ) : null}
 
-                <p className="hg-official-popover-note" data-testid="official-apps-scope-note">
-                  包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。
-                </p>
+              <p className="hg-official-popover-note" data-testid="official-apps-scope-note">
+                包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。
+              </p>
 
-                <div className="hg-official-popover-foot">
-                  只读监测 · 安装、启停与更新请前往小米官方应用市场或原安装渠道
-                </div>
+              <div className="hg-official-popover-foot">
+                只读监测 · 安装、启停与更新请前往小米官方应用市场或原安装渠道
               </div>
-            ) : null}
+            </AnimatedPopover>
           </div>
         ) : null}
       </div>

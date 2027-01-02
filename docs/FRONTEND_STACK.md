@@ -6,7 +6,7 @@
 
 | 分层 | 选定方案 | 设计目的 |
 | :--- | :--- | :--- |
-| **1. 视觉规范与图标底座** | 原生 CSS Custom Properties + 自绘双层 SVG | 定义浅色/深色主题（`Auto / Light / Dark`）、磨砂面板表面（`--surface-glass-1~3`、`--surface-recessed`）、圆角阶梯与动画缓动。底座与前端框架解耦，也用于 `Motrix` 等外部主题桥接（`xiaomi-theme.css`）。 |
+| **1. 视觉规范与图标底座** | 原生 CSS Custom Properties + 自绘双层 SVG | 定义浅色/深色主题（`Auto / Light / Dark`）、环境优先与同源共享字体栈（`--font-sans` 配合动态 `./fonts.css`，未内置字体文件，由 Hub 在联网时静默拉取原版 `MiSans` WOFF2 至持久目录复用）、正文实底卡片与浮层液态磨砂分层（`--surface-card` / `--surface-glass-1~3`、`--surface-recessed`）、圆角阶梯（`--radius-*`）与动画缓动。底座与前端框架解耦，也用于 `Motrix` 等外部主题桥接（`xiaomi-theme.css`）。 |
 | **2. 组件层与业务视图** | React + TypeScript + Vite | 所有自研界面共用同一套声明式组件体系，不同时维护原生命令式 JS 与 React 两套组件库；复杂异步与表单交互通过组件状态与 TS 联合类型严格约束。 |
 | **3. 构建与生产交付** | 按插件独立静态构建 + Python / Nginx 同源托管 | Node.js、npm 与 Vite 只留在开发机和 CI 构建阶段；每个插件输出自包含静态包（HTML / CSS / JS），确保单插件可独立升级回退，NAS 运行时不依赖 Node.js。 |
 
@@ -16,16 +16,17 @@
 1. **主题、导航与弹窗**：
    - `ThemeProvider` / `ThemeSwitch` + `<head>` 外置脚本 `theme-init.js`：控制 `自动跟随 / 浅色 / 深色`，通过同源 `localStorage` 键 `xiaomi_nas_ui_theme` 持久化并同步 `<meta name="theme-color">`。
    - `SegmentedControl`：行内分段控制器，用于列表筛选、趋势指标切换及备份方向等短选项。
-   - `ModalStack`：三段式模态弹窗与焦点栈管理，固定顶栏 `[✕]`、中部独立滚动、底栏唯一操作区；支持多层嵌套，`Tab` 焦点锁在顶层，按 `Esc` 或点遮罩一次只关闭顶层并把焦点送回原触发按钮。
+   - `ModalStack` / `AnimatedPopover`：`ModalStack` 负责三段式模态弹窗与焦点栈管理，固定顶栏 `[✕]`、中部独立滚动、底栏唯一操作区，支持多层嵌套、`Tab` 焦点锁在顶层，按 `Esc` 或点遮罩一次只关闭顶层并把焦点送回原触发按钮；`AnimatedPopover` 与 `usePopoverPresence` 统一负责顶栏菜单、通知中心、卡片操作菜单以及桌面端 `AdaptivePicker`、`TimePicker`、状态气泡、官方应用浮层和 `InlineConfirmPopover` 的锚点方向 `210ms` 弹性入场与 `150ms` 渐隐缩放退场，关闭期间立即释放语义角色与交互拦截。
    - `NotificationCenterProvider` / `NotificationBell` / `ToastBanner`：跨 Hub、设备管家与全部独立工作台共享的集中式通知中心与全局底部 Toast 组件，统一对接 Hub 后端 `/api/notifications` 完成列表展示、`BroadcastChannel` 跨标签页消除同步与会话绑定型下载/导出任务上报；NVR 失效录像清理、Docker 后台操作及受管下载引擎部署等服务端后台长任务则改由插件后端通过私有本机 Unix Socket 直推 Hub 并自行续租，前端不再代报或维持其心跳（进行中任务禁止清除，终态保留 24 小时并防复活持久化，`ToastBanner` 提供 5 秒自动消失与点击即关提示，且统一挂载在 `.hg-app-shell` 下、桌面有界滚动容器（`.hg-desktop-scrollport`）之外）。
    - 基础控件：带异步锁定与旋转指示的状态按钮（`Button`）、语义徽标（`Badge`）与双层纯矢量图标（`HyperGlassIcon`）。
 2. **监控与图表**：
    - `ProgressBar`：严格区分容量占用（A）、任务完成度（B，分离 `100% · 正在确认` 与 `已完成`）与 UPS 300s 复核倒计时（C）。
    - `InteractiveChart`：24 小时历史趋势交互图，桌面支持悬停读数，触屏支持横向滑动预览与松手锁定（保留 `touch-action: pan-y`），后台 2 秒轮询刷新时不冲掉用户当前选中的采样点。
 3. **跨端选择与目录浏览**：
-   - `MobilePickerSheet` 与 `WheelPicker`：共享的移动端底部抽屉壳与原生 `scroll-snap` 平滑滚轮原语，统一提供带高斯模糊的遮罩、无边框纯文字「取消 / 标题 / 确定」顶栏、完整入场与退场动画、背景滚动锁定以及防抖滚轮轨道；`AdaptivePicker`、`TimePicker` 与 NVR 数字滚轮均基于这套原语实现。
+   - `MobilePickerSheet` 与 `WheelPicker`：共享的移动端底部抽屉壳与原生 `scroll-snap` 平滑滚轮原语，统一提供带高斯模糊的遮罩、无边框纯文字「取消 / 标题 / 确定」顶栏、完整入场与退场动画、背景滚动锁定以及防抖滚轮轨道；其中统一的进退场存在态、可打断跟手拖拽与非线性背景模糊衰减逻辑抽离于 `bottomSheetDrag.ts`（`useOverlaySheetPresence` + `useBottomSheetDrag`），由 `MobilePickerSheet` 与 `HyperGlassModal` / `ModalStack` 共同复用（桌面居中弹窗 `180ms` 入 / `120ms` 出，移动端弹窗与选择器抽屉共用 `260ms` 底部滑入 / `200ms` 滑出），`AdaptivePicker`、`TimePicker` 与 NVR 数字滚轮均基于这套原语实现。
    - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端通过 `MobilePickerSheet` 渲染为平滑滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III）。它是唯一的下拉选择实现，业务代码不得直接使用原生 `<select>`。触发器通过 `--picker-trigger-surface`、`--picker-control-border` 与 `--picker-trigger-shadow` 与所在表面形成层级区分：玻璃面板或弹窗内退回凹槽底、细微描边且无阴影，内凹容器或画布上采用扁平抬升底、淡边框与单层轻短影（不叠加按钮式高光渐变或顶部内描边）；悬停时描边柔和提蓝，展开与键盘聚焦时切换为主题蓝。自定义选择器触发器（如 NVR 时区与滚轮入口）也统一复用 `.hg-picker-trigger`，不混用 `.hg-btn` 按钮样式，业务代码不应各自硬编码背景色。
-   - `HyperGlassNumberInput` / `HyperGlassTextarea` / `HyperGlassCheckbox` / `HyperGlassRadio`：分别替代原生数字框、多行文本框、普通复选框（拨动开关 `role="switch"` 除外）和单选框，提供单位后缀、`- / +` 步进钮、代码等宽显示及统一的聚焦与热区样式（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.3、§2.5）。`tests/test_frontend_build_gate.py` 会扫描 `frontend/src` 下的 `.tsx` 文件，拦截上述五类原生控件。
+   - `HyperGlassNumberInput` / `HyperGlassPasswordInput` / `HyperGlassTextarea` / `HyperGlassCheckbox` / `HyperGlassRadio` / `HyperGlassSwitch`：分别替代原生数字框、密码/密钥框、多行文本框、普通复选框、单选框和各页面零散手写的拨动开关，提供单位后缀、`- / +` 步进钮、尾置明暗文切换按钮、代码等宽显示、矢量描边复选动效、阻尼弹簧拖拽开关及统一的聚焦与热区样式（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.3、§2.5）。`tests/test_frontend_build_gate.py` 会扫描 `frontend/src` 下的 `.tsx` 文件，拦截数字、多行文本、单/复选及下拉原生控件写法。
+   - `PreferenceGroup` / `PreferenceRow`：统一的分组设置卡片与信息行原语（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.6），供自动更新配置、开发者模式、关于详情与各插件设置页复用，以小标题、分组圆角卡片和行间缩进分割线承载关联选项与只读详情。
    - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒，传入 `allowEndOfDay` 后支持结束时间 `24:00`（选到 24 时自动锁定分钟为 `00`）。桌面端保留分段键盘输入和时钟按钮，点击时钟按钮打开带下方「取消 / 确定」按钮的毛玻璃分列滚轮浮层；手机端则呈现整块可点按钮，点击后直接弹出统一底部多列滚轮，滑动并点击「确定」后写入新值。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
 4. **跨端智能下载**：

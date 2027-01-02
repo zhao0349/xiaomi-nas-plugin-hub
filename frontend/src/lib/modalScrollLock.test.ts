@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeScrollbarCompensation,
   createModalScrollLockManager,
+  hasStableScrollbarGutter,
   resolveScrollLockTarget,
   type ScrollLockTargetLike,
 } from './modalScrollLock.ts';
@@ -11,6 +12,10 @@ function createMockDom(options: {
   innerWidth: number;
   clientWidth: number;
   bodyPaddingRight?: string;
+  htmlScrollbarGutter?: string;
+  bodyScrollbarGutter?: string;
+  liveDom?: boolean;
+  lockedBodyClientWidth?: number;
 }) {
   const vars = new Map<string, string>();
   const docEl = {
@@ -25,12 +30,19 @@ function createMockDom(options: {
       getPropertyValue: (k: string) => vars.get(k) ?? '',
     },
   };
+  const bodyStyle = {
+    overflow: '',
+    paddingRight: options.bodyPaddingRight ?? '',
+  };
   const body: ScrollLockTargetLike = {
-    clientWidth: options.clientWidth,
-    style: {
-      overflow: '',
-      paddingRight: options.bodyPaddingRight ?? '',
+    get clientWidth() {
+      if (typeof options.lockedBodyClientWidth === 'number' && bodyStyle.overflow === 'hidden') {
+        return options.lockedBodyClientWidth;
+      }
+      return options.clientWidth;
     },
+    ...(options.liveDom ? { getBoundingClientRect: () => ({}) } : {}),
+    style: bodyStyle,
     ownerDocument: null,
   };
   body.ownerDocument = {
@@ -38,7 +50,15 @@ function createMockDom(options: {
     body,
     defaultView: {
       innerWidth: options.innerWidth,
-      getComputedStyle: () => ({ paddingRight: body.style.paddingRight || '0px' }),
+      getComputedStyle: (el: unknown) => {
+        if (el === docEl) {
+          return { paddingRight: '0px', scrollbarGutter: options.htmlScrollbarGutter ?? 'auto' };
+        }
+        return {
+          paddingRight: body.style.paddingRight || '0px',
+          scrollbarGutter: options.bodyScrollbarGutter ?? 'auto',
+        };
+      },
     },
   };
   return { body, vars };
@@ -130,4 +150,85 @@ test('resolveScrollLockTarget locates desktop scrollport for both nested content
     closest: () => null,
   } as unknown as HTMLElement;
   assert.equal(resolveScrollLockTarget(outsideDesktop), null);
+});
+
+test('modalScrollLock skips duplicate padding when scrollbar-gutter: stable holds layout width', () => {
+  assert.equal(hasStableScrollbarGutter('stable'), true);
+  assert.equal(hasStableScrollbarGutter('stable both-edges'), true);
+  assert.equal(hasStableScrollbarGutter('auto'), false);
+
+  const mgr = createModalScrollLockManager();
+  const { body, vars } = createMockDom({
+    innerWidth: 1440,
+    clientWidth: 1434,
+    htmlScrollbarGutter: 'stable',
+  });
+
+  const relBody = mgr.acquire(body);
+  assert.equal(body.style.overflow, 'hidden');
+  assert.equal(body.style.paddingRight, '');
+  assert.equal(vars.has('--hg-scrollbar-comp'), false);
+  relBody();
+  assert.equal(body.style.overflow, '');
+  assert.equal(body.style.paddingRight, '');
+
+  const stableContainer: ScrollLockTargetLike = {
+    clientWidth: 985,
+    offsetWidth: 1000,
+    style: {
+      overflow: '',
+      overflowY: 'auto',
+      paddingRight: '8px',
+    },
+    ownerDocument: {
+      documentElement: null,
+      body: null,
+      defaultView: {
+        innerWidth: 1440,
+        getComputedStyle: () => ({ paddingRight: '8px', scrollbarGutter: 'stable both-edges' }),
+      },
+    },
+  };
+
+  const relContainer = mgr.acquire(stableContainer);
+  assert.equal(stableContainer.style.overflowY, 'hidden');
+  assert.equal(stableContainer.style.paddingRight, '8px');
+  relContainer();
+  assert.equal(stableContainer.style.overflowY, 'auto');
+  assert.equal(stableContainer.style.paddingRight, '8px');
+});
+
+test('modalScrollLock measures live DOM clientWidth expansion accurately without false compensation', () => {
+  const mgr = createModalScrollLockManager();
+
+  // Live DOM whose clientWidth expands 1434 -> 1440 when overflow becomes hidden (no stable gutter)
+  const expanding = createMockDom({
+    innerWidth: 1440,
+    clientWidth: 1434,
+    bodyPaddingRight: '4px',
+    liveDom: true,
+    lockedBodyClientWidth: 1440,
+  });
+  const relExp = mgr.acquire(expanding.body);
+  assert.equal(expanding.body.style.overflow, 'hidden');
+  assert.equal(expanding.body.style.paddingRight, '10px');
+  assert.equal(expanding.vars.get('--hg-scrollbar-comp'), '6px');
+  relExp();
+  assert.equal(expanding.body.style.overflow, '');
+  assert.equal(expanding.body.style.paddingRight, '4px');
+  assert.equal(expanding.vars.has('--hg-scrollbar-comp'), false);
+
+  // Live DOM whose clientWidth stays 1434 -> 1434 when overflow becomes hidden (zero expansion -> zero compensation)
+  const steady = createMockDom({
+    innerWidth: 1440,
+    clientWidth: 1434,
+    liveDom: true,
+    lockedBodyClientWidth: 1434,
+  });
+  const relSteady = mgr.acquire(steady.body);
+  assert.equal(steady.body.style.overflow, 'hidden');
+  assert.equal(steady.body.style.paddingRight, '');
+  assert.equal(steady.vars.has('--hg-scrollbar-comp'), false);
+  relSteady();
+  assert.equal(steady.body.style.overflow, '');
 });

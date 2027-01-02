@@ -1,9 +1,12 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsMobileSheet, useOverlaySheetPresence } from '../lib/bottomSheetDrag';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { resolvePickerPortalTarget } from './MobilePickerSheet';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
+
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface HyperGlassModalProps {
   isOpen: boolean;
@@ -71,6 +74,29 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   const reactTitleId = useId();
   const titleId = `${modalId}-title-${reactTitleId}`;
   const isBrowser = typeof document !== 'undefined';
+  const isMobileSheet = useIsMobileSheet();
+  const restoreTriggerFocusRef = useRef<() => void>(() => {});
+  const handleDragDismissCommit = useCallback(() => {
+    onClose();
+    restoreTriggerFocusRef.current();
+  }, [onClose]);
+
+  const {
+    rendered,
+    closing,
+    isClosingOrDismissing,
+    dragHandlers,
+    onSurfaceAnimationEnd,
+  } = useOverlaySheetPresence({
+    isOpen,
+    isSheetMode: isMobileSheet,
+    dragEnabled: isMobileSheet && !closeDisabled && !coveredByNestedModal,
+    sheetRef: dialogRef,
+    backdropRef,
+    baseAlpha: nested ? 0.56 : 0.46,
+    blurActiveOnClose: true,
+    onDismissCommit: handleDragDismissCommit,
+  });
   const [portalState, setPortalState] = useState<{
     resolved: boolean;
     inline: boolean;
@@ -78,8 +104,11 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   }>({ resolved: !isBrowser, inline: !isBrowser, target: null });
 
   useLayoutEffect(() => {
-    if (!isOpen) {
+    if (!rendered) {
       setPortalState({ resolved: false, inline: false, target: null });
+      return;
+    }
+    if (!isOpen) {
       return;
     }
     const anchorEl = anchorRef.current;
@@ -90,9 +119,10 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
     }
     const target = resolvePickerPortalTarget(anchorEl);
     setPortalState({ resolved: true, inline: target === null, target });
-  }, [isOpen]);
+  }, [isOpen, rendered]);
 
   const activeModalOpen = isOpen && (!isBrowser || portalState.resolved);
+  const visibleModalOpen = rendered && (!isBrowser || portalState.resolved);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({
     layerId: modalId,
@@ -104,21 +134,22 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
     coveredByNestedModal,
     onCancel: onClose,
   });
+  restoreTriggerFocusRef.current = restoreTriggerFocus;
 
-  useEffect(() => {
-    if (!activeModalOpen || typeof document === 'undefined') {
+  useIsomorphicLayoutEffect(() => {
+    if (!visibleModalOpen || typeof document === 'undefined') {
       return undefined;
     }
-    const target = resolveScrollLockTarget(backdropRef.current);
+    const target = resolveScrollLockTarget(backdropRef.current ?? anchorRef.current);
     return acquireModalScrollLock(target);
-  }, [activeModalOpen]);
+  }, [visibleModalOpen]);
 
-  if (!isOpen) {
+  if (!rendered) {
     return null;
   }
 
   const handleRequestClose = () => {
-    if (closeDisabled || coveredByNestedModal) {
+    if (!isOpen || isClosingOrDismissing() || closeDisabled || coveredByNestedModal) {
       return;
     }
     onClose();
@@ -143,12 +174,20 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   const modalMarkup = (
     <div
       ref={backdropRef}
-      className={`hg-modal-backdrop${nested ? ' hg-modal-nested' : ''}`}
+      className={`hg-modal-backdrop${nested ? ' hg-modal-nested' : ''}${closing ? ' is-closing' : ''}`}
       role="presentation"
+      aria-hidden={closing ? 'true' : undefined}
+      inert={closing || undefined}
       onPointerDown={(event) => {
+        if (closing) {
+          return;
+        }
         backdropPointerDownRef.current = event.target === event.currentTarget;
       }}
       onClick={(event) => {
+        if (closing) {
+          return;
+        }
         const allowClose =
           event.target === event.currentTarget && backdropPointerDownRef.current !== false;
         backdropPointerDownRef.current = null;
@@ -160,16 +199,17 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
     >
       <div
         ref={dialogRef}
-        className={`hg-modal-dialog${size === 'wide' ? ' hg-modal-wide' : ''}`}
+        className={`hg-modal-dialog${size === 'wide' ? ' hg-modal-wide' : ''}${closing ? ' is-closing' : ''}`}
         role="dialog"
-        aria-modal={coveredByNestedModal ? undefined : 'true'}
-        aria-hidden={coveredByNestedModal ? 'true' : undefined}
+        aria-modal={closing || coveredByNestedModal ? undefined : 'true'}
+        aria-hidden={closing || coveredByNestedModal ? 'true' : undefined}
         aria-labelledby={ariaLabel ? undefined : titleId}
         aria-label={ariaLabel}
         tabIndex={-1}
+        onAnimationEnd={onSurfaceAnimationEnd}
         data-testid={dialogTestId}
       >
-        <div className="hg-modal-header">
+        <div className="hg-modal-header" {...(isMobileSheet ? dragHandlers : {})}>
           <div className="hg-modal-header-copy">
             <TitleTag id={titleId} className="hg-modal-title" data-testid={titleTestId}>
               {title}

@@ -23,10 +23,11 @@ import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
-import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
 import { HyperGlassNumberInput } from './HyperGlassNumberInput';
+import { HyperGlassSwitch } from './HyperGlassSwitch';
+import { PreferenceGroup, PreferenceRow } from './PreferenceGroup';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
 
 export interface WebAppCardDialogProps {
@@ -787,45 +788,73 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
 
             <section className="hg-webapp-dialog-section">
               <h3 className="hg-webapp-dialog-section-title">投影与高级选项</h3>
-              <div className="hg-webapp-checkbox-list">
-                <HyperGlassCheckbox
-                  id={`${uidPrefix}-pinned`}
-                  checked={draft.pinned}
-                  onChange={(checked) => setDraft((prev) => ({ ...prev, pinned: checked }))}
-                  label="固定到小米原生桌面与官方应用列表"
+              <PreferenceGroup recessed>
+                <PreferenceRow
+                  htmlFor={`${uidPrefix}-pinned`}
+                  title="固定到小米原生桌面"
+                  description="同时投影到小米官方应用列表与桌面快捷入口"
+                  control={(
+                    <HyperGlassSwitch
+                      id={`${uidPrefix}-pinned`}
+                      ariaLabel="固定到小米原生桌面与官方应用列表"
+                      checked={draft.pinned}
+                      onChange={(checked) => setDraft((prev) => ({ ...prev, pinned: checked }))}
+                    />
+                  )}
                 />
 
                 {draft.scheme === 'https' && (
-                  <HyperGlassCheckbox
-                    id={`${uidPrefix}-tls-insecure`}
-                    checked={draft.tlsInsecure}
-                    onChange={(checked) => setDraft((prev) => ({ ...prev, tlsInsecure: checked }))}
-                    label="忽略回环自签 HTTPS 证书校验（仅 127.0.0.1）"
+                  <PreferenceRow
+                    htmlFor={`${uidPrefix}-tls-insecure`}
+                    title="忽略回环自签 HTTPS 证书校验"
+                    description="仅适用于 127.0.0.1 本地自签证书服务"
+                    control={(
+                      <HyperGlassSwitch
+                        id={`${uidPrefix}-tls-insecure`}
+                        ariaLabel="忽略回环自签 HTTPS 证书校验（仅 127.0.0.1）"
+                        checked={draft.tlsInsecure}
+                        onChange={(checked) => setDraft((prev) => ({ ...prev, tlsInsecure: checked }))}
+                      />
+                    )}
                   />
                 )}
 
                 {isProxyOpenMode(draft.openMode) && (
-                  <HyperGlassCheckbox
-                    id={`${uidPrefix}-fwd-prefix`}
-                    checked={draft.sendForwardedPrefix}
-                    onChange={(checked) =>
-                      setDraft((prev) => ({ ...prev, sendForwardedPrefix: checked }))
-                    }
-                    label="透传 X-Forwarded-Prefix 请求头"
+                  <PreferenceRow
+                    htmlFor={`${uidPrefix}-fwd-prefix`}
+                    title="透传 X-Forwarded-Prefix 请求头"
+                    description="供支持反代前缀识别的后端 Web 应用生成正确子路径"
+                    control={(
+                      <HyperGlassSwitch
+                        id={`${uidPrefix}-fwd-prefix`}
+                        ariaLabel="透传 X-Forwarded-Prefix 请求头"
+                        checked={draft.sendForwardedPrefix}
+                        onChange={(checked) =>
+                          setDraft((prev) => ({ ...prev, sendForwardedPrefix: checked }))
+                        }
+                      />
+                    )}
                   />
                 )}
 
                 {draft.openMode === 'redirect' && (
-                  <HyperGlassCheckbox
-                    id={`${uidPrefix}-lan-redirect`}
-                    checked={draft.autoRedirectOnLan}
-                    onChange={(checked) =>
-                      setDraft((prev) => ({ ...prev, autoRedirectOnLan: checked }))
-                    }
-                    label="局域网浏览器访问薄外壳时自动跳转直连地址"
+                  <PreferenceRow
+                    htmlFor={`${uidPrefix}-lan-redirect`}
+                    title="局域网自动跳转直连地址"
+                    description="局域网浏览器访问薄外壳页面时自动重定向到目标端口"
+                    control={(
+                      <HyperGlassSwitch
+                        id={`${uidPrefix}-lan-redirect`}
+                        ariaLabel="局域网浏览器访问薄外壳时自动跳转直连地址"
+                        checked={draft.autoRedirectOnLan}
+                        onChange={(checked) =>
+                          setDraft((prev) => ({ ...prev, autoRedirectOnLan: checked }))
+                        }
+                      />
+                    )}
                   />
                 )}
-              </div>
+              </PreferenceGroup>
             </section>
 
             <section className="hg-webapp-dialog-section">

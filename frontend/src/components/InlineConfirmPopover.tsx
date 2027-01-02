@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
+import { usePopoverPresence } from './AnimatedPopover';
 import {
   isTransientModalLayerTop,
   markEventAsPopoverDismiss,
@@ -71,6 +72,7 @@ export const InlineConfirmPopover: React.FC<InlineConfirmPopoverProps> = ({
   children,
 }) => {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const { rendered, closing, handleAnimationEnd } = usePopoverPresence(isOpen, dialogRef);
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const onDismissRef = useRef(onDismiss);
@@ -118,20 +120,25 @@ export const InlineConfirmPopover: React.FC<InlineConfirmPopoverProps> = ({
     restoreTriggerFocus();
   }, [restoreTriggerFocus]);
 
-  if (!isOpen) {
+  if (!rendered) {
     return null;
   }
 
   const content =
     typeof children === 'function' ? children({ dismiss, restoreTriggerFocus }) : children;
 
+  const baseClass = className ? `hg-install-confirm ${className}` : 'hg-install-confirm';
+
   return (
     <div
       ref={dialogRef}
-      className={className ? `hg-install-confirm ${className}` : 'hg-install-confirm'}
-      role="dialog"
-      aria-label={ariaLabel}
-      tabIndex={-1}
+      className={closing ? `${baseClass} is-closing` : baseClass}
+      role={closing ? 'presentation' : 'dialog'}
+      aria-label={closing ? undefined : ariaLabel}
+      aria-hidden={closing ? 'true' : undefined}
+      inert={closing || undefined}
+      tabIndex={closing ? undefined : -1}
+      onAnimationEnd={handleAnimationEnd}
     >
       {content}
     </div>

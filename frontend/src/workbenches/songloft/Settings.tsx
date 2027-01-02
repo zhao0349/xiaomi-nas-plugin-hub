@@ -5,6 +5,8 @@ import {
 } from '../../components/FolderBrowserModal';
 import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
 import { useToast } from '../../components/NotificationCenterProvider';
+import { HyperGlassSwitch } from '../../components/HyperGlassSwitch';
+import { PreferenceGroup, PreferenceRow } from '../../components/PreferenceGroup';
 import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
 import { buildFieldAriaProps } from '../../lib/useFormValidation';
 import { post, read, useAction, useRead, type EngineState } from './client';
@@ -215,8 +217,22 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       <button type="submit" className="hg-btn" disabled={busy}>添加</button>
     </form>
     {pathError && <p id={pathErrorId} role="alert" className="hg-field-hint is-error">{pathError}</p>}
-    <label className="sl-video-setting"><span><strong>收录视频音轨</strong><small>将音乐源中带音轨的视频加入曲库，通过音箱播放声音。</small></span>
-      <input type="checkbox" role="switch" checked={video} disabled={busy} onChange={e => setVideo(e.target.checked)} /></label>
+    <PreferenceGroup recessed>
+      <PreferenceRow
+        htmlFor="songloft-video-track-switch"
+        disabled={busy}
+        title="收录视频音轨"
+        description="将音乐源中带音轨的视频加入曲库，通过音箱播放声音。"
+        control={(
+          <HyperGlassSwitch
+            id="songloft-video-track-switch"
+            checked={video}
+            disabled={busy}
+            onChange={setVideo}
+          />
+        )}
+      />
+    </PreferenceGroup>
     <div className="sl-row"><button className="hg-btn hg-btn-primary" type="button" disabled={busy || !changed}
       onClick={save}>保存音乐源</button>
       <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { await post('library/scan', {}); toast('已提交扫描。'); refresh(); })}>重新扫描</button></div>

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { HyperGlassSwitch } from '../../components/HyperGlassSwitch';
+import { PreferenceGroup, PreferenceRow } from '../../components/PreferenceGroup';
 import { useToast } from '../../components/NotificationCenterProvider';
 import { ProgressBar } from '../../components/ProgressBar';
 import {
@@ -605,42 +606,77 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         ) : null}
 
         <div className="hg-nvr-form">
-          <div className="hg-nvr-form-checks">
-            <HyperGlassCheckbox
-              id="nvr-alert-enabled"
-              checked={alertEnabled}
-              onChange={setAlertEnabled}
-              label="启用 NVR Hub 通知中心告警"
+          <PreferenceGroup recessed>
+            <PreferenceRow
+              htmlFor="nvr-alert-enabled"
+              title="启用 NVR Hub 通知中心告警"
+              description="开启后，以下勾选的录像与摄像机异常事件会实时推送至全局通知中心"
+              control={(
+                <HyperGlassSwitch
+                  id="nvr-alert-enabled"
+                  ariaLabel="启用 NVR Hub 通知中心告警"
+                  checked={alertEnabled}
+                  onChange={setAlertEnabled}
+                />
+              )}
             />
-            <HyperGlassCheckbox
-              id="nvr-alert-engine-exit"
-              checked={alertEngineExit}
+            <PreferenceRow
+              htmlFor="nvr-alert-engine-exit"
               disabled={!alertEnabled}
-              onChange={setAlertEngineExit}
-              label="录像引擎意外退出 / 自动恢复"
+              title="录像引擎意外退出 / 自动恢复"
+              control={(
+                <HyperGlassSwitch
+                  id="nvr-alert-engine-exit"
+                  ariaLabel="录像引擎意外退出 / 自动恢复"
+                  checked={alertEngineExit}
+                  disabled={!alertEnabled}
+                  onChange={setAlertEngineExit}
+                />
+              )}
             />
-            <HyperGlassCheckbox
-              id="nvr-alert-camera-offline"
-              checked={alertCameraOffline}
+            <PreferenceRow
+              htmlFor="nvr-alert-camera-offline"
               disabled={!alertEnabled}
-              onChange={setAlertCameraOffline}
-              label="摄像机长时间离线 / 重新上线"
+              title="摄像机长时间离线 / 重新上线"
+              control={(
+                <HyperGlassSwitch
+                  id="nvr-alert-camera-offline"
+                  ariaLabel="摄像机长时间离线 / 重新上线"
+                  checked={alertCameraOffline}
+                  disabled={!alertEnabled}
+                  onChange={setAlertCameraOffline}
+                />
+              )}
             />
-            <HyperGlassCheckbox
-              id="nvr-alert-motion"
-              checked={alertMotionDetected}
+            <PreferenceRow
+              htmlFor="nvr-alert-motion"
               disabled={!alertEnabled}
-              onChange={setAlertMotionDetected}
-              label="移动侦测触发事件"
+              title="移动侦测触发事件"
+              control={(
+                <HyperGlassSwitch
+                  id="nvr-alert-motion"
+                  ariaLabel="移动侦测触发事件"
+                  checked={alertMotionDetected}
+                  disabled={!alertEnabled}
+                  onChange={setAlertMotionDetected}
+                />
+              )}
             />
-            <HyperGlassCheckbox
-              id="nvr-alert-storage-quota"
-              checked={alertStorageQuota}
+            <PreferenceRow
+              htmlFor="nvr-alert-storage-quota"
               disabled={!alertEnabled}
-              onChange={setAlertStorageQuota}
-              label="录像配额 / 过期清理通知"
+              title="录像配额 / 过期清理通知"
+              control={(
+                <HyperGlassSwitch
+                  id="nvr-alert-storage-quota"
+                  ariaLabel="录像配额 / 过期清理通知"
+                  checked={alertStorageQuota}
+                  disabled={!alertEnabled}
+                  onChange={setAlertStorageQuota}
+                />
+              )}
             />
-          </div>
+          </PreferenceGroup>
 
           <div className="hg-wb-grid-2">
             <div>

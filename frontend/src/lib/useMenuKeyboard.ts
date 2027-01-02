@@ -38,6 +38,7 @@ function fitMenu(menu: HTMLElement, wrap: HTMLElement, ancestors: HTMLElement[],
   const up = (preferUp ? above : below) >= fullHeight ? preferUp : above > below;
   menu.style.top = up ? 'auto' : 'calc(100% + 8px)';
   menu.style.bottom = up ? 'calc(100% + 8px)' : 'auto';
+  menu.style.transformOrigin = up ? 'bottom right' : 'top right';
   menu.style.maxHeight = Math.max(0, up ? above : below) + 'px';
 }
 

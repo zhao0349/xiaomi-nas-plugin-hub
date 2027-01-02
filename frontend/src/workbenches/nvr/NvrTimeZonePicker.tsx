@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMobilePicker } from '../../components/AdaptivePicker';
+import { usePopoverPresence } from '../../components/AnimatedPopover';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { MobilePickerSheet } from '../../components/MobilePickerSheet';
 import { useDesktopPopover } from '../../components/useDesktopPopover';
@@ -65,8 +66,15 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
     }
   }, []);
 
+  const {
+    rendered: desktopRendered,
+    closing: desktopClosing,
+    handleAnimationEnd: handlePopoverAnimationEnd,
+  } = usePopoverPresence(!isMobile && desktopOpen, popoverRef);
+
   const { portalTarget, inModalBackdrop, flipUpward, popoverStyle } = useDesktopPopover({
     open: desktopOpen && !isMobile,
+    present: desktopRendered,
     layerId: popoverLayerId,
     containerRef,
     triggerRef: trigger,
@@ -200,21 +208,28 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
     </>
   );
 
-  const desktopPopover = !isMobile && desktopOpen ? (
+  const desktopPopover = !isMobile && desktopRendered ? (
     <div
       ref={popoverRef}
       style={popoverStyle}
       className={`hg-picker-popover is-portaled nvr-zone-picker${
         inModalBackdrop ? ' in-modal-backdrop' : ''
-      }${flipUpward ? ' is-flipped-up' : ''}`}
+      }${flipUpward ? ' is-flipped-up' : ''}${desktopClosing ? ' is-closing' : ''}`}
+      aria-hidden={desktopClosing ? 'true' : undefined}
+      inert={desktopClosing || undefined}
       data-testid="nvr-time-zone-popover"
-      onKeyDown={e => {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          closeDesktop(true);
-        }
-      }}
+      onKeyDown={
+        desktopClosing
+          ? undefined
+          : (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeDesktop(true);
+              }
+            }
+      }
+      onAnimationEnd={handlePopoverAnimationEnd}
     >
       {renderSearchAndList(false)}
     </div>

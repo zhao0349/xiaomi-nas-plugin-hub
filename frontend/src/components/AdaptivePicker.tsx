@@ -10,6 +10,7 @@ import {
   updateMobilePickerDraft,
 } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { usePopoverPresence } from './AnimatedPopover';
 import {
   MobilePickerSheet,
   resolvePickerPortalTarget,
@@ -160,6 +161,12 @@ export function AdaptivePicker<T extends string = string>({
     }
   }, [disabled]);
 
+  const {
+    rendered: desktopRendered,
+    closing: desktopClosing,
+    handleAnimationEnd: handlePopoverAnimationEnd,
+  } = usePopoverPresence(!isMobile && desktopOpen, popoverRef);
+
   const desktopAvailableCap = desktopPosition?.availableHeight;
   const {
     portalTarget: popoverPortalTarget,
@@ -168,6 +175,7 @@ export function AdaptivePicker<T extends string = string>({
     popoverStyle,
   } = useDesktopPopover({
     open: desktopOpen && !isMobile,
+    present: desktopRendered,
     layerId: `picker-popover-${triggerId}`,
     containerRef,
     triggerRef,
@@ -377,19 +385,22 @@ export function AdaptivePicker<T extends string = string>({
 
   const OptionElement = hasOptionAccessory ? 'button' : 'div';
   const desktopPopoverNode =
-    !isMobile && desktopOpen ? (
+    !isMobile && desktopRendered ? (
       <div
         ref={popoverRef}
-        id={popoverId}
-        role={hasOptionAccessory ? 'group' : 'listbox'}
-        aria-label={sheetTitle}
-        aria-activedescendant={hasOptionAccessory ? undefined : activeOptionId}
-        tabIndex={-1}
+        id={desktopClosing ? undefined : popoverId}
+        role={desktopClosing ? 'presentation' : hasOptionAccessory ? 'group' : 'listbox'}
+        aria-label={desktopClosing ? undefined : sheetTitle}
+        aria-activedescendant={desktopClosing || hasOptionAccessory ? undefined : activeOptionId}
+        aria-hidden={desktopClosing ? 'true' : undefined}
+        inert={desktopClosing || undefined}
+        tabIndex={desktopClosing ? undefined : -1}
         className={`hg-picker-popover is-portaled${variant === 'dual-line' ? ' is-dual-line' : ''}${
           inModalBackdrop ? ' in-modal-backdrop' : ''
-        }${flipUpward ? ' is-flipped-up' : ''}`}
+        }${flipUpward ? ' is-flipped-up' : ''}${desktopClosing ? ' is-closing' : ''}`}
         style={popoverStyle}
-        onKeyDown={handlePopoverKeyDown}
+        onKeyDown={desktopClosing ? undefined : handlePopoverKeyDown}
+        onAnimationEnd={handlePopoverAnimationEnd}
         data-testid={testId ? `${testId}-popover` : undefined}
       >
         {options.map((option, idx) => {
@@ -424,7 +435,7 @@ export function AdaptivePicker<T extends string = string>({
               </div>
               {isSelected ? (
                 <span className="hg-picker-option-check" aria-hidden="true">
-                  ✓
+                  <HyperGlassIcon name="check" size={15} />
                 </span>
               ) : null}
             </OptionElement>
@@ -565,7 +576,7 @@ export function AdaptivePicker<T extends string = string>({
                     </div>
                     {isDraftSelected ? (
                       <span className="hg-sheet-dualline-check" aria-hidden="true">
-                        ✓
+                        <HyperGlassIcon name="check" size={15} />
                       </span>
                     ) : null}
                   </OptionElement>

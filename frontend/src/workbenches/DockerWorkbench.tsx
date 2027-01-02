@@ -4379,14 +4379,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 )}
               </div>
               {hostPrivilege.state === 'PENDING' ? (
-                <div style={{ fontSize: 12.5 }}>
-                  请在 NAS 的 root SSH 终端执行：
-                  <code className="hg-tabular-nums hg-host-priv-cmd-code">
-                    {hostPrivilege.sshApproveCommand}
-                  </code>
+                <div className="hg-cmd-wrap">
+                  <span className="hg-host-priv-cmd-label">请在 NAS 的 root SSH 终端执行：</span>
+                  <code className="hg-tabular-nums hg-host-priv-cmd-code">{hostPrivilege.sshApproveCommand}</code>
                 </div>
               ) : (
-                <div style={{ fontSize: 12.5 }}>
+                <div className="hg-cmd-wrap">
                   关闭宿主级权限仅阻止后续高权限编排与非官方 Compose 引擎运行，不会自动停止或移除既有容器；/data/docker、/nas/pool0/*/bak 与 miot_central 始终受系统保护。
                 </div>
               )}
@@ -4398,9 +4396,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     type="button"
                     className="hg-btn hg-btn-sm"
                     disabled={mutationBusy}
-                    onClick={() =>
-                      void handleCopySshCommand(hostPrivilege.sshApproveCommand, 'root SSH 授权命令')
-                    }
+                    onClick={() => void handleCopySshCommand(hostPrivilege.sshApproveCommand, 'root SSH 授权命令')}
                     data-testid="docker-host-privilege-copy-cmd-btn"
                   >
                     <span>复制 SSH 命令</span>

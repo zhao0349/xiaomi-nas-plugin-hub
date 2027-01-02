@@ -32,7 +32,7 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 from collections.abc import Callable, Iterator
 from urllib.parse import unquote, urlparse
 
@@ -2409,6 +2409,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         session_header_name: str,
         state_dir: Path,
         ui_dir: Path | None = None,
+        fonts_dir: Path | None = None,
         user_id: str = "u10001",
         admin_users: set[str] | None = None,
         dev: bool = False,
@@ -2433,6 +2434,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.session_header_name = session_header_name
         self.state_dir = Path(state_dir) if health_only else ensure_private_dir(state_dir, mode=0o700)
         self.ui_dir = ui_dir
+        self.fonts_dir: Path | None = http_delivery.resolve_shared_fonts_dir(explicit=fonts_dir, dev=dev)
         raw_uid = (user_id or "u10001").strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
@@ -2907,51 +2909,25 @@ class ZeroTrustPluginRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHa
     def _send_bytes(
         self,
         status: int,
-        payload: bytes,
+        payload: bytes | BinaryIO,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
+        content_length: int | None = None,
         *,
         precompressed_gzip: bytes | None = None,
     ) -> None:
-        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
-        body_bytes, effective_extra = http_delivery.negotiate_payload_delivery(
-            int(status),
+        http_delivery.send_http_bytes_response(
+            self,
+            status,
             payload,
-            safe_content_type,
-            extra_headers,
-            http_delivery.handler_header_values(self, "Accept-Encoding"),
+            content_type,
+            validate_header=validate_http_header_part,
+            csp=self._content_security_policy,
+            extra_headers=extra_headers,
+            content_length=content_length,
             precompressed_gzip=precompressed_gzip,
+            reject_wildcard_cors=True,
         )
-        safe_extra = [
-            (
-                validate_http_header_part(k, label="header name"),
-                validate_http_header_part(v, label="header value"),
-            )
-            for k, v in effective_extra.items()
-        ]
-        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
-        status_int = int(status)
-        bodyless_status = status_int in (204, 304)
-        is_head = getattr(self, "command", "GET") == "HEAD"
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        if not bodyless_status:
-            self.send_header("Content-Length", str(len(body_bytes)))
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Content-Security-Policy", self._content_security_policy(safe_content_type))
-        for k, v in safe_extra:
-            if k.lower() == "access-control-allow-origin" and v.strip() == "*":
-                raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
-            self.send_header(k, v)
-        try:
-            self.end_headers()
-            if not bodyless_status and not is_head:
-                self.wfile.write(body_bytes)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
 
     def _current_entrypoint_channel(self) -> str:
         if self.zt_server.dev:
@@ -3234,6 +3210,13 @@ class ZeroTrustPluginRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHa
                 )
             self.zt_server.record_user_activity()
             self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+            return
+
+        if http_delivery.try_serve_shared_font_request(
+            self,
+            sub_path,
+            fonts_dir=self.zt_server.fonts_dir,
+        ):
             return
 
         rel_clean = unquote(sub_path).lstrip("/")

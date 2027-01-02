@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode, Ref } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
-import { HyperGlassTextarea } from './HyperGlassTextarea';
+import { HyperGlassPasswordInput } from './HyperGlassPasswordInput';
 import { useToast } from './NotificationCenterProvider';
 import { ScrollableRegion } from './ScrollableRegion';
 import {
@@ -789,10 +789,10 @@ export function XiaomiLoginPasswordPanel({
           data-testid={`${testIdPrefix}-pw-account-input`}
         />
       </label>
-      <label className="xiaomi-login-field">
-        <span className="xiaomi-login-label">密码</span>
-        <input
-          type="password"
+      <div className="xiaomi-login-field">
+        <label htmlFor={`${testIdPrefix}-pw-password`} className="xiaomi-login-label">密码</label>
+        <HyperGlassPasswordInput
+          id={`${testIdPrefix}-pw-password`}
           className="hg-input"
           value={passwordInput}
           onChange={(e) => onPasswordChange(e.target.value)}
@@ -802,7 +802,7 @@ export function XiaomiLoginPasswordPanel({
           autoComplete="current-password"
           data-testid={`${testIdPrefix}-pw-password-input`}
         />
-      </label>
+      </div>
       {pwFlowId ? (
         <XiaomiLoginCaptchaField
           image={captchaUrl}
@@ -822,85 +822,10 @@ export function XiaomiLoginPasswordPanel({
   );
 }
 
-export interface XiaomiLoginImportPanelProps {
-  testIdPrefix: string;
-  curlPlaceholder: string;
-  manualHint: string;
-  curlText: string;
-  manualUid: string;
-  manualPassToken: string;
-  manualDeviceId: string;
-  onCurlChange: (value: string) => void;
-  onUidChange: (value: string) => void;
-  onDeviceIdChange: (value: string) => void;
-  onPassTokenChange: (value: string) => void;
-}
-
-export function XiaomiLoginImportPanel({
-  testIdPrefix,
-  curlPlaceholder,
-  manualHint,
-  curlText,
-  manualUid,
-  manualPassToken,
-  manualDeviceId,
-  onCurlChange,
-  onUidChange,
-  onDeviceIdChange,
-  onPassTokenChange,
-}: XiaomiLoginImportPanelProps) {
-  return (
-    <div className="xiaomi-login-stack">
-      <label className="xiaomi-login-field">
-        <span className="xiaomi-login-label">粘贴 DevTools cURL（可选，推荐）</span>
-        <HyperGlassTextarea
-          rows={4}
-          variant="code"
-          value={curlText}
-          onChange={(e) => onCurlChange(e.target.value)}
-          placeholder={curlPlaceholder}
-          data-testid={`${testIdPrefix}-import-curl-input`}
-        />
-      </label>
-      <p className="xiaomi-login-hint">{manualHint}</p>
-      <div className="xiaomi-login-row">
-        <label className="xiaomi-login-field xiaomi-login-grow">
-          <span className="xiaomi-login-label">userId</span>
-          <input
-            type="text"
-            className="hg-input"
-            value={manualUid}
-            onChange={(e) => onUidChange(e.target.value)}
-            placeholder="数字 ID"
-            data-testid={`${testIdPrefix}-import-uid-input`}
-          />
-        </label>
-        <label className="xiaomi-login-field xiaomi-login-grow">
-          <span className="xiaomi-login-label">deviceId（可选）</span>
-          <input
-            type="text"
-            className="hg-input"
-            value={manualDeviceId}
-            onChange={(e) => onDeviceIdChange(e.target.value)}
-            placeholder="留空自动生成"
-            data-testid={`${testIdPrefix}-import-device-input`}
-          />
-        </label>
-      </div>
-      <label className="xiaomi-login-field">
-        <span className="xiaomi-login-label">passToken</span>
-        <input
-          type="password"
-          className="hg-input"
-          value={manualPassToken}
-          onChange={(e) => onPassTokenChange(e.target.value)}
-          placeholder="粘贴 passToken"
-          data-testid={`${testIdPrefix}-import-passtoken-input`}
-        />
-      </label>
-    </div>
-  );
-}
+export {
+  XiaomiLoginImportPanel,
+  type XiaomiLoginImportPanelProps,
+} from './XiaomiLoginImportPanel';
 
 export interface XiaomiLoginFooterActionsProps {
   tab: XiaomiLoginTab;

@@ -5,26 +5,29 @@
 
 :root,
 :root[data-theme="light"] {
-  --bg-canvas: #F3F5F9;
-  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(13, 108, 242, 0.08), transparent 55%);
-  --surface-glass-1: rgba(255, 255, 255, 0.72);
+  --font-sans: "MiSans", "MiSans VF", "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --bg-canvas: #F4F6F9;
+  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(27, 102, 245, 0.045), transparent 55%);
+  --surface-card: #FFFFFF;
+  --surface-glass-1: #FFFFFF;
   --surface-glass-2: rgba(255, 255, 255, 0.86);
   --surface-glass-3: rgba(255, 255, 255, 0.94);
-  --surface-recessed: rgba(15, 23, 42, 0.045);
-  --border-glass-outer: rgba(15, 23, 42, 0.065);
-  --border-glass-highlight: rgba(255, 255, 255, 0.85);
-  --text-primary: #111622;
-  --text-secondary: #525E73;
-  --text-muted: #8793A8;
-  --accent-primary: #0D6CF2;
-  --accent-primary-hover: #0958CA;
-  --accent-primary-soft: rgba(13, 108, 242, 0.10);
+  --surface-recessed: #EFF2F7;
+  --border-glass-outer: rgba(15, 23, 42, 0.08);
+  --border-glass-highlight: rgba(255, 255, 255, 0.86);
+  --text-primary: #111827;
+  --text-secondary: #475569;
+  --text-muted: #5B677B;
+  --accent-primary: #1B66F5;
+  --accent-primary-hover: #1557D6;
+  --accent-primary-soft: rgba(27, 102, 245, 0.11);
   --status-success: #10B981;
   --status-warning: #F59E0B;
   --status-danger: #EF4444;
-  --shadow-glass-card: 0 10px 30px -8px rgba(15, 23, 42, 0.055), 0 2px 6px rgba(15, 23, 42, 0.025);
+  --shadow-glass-card: 0 4px 16px -4px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.03);
 
   /* Motrix / Element-UI bridge variables */
+  --el-font-family: var(--font-sans);
   --el-color-primary: var(--accent-primary);
   --el-bg-color: var(--bg-canvas);
   --el-bg-color-overlay: var(--surface-glass-2);
@@ -35,46 +38,48 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg-canvas: #0B0E14;
-    --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(56, 139, 253, 0.14), transparent 55%);
-    --surface-glass-1: rgba(22, 28, 40, 0.68);
-    --surface-glass-2: rgba(28, 36, 52, 0.82);
-    --surface-glass-3: rgba(34, 43, 62, 0.92);
-    --surface-recessed: rgba(0, 0, 0, 0.28);
-    --border-glass-outer: rgba(255, 255, 255, 0.075);
-    --border-glass-highlight: rgba(255, 255, 255, 0.11);
-    --text-primary: #F2F5FA;
-    --text-secondary: #9BA6BA;
-    --text-muted: #636F85;
+    --bg-canvas: #0E1117;
+    --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(59, 130, 246, 0.08), transparent 55%);
+    --surface-card: #181D26;
+    --surface-glass-1: #181D26;
+    --surface-glass-2: rgba(24, 29, 38, 0.84);
+    --surface-glass-3: rgba(30, 37, 48, 0.92);
+    --surface-recessed: #11151D;
+    --border-glass-outer: rgba(255, 255, 255, 0.085);
+    --border-glass-highlight: rgba(255, 255, 255, 0.10);
+    --text-primary: #F3F5F8;
+    --text-secondary: #A7B3C6;
+    --text-muted: #8E9CB2;
     --accent-primary: #3B82F6;
     --accent-primary-hover: #60A5FA;
     --accent-primary-soft: rgba(59, 130, 246, 0.16);
     --status-success: #34D399;
     --status-warning: #FBBF24;
     --status-danger: #F87171;
-    --shadow-glass-card: 0 14px 36px -8px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+    --shadow-glass-card: 0 6px 20px -6px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
   }
 }
 
 :root[data-theme="dark"] {
-  --bg-canvas: #0B0E14;
-  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(56, 139, 253, 0.14), transparent 55%);
-  --surface-glass-1: rgba(22, 28, 40, 0.68);
-  --surface-glass-2: rgba(28, 36, 52, 0.82);
-  --surface-glass-3: rgba(34, 43, 62, 0.92);
-  --surface-recessed: rgba(0, 0, 0, 0.28);
-  --border-glass-outer: rgba(255, 255, 255, 0.075);
-  --border-glass-highlight: rgba(255, 255, 255, 0.11);
-  --text-primary: #F2F5FA;
-  --text-secondary: #9BA6BA;
-  --text-muted: #636F85;
+  --bg-canvas: #0E1117;
+  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(59, 130, 246, 0.08), transparent 55%);
+  --surface-card: #181D26;
+  --surface-glass-1: #181D26;
+  --surface-glass-2: rgba(24, 29, 38, 0.84);
+  --surface-glass-3: rgba(30, 37, 48, 0.92);
+  --surface-recessed: #11151D;
+  --border-glass-outer: rgba(255, 255, 255, 0.085);
+  --border-glass-highlight: rgba(255, 255, 255, 0.10);
+  --text-primary: #F3F5F8;
+  --text-secondary: #A7B3C6;
+  --text-muted: #8E9CB2;
   --accent-primary: #3B82F6;
   --accent-primary-hover: #60A5FA;
   --accent-primary-soft: rgba(59, 130, 246, 0.16);
   --status-success: #34D399;
   --status-warning: #FBBF24;
   --status-danger: #F87171;
-  --shadow-glass-card: 0 14px 36px -8px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-glass-card: 0 6px 20px -6px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
 }
 
 .motrix-hyperglass-card {

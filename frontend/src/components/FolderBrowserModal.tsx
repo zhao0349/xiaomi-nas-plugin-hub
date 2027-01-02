@@ -76,6 +76,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const copyTimerRef = useRef<number | null>(null);
   const copyBtnRef = useRef<HTMLButtonElement | null>(null);
   const directoryListRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbsNavRef = useRef<HTMLElement | null>(null);
   const currentDirRef = useRef<string>(currentDir);
   currentDirRef.current = currentDir;
   const mountedRef = useRef<boolean>(true);
@@ -101,6 +102,10 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 
   useEffect(() => {
     clearCopyFeedback();
+    const nav = breadcrumbsNavRef.current;
+    if (nav) {
+      nav.scrollLeft = nav.scrollWidth;
+    }
   }, [currentDir, clearCopyFeedback]);
 
   useEffect(() => {
@@ -329,6 +334,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       {/* Navigation Breadcrumbs */}
       <div className="hg-folder-nav-row">
         <nav
+          ref={breadcrumbsNavRef}
           className="hg-folder-breadcrumbs"
           aria-label="目录面包屑导航"
           data-testid="folder-browser-breadcrumbs"
@@ -344,7 +350,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
                 <React.Fragment key={crumb.path}>
                   {index > 0 ? (
                     <span className="hg-folder-crumb-sep" aria-hidden="true">
-                      /
+                      <HyperGlassIcon name="chevron-right" size={12} />
                     </span>
                   ) : null}
                   <button

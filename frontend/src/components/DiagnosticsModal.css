@@ -49,7 +49,7 @@
 
 .hg-diag-window-btn.is-selected {
   border-color: var(--accent-primary);
-  background: var(--surface-glass-2);
+  background: var(--surface-card);
   color: var(--text-primary);
   font-weight: 600;
 }

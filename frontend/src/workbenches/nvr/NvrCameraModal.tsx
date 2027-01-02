@@ -2,6 +2,8 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { HyperGlassPasswordInput } from '../../components/HyperGlassPasswordInput';
+import { PreferenceGroup, PreferenceSwitchRow } from '../../components/PreferenceGroup';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
@@ -789,9 +791,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                               <label className="hg-field-label" htmlFor={`nvr-onvif-pass-${dev.ip}`}>
                                 独立密码
                               </label>
-                              <input
+                              <HyperGlassPasswordInput
                                 id={`nvr-onvif-pass-${dev.ip}`}
-                                type="password"
                                 className="hg-text-input"
                                 placeholder="留空使用统一密码"
                                 value={customCreds.password}
@@ -867,9 +868,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     <label className="hg-field-label" htmlFor="nvr-onvif-password">
                       ONVIF 密码
                     </label>
-                    <input
+                    <HyperGlassPasswordInput
                       id="nvr-onvif-password"
-                      type="password"
                       className="hg-text-input"
                       placeholder="无密码可留空"
                       value={sharedCreds.password}
@@ -959,9 +959,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   <label className="hg-field-label" htmlFor="nvr-cam-main-pass">
                     主码流密码（可选）
                   </label>
-                  <input
+                  <HyperGlassPasswordInput
                     id="nvr-cam-main-pass"
-                    type="password"
                     className="hg-text-input"
                     placeholder={editingCamera?.hasMainCredentials ? '留空沿用已保存密码' : '无密码留空'}
                     value={draft.mainPassword}
@@ -1048,9 +1047,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   <label className="hg-field-label" htmlFor="nvr-cam-sub-pass">
                     子码流密码（可选）
                   </label>
-                  <input
+                  <HyperGlassPasswordInput
                     id="nvr-cam-sub-pass"
-                    type="password"
                     className="hg-text-input"
                     placeholder={editingCamera?.hasSubCredentials ? '留空沿用已保存密码' : '无密码留空'}
                     value={draft.subPassword}
@@ -1094,26 +1092,26 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
               </p>
             </div>
 
-            <div className="hg-nvr-form-checks">
-              <HyperGlassCheckbox
+            <PreferenceGroup recessed>
+              <PreferenceSwitchRow
                 id="nvr-cam-enabled"
+                title="启用摄像机接入"
                 checked={draft.enabled}
                 onChange={(checked) => setDraft((prev) => ({ ...prev, enabled: checked }))}
-                label="启用摄像机接入"
               />
-              <HyperGlassCheckbox
+              <PreferenceSwitchRow
                 id="nvr-cam-recording"
+                title="持续录像写入存储"
                 checked={draft.recordingEnabled}
                 onChange={(checked) => setDraft((prev) => ({ ...prev, recordingEnabled: checked }))}
-                label="持续录像写入存储"
               />
-              <HyperGlassCheckbox
+              <PreferenceSwitchRow
                 id="nvr-cam-audio"
+                title="启用音频采集与播放"
                 checked={draft.audioEnabled}
                 onChange={(checked) => setDraft((prev) => ({ ...prev, audioEnabled: checked }))}
-                label="启用音频采集与播放"
               />
-            </div>
+            </PreferenceGroup>
 
             {probeResult ? (
               <div className="hg-nvr-probe-box" data-testid="nvr-probe-result">

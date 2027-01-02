@@ -53,7 +53,6 @@ import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
-import { HyperGlassModal } from './components/HyperGlassModal';
 import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
@@ -83,6 +82,8 @@ import { SegmentedControl, type SegmentedOption } from './components/SegmentedCo
 import { AdaptivePicker } from './components/AdaptivePicker';
 import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
+import { AnimatedPopover } from './components/AnimatedPopover';
+import { ConfirmCheckIgnoredModal } from './components/ConfirmCheckIgnoredModal';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './components/LiveStatusRegion';
 import {
@@ -2465,15 +2466,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <HyperGlassIcon name="menu-lines" size={18} />
                 </button>
 
-                {hubMenuOpen && (
-                  <div
-                    className="hg-topbar-menu-popover"
-                    role="menu"
-                    id={"hubMoreMenuBtn-menu"}
-                    onKeyDown={hubMenuKeys.onMenuKeyDown}
-                    aria-label="插件中心更多操作"
-                    data-testid="hg-hub-more-menu"
-                  >
+                <AnimatedPopover
+                  isOpen={hubMenuOpen}
+                  className="hg-topbar-menu-popover"
+                  role="menu"
+                  id="hubMoreMenuBtn-menu"
+                  onKeyDown={hubMenuKeys.onMenuKeyDown}
+                  ariaLabel="插件中心更多操作"
+                  testId="hg-hub-more-menu"
+                >
                     <div className="hg-menu-theme-section">
                       <div className="hg-menu-section-label">主题切换</div>
                       <ThemeSwitch className="hg-menu-theme-switch" menu />
@@ -2575,8 +2576,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           </button>
                         </>
                       )}
-                  </div>
-                )}
+                </AnimatedPopover>
               </div>
             </div>
           )}
@@ -2921,7 +2921,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         shellContent
       )}
 
-      {marketVisible && webAppDialogOpen && (
+      {marketVisible && (
         <WebAppCardDialog
           isOpen={webAppDialogOpen}
           editingCard={editingWebApp}
@@ -2948,8 +2948,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         />
       )}
 
-      {marketVisible && customInstallOpen && (
+      {marketVisible && (
         <CustomInstallDialog
+          isOpen={customInstallOpen}
           hubUrl={hubUrl}
           buildHeaders={buildAuthedHeaders}
           operations={hubOperations}
@@ -2967,8 +2968,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }}
         />
       )}
-      {marketVisible && updateCenterOpen && (
+      {marketVisible && (
         <UpdateCenterDialog
+          isOpen={updateCenterOpen}
           snapshot={updateSnapshot}
           checkingAll={checkingUpdatesAll}
           checkingTargetKey={checkingTargetKey}
@@ -3032,50 +3034,19 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }}
         />
       )}
-      {marketVisible && confirmCheckIgnored && (
-        <HyperGlassModal
-          isOpen
-          modalId="confirm-check-ignored"
+      {marketVisible && (
+        <ConfirmCheckIgnoredModal
+          target={confirmCheckIgnored}
           nested={updateCenterOpen}
-          triggerElementId={confirmCheckIgnored.triggerElementId}
-          ariaLabel="确认取消永久忽略并检查更新"
-          closeAriaLabel="关闭确认"
-          title="确认取消永久忽略并检查更新？"
           onClose={() => setConfirmCheckIgnored(null)}
-          footer={
-            <>
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-glass"
-                onClick={() => setConfirmCheckIgnored(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                data-testid="hg-confirm-check-ignored-btn"
-                onClick={() => {
-                  const targetKey = confirmCheckIgnored.targetKey;
-                  setConfirmCheckIgnored(null);
-                  void executeSingleUpdateCheck(targetKey, true);
-                }}
-              >
-                确认继续
-              </button>
-            </>
-          }
-        >
-          <p style={{ margin: 0, color: 'var(--text-primary)', lineHeight: 1.55 }}>
-            {confirmCheckIgnored.isHub
-              ? '当前 Hub 已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'
-              : '当前插件已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'}
-          </p>
-        </HyperGlassModal>
+          onConfirm={(targetKey) => {
+            void executeSingleUpdateCheck(targetKey, true);
+          }}
+        />
       )}
-      {marketVisible && aboutOpen && (
+      {marketVisible && (
         <HubAboutDialog
+          isOpen={aboutOpen}
           apiUrl={hubUrl('api/hub-update')}
           currentVersion={updateSnapshot?.hub.currentVersion}
           buildHeaders={buildAuthedHeaders}

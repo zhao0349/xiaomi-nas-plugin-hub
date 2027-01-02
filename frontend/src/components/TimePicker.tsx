@@ -14,6 +14,7 @@ import {
   splitTimeParts,
 } from '../lib/timePickerState';
 import { useMobilePicker } from './AdaptivePicker';
+import { usePopoverPresence } from './AnimatedPopover';
 import { MobilePickerSheet, resolvePickerPortalTarget } from './MobilePickerSheet';
 import { WheelColumn, WheelGroup, type WheelOption } from './WheelPicker';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
@@ -82,6 +83,7 @@ export function TimePicker({
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [surface, setSurface] = useState<DesktopSurface | null>(null);
+  const [desktopActive, setDesktopActive] = useState(false);
   const [desktopCompact, setDesktopCompact] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -90,14 +92,25 @@ export function TimePicker({
   const layer = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLElement>(null);
 
-  const desktopOpen = !isMobile && surface !== null && !disabled;
+  const desktopOpen = !isMobile && desktopActive && surface !== null && !disabled;
+  const {
+    rendered: desktopRendered,
+    closing: desktopClosing,
+    handleAnimationEnd: handleDesktopAnimationEnd,
+  } = usePopoverPresence(desktopOpen, dialog);
+
+  useEffect(() => {
+    if (!desktopRendered && !desktopActive && surface !== null) {
+      setSurface(null);
+    }
+  }, [desktopRendered, desktopActive, surface]);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({
     layerId: `${uniqueId}-desktop`,
     isOpen: desktopOpen,
     dialogRef: dialog,
     triggerRef: trigger,
-    onCancel: () => setSurface(null),
+    onCancel: () => setDesktopActive(false),
   });
 
   useEffect(() => {
@@ -110,14 +123,14 @@ export function TimePicker({
 
   useEffect(() => {
     if (disabled) {
-      setSurface(null);
+      setDesktopActive(false);
       setMobileOpen(false);
     }
   }, [disabled]);
 
   useEffect(() => {
     if (isMobile) {
-      setSurface(null);
+      setDesktopActive(false);
     } else {
       setMobileOpen(false);
     }
@@ -171,8 +184,8 @@ export function TimePicker({
     if (disabled) {
       return;
     }
-    if (surface !== null) {
-      setSurface(null);
+    if (desktopActive) {
+      setDesktopActive(false);
       return;
     }
     const target = resolvePickerPortalTarget(event.currentTarget);
@@ -194,10 +207,11 @@ export function TimePicker({
     draftPartsRef.current = initial;
     setDraftParts(initial);
     setSurface({ target, ancestors, modalBackdrop });
+    setDesktopActive(true);
   }
 
   function closeDesktop() {
-    setSurface(null);
+    setDesktopActive(false);
     restoreTriggerFocus();
   }
 
@@ -258,7 +272,7 @@ export function TimePicker({
       const offscreen = a.bottom <= top || a.top >= bottom || a.right <= left || a.left >= right;
       if (offscreen) {
         if (seenOnscreen) {
-          setSurface(null);
+          setDesktopActive(false);
           return;
         }
       } else {
@@ -271,16 +285,25 @@ export function TimePicker({
       const space = Math.max(0, floating ? height - 16 : flip ? above : below);
       plane.dataset.floating = String(floating);
       plane.dataset.flip = String(!floating && flip);
-      const maxX = Math.max(4, width - Math.min(264, width - 8) - 4);
+      const dialogWidth = Math.min(264, width - 8);
+      const maxX = Math.max(4, width - dialogWidth - 4);
       const rawY = flip ? (bottom - a.top) / sy + 6 : (a.bottom - top) / sy + 6;
+      const placedX = Math.max(4, Math.min((a.left - left) / sx, maxX));
+      const originX = Math.round(
+        Math.min(
+          Math.max((a.left + a.width / 2 - left) / sx - placedX, 16),
+          Math.max(16, dialogWidth - 16),
+        ),
+      );
       const vars: Record<string, number> = {
         left: (left - rect.left) / sx,
         top: (top - rect.top) / sy,
         width,
         height,
-        x: Math.max(4, Math.min((a.left - left) / sx, maxX)),
+        x: placedX,
         y: Math.max(4, Math.min(rawY, Math.max(4, height - 4))),
         space,
+        'origin-x': originX,
       };
       for (const [name, size] of Object.entries(vars)) {
         plane.style.setProperty('--hg-time-' + name, size + 'px');
@@ -448,24 +471,27 @@ export function TimePicker({
         </MobilePickerSheet>
       ) : null}
 
-      {desktopOpen && surface
+      {desktopRendered && surface
         ? createPortal(
-            <div ref={layer} className="hg-time-layer">
+            <div ref={layer} className={`hg-time-layer${desktopClosing ? ' is-closing' : ''}`}>
               <div
                 className="hg-time-available"
                 onClick={(e) => {
-                  if (e.target === e.currentTarget) {
+                  if (!desktopClosing && e.target === e.currentTarget) {
                     closeDesktop();
                   }
                 }}
               >
                 <section
-                  className="hg-time-dialog"
+                  className={`hg-time-dialog${desktopClosing ? ' is-closing' : ''}`}
                   ref={dialog}
-                  role="dialog"
-                  aria-modal="true"
-                  id={groupId + '-dialog'}
-                  aria-label={'选择' + label + '时间'}
+                  role={desktopClosing ? 'presentation' : 'dialog'}
+                  aria-modal={desktopClosing ? undefined : 'true'}
+                  aria-hidden={desktopClosing ? 'true' : undefined}
+                  inert={desktopClosing || undefined}
+                  id={desktopClosing ? undefined : groupId + '-dialog'}
+                  aria-label={desktopClosing ? undefined : '选择' + label + '时间'}
+                  onAnimationEnd={handleDesktopAnimationEnd}
                   data-testid={testId ? `${testId}-dialog` : undefined}
                 >
                   <strong className="hg-time-title">选择{label}时间</strong>

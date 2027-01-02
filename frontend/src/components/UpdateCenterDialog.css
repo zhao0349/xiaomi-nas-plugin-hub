@@ -48,7 +48,7 @@
   padding: 12px 14px;
   border-radius: 14px;
   border: 1px solid var(--status-ok-border, rgba(22, 100, 255, 0.25));
-  background: var(--surface-glass-2);
+  background: var(--surface-card);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -269,7 +269,7 @@
   padding: 10px 12px;
   border: 1px solid var(--border-hairline);
   border-radius: 12px;
-  background: var(--surface-glass-2);
+  background: var(--surface-card);
   position: relative;
 }
 
@@ -386,34 +386,13 @@
 .hg-uc-auto-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .hg-uc-auto-card {
-  padding: 12px 14px;
-  border: 1px solid var(--border-hairline);
-  border-radius: 12px;
-  background: var(--surface-recessed);
+  padding: 13px 16px;
   font-size: 12.5px;
   line-height: 1.5;
-}
-
-.hg-uc-auto-switches {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.hg-uc-switch-row {
-  padding: 12px 14px;
-}
-
-.hg-uc-auto-sub {
-  margin-left: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-hairline);
-  background: var(--surface-recessed);
 }
 
 .hg-uc-auto-sub-label {
@@ -432,30 +411,6 @@
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.4;
-}
-
-.hg-uc-auto-meta {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 6px 14px;
-  margin: 0;
-}
-
-.hg-uc-auto-meta dt {
-  color: var(--text-secondary);
-}
-
-.hg-uc-auto-meta dd {
-  margin: 0;
-  color: var(--text-primary);
-  overflow-wrap: anywhere;
-}
-
-.hg-uc-auto-section-title {
-  margin: 0 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
 }
 
 .hg-uc-auto-paused ul,

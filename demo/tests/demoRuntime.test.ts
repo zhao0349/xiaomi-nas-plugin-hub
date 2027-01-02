@@ -2788,39 +2788,31 @@ test('Hub developer mode mock enforces PENDING countdown, expiry, demo SSH appro
   assert.equal(initRes.developerMode.state, 'DISABLED');
   assert.equal(initRes.developerMode.enabled, false);
   assert.equal(initRes.developerMode.pendingRemainingSec, 0);
-  assert.ok(initRes.developerMode.sshRequestCommand.includes('hub.developer_mode request'));
-  assert.ok(initRes.developerMode.sshRevokeCommand.includes('hub.developer_mode revoke'));
+  const devModeCli = 'python3 /data/plugin/plugin-hub/current/hub/developer_mode.py';
+  const postDevMode = (sub: string) =>
+    router.handleFetch(`/api/developer-mode/${sub}`, { method: 'POST', bodyText: '{}' });
+  assert.ok(initRes.developerMode.sshRequestCommand.includes(`${devModeCli} request`));
+  assert.ok(initRes.developerMode.sshRevokeCommand.includes(`${devModeCli} revoke`));
 
   const realNow = Date.now;
   let fakeNow = realNow();
   Date.now = () => fakeNow;
   try {
     // DISABLED guards match hub/root_approval.py
-    const revInitDisabled = await router.handleFetch('/api/developer-mode/revoke/init', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const revInitDisabled = await postDevMode('revoke/init');
     assert.equal(revInitDisabled.status, 409);
     assert.equal(((await revInitDisabled.json()) as { errorCode: string }).errorCode, 'DEVELOPER_MODE_NOT_ENABLED');
-    const revDisabled = await router.handleFetch('/api/developer-mode/revoke', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const revDisabled = await postDevMode('revoke');
     assert.equal(revDisabled.status, 409);
     assert.equal(((await revDisabled.json()) as { errorCode: string }).errorCode, 'DEVELOPER_MODE_NOT_ENABLED');
-    const cancelDisabled = await router.handleFetch('/api/developer-mode/pending/cancel', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const cancelDisabled = await postDevMode('pending/cancel');
     assert.equal(cancelDisabled.status, 200);
     assert.equal(
       ((await cancelDisabled.json()) as { developerMode: { state: string } }).developerMode.state,
       'DISABLED',
     );
 
-    const reqRes = (await (
-      await router.handleFetch('/api/developer-mode/request', { method: 'POST', bodyText: '{}' })
-    ).json()) as {
+    const reqRes = (await (await postDevMode('request')).json()) as {
       ok: boolean;
       developerMode: {
         state: string;
@@ -2836,28 +2828,19 @@ test('Hub developer mode mock enforces PENDING countdown, expiry, demo SSH appro
     assert.ok(reqRes.developerMode.sshApproveCommand.includes(reqRes.developerMode.pendingCode));
 
     // PENDING conflict guards
-    const reqInitPending = await router.handleFetch('/api/developer-mode/request/init', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const reqInitPending = await postDevMode('request/init');
     assert.equal(reqInitPending.status, 409);
     assert.equal(
       ((await reqInitPending.json()) as { errorCode: string }).errorCode,
       'DEVELOPER_MODE_ALREADY_PENDING',
     );
-    const reqPending = await router.handleFetch('/api/developer-mode/request', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const reqPending = await postDevMode('request');
     assert.equal(reqPending.status, 409);
     assert.equal(
       ((await reqPending.json()) as { errorCode: string }).errorCode,
       'DEVELOPER_MODE_ALREADY_PENDING',
     );
-    const revInitPending = await router.handleFetch('/api/developer-mode/revoke/init', {
-      method: 'POST',
-      bodyText: '{}',
-    });
+    const revInitPending = await postDevMode('revoke/init');
     assert.equal(revInitPending.status, 409);
     assert.equal(
       ((await revInitPending.json()) as { errorCode: string }).errorCode,

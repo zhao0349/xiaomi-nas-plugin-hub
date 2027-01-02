@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Root SSH approval for custom plugin installation and software sources."""
 
 from __future__ import annotations
@@ -12,11 +13,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import log_utils
-from .installer import HubError
-from .native_entry import hub_log_dir, hub_log_settings_path
-from .root_approval import RootApprovalStore
-from .security import SecurityBoundaryError
+if __package__ in (None, ""):
+    _pkg_dir = Path(__file__).resolve().parent
+    _pkg_root = _pkg_dir.parent
+    sys.path[:] = [p for p in sys.path if p == "" or Path(p).resolve() != _pkg_dir]
+    if (_pkg_root / "hub" / "__init__.py").is_file() and str(_pkg_root) not in sys.path:
+        sys.path.insert(0, str(_pkg_root))
+
+from hub import log_utils
+from hub.installer import HubError
+from hub.native_entry import hub_log_dir, hub_log_settings_path
+from hub.root_approval import RootApprovalStore
+from hub.security import SecurityBoundaryError
 
 
 def _dev_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
@@ -34,7 +42,7 @@ class DeveloperModeStore(RootApprovalStore):
     label = "开发者模式"
     error_prefix = "DEVELOPER_MODE"
     status_key = "developerMode"
-    cli_command = "cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode"
+    cli_command = "python3 /data/plugin/plugin-hub/current/hub/developer_mode.py"
 
     def get_status(self) -> dict[str, Any]:
         return {

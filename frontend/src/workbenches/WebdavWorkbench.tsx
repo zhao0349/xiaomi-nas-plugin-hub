@@ -12,6 +12,7 @@ import {
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassPasswordInput } from '../components/HyperGlassPasswordInput';
 import { WorkbenchListState } from '../components/WorkbenchListState';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
@@ -1353,9 +1354,8 @@ export const WebdavWorkbench: React.FC = () => {
                       ? '（需重新输入）'
                       : editPasswordPolicy.canKeepExistingPassword ? '（留空可保留原密码）' : '（可选）'}
                   </label>
-                  <input
+                  <HyperGlassPasswordInput
                     id="webdav-conn-pass-input"
-                    type="password"
                     className="hg-input"
                     placeholder={
                       editingConn

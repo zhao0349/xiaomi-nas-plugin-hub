@@ -48,6 +48,7 @@ interface PackagePreview {
 }
 
 interface Props {
+  isOpen?: boolean;
   hubUrl: (path: string) => string;
   buildHeaders: (json: boolean, csrf: boolean) => Record<string, string>;
   operations: OperationSnapshot[];
@@ -58,8 +59,28 @@ interface Props {
   hostBusy: boolean;
 }
 
-export const CustomInstallDialog: React.FC<Props> = ({
-  hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, hostBusy,
+export const CustomInstallDialog: React.FC<Props> = ({ isOpen = true, ...rest }) => {
+  const [mounted, setMounted] = useState(isOpen);
+
+  if (isOpen && !mounted) {
+    setMounted(true);
+  }
+
+  const handleIdle = useCallback(() => {
+    if (!isOpen) {
+      setMounted(false);
+    }
+  }, [isOpen]);
+
+  if (!mounted) {
+    return null;
+  }
+
+  return <CustomInstallDialogContent isOpen={isOpen} onIdle={handleIdle} {...rest} />;
+};
+
+const CustomInstallDialogContent: React.FC<Omit<Props, 'isOpen'> & { isOpen: boolean; onIdle: () => void }> = ({
+  isOpen, onIdle, hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, hostBusy,
 }) => {
   const toast = useToast();
   const [preview, setPreview] = useState<PackagePreview | null>(null);
@@ -177,11 +198,19 @@ export const CustomInstallDialog: React.FC<Props> = ({
   }
 
   const step = preview ? 'installer' : 'upload';
-  const stack = [{ id: step, title: preview ? '插件安装器' : '自定义安装', triggerElementId: 'hubMoreMenuBtn', payload: step }];
-  if (mode.action) stack.push({
-    id: 'developer-mode', title: mode.action === 'request' ? '开启开发者模式' : '关闭开发者模式',
-    triggerElementId: 'install-developer-mode-switch', payload: 'developer-mode',
-  });
+  const stack = isOpen
+    ? [
+        { id: step, title: preview ? '插件安装器' : '自定义安装', triggerElementId: 'hubMoreMenuBtn', payload: step },
+        ...(mode.action
+          ? [{
+              id: 'developer-mode',
+              title: mode.action === 'request' ? '开启开发者模式' : '关闭开发者模式',
+              triggerElementId: 'install-developer-mode-switch',
+              payload: 'developer-mode',
+            }]
+          : []),
+      ]
+    : [];
   const submitLabel = mode.action === 'request'
     ? (mode.modalLoading
         ? '正在准备申请…'
@@ -203,6 +232,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
       lastRestoredTriggerId={stack.length === 1 && mode.status?.state === 'PENDING' ? 'install-developer-mode-banner' : null}
       onPopTop={() => mode.action ? void mode.close() : void close()}
       busy={mode.action ? mode.submitting : dialogBusy}
+      onIdle={onIdle}
       renderBody={({ entry }) => entry.id === 'developer-mode' ? <DeveloperModeWarning mode={mode} /> : (
         <div className="hg-manual-install-body">
           {preview ? (
@@ -224,19 +254,30 @@ export const CustomInstallDialog: React.FC<Props> = ({
               </div>
               {preview.description && <p className="hg-install-description">{preview.description}</p>}
               <div className="hg-install-description">
-                <p>插件 ID · {preview.id}</p>
-                {preview.dataVersion != null ? (
-                  <p className="tabular-nums">
-                    数据格式版本 · v{preview.dataVersion}（兼容 v{preview.minDataVersion ?? 1}–v{preview.dataVersion}）
-                    {compat?.storedDataVersion != null ? ` · 设备留存 v${compat.storedDataVersion}` : ''}
-                  </p>
-                ) : compat?.storedDataVersion != null ? (
-                  <p className="tabular-nums">
-                    设备留存数据版本 · v{compat.storedDataVersion}（本安装包未声明数据格式版本）
-                  </p>
-                ) : null}
-                <PluginRequirements official={preview.signatureStatus === 'official'} extension={preview.extension} />
-                <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
+                <div className="hg-install-meta-card">
+                  <p>插件 ID · {preview.id}</p>
+                  {preview.dataVersion != null ? (
+                    <p className="tabular-nums">
+                      数据格式版本 · v{preview.dataVersion}（兼容 v{preview.minDataVersion ?? 1}–v{preview.dataVersion}）
+                      {compat?.storedDataVersion != null ? ` · 设备留存 v${compat.storedDataVersion}` : ''}
+                    </p>
+                  ) : compat?.storedDataVersion != null ? (
+                    <p className="tabular-nums">
+                      设备留存数据版本 · v{compat.storedDataVersion}（本安装包未声明数据格式版本）
+                    </p>
+                  ) : null}
+                  <PluginRequirements official={preview.signatureStatus === 'official'} extension={preview.extension} />
+                  <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
+                  {preview.signatureStatus !== 'unsigned' && (
+                    <p>{preview.signatureStatus === 'thirdParty' ? '第三方签名' : '本仓库签名'}</p>
+                  )}
+                  {preview.signerFingerprint && (
+                    <div className="hg-source-fp">
+                      <span className="hg-source-fp-label">公钥指纹（SHA-256）</span>
+                      <code className="hg-fingerprint-code">{preview.signerFingerprint}</code>
+                    </div>
+                  )}
+                </div>
                 {isCompatibleDowngrade && !complete && (
                   <div className="hg-modal-info-box" role="status">
                     <strong>版本降级（数据格式兼容，保留配置）</strong>
@@ -291,32 +332,32 @@ export const CustomInstallDialog: React.FC<Props> = ({
                   ? <div className="hg-modal-danger-box" role="alert"><strong>新旧版本均未签名，无法保证来自同一发布者，仍然安装吗？</strong></div>
                   : preview.signatureStatus === 'unsigned'
                   ? <div className="hg-modal-danger-box" role="alert">未签名 · 无法验证发布者身份。</div>
-                  : <p>{preview.signatureStatus === 'thirdParty' ? '第三方签名' : '本仓库签名'}</p>}
-                {preview.signerFingerprint && <p style={{ overflowWrap: 'anywhere' }}>
-                  公钥指纹（SHA-256）<br /><code>{preview.signerFingerprint}</code>
-                </p>}
+                  : null}
               </div>
             </div>
           ) : <>
             <section aria-label="开发者模式" className="hg-custom-install-section">
+              <h3 className="hg-pref-section-title">权限与安全</h3>
               <DeveloperModeControl mode={mode} disabled={busy} />
             </section>
             <section aria-labelledby="hg-manual-install-title" className="hg-custom-install-section">
-              <h3 id="hg-manual-install-title">手动安装</h3>
-              <p>选择 .mihub 插件包{developerEnabled ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
-              <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy}>
-                {pending === 'upload' && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
-                {pending === 'upload' ? '正在校验' : '选择插件包'}
-                <input type="file" aria-label="选择插件包" disabled={busy}
-                  accept={pickerTypes}
-                  onChange={event => {
-                    const file = event.currentTarget.files?.[0];
-                    event.currentTarget.value = '';
-                    if (file) void upload(file);
-                  }} />
-              </label>
-              {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
-              {error && <p className="hg-install-error" role="alert">{error}</p>}
+              <h3 id="hg-manual-install-title" className="hg-pref-section-title">手动安装</h3>
+              <div className="hg-custom-install-card">
+                <p>选择 .mihub 插件包{developerEnabled ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
+                <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy}>
+                  {pending === 'upload' && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
+                  {pending === 'upload' ? '正在校验' : '选择插件包'}
+                  <input type="file" aria-label="选择插件包" disabled={busy}
+                    accept={pickerTypes}
+                    onChange={event => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = '';
+                      if (file) void upload(file);
+                    }} />
+                </label>
+                {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
+                {error && <p className="hg-install-error" role="alert">{error}</p>}
+              </div>
             </section>
             <MarketSourcesPanel hubUrl={hubUrl} buildHeaders={buildHeaders}
               onAuthExpired={onAuthExpired} refresh={refresh}

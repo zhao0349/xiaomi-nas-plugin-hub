@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlpars
 from . import http_delivery, log_utils, native_entry
 from . import diagnostics_v2
 from .auto_updater import AutoUpdater
+from .font_assets import FontAssetManager, init_hub_font_assets
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
@@ -524,6 +525,15 @@ class HubWebServer(ThreadingHTTPServer):
         )
         self.hub_updater = shared_security_from.hub_updater if shared_security_from else HubUpdater(installer)
         self.online_catalog = installer.catalog_dir == installer.hub_root / "catalog"
+        self.fonts_dir: Path | None
+        self.font_assets: FontAssetManager | None
+        self.fonts_dir, self.font_assets = init_hub_font_assets(
+            installer.hub_root,
+            shared_from=shared_security_from,
+            health_only=health_only,
+            enabled=self.online_catalog,
+            logger=self.logger,
+        )
         if shared_security_from is not None and not health_only:
             self.login_concurrency_guard = shared_security_from.login_concurrency_guard
             self.login_limiter = shared_security_from.login_limiter
@@ -915,6 +925,9 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
     def _auto_updater(self) -> AutoUpdater | None:
         return getattr(getattr(self, "server", None), "auto_updater", None)
 
+    def _try_serve_shared_font(self, path: str) -> bool:
+        return http_delivery.try_serve_shared_font_request(self, path, fonts_dir=self.hub_server.fonts_dir)
+
     def _send_bytes(
         self,
         status: int,
@@ -926,58 +939,17 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         *,
         precompressed_gzip: bytes | None = None,
     ) -> None:
-        is_bytes = isinstance(payload, (bytes, bytearray, memoryview))
-        if not is_bytes and (content_length is None or content_length < 0):
-            raise ValueError("streaming response requires known length")
-        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
-        effective_extra: dict[str, str] = dict(extra_headers) if extra_headers else {}
-        body_bytes: bytes | None = None
-        if is_bytes:
-            body_bytes, effective_extra = http_delivery.negotiate_payload_delivery(
-                int(status),
-                payload,
-                safe_content_type,
-                effective_extra,
-                http_delivery.handler_header_values(self, "Accept-Encoding"),
-                precompressed_gzip=precompressed_gzip,
-            )
-        safe_extra = [
-            (
-                validate_http_header_part(header_name, label="header name"),
-                validate_http_header_part(header_val, label="header value"),
-            )
-            for header_name, header_val in effective_extra.items()
-        ]
-        has_cache_control = any(name.lower() == "cache-control" for name, _ in safe_extra)
-        status_int = int(status)
-        bodyless_status = status_int in (204, 304)
-        is_head = getattr(self, "command", "GET") == "HEAD"
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        if not bodyless_status:
-            self.send_header("Content-Length", str(len(body_bytes) if body_bytes is not None else content_length))
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header(
-            "Content-Security-Policy",
-            csp
-            or "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+        http_delivery.send_http_bytes_response(
+            self,
+            status,
+            payload,
+            content_type,
+            validate_header=validate_http_header_part,
+            csp=csp or "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+            extra_headers=extra_headers,
+            content_length=content_length,
+            precompressed_gzip=precompressed_gzip,
         )
-        for header_name, header_val in safe_extra:
-            self.send_header(header_name, header_val)
-        try:
-            self.end_headers()
-            if bodyless_status or is_head:
-                return
-            if body_bytes is not None:
-                self.wfile.write(body_bytes)
-            else:
-                while chunk := payload.read(64 * 1024):
-                    self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
 
     def _current_entrypoint_channel(self) -> str:
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
@@ -1458,6 +1430,14 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
             return
+        if (
+            not companion_auth_mode
+            and self.command in ("GET", "HEAD")
+            and app_manifest is not None
+            and (subpath == "/fonts.css" or subpath.startswith("/fonts/"))
+            and self._try_serve_shared_font(subpath)
+        ):
+            return
         owner = self.hub_server.user_id
         env = {
             "USER": owner,
@@ -1680,6 +1660,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 mime = "application/javascript; charset=utf-8" if subpath.endswith(".js") else "text/css; charset=utf-8"
                 if http_delivery.send_static_file(self, target, content_type=mime):
                     return
+        if self._try_serve_shared_font(subpath):
+            return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
@@ -1963,6 +1945,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self._serve_lan_webapp_proxy(base, path)
             return
         if not path.startswith(("/api/", "/catalog/", "/web-apps/")) and path not in ("/", "/index.html", "/healthz"):
+            if self._try_serve_shared_font(path):
+                return
             target = self._resolve_static(WEB_DIR, path)
             if target is not None and http_delivery.send_static_file(self, target):
                 return
@@ -2474,6 +2458,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 req_path.removeprefix("/catalog/icons/"),
             )
         else:
+            if self._try_serve_shared_font(req_path):
+                return
             target = self._resolve_static(WEB_DIR, req_path)
 
         if target is None or not http_delivery.send_static_file(self, target):
@@ -4018,6 +4004,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 if unix_srv.auto_updater is not None:
                     unix_srv.auto_updater.start()
+                if unix_srv.font_assets is not None:
+                    unix_srv.font_assets.start()
                 register_active_server(unix_srv)
                 log_utils.log_event(
                     hub_logger,
@@ -4038,6 +4026,8 @@ def main(argv: list[str] | None = None) -> int:
                 register_active_server(None)
                 if unix_srv is not None and unix_srv.auto_updater is not None:
                     unix_srv.auto_updater.stop()
+                if unix_srv is not None and unix_srv.font_assets is not None:
+                    unix_srv.font_assets.stop()
                 if unix_srv is not None and unix_srv.update_center is not None:
                     unix_srv.update_center.stop()
                 try:
@@ -4082,6 +4072,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if srv.auto_updater is not None:
                 srv.auto_updater.start()
+            if srv.font_assets is not None:
+                srv.font_assets.start()
             register_active_server(srv)
             log_utils.log_event(
                 hub_logger,
@@ -4102,6 +4094,8 @@ def main(argv: list[str] | None = None) -> int:
             register_active_server(None)
             if srv is not None and srv.auto_updater is not None:
                 srv.auto_updater.stop()
+            if srv is not None and srv.font_assets is not None:
+                srv.font_assets.stop()
             if srv is not None and srv.update_center is not None:
                 srv.update_center.stop()
             if srv is not None:

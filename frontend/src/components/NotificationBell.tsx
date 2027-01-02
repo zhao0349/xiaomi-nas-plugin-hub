@@ -7,6 +7,7 @@ import {
   isPlainTextNotification,
   type NotificationItem,
 } from '../lib/notificationCenter';
+import { AnimatedPopover } from './AnimatedPopover';
 import { CountBadge } from './CountBadge';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { SrOnly } from './SrOnly';
@@ -145,16 +146,16 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         />
       </button>
 
-      {panelOpen ? (
-        <div
-          ref={panelRef}
-          id={panelId}
-          className="hg-notif-popover"
-          role="dialog"
-          aria-label="通知中心"
-          tabIndex={-1}
-          data-testid="hg-notification-panel"
-        >
+      <AnimatedPopover
+        isOpen={panelOpen}
+        popoverRef={panelRef}
+        id={panelId}
+        className="hg-notif-popover"
+        role="dialog"
+        ariaLabel="通知中心"
+        tabIndex={-1}
+        testId="hg-notification-panel"
+      >
           <div className="hg-notif-popover-head">
             <div className="hg-notif-popover-title-wrap">
               <strong className="hg-notif-popover-title">通知中心</strong>
@@ -410,8 +411,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
           <div className="hg-notif-popover-foot" data-testid="hg-notification-retention-note">
             {NOTIFICATION_RETENTION_HINT}
           </div>
-        </div>
-      ) : null}
+      </AnimatedPopover>
     </div>
   );
 };

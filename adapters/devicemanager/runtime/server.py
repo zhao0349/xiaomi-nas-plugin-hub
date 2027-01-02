@@ -40,7 +40,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from collections.abc import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request as _UrlRequest, urlopen as _url_open
@@ -3824,6 +3824,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         backend: DeviceMonitorBackend,
         ui_dir: Path,
         dev: bool = False,
+        fonts_dir: Path | None = None,
         user_id: str | None = None,
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
@@ -3840,6 +3841,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
+        self.fonts_dir: Path | None = _dm_http_delivery.resolve_shared_fonts_dir(explicit=fonts_dir, dev=dev)
         self.require_account_header = require_account_header
         self.health_only = health_only
         self.logger: logging.Logger | None = (
@@ -4029,6 +4031,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         backend: DeviceMonitorBackend,
         ui_dir: Path,
         dev: bool = False,
+        fonts_dir: Path | None = None,
         user_id: str | None = None,
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
@@ -4068,60 +4071,38 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str: str, *args: Any) -> None:
         return
 
-    def _send_bytes(
-        self,
-        status: int,
-        payload: bytes,
-        content_type: str,
-        extra_headers: dict[str, str] | None = None,
-        *,
-        precompressed_gzip: bytes | None = None,
-    ) -> None:
-        safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
-        body_bytes, effective_extra = _dm_http_delivery.negotiate_payload_delivery(
-            int(status),
-            payload,
-            safe_content_type,
-            extra_headers,
-            _dm_http_delivery.handler_header_values(self, "Accept-Encoding"),
-            precompressed_gzip=precompressed_gzip,
-        )
-        safe_extra = [
-            (
-                _validate_http_header_part(k, label="header name"),
-                _validate_http_header_part(v, label="header value"),
-            )
-            for k, v in effective_extra.items()
-        ]
-        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
-        status_int = int(status)
-        bodyless_status = status_int in (204, 304)
-        is_head = getattr(self, "command", "GET") == "HEAD"
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        if not bodyless_status:
-            self.send_header("Content-Length", str(len(body_bytes)))
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
+    def _content_security_policy(self, safe_content_type: str) -> str:
         connect_src = "'self'"
         if safe_content_type.startswith("text/html") and self._current_channel() == "app_proxy":
             pairing = self.dm_server.backend.ups_pairing.status()
             if pairing["paired"]:
                 connect_src += " " + pairing["origin"]
-        self.send_header(
-            "Content-Security-Policy",
-            f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'",
+        return f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'"
+
+    def _try_serve_shared_font(self, sub_path: str) -> bool:
+        return _dm_http_delivery.try_serve_shared_font_request(self, sub_path, fonts_dir=self.dm_server.fonts_dir)
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes | BinaryIO,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+        content_length: int | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
+    ) -> None:
+        _dm_http_delivery.send_http_bytes_response(
+            self,
+            status,
+            payload,
+            content_type,
+            validate_header=_validate_http_header_part,
+            csp=self._content_security_policy,
+            extra_headers=extra_headers,
+            content_length=content_length,
+            precompressed_gzip=precompressed_gzip,
         )
-        for k, v in safe_extra:
-            self.send_header(k, v)
-        try:
-            self.end_headers()
-            if not bodyless_status and not is_head:
-                self.wfile.write(body_bytes)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
 
     def _logger(self) -> logging.Logger | None:
         return getattr(getattr(self, "server", None), "logger", None)
@@ -4662,6 +4643,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
 
+            if self._try_serve_shared_font(sub_path):
+                return
             static_file = self._resolve_static(sub_path)
             if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -4705,6 +4688,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         _, sub_path = normalize_plugin_route(self.path)
         if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith(("/api/", "/internal/")):
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        if self._try_serve_shared_font(sub_path):
             return
         static_file = self._resolve_static(sub_path)
         if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):

@@ -1034,22 +1034,14 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             def wait_animations(selector: str | None = None, *, in_shadow: bool = False, timeout: float = 1.0) -> None:
                 cdp.eval_js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
                 root_expr = "document.getElementById('managedPluginView')?.shadowRoot" if in_shadow else "document"
+                running = "a => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1)"
                 if selector is None:
-                    pred = """(() => {
-                        const roots = [document, document.getElementById('managedPluginView')?.shadowRoot].filter(Boolean);
-                        const isFiniteRunning = (a) => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1);
-                        return roots.every(r => typeof r.getAnimations !== 'function' || !r.getAnimations().some(isFiniteRunning));
-                    })()"""
+                    pred = f"(() => [document, document.getElementById('managedPluginView')?.shadowRoot].filter(Boolean).every(r => typeof r.getAnimations !== 'function' || !r.getAnimations().some({running})))()"
                 else:
-                    pred = f"""(() => {{
-                        const el = ({root_expr})?.querySelector({json.dumps(selector)});
-                        if (!el || typeof el.getAnimations !== 'function') return true;
-                        return !el.getAnimations().some(a => a.playState === 'running' && Number.isFinite(a.effect?.getTiming?.().iterations ?? 1));
-                    }})()"""
+                    pred = f"(() => {{ const el = ({root_expr})?.querySelector({json.dumps(selector)}); return !el || typeof el.getAnimations !== 'function' || !el.getAnimations().some({running}); }})()"
                 dl = time.monotonic() + timeout
                 while time.monotonic() < dl:
-                    if cdp.eval_js(pred):
-                        return
+                    if cdp.eval_js(pred): return
                     time.sleep(0.02)
 
             def set_theme(t: str) -> None:
@@ -1478,7 +1470,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             choose_menu_item("hubMoreMenuBtn", "changeLanPasswordBtn")
             wait_u("Boolean(document.getElementById('new-lan-password'))", 5.0)
             snap("08a_desktop_chromium_lan_reset_light", "desktop_chromium")
-            cdp.eval_js("document.querySelector('.hg-lan-auth-card button[type=\"button\"]')?.click()")
+            cdp.eval_js("document.getElementById('cancelLanPasswordBtn')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 5.0)
             topbar_left_before = float(cdp.eval_js("document.querySelector('.hg-topbar-inner')?.getBoundingClientRect().left ?? -1"))
             choose_menu_item("hubMoreMenuBtn", "diagnosticsBtn")
@@ -1856,6 +1848,7 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-toast-banner\"]:not([hidden])'))", 5.0)
             cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
+            wait_animations(".hg-modal-dialog")
             mobile_modal_toast_avoidance_ok = bool(cdp.eval_js("""(() => {
               const toast = document.querySelector('[data-testid="hg-toast-banner"]:not([hidden])');
               const btn = document.querySelector('[data-testid="download-submit-task-btn"]');

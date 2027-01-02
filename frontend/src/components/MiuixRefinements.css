@@ -1,0 +1,226 @@
+/* Miuix-inspired shared control refinements: vector checkbox draw-in, password reveal input,
+ * bottom-sheet grabber pill, and borderless progress track tokens. */
+
+:root,
+:host {
+  --progress-track-bg: rgba(15, 23, 42, 0.08);
+  --sheet-grabber-bg: rgba(15, 23, 42, 0.18);
+}
+
+:root[data-theme="dark"],
+:host([data-theme="dark"]) {
+  --progress-track-bg: rgba(255, 255, 255, 0.12);
+  --sheet-grabber-bg: rgba(255, 255, 255, 0.24);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]),
+  :host(:not([data-theme="light"])) {
+    --progress-track-bg: rgba(255, 255, 255, 0.12);
+    --sheet-grabber-bg: rgba(255, 255, 255, 0.24);
+  }
+}
+
+/* Miuix Checkbox rounded-cap vector draw-in & indeterminate dash */
+.hg-check-svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  overflow: visible;
+}
+
+.hg-check-mark {
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 12;
+  stroke-dashoffset: 12;
+  opacity: 0;
+  transition:
+    stroke-dashoffset 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 120ms ease;
+}
+
+.hg-check-dash {
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  opacity: 0;
+  transform: scaleX(0.4);
+  transform-origin: center;
+  transition:
+    transform 180ms var(--ease-spring-soft, cubic-bezier(0.32, 1.28, 0.64, 1)),
+    opacity 120ms ease;
+}
+
+.hg-check-input:checked:not(:indeterminate):not([data-indeterminate="true"]) + .hg-check-box .hg-check-mark {
+  stroke-dashoffset: 0;
+  opacity: 1;
+}
+
+.hg-check-input:indeterminate + .hg-check-box .hg-check-dash,
+.hg-check-input[data-indeterminate="true"] + .hg-check-box .hg-check-dash {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+/* Miuix SecureTextField password reveal input */
+.hg-password-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.hg-password-field > .hg-password-input {
+  width: 100%;
+  min-width: 0;
+  padding-right: 38px;
+}
+
+.hg-password-input::-ms-reveal,
+.hg-password-input::-ms-clear {
+  display: none;
+}
+
+.hg-password-toggle {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 120ms var(--ease-hyperos, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.hg-password-toggle:hover:not(:disabled) {
+  background: var(--surface-glass-hover);
+  color: var(--text-primary);
+}
+
+.hg-password-toggle:active:not(:disabled) {
+  transform: translateY(-50%) scale(0.9);
+}
+
+.hg-password-toggle:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: 1px;
+  color: var(--text-primary);
+}
+
+.hg-password-toggle:disabled,
+.hg-password-field:has(.hg-password-input:disabled) .hg-password-toggle {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+/* Miuix OverlayBottomSheet top drag-handle pill indicator */
+.hg-picker-sheet-grabber-zone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding-top: 6px;
+  flex-shrink: 0;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.hg-picker-sheet-grabber-zone:active {
+  cursor: grabbing;
+}
+
+.hg-picker-sheet-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--sheet-grabber-bg);
+  transition:
+    background-color 140ms ease,
+    width 140ms var(--ease-hyperos, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.hg-picker-sheet-grabber-zone:active .hg-picker-sheet-grabber {
+  width: 42px;
+}
+
+/* Anchor-origin spring enter/exit helpers for upward-flipped & closing local popovers */
+@keyframes hg-popover-enter-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hg-popover-exit-up {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 2px, 0) scale(0.94);
+  }
+}
+
+.hg-picker-popover.is-flipped-up,
+.hg-status-popover.is-flipped-up {
+  transform-origin: bottom center;
+  animation: hg-popover-enter-up 210ms cubic-bezier(0.22, 1.08, 0.36, 1) backwards;
+}
+
+.hg-picker-popover.is-closing,
+.hg-status-popover.is-closing,
+.hg-official-popover.is-closing {
+  pointer-events: none;
+  animation: hg-popover-exit 150ms cubic-bezier(0.4, 0, 0.7, 1) forwards;
+}
+
+.hg-picker-popover.is-flipped-up.is-closing,
+.hg-status-popover.is-flipped-up.is-closing {
+  pointer-events: none;
+  animation: hg-popover-exit-up 150ms cubic-bezier(0.4, 0, 0.7, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hg-check-mark,
+  .hg-check-dash,
+  .hg-password-toggle,
+  .hg-picker-sheet-grabber {
+    transition: none !important;
+  }
+
+  .hg-password-toggle:active:not(:disabled) {
+    transform: translateY(-50%) !important;
+  }
+
+  .hg-picker-popover.is-flipped-up,
+  .hg-picker-popover.is-closing,
+  .hg-picker-popover.is-flipped-up.is-closing,
+  .hg-status-popover.is-flipped-up,
+  .hg-status-popover.is-closing,
+  .hg-status-popover.is-flipped-up.is-closing,
+  .hg-official-popover.is-closing {
+    animation: none !important;
+  }
+}
