@@ -175,17 +175,15 @@ class CiClassifyScopeTest(unittest.TestCase):
             "companion/pcbackup/app.py",
             "companion/pcbackup/requirements-build.txt",
             "adapters/pcbackup/spec.json",
-            "hub/server.py",
-            "hub/installer.py",
+            "hub/lan_tls.py",
             "hub/signing.py",
             "hub/security.py",
+            "hub/log_utils.py",
             "hub/services/__init__.py",
             "hub/services/pcbackup_service.py",
-            "hub/VERSION",
-            "tests/_helpers.py",
             "tests/test_pcbackup_companion.py",
             "tests/_pcbackup_tls.py",
-            "tests/test_release_command.py",
+            "tests/test_openssl_discovery_parity.py",
             "scripts/download_plugin_sdk.py",
             "COPYING.md",
             ".github/workflows/windows-companion.yml",
@@ -198,9 +196,16 @@ class CiClassifyScopeTest(unittest.TestCase):
         should_skip = (
             "adapters/pcbackup/ui/index.html",
             "adapters/pcbackup/ui/styles.css",
+            "hub/server.py",
+            "hub/installer.py",
+            "hub/notifications.py",
+            "hub/diagnostics_v2.py",
+            "hub/VERSION",
             "hub/web/index.html",
             "hub/services/xiaomi_crypto.py",
             "hub/services/cloudsync_service.py",
+            "tests/_helpers.py",
+            "tests/test_release_command.py",
             "tests/test_pcbackup_backend.py",
             "scripts/ci_classify_scope.py",
             ".github/workflows/ci.yml",
@@ -444,6 +449,19 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertNotIn("\n    paths:", win_wf)
         self.assertNotIn("\n    paths-ignore:", win_wf)
         self.assertIn("python3 scripts/ci_classify_windows_scope.py", win_wf)
+        self.assertIn("python3 scripts/check_refactor_gate.py --base \"$base\" --candidate HEAD", win_wf)
+        self.assertIn("github.event_name == 'pull_request'", win_wf)
+        self.assertIn("steps.validation_scope.outputs.windows_needed == 'true'", win_wf)
+        e2e_match = re.search(
+            r"^  windows-companion-e2e:\n(.*?)(?=^    steps:)",
+            win_wf,
+            flags=re.M | re.S,
+        )
+        self.assertIsNotNone(e2e_match, "Could not locate windows-companion-e2e job header")
+        assert e2e_match is not None
+        e2e_header = e2e_match.group(1)
+        self.assertIn("needs.changes.result == 'success'", e2e_header)
+        self.assertNotIn("needs.changes.result != 'success'", e2e_header)
         self.assertIn("filter: blob:none", win_wf)
         self.assertIn("actions/cache@", win_wf)
         self.assertIn("companion-venv", win_wf)
@@ -453,10 +471,8 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
         self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
         self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
-        self.assertIn(
-            "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
-            win_wf,
-        )
+        self.assertIn("tests/test_openssl_discovery_parity.py -v", win_wf)
+        self.assertNotIn("tests.test_release_command", win_wf)
         self.assertIn("scripts/build_pcbackup_companion.py", win_wf)
         self.assertIn("scripts/e2e_pcbackup_windows_exe.py", win_wf)
 
