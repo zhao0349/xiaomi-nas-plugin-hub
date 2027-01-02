@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import logging
 import os
@@ -15,17 +14,42 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any
 from collections.abc import Callable
 
+from . import catalog_query
 from . import log_utils
+from . import restore_runtime
+from .catalog_query import (
+    FALSY_REGISTRY_FLAGS as FALSY_REGISTRY_FLAGS,
+    UNINSTALLED_OFFICIAL_STATUSES as UNINSTALLED_OFFICIAL_STATUSES,
+    VALID_CLEAN_MODES,
+    _is_official_app_installed,
+    _is_registry_flag_false as _is_registry_flag_false,
+)
 from .docker_mount_guard import check_and_correct_docker_mount
+from .download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+from .installer_primitives import (
+    DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE as DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE,
+    EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 as EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
+    HubError,
+    SOURCE_PUBLISHER_FILE,
+    _atomic_write_file_bytes,
+    _copy_owned_snapshot as _copy_owned_snapshot,
+    _copy_tree_or_file,
+    _is_same_dir,
+    _link_or_copy_dir,
+    _mkdir_traversable,
+    _read_state_file as _read_state_file_primitive,
+    _remove_path,
+    _replace_tree_or_file as _primitives_replace_tree_or_file,
+    get_embedded_official_public_key_sha256,
+    validate_rfc1918_ipv4_cidr,
+)
 from .manifest import (
-    CATEGORY_LABELS,
     PLUGIN_ID_RE,
     RESERVED_FIRST_PARTY_PROJECTION_IDS,
     SEMVER_RE,
@@ -35,7 +59,7 @@ from .manifest import (
     resolve_manifest_logging,
     validate_manifest,
 )
-from .native_entry import (
+from .native_paths import (
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
     hub_log_dir,
@@ -44,8 +68,35 @@ from .native_entry import (
     plugin_socket_path,
     socket_bridge_enabled,
 )
+from .restore_runtime import (
+    DEFAULT_DOCKER_BIN,
+    DEFAULT_HUB_BOOT_CRON_TEMPLATE as DEFAULT_HUB_BOOT_CRON_TEMPLATE,
+    DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE as DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE,
+    DEFAULT_HUB_RESTORE_TEMPLATE as DEFAULT_HUB_RESTORE_TEMPLATE,
+    HUB_BOOT_CRON_FILENAME as HUB_BOOT_CRON_FILENAME,
+    HUB_BOOT_CRON_TARGET as HUB_BOOT_CRON_TARGET,
+    HUB_BOOT_CRON_TEMPLATE_PATH as HUB_BOOT_CRON_TEMPLATE_PATH,
+    HUB_BOOT_SCRIPT_TARGET as HUB_BOOT_SCRIPT_TARGET,
+    HUB_BOOT_SCRIPT_TEMPLATE_PATH as HUB_BOOT_SCRIPT_TEMPLATE_PATH,
+    HUB_PACKAGE_DIR,
+    HUB_POOL_HOTPLUG_FILENAME as HUB_POOL_HOTPLUG_FILENAME,
+    HUB_POOL_HOTPLUG_TARGET as HUB_POOL_HOTPLUG_TARGET,
+    HUB_POOL_HOTPLUG_TEMPLATE_PATH as HUB_POOL_HOTPLUG_TEMPLATE_PATH,
+    HUB_RESTORE_TEMPLATE_PATH as HUB_RESTORE_TEMPLATE_PATH,
+    HUB_RESTORE_UNIT_NAME,
+    HUB_STORE_UNIT_NAME as HUB_STORE_UNIT_NAME,
+)
 from .version import HUB_VERSION
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
+from .web_apps import (
+    HUB_RESERVED_PORTS,
+    WEB_APP_ID_MAX,
+    WEB_APP_ID_MIN,
+    build_web_app_desktop_launcher,
+    build_web_app_projection_descriptor,
+    load_web_apps_document,
+    sync_card_icon_to_www,
+)
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
@@ -59,8 +110,10 @@ from .signing import (
 
 
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
-HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
-HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
+
+
+def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
+    _primitives_replace_tree_or_file(src, dst, snapshot=snapshot, copy_fn=_copy_tree_or_file)
 
 
 def _inject_plugin_log_dir_env(
@@ -78,34 +131,8 @@ def _inject_plugin_log_dir_env(
     additions = "".join(f"Environment={name}={path}\n" for name, path in paths.items()
                         if f"{name}=" not in svc_content)
     return svc_content.replace("[Service]\n", "[Service]\n" + additions, 1)
-UNINSTALLED_OFFICIAL_STATUSES = frozenset(
-    {"not_installed", "uninstalled", "uninstall", "uninstall_offline", "removed", "available"}
-)
-FALSY_REGISTRY_FLAGS = frozenset({"false", "0", "no", "off", "uninstalled", "not_installed"})
 
 
-def _is_registry_flag_false(value: Any) -> bool:
-    if value is False or value == 0:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() in FALSY_REGISTRY_FLAGS
-    return False
-
-
-def _is_official_app_installed(record: dict[str, Any]) -> bool:
-    if "install" in record and _is_registry_flag_false(record.get("install")):
-        return False
-    raw_status = str(record.get("status") or "").strip().lower()
-    if raw_status in UNINSTALLED_OFFICIAL_STATUSES:
-        return False
-    return True
-
-
-HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
-HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
-HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
-HUB_POOL_HOTPLUG_FILENAME = "50.xiaomi-plugin-hub"
-HUB_POOL_HOTPLUG_TARGET = f"/etc/syshotplug/pool/{HUB_POOL_HOTPLUG_FILENAME}"
 BRIDGE_NAT_STATE_TARGET = "/data/plugin/xiaomi-docker-bridge-nat.json"
 IPTABLES_BIN = "/usr/sbin/iptables"
 NGINX_BIN_CANDIDATES: tuple[str, ...] = (
@@ -123,521 +150,9 @@ def _resolve_nginx_bin() -> str:
             if path.is_file() and os.access(path, os.X_OK):
                 return candidate
     return shutil.which("nginx") or "nginx"
+
+
 STALE_TMP_MIN_AGE_SEC = 3600
-HUB_PACKAGE_DIR = Path(__file__).resolve().parent
-HUB_RESTORE_TEMPLATE_PATH = (
-    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
-)
-HUB_BOOT_CRON_TEMPLATE_PATH = (
-    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "xiaomi-plugin-hub-restore.cron"
-)
-HUB_BOOT_SCRIPT_TEMPLATE_PATH = (
-    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "boot-restore.sh"
-)
-HUB_POOL_HOTPLUG_TEMPLATE_PATH = (
-    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_POOL_HOTPLUG_FILENAME
-)
-DEFAULT_HUB_BOOT_CRON_TEMPLATE = """SHELL=/bin/sh
-HOME=/
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-@reboot root /data/plugin/plugin-hub/boot-restore.sh
-*/2 * * * * root test -f /run/xiaomi-plugin-hub-pool-restored && /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe
-"""
-DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE = """#!/bin/sh
-set -u
-
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-
-[ "${ACTION:-}" = "mounted" ] || exit 0
-[ -x /data/plugin/plugin-hub/boot-restore.sh ] || exit 0
-
-if command -v setsid >/dev/null 2>&1; then
-  setsid /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
-else
-  /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
-fi
-exit 0
-"""
-DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE = r"""#!/bin/sh
-set -u
-
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-
-MODE=boot
-case "${1:-}" in
-  --probe)
-    MODE=probe
-    ;;
-  --pool-mounted)
-    MODE=pool-mounted
-    ;;
-esac
-
-LOCK_DIR=/run/lock/xiaomi-plugin-hub-boot-restore.lock
-PID_FILE="$LOCK_DIR/pid"
-POOL_RESTORED_MARKER=/run/xiaomi-plugin-hub-pool-restored
-SYSTEMCTL=/usr/bin/systemctl
-[ -x "$SYSTEMCTL" ] || SYSTEMCTL=systemctl
-
-log_msg() {
-  if command -v logger >/dev/null 2>&1; then
-    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
-  else
-    printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
-  fi
-  if [ -d /data/plugin/plugin-hub ] && [ ! -L /data/plugin ] && [ ! -L /data/plugin/plugin-hub ]; then
-    LOG_DIR=/data/plugin/plugin-hub/logs
-    LOG_FILE="$LOG_DIR/boot-restore.log"
-    LOG_BAK="$LOG_DIR/boot-restore.log.1"
-    if [ ! -L "$LOG_DIR" ]; then
-      if [ ! -d "$LOG_DIR" ]; then
-        mkdir -p "$LOG_DIR" 2>/dev/null || true
-      fi
-      if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
-        chmod 700 "$LOG_DIR" 2>/dev/null || true
-        if [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
-          LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -dc '0-9')
-          if [ -n "$LOG_BYTES" ] && [ "$LOG_BYTES" -gt 262144 ] 2>/dev/null; then
-            if [ ! -L "$LOG_BAK" ]; then
-              mv -f "$LOG_FILE" "$LOG_BAK" 2>/dev/null || true
-              chmod 600 "$LOG_BAK" 2>/dev/null || true
-            fi
-          fi
-        fi
-        if [ ! -L "$LOG_FILE" ]; then
-          LOG_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')
-          (umask 077 && printf '%s [INFO] [boot-restore] %s\n' "$LOG_TS" "$1" >> "$LOG_FILE" 2>/dev/null) || true
-          chmod 600 "$LOG_FILE" 2>/dev/null || true
-        fi
-      fi
-    fi
-  fi
-}
-
-is_pool_mounted() {
-  if command -v mountpoint >/dev/null 2>&1; then
-    mountpoint -q /nas/pool0 2>/dev/null
-    return $?
-  fi
-  awk '$5 == "/nas/pool0" {mounted=1} END {exit !mounted}' /proc/self/mountinfo 2>/dev/null
-}
-
-acquire_lock_once() {
-  if mkdir "$LOCK_DIR" 2>/dev/null; then
-    return 0
-  fi
-  if [ -f "$PID_FILE" ]; then
-    OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      return 1
-    fi
-  fi
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
-  mkdir "$LOCK_DIR" 2>/dev/null
-}
-
-mkdir -p /run/lock 2>/dev/null || true
-lock_acquired=0
-if acquire_lock_once; then
-  lock_acquired=1
-elif [ "$MODE" = "pool-mounted" ]; then
-  lock_wait=0
-  while [ "$lock_wait" -lt 30 ]; do
-    sleep 2
-    lock_wait=$((lock_wait + 2))
-    if acquire_lock_once; then
-      lock_acquired=1
-      break
-    fi
-  done
-fi
-
-if [ "$lock_acquired" -ne 1 ]; then
-  log_msg "boot-restore already running or lock unavailable; skipping ($MODE)"
-  exit 0
-fi
-
-cleanup_lock() {
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
-}
-trap cleanup_lock EXIT INT TERM HUP
-printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
-
-if [ "$MODE" = "probe" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  if [ -f "$POOL_RESTORED_MARKER" ] || ! is_pool_mounted; then
-    exit 0
-  fi
-fi
-
-if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ -f "$POOL_RESTORED_MARKER" ]; then
-  log_msg "pool-mounted restore already completed; skipping"
-  exit 0
-fi
-
-log_msg "boot-restore started (mode=$MODE); waiting for system readiness"
-
-# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target
-max_ready_wait=120
-if [ "$MODE" = "probe" ]; then
-  max_ready_wait=20
-fi
-waited=0
-while [ "$waited" -lt "$max_ready_wait" ]; do
-  if [ -d /data/plugin/plugin-hub/current ] && "$SYSTEMCTL" is-active --quiet multi-user.target 2>/dev/null; then
-    break
-  fi
-  sleep 2
-  waited=$((waited + 2))
-done
-
-if [ ! -d /data/plugin/plugin-hub/current ]; then
-  log_msg "plugin-hub current runtime directory not present after bounded wait; aborting"
-  exit 1
-fi
-
-# 2. Bounded wait for /nas/pool0 mountpoint (mode-specific; non-fatal so hub market still boots)
-pool_ready=0
-max_pool_wait=60
-if [ "$MODE" = "pool-mounted" ]; then
-  max_pool_wait=10
-elif [ "$MODE" = "probe" ]; then
-  max_pool_wait=0
-fi
-pool_wait=0
-while :; do
-  if is_pool_mounted; then
-    pool_ready=1
-    break
-  fi
-  if [ "$pool_wait" -ge "$max_pool_wait" ]; then
-    break
-  fi
-  sleep 2
-  pool_wait=$((pool_wait + 2))
-done
-
-# 3. Bounded wait for nginx.service and (if installed) docker.service
-max_svc_wait=60
-if [ "$MODE" = "probe" ]; then
-  max_svc_wait=15
-fi
-svc_wait=0
-has_docker_unit=0
-if "$SYSTEMCTL" cat docker.service >/dev/null 2>&1; then
-  has_docker_unit=1
-fi
-while [ "$svc_wait" -lt "$max_svc_wait" ]; do
-  nginx_ok=0
-  docker_ok=1
-  if "$SYSTEMCTL" is-active --quiet nginx.service 2>/dev/null; then
-    nginx_ok=1
-  fi
-  if [ "$has_docker_unit" -eq 1 ]; then
-    if ! "$SYSTEMCTL" is-active --quiet docker.service 2>/dev/null; then
-      docker_ok=0
-    fi
-  fi
-  if [ "$nginx_ok" -eq 1 ] && [ "$docker_ok" -eq 1 ]; then
-    break
-  fi
-  sleep 2
-  svc_wait=$((svc_wait + 2))
-done
-
-# 4. Reload systemd after /etc overlay mount and run restore unit
-if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
-  log_msg "systemctl daemon-reload failed"
-  exit 1
-fi
-
-restore_action=start
-if [ "$pool_ready" -eq 1 ] && [ ! -f "$POOL_RESTORED_MARKER" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  restore_action=restart
-fi
-
-if ! "$SYSTEMCTL" "$restore_action" xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  log_msg "systemctl $restore_action xiaomi-plugin-hub-restore.service failed"
-  exit 1
-fi
-
-if [ "$pool_ready" -eq 1 ]; then
-  printf '%s\n' "$$" > "$POOL_RESTORED_MARKER" 2>/dev/null || true
-fi
-
-log_msg "boot-restore completed successfully (mode=$MODE action=$restore_action)"
-exit 0
-"""
-_RFC1918_NETWORKS = (
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-)
-DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
-Description=Xiaomi NAS Plugin Hub Managed Boot Restore
-RequiresMountsFor=/data
-After=local-fs.target network-online.target
-Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service xiaomi-nvr.service
-ConditionPathExists=/data/plugin/plugin-hub/current
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-WorkingDirectory=/data/plugin/plugin-hub/current
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-
-class HubError(RuntimeError):
-    """Raised when a hub install, uninstall, or restore operation fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str = "",
-        status_code: int | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status_code = status_code
-
-
-DEFAULT_DOCKER_BIN = "/data/docker/docker"
-
-
-def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-    for new_dir in reversed(missing):
-        new_dir.mkdir(mode=mode, exist_ok=True)
-        try:
-            os.chmod(new_dir, mode)
-        except OSError:
-            pass
-
-
-def validate_rfc1918_ipv4_cidr(raw_cidr: Any) -> str | None:
-    """Validate and canonicalize an RFC1918 IPv4 subnet CIDR (prefix /8../30)."""
-    if not isinstance(raw_cidr, str):
-        return None
-    cleaned = raw_cidr.strip()
-    if not cleaned or "/" not in cleaned or any(ch.isspace() for ch in cleaned):
-        return None
-    try:
-        net = ipaddress.IPv4Network(cleaned, strict=False)
-    except ValueError:
-        return None
-    if net.prefixlen < 8 or net.prefixlen > 30:
-        return None
-    if not any(net.subnet_of(priv) for priv in _RFC1918_NETWORKS):
-        return None
-    return str(net)
-
-
-def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
-    """Atomically write a regular file via a same-directory temp file without altering parent perms."""
-    if path.is_symlink():
-        raise HubError(f"Refusing symlink target path: {path}")
-    _mkdir_traversable(path.parent, 0o755)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    tmp_path: Path | None = None
-    fd: int | None = None
-    try:
-        for _ in range(16):
-            candidate = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-            try:
-                fd = os.open(str(candidate), flags, mode)
-                tmp_path = candidate
-                break
-            except FileExistsError:
-                continue
-        if fd is None or tmp_path is None:
-            raise OSError(f"Failed to create unique temp file for {path}")
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write while writing {tmp_path}")
-            written += n
-        os.fsync(fd)
-        try:
-            os.fchmod(fd, mode)
-        except (AttributeError, OSError):
-            pass
-        os.close(fd)
-        fd = None
-        try:
-            os.chmod(tmp_path, mode)
-        except OSError:
-            pass
-        os.replace(tmp_path, path)
-        tmp_path = None
-        try:
-            dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def _copy_owned_snapshot(src: Path, dst: Path) -> None:
-    """Copy rollback data on a root-run POSIX installer, including link ownership."""
-    source = src.lstat()
-    if stat.S_ISDIR(source.st_mode):
-        dst.mkdir(mode=0o700)
-        for child in src.iterdir():
-            _copy_owned_snapshot(child, dst / child.name)
-    elif stat.S_ISLNK(source.st_mode):
-        dst.symlink_to(os.readlink(src))
-    elif stat.S_ISREG(source.st_mode):
-        dst.touch(mode=0o600, exist_ok=False)
-        shutil.copyfile(src, dst, follow_symlinks=False)
-    else:
-        raise HubError(f"Unsupported special file in rollback snapshot: {src}")
-    target = dst.lstat()
-    if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
-        os.chown(dst, source.st_uid, source.st_gid, follow_symlinks=False)
-    # chown can clear set-ID bits and capabilities; restore mode and xattrs last.
-    shutil.copystat(src, dst, follow_symlinks=False)
-
-
-def _copy_tree_or_file(src: Path, dst: Path, *, snapshot: bool) -> None:
-    if snapshot and os.name == "posix" and os.geteuid() == 0:
-        _copy_owned_snapshot(src, dst)
-        return
-    if src.is_symlink():
-        dst.symlink_to(os.readlink(src), target_is_directory=src.is_dir())
-        return
-    if src.is_dir():
-        shutil.copytree(
-            src,
-            dst,
-            symlinks=True,
-            ignore=None if snapshot else shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-        )
-        if snapshot:
-            return  # copytree preserves directory modes and timestamps.
-        for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir() and not p.is_symlink())):
-            try:
-                os.chmod(sub_dir, 0o755)
-            except OSError:
-                pass
-    else:
-        shutil.copy2(src, dst, follow_symlinks=False)
-
-
-def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
-    _mkdir_traversable(dst.parent, 0o755)
-    # Finish the copy on the destination filesystem before touching the live path.
-    stage = Path(tempfile.mkdtemp(prefix=".hub-copy-", dir=dst.parent))
-    new, old = stage / "new", stage / "previous"
-    retain_old = False
-    try:
-        _copy_tree_or_file(src, new, snapshot=snapshot)
-        if (dst.exists() or dst.is_symlink()) and (
-            (new.is_dir() and not new.is_symlink()) or (dst.is_dir() and not dst.is_symlink())
-        ):
-            os.replace(dst, old)  # A non-empty directory cannot be replaced in one rename.
-            retain_old = True
-        try:
-            os.replace(new, dst)
-        except OSError:
-            if retain_old:
-                try:
-                    os.replace(old, dst)
-                except OSError as exc:
-                    raise HubError(f"Could not restore {dst}; previous copy retained at {old}") from exc
-                retain_old = False
-            raise
-        retain_old = False
-    finally:
-        _remove_path(new if retain_old else stage)
-
-
-def _remove_path(target: Path) -> None:
-    if target.is_symlink() or target.is_file():
-        target.unlink()
-    elif target.is_dir():
-        shutil.rmtree(target)
-
-
-def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
-    _mkdir_traversable(link_path.parent, 0o755)
-    tmp_link = link_path.parent / f".{link_path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-    try:
-        tmp_link.symlink_to(target_dir, target_is_directory=True)
-    except OSError:
-        _remove_path(link_path)
-        shutil.copytree(
-            target_dir,
-            link_path,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-        )
-        for item in (link_path, *(p for p in link_path.rglob("*"))):
-            if item.is_symlink():
-                continue
-            try:
-                if item.is_dir():
-                    os.chmod(item, 0o755)
-                elif item.is_file():
-                    cur_mode = stat.S_IMODE(item.stat().st_mode)
-                    os.chmod(item, 0o755 if (cur_mode & 0o111) else 0o644)
-            except OSError:
-                pass
-        return
-    try:
-        os.replace(tmp_link, link_path)
-    except OSError:
-        try:
-            _remove_path(link_path)
-            os.replace(tmp_link, link_path)
-        except Exception:
-            tmp_link.unlink(missing_ok=True)
-            raise
-
-
-def _is_same_dir(path_a: Path, path_b: Path) -> bool:
-    if not path_a.exists() or not path_b.exists():
-        return False
-    try:
-        return os.path.samefile(path_a, path_b)
-    except OSError:
-        return path_a.resolve() == path_b.resolve()
-
-
-VALID_CLEAN_MODES = ("none", "config", "all")
 
 
 class HubInstaller:
@@ -655,6 +170,8 @@ class HubInstaller:
         container_storage_inspector: Callable[[str], dict[str, Any] | None] | None = None,
         logger: logging.Logger | None = None,
         on_plugin_lifecycle: Callable[[str, str], None] | None = None,
+        online_installer: Callable[..., dict[str, Any]] | None = None,
+        initial_install_failure_recorder: Callable[[logging.Logger, str, str, int], None] | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -669,6 +186,8 @@ class HubInstaller:
         self._engine_container_checker = engine_container_checker
         self._container_storage_inspector = container_storage_inspector
         self.on_plugin_lifecycle = on_plugin_lifecycle
+        self._online_installer = online_installer
+        self._initial_install_failure_recorder = initial_install_failure_recorder
         self.logger = (
             logger
             if logger is not None
@@ -863,74 +382,20 @@ class HubInstaller:
         existing_retained: dict[str, Any] | None = None,
         icon_bytes: bytes | None = None,
     ) -> None:
-        prev = None if reset_watermark else (
-            existing_retained if existing_retained is not None else self._read_retained_record(package_id)
+        restore_runtime.write_retained_record(
+            self,
+            package_id,
+            manifest,
+            source_id=source_id,
+            source_name=source_name,
+            signature_status=signature_status,
+            signer_fingerprint=signer_fingerprint,
+            reset_watermark=reset_watermark,
+            clear_watermark=clear_watermark,
+            existing_retained=existing_retained,
+            icon_bytes=icon_bytes,
+            write_json=atomic_write_json,
         )
-        cur_ver = manifest["version"]
-        cur_dv = manifest.get("dataVersion")
-        cur_exp = type(cur_dv) is int and cur_dv >= 1
-
-        if clear_watermark:
-            highest_ver = None
-            new_dv = None
-            new_exp = False
-        elif reset_watermark or not prev or not prev.get("highestVersion"):
-            highest_ver = cur_ver
-            new_dv = cur_dv if cur_exp else None
-            new_exp = cur_exp
-        else:
-            prev_ver = str(prev["highestVersion"])
-            prev_dv = prev.get("dataVersion") if type(prev.get("dataVersion")) is int else None
-            prev_exp = bool(prev.get("dataVersionExplicit"))
-            try:
-                cmp = compare_semver(cur_ver, prev_ver)
-            except ValueError:
-                cmp = 0
-            highest_ver = cur_ver if cmp >= 0 else prev_ver
-            if cur_exp:
-                new_dv = max(prev_dv or 1, cur_dv)
-                new_exp = True if cmp >= 0 else prev_exp
-            else:
-                new_dv = prev_dv
-                new_exp = False if cmp >= 0 else prev_exp
-
-        frontend_desc = manifest.get("registry", {}).get("frontend", {}).get("desc", "")
-        summary = manifest.get("summary") or (frontend_desc if isinstance(frontend_desc, str) else "")
-        prev_meta = prev.get("metadata") if isinstance(prev, dict) and isinstance(prev.get("metadata"), dict) else {}
-        eff_sig_status = signature_status if signature_status is not None else prev_meta.get("signatureStatus")
-        eff_signer_fp = (
-            None
-            if eff_sig_status == "unsigned"
-            else (signer_fingerprint if signer_fingerprint is not None else prev_meta.get("signerFingerprint"))
-        )
-        payload = {
-            "schemaVersion": 1,
-            "id": package_id,
-            "userId": self.user_id,
-            "highestVersion": highest_ver,
-            "dataVersion": new_dv,
-            "dataVersionExplicit": bool(new_exp),
-            "updatedAt": int(time.time()),
-            "metadata": {
-                "name": manifest["name"],
-                "version": cur_ver,
-                "summary": summary,
-                "category": manifest.get("category", "monitoring"),
-                "port": manifest["port"],
-                "pluginId": manifest["pluginId"],
-                "uiKey": manifest["paths"]["uiKey"],
-                "extension": manifest.get("extension"),
-                "sourceId": source_id if source_id is not None else prev_meta.get("sourceId"),
-                "sourceName": source_name if source_name is not None else prev_meta.get("sourceName"),
-                "signatureStatus": eff_sig_status,
-                "signerFingerprint": eff_signer_fp,
-                **({"dataVersion": cur_dv} if cur_exp else {}),
-                **({"minDataVersion": manifest["minDataVersion"]} if isinstance(manifest.get("minDataVersion"), int) else {}),
-            },
-        }
-        atomic_write_json(self.retained_dir / f"{package_id}.json", payload, mode=0o600)
-        if icon_bytes is not None and len(icon_bytes) <= 2 * 1024 * 1024:
-            _atomic_write_file_bytes(self.retained_dir / f"{package_id}.png", icon_bytes, mode=0o644)
 
     def _prune_or_update_retained_after_clean(self, package_id: str) -> None:
         all_targets = self._resolve_clean_targets(package_id, "all")
@@ -1368,192 +833,11 @@ class HubInstaller:
 
     def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
         """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
-        hub_current = self.hub_root / "current"
-        current_hub_pkg = hub_current / "hub"
-        created_hub_release: Path | None = None
-
-        if HUB_RESTORE_TEMPLATE_PATH.is_file():
-            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
-        else:
-            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
-
-        if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
-            hub_release = self.hub_root / "releases" / f"hub-{op_id}"
-            hub_pkg_dst = hub_release / "hub"
-            _mkdir_traversable(hub_pkg_dst, 0o755)
-            for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
-                shutil.copy2(py_file, hub_pkg_dst / py_file.name)
-            shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
-            shutil.copy2(HUB_PACKAGE_DIR / "official-release-key.sha256", hub_pkg_dst)
-            web_src = HUB_PACKAGE_DIR / "web"
-            if web_src.is_dir():
-                shutil.copytree(
-                    web_src,
-                    hub_pkg_dst / "web",
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
-            prev_web_config = current_hub_pkg / "web" / "config"
-            dst_web_config = hub_pkg_dst / "web" / "config"
-            if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
-                _mkdir_traversable(dst_web_config.parent, 0o755)
-                shutil.copy2(prev_web_config, dst_web_config)
-            raw_cron = (
-                HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
-                if HUB_BOOT_CRON_TEMPLATE_PATH.is_file()
-                else DEFAULT_HUB_BOOT_CRON_TEMPLATE
-            )
-            raw_boot_sh = (
-                HUB_BOOT_SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
-                if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
-                else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
-            )
-            raw_pool_hotplug = (
-                HUB_POOL_HOTPLUG_TEMPLATE_PATH.read_text(encoding="utf-8")
-                if HUB_POOL_HOTPLUG_TEMPLATE_PATH.is_file()
-                else DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
-            )
-            deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
-            _mkdir_traversable(deployed_tpl.parent, 0o755)
-            deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
-            (deployed_tpl.parent / "xiaomi-plugin-hub-restore.cron").write_bytes(
-                raw_cron.replace("\r\n", "\n").encode("utf-8")
-            )
-            deployed_boot_sh = deployed_tpl.parent / "boot-restore.sh"
-            deployed_boot_sh.write_bytes(raw_boot_sh.replace("\r\n", "\n").encode("utf-8"))
-            deployed_pool_hotplug = deployed_tpl.parent / HUB_POOL_HOTPLUG_FILENAME
-            deployed_pool_hotplug.write_bytes(raw_pool_hotplug.replace("\r\n", "\n").encode("utf-8"))
-            for exec_path in (deployed_boot_sh, deployed_pool_hotplug):
-                try:
-                    os.chmod(exec_path, 0o755)
-                except OSError:
-                    pass
-            deploy_sh_src = HUB_PACKAGE_DIR.parent / "scripts" / "deploy.sh"
-            prev_deploy_sh = hub_current / "scripts" / "deploy.sh"
-            deploy_sh_copy = (
-                deploy_sh_src
-                if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink()
-                else (
-                    prev_deploy_sh
-                    if prev_deploy_sh.is_file() and not prev_deploy_sh.is_symlink()
-                    else None
-                )
-            )
-            if deploy_sh_copy is not None:
-                _atomic_write_file_bytes(
-                    hub_release / "scripts" / "deploy.sh",
-                    deploy_sh_copy.read_bytes().replace(b"\r\n", b"\n"),
-                    mode=0o755,
-                )
-            native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
-            if native_adapter.is_dir():
-                native_dst = hub_release / 'adapters' / 'hub-store'
-                shutil.copytree(
-                    native_adapter,
-                    native_dst,
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
-                for cgi_name in ('native-api.cgi', 'native-page.cgi'):
-                    cgi_path = native_dst / cgi_name
-                    if cgi_path.is_file() and not cgi_path.is_symlink():
-                        try:
-                            os.chmod(cgi_path, 0o755)
-                        except OSError:
-                            pass
-            for sub_dir in (
-                hub_release,
-                *(p for p in hub_release.rglob("*") if p.is_dir() and not p.is_symlink()),
-            ):
-                try:
-                    os.chmod(sub_dir, 0o755)
-                except OSError:
-                    pass
-            created_hub_release = hub_release
-            _link_or_copy_dir(hub_release, hub_current)
-
-        rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
-        extra_before_units: list[str] = []
-        if self.state_dir.is_dir() and not self.state_dir.is_symlink():
-            for st_path in sorted(self.state_dir.glob("*.json")):
-                if st_path.is_symlink() or not st_path.is_file():
-                    continue
-                try:
-                    st_data = self._read_state_file(st_path)
-                    st_manifest = st_data.get("manifest")
-                    if isinstance(st_manifest, dict) and st_data.get("managed") is True:
-                        lc = resolve_manifest_lifecycle(st_manifest, plugin_id=st_manifest.get("id"))
-                        unit_name = st_manifest.get("service")
-                        if lc["bootRestoreBefore"] and isinstance(unit_name, str) and unit_name not in extra_before_units:
-                            extra_before_units.append(unit_name)
-                except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
-                    continue
-        if extra_before_units:
-            def _append_before(match: re.Match[str]) -> str:
-                existing = match.group(1).split()
-                additions = [u for u in extra_before_units if u not in existing]
-                return "Before=" + " ".join((*existing, *additions))
-            rendered_unit = re.sub(r"^Before=(.+)$", _append_before, rendered_unit, count=1, flags=re.M)
-        restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
-        _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
-        raw_cron_tpl = (
-            HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
-            if HUB_BOOT_CRON_TEMPLATE_PATH.is_file()
-            else DEFAULT_HUB_BOOT_CRON_TEMPLATE
-        ).replace("\r\n", "\n")
-        raw_boot_sh_tpl = (
-            HUB_BOOT_SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
-            if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
-            else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
-        ).replace("\r\n", "\n")
-        raw_pool_hotplug_tpl = (
-            HUB_POOL_HOTPLUG_TEMPLATE_PATH.read_text(encoding="utf-8")
-            if HUB_POOL_HOTPLUG_TEMPLATE_PATH.is_file()
-            else DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
-        ).replace("\r\n", "\n")
-        _atomic_write_file_bytes(self._host(HUB_BOOT_CRON_TARGET), raw_cron_tpl.encode("utf-8"), mode=0o644)
-        _atomic_write_file_bytes(self._host(HUB_BOOT_SCRIPT_TARGET), raw_boot_sh_tpl.encode("utf-8"), mode=0o755)
-        _atomic_write_file_bytes(
-            self._host(HUB_POOL_HOTPLUG_TARGET), raw_pool_hotplug_tpl.encode("utf-8"), mode=0o755
+        return restore_runtime.deploy_hub_restore_runtime(
+            self,
+            op_id,
+            hub_package_dir=HUB_PACKAGE_DIR,
         )
-        native_access_path = self.hub_root / "native-access.json"
-        proxy_token_path = self.hub_root / "gateway-proxy-token"
-        if not native_access_path.is_symlink() and native_access_path.is_file():
-            if proxy_token_path.is_symlink():
-                raise HubError(f"Refusing symlink gateway proxy token path: {proxy_token_path}")
-            if not proxy_token_path.exists():
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
-                )
-                if hasattr(os, "O_BINARY"):
-                    flags |= getattr(os, "O_BINARY")
-                try:
-                    fd = os.open(proxy_token_path, flags, 0o600)
-                except FileExistsError:
-                    pass
-                else:
-                    try:
-                        tok_bytes = secrets.token_urlsafe(48).encode("ascii")
-                        written = 0
-                        while written < len(tok_bytes):
-                            n = os.write(fd, tok_bytes[written:])
-                            if n <= 0:
-                                raise OSError("short write")
-                            written += n
-                        os.fsync(fd)
-                        if os.name != "nt" and hasattr(os, "fchmod"):
-                            os.fchmod(fd, 0o600)
-                    finally:
-                        os.close(fd)
-                try:
-                    os.chmod(proxy_token_path, 0o600)
-                except OSError:
-                    pass
-        return created_hub_release
 
     def _ensure_plugin_gateway_credentials(
         self,
@@ -1733,8 +1017,6 @@ class HubInstaller:
             if not isinstance(existing_rec, dict) or _is_official_app_installed(existing_rec):
                 conflict(plugin_id, "已有应用")
 
-        from .web_apps import HUB_RESERVED_PORTS, WEB_APP_ID_MAX, WEB_APP_ID_MIN, load_web_apps_document
-
         if manifest["port"] in HUB_RESERVED_PORTS:
             conflict(str(manifest["port"]), "Hub")
 
@@ -1780,10 +1062,8 @@ class HubInstaller:
                 conflict(target, "已有组件")
 
     def install(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
-        if self.catalog_dir == self.hub_root / "catalog":
-            from .distribution import PluginDistribution
-
-            return PluginDistribution(self).install_online(package_id, clean_mode=clean_mode)
+        if self._online_installer is not None and self.catalog_dir == self.hub_root / "catalog":
+            return self._online_installer(package_id, clean_mode=clean_mode)
         pkg = self._find_package(package_id)
         return self.install_artifact(
             self._resolve_catalog_artifact(pkg["bundle"]),
@@ -1817,10 +1097,9 @@ class HubInstaller:
         return self._key_fingerprint(anchor if anchor.exists() or anchor.is_symlink() else self.public_key)
 
     def _publisher_fingerprint(self) -> str | None:
-        from .deploy import EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256, SOURCE_PUBLISHER_FILE
-
-        if EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
-            return EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+        embedded = get_embedded_official_public_key_sha256()
+        if embedded:
+            return embedded
         try:
             stored = read_regular_file_bytes(self.hub_root / SOURCE_PUBLISHER_FILE, max_bytes=128).decode("ascii").strip()
             return stored if re.fullmatch(r"[0-9a-f]{64}", stored) else None
@@ -1966,115 +1245,15 @@ class HubInstaller:
         clean_mode: str = "none",
         hub_version: str | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
-            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
-        self._check_install_target_requirements(manifest, hub_version=hub_version)
-        package_id = manifest["id"]
-        previous_state = self._load_installed_state_checked(manifest, fingerprint)
-        previous_source = self.installed_source(previous_state) if previous_state else None
-        if source_id and previous_source and previous_source != source_id:
-            raise HubError("此插件已绑定其他来源。如需切换，请先卸载当前版本。",
-                           code="PLUGIN_SOURCE_MISMATCH", status_code=409)
-
-        installed_version = previous_state["manifest"]["version"] if previous_state else None
-        if channel == "online" and installed_version is not None:
-            if compare_semver(manifest["version"], installed_version) < 0:
-                raise HubError(
-                    f"已安装版本 {installed_version} 高于待安装版本 {manifest['version']}，在线软件源不允许降级。",
-                    code="PLUGIN_DOWNGRADE", status_code=409,
-                )
-
-        required_clean_mode = self._watermark_reset_clean_mode(package_id)
-        clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
-
-        if clean_resets:
-            baseline = None
-        else:
-            retained = self._read_retained_record(package_id)
-            retained_path = self.retained_dir / f"{package_id}.json"
-            if (retained is None and (retained_path.exists() or retained_path.is_symlink())
-                    and self._has_watermark_scoped_content(package_id)):
-                raise HubError(
-                    "插件留存数据的版本记录损坏，无法安全判断兼容性。请修复记录或先确认清理对应配置和数据。",
-                    code="PLUGIN_DATA_INCOMPATIBLE", status_code=409,
-                )
-            if previous_state is None and retained is not None and not self._has_watermark_scoped_content(package_id):
-                self._prune_or_update_retained_after_clean(package_id)
-                retained = None
-            baseline = self._combine_baseline(previous_state, retained)
-
-        target_ver = manifest["version"]
-        target_dv = manifest.get("dataVersion")
-        target_explicit = type(target_dv) is int and target_dv >= 1
-        target_eff_dv = target_dv if target_explicit else 1
-        target_min_dv = manifest.get("minDataVersion", 1) if target_explicit else 1
-
-        is_downgrade = False
-        if baseline is None:
-            status = "compatible"
-            message = ""
-        else:
-            is_downgrade = compare_semver(target_ver, baseline["highestVersion"]) < 0
-            stored_dv = baseline["dataVersion"]
-            stored_explicit = bool(baseline["dataVersionExplicit"])
-            from_ver = installed_version or baseline["highestVersion"]
-            if not is_downgrade:
-                stored_eff = stored_dv if stored_dv is not None else 1
-                if stored_eff > target_eff_dv:
-                    status = "incompatible_data_newer"
-                    message = (
-                        f"设备留存数据版本（v{stored_eff}）高于插件 {target_ver} 支持的最高版本（v{target_eff_dv}），"
-                        "请先清理对应插件数据后再安装。"
-                    )
-                elif stored_eff < target_min_dv:
-                    status = "incompatible_data_too_old"
-                    message = (
-                        f"设备留存数据版本（v{stored_eff}）低于插件 {target_ver} 要求的最早兼容版本（v{target_min_dv}），"
-                        "请先安装过渡版本升级数据，或清理对应插件数据后重装。"
-                    )
-                else:
-                    status = "compatible"
-                    message = ""
-            else:
-                if not stored_explicit or not target_explicit:
-                    status = "incompatible_undeclared_downgrade"
-                    message = (
-                        f"当前数据来源版本（{from_ver}）或待安装版本（{target_ver}）未声明数据格式版本，"
-                        "无法确认降级兼容性。请先清理对应插件数据后再安装。"
-                    )
-                elif (stored_dv or 1) > target_eff_dv:
-                    status = "incompatible_data_newer"
-                    message = (
-                        f"设备留存数据版本（v{stored_dv}）高于插件 {target_ver} 支持的最高版本（v{target_eff_dv}），"
-                        "请先清理对应插件数据后再安装。"
-                    )
-                elif (stored_dv or 1) < target_min_dv:
-                    status = "incompatible_data_too_old"
-                    message = (
-                        f"设备留存数据版本（v{stored_dv}）低于插件 {target_ver} 要求的最早兼容版本（v{target_min_dv}），"
-                        "请先清理对应插件数据后重装。"
-                    )
-                else:
-                    status = "compatible_downgrade"
-                    message = (
-                        f"将从 {from_ver} 降级至 {target_ver}；数据格式版本兼容（v{target_eff_dv}），将保留当前配置与数据。"
-                    )
-
-        incompatible = status.startswith("incompatible_")
-        compat = {
-            "status": status,
-            "isDowngrade": is_downgrade,
-            "installedVersion": installed_version,
-            "highestRecordedVersion": baseline["highestVersion"] if baseline else None,
-            "storedDataVersion": baseline["dataVersion"] if baseline else None,
-            "storedDataVersionExplicit": bool(baseline["dataVersionExplicit"]) if baseline else False,
-            "targetDataVersion": target_dv if target_explicit else None,
-            "targetMinDataVersion": target_min_dv if target_explicit else None,
-            "requiredCleanMode": required_clean_mode if incompatible else "none",
-            "cleanTargetPaths": self._resolve_clean_targets(package_id, required_clean_mode) if incompatible else [],
-            "message": message,
-        }
-        return previous_state, compat
+        return catalog_query.evaluate_install_compatibility(
+            self,
+            manifest,
+            fingerprint,
+            channel=channel,
+            source_id=source_id,
+            clean_mode=clean_mode,
+            hub_version=hub_version,
+        )
 
     def check_install_identity(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
         previous_state, compat = self.evaluate_install_compatibility(manifest, fingerprint, channel="manual")
@@ -2405,12 +1584,14 @@ class HubInstaller:
                             f"backup retained at {backup_dir}", code="ROLLBACK_INCOMPLETE", status_code=500,
                         ) from exc
                 if (self.execute_system and new_service_started and previous_state is None
-                        and signer_fingerprint and not had_existing["service"]):
+                        and signer_fingerprint and not had_existing["service"]
+                        and self._initial_install_failure_recorder is not None):
                     # Once stopped, preserve a few startup records from this verified,
                     # exact service identity before its managed state disappears.
                     try:
-                        from .diagnostics_v2 import record_initial_install_failure
-                        record_initial_install_failure(self.logger, package_id, manifest["service"], service_started_at)
+                        self._initial_install_failure_recorder(
+                            self.logger, package_id, manifest["service"], service_started_at
+                        )
                     except Exception:
                         pass  # Diagnostics must never obstruct rollback.
                 failed: dict[str, str] = {}
@@ -2515,11 +1696,7 @@ class HubInstaller:
 
     @staticmethod
     def _read_state_file(state_file: Path) -> dict[str, Any]:
-        raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
-        parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict):
-            raise ValueError("Plugin state root must be a JSON object")
-        return parsed
+        return _read_state_file_primitive(state_file)
 
     def uninstall(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
@@ -2741,208 +1918,12 @@ class HubInstaller:
 
     def restore_managed(self) -> dict[str, Any]:
         """Re-materialize volatile UI directories, www links, and managed services after NAS reboot without writing .list entries."""
-        restored: list[str] = []
-        failed: list[dict[str, str]] = []
-        state_files = sorted(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []
-        log_utils.log_event(
-            self.logger,
-            logging.INFO,
-            "boot_restore_started",
-            user_id=self.user_id,
-            state_count=len(state_files),
-            persist=True,
+        return restore_runtime.restore_managed(
+            self,
+            run_subprocess=subprocess.run,
+            docker_mount_checker=check_and_correct_docker_mount,
+            write_json=atomic_write_json,
         )
-        for state_file in state_files:
-            try:
-                state = self._read_state_file(state_file)
-                if state.get("managed") is not True:
-                    raise ValueError("Plugin state is not marked managed=True")
-                raw_uid = str(state.get("userId") or "").strip()
-                norm_uid = (
-                    raw_uid
-                    if raw_uid.startswith("u")
-                    else (f"u{raw_uid}" if raw_uid else "")
-                )
-                if norm_uid != self.user_id:
-                    raise ValueError(
-                        f"Plugin state owner {raw_uid!r} does not match {self.user_id!r}"
-                    )
-                manifest = validate_manifest(state.get("manifest"))
-                plugin_id = manifest["id"]
-                if plugin_id != state_file.stem:
-                    raise ValueError(
-                        f"Plugin state id {plugin_id!r} mismatches file {state_file.name!r}"
-                    )
-                ui_key = manifest["paths"]["uiKey"]
-                ui_cache = self.ui_cache_dir / plugin_id
-                ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
-                www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
-                release_root = self._host(manifest["paths"]["releaseRoot"])
-                for path in (ui_cache, ui_target, www_link, release_root / "gateway-proxy-token", state_file):
-                    self._verify_managed_parent(path)
-
-                if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
-                    _replace_tree_or_file(ui_cache, ui_target)
-                if ui_target.is_dir() and not www_link.exists():
-                    _link_or_copy_dir(ui_target, www_link)
-                _, fingerprint = self.installed_signer(state)
-                if manifest.get("entry") or (fingerprint and fingerprint == self._key_fingerprint(self.public_key)):
-                    self._ensure_plugin_icon_present(manifest)
-
-                # Never upsert managed plugins back into <uid>.list on reboot (even after Hub withdraw removes native-access.json).
-                self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
-                state_dirty = False
-                release_root = self._host(manifest["paths"]["releaseRoot"])
-                is_bridge = socket_bridge_enabled(manifest)
-                will_change_token = is_bridge and self._needs_plugin_gateway_token_provision(release_root)
-                needs_restart = bool(state.get("pendingBridgeRestart")) or will_change_token
-                if needs_restart and state.get("pendingBridgeRestart") is not True:
-                    state["pendingBridgeRestart"] = True
-                    state_dirty = True
-                # Write-ahead: durably record restart intent BEFORE mutating gateway credentials
-                if state_dirty:
-                    atomic_write_json(state_file, state, mode=0o600)
-                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
-                if tok_changed and is_bridge and state.get("pendingBridgeRestart") is not True:
-                    state["pendingBridgeRestart"] = True
-                    needs_restart = True
-                    atomic_write_json(state_file, state, mode=0o600)
-                if self.execute_system:
-                    if needs_restart:
-                        restart_proc = subprocess.run(
-                            ["systemctl", "--no-block", "restart", manifest["service"]],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if restart_proc.returncode != 0:
-                            err_detail = (restart_proc.stderr or restart_proc.stdout or "").strip()
-                            raise HubError(
-                                f"systemctl restart {manifest['service']} failed ({restart_proc.returncode})"
-                                + (f": {err_detail}" if err_detail else "")
-                            )
-                        if state.pop("pendingBridgeRestart", None) is not None:
-                            atomic_write_json(state_file, state, mode=0o600)
-                    else:
-                        start_proc = subprocess.run(
-                            ["systemctl", "--no-block", "start", manifest["service"]],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if start_proc.returncode != 0:
-                            err_detail = (start_proc.stderr or start_proc.stdout or "").strip()
-                            raise HubError(
-                                f"systemctl start {manifest['service']} failed ({start_proc.returncode})"
-                                + (f": {err_detail}" if err_detail else "")
-                            )
-                restored.append(plugin_id)
-            except Exception as exc:
-                log_utils.log_event(
-                    self.logger,
-                    logging.ERROR,
-                    "boot_restore_plugin_failed",
-                    plugin=state_file.stem,
-                    exc_type=type(exc).__name__,
-                    error=str(exc),
-                    persist=True,
-                )
-                failed.append({"stateFile": state_file.name, "error": str(exc)})
-        hub_unit = self._host(f"/etc/systemd/system/{HUB_STORE_UNIT_NAME}")
-        if self.execute_system and hub_unit.is_file():
-            hub_start_proc = subprocess.run(
-                ["systemctl", "--no-block", "start", HUB_STORE_UNIT_NAME],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if hub_start_proc.returncode != 0:
-                err_detail = (hub_start_proc.stderr or hub_start_proc.stdout or "").strip()
-                log_utils.log_event(
-                    self.logger,
-                    logging.ERROR,
-                    "boot_restore_hub_start_failed",
-                    rc=hub_start_proc.returncode,
-                    detail=err_detail,
-                    persist=True,
-                )
-                failed.append(
-                    {
-                        "stateFile": HUB_STORE_UNIT_NAME,
-                        "error": f"systemctl start {HUB_STORE_UNIT_NAME} failed ({hub_start_proc.returncode})"
-                        + (f": {err_detail}" if err_detail else ""),
-                    }
-                )
-        docker_mount_guard_res: dict[str, Any] | None = None
-        if self.execute_system:
-            self._replay_persisted_bridge_nat()
-            try:
-                docker_mount_guard_res = check_and_correct_docker_mount(
-                    root=self.root,
-                    docker_bin=self._resolve_docker_bin() or DEFAULT_DOCKER_BIN,
-                    bridge_nat_replayer=self._replay_persisted_bridge_nat,
-                )
-            except Exception as exc:
-                docker_mount_guard_res = {
-                    "status": "error",
-                    "restartAttempted": False,
-                    "detail": f"挂载守卫执行异常: {type(exc).__name__}",
-                }
-                log_utils.log_event(
-                    self.logger,
-                    logging.WARNING,
-                    "boot_restore_docker_mount_guard_error",
-                    exc_type=type(exc).__name__,
-                    persist=True,
-                )
-            else:
-                guard_status = docker_mount_guard_res.get("status")
-                if guard_status in (
-                    "restarted_once",
-                    "restart_failed",
-                    "already_attempted_still_degraded",
-                    "skipped_pool_unmounted",
-                ):
-                    level = (
-                        logging.ERROR
-                        if guard_status in ("restart_failed", "already_attempted_still_degraded")
-                        else logging.WARNING
-                    )
-                    log_utils.log_event(
-                        self.logger,
-                        level,
-                        "boot_restore_docker_mount_guard",
-                        guard_status=guard_status,
-                        restart_attempted=bool(docker_mount_guard_res.get("restartAttempted")),
-                        persist=guard_status != "skipped_pool_unmounted",
-                    )
-        try:
-            self.sync_native_projections()
-        except Exception as exc:
-            log_utils.log_event(
-                self.logger,
-                logging.ERROR,
-                "boot_restore_projections_failed",
-                exc_type=type(exc).__name__,
-                error=str(exc),
-                persist=True,
-            )
-            failed.append({"stateFile": "native-projections.json", "error": str(exc)})
-        res: dict[str, Any] = {"ok": not failed, "restored": restored}
-        if docker_mount_guard_res is not None:
-            res["dockerMountGuard"] = docker_mount_guard_res
-        if failed:
-            res["failed"] = failed
-        log_utils.log_event(
-            self.logger,
-            logging.INFO if not failed else logging.ERROR,
-            "boot_restore_finished",
-            ok=not failed,
-            restored_count=len(restored),
-            failed_count=len(failed),
-            persist=True,
-        )
-        return res
 
     def _replay_persisted_bridge_nat(self) -> bool:
         """Idempotently replay persisted opt-in docker0 POSTROUTING MASQUERADE rule on reboot."""
@@ -3060,13 +2041,6 @@ class HubInstaller:
                 continue
             self._ensure_plugin_icon_present(manifest)
             projections[proj_key] = build_plugin_projection_descriptor(manifest)
-
-        from .web_apps import (
-            build_web_app_desktop_launcher,
-            build_web_app_projection_descriptor,
-            load_web_apps_document,
-            sync_card_icon_to_www,
-        )
 
         web_apps_doc = load_web_apps_document(self.hub_root)
         for card in web_apps_doc.get("apps", []):
@@ -3294,8 +2268,6 @@ class HubInstaller:
         docker_exe = self._resolve_docker_bin()
         if not docker_exe:
             return {"present": False, "name": cname, "unavailable": True}
-        from .download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
-
         try:
             proc = subprocess.run(
                 [
@@ -3496,131 +2468,12 @@ class HubInstaller:
         market_prefix: str | None = None,
         verified_catalog: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
-            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
-        cat = self.catalog_status(market_prefix=market_prefix, verified_catalog=verified_catalog)
-        pkg = next((p for p in cat["packages"] if p["id"] == package_id), None)
-        if pkg is None:
-            raise HubError(f"未在目录中找到插件 {package_id}", code="PLUGIN_NOT_FOUND", status_code=404)
-
-        states = self._load_valid_managed_states()
-        residual = pkg.get("residualData") or self._inspect_residual_data(package_id)
-        if pkg["managed"] and package_id in states:
-            state, manifest = states[package_id]
-            proj_key = plugin_projection_key(package_id, manifest)
-            projected = bool(
-                pkg.get("nativeProjectionAvailable") and state.get("nativeProjected") is True
-            )
-            service_unit = manifest["service"]
-            storage = self._build_managed_storage_breakdown(manifest)
-            signature_status = pkg["signatureStatus"]
-            stored_dv = pkg.get("storedDataVersion")
-            stored_explicit = bool(pkg.get("storedDataVersionExplicit"))
-            return {
-                "id": package_id,
-                "name": pkg["name"],
-                "version": pkg["version"],
-                "installedVersion": pkg["installedVersion"],
-                "dataVersion": manifest.get("dataVersion"),
-                "minDataVersion": manifest.get("minDataVersion"),
-                "storedDataVersion": stored_dv,
-                "storedDataVersionExplicit": stored_explicit,
-                "residualData": residual,
-                "retainedOnly": False,
-                "category": pkg["category"],
-                "categoryLabel": pkg["categoryLabel"],
-                "summary": pkg.get("summary", ""),
-                "extension": manifest.get("extension"),
-                "icon": pkg.get("icon", ""),
-                "status": pkg["status"],
-                "statusLabel": pkg["statusLabel"],
-                "managed": True,
-                "channel": pkg.get("channel"),
-                "installedAt": state.get("installedAt") if isinstance(state.get("installedAt"), int) else None,
-                "installSource": pkg.get("sourceName") or {"official": "原作者签名（已验签）", "thirdParty": "第三方签名（已验签）",
-                                  "unsigned": "手动安装（未签名）"}.get(signature_status, "签名来源暂不可核实"),
-                "signatureStatus": signature_status,
-                "signatureVerified": bool(pkg["signerFingerprint"]),
-                "signerFingerprint": pkg["signerFingerprint"],
-                "marketPackageAvailable": pkg["marketPackageAvailable"],
-                "port": manifest["port"],
-                "service": service_unit,
-                "serviceStatus": self._inspect_service_status(service_unit),
-                "unixSocket": plugin_socket_path(package_id) if socket_bridge_enabled(manifest) else None,
-                "nativeProjected": projected,
-                "nativeProjectionAvailable": bool(pkg.get("nativeProjectionAvailable")),
-                "nativeProjectionKey": proj_key if projected else None,
-                "nativeProjectionUrl": (
-                    f"/plugin/{self.uid_num}/{proj_key}/index.html#/"
-                    if projected and proj_key
-                    else None
-                ),
-                "installDir": manifest["paths"]["releaseRoot"],
-                "dataDirs": storage["dataPaths"] or [self._plugin_state_posix(package_id)],
-                "externalUserDataNote": storage["externalUserDataNote"],
-                "canClearCache": True,
-                "storage": storage,
-            }
-
-        is_external = pkg["status"] == "external"
-        storage = None if is_external else self._build_uninstalled_storage_breakdown(package_id, residual=residual)
-        sig_status = None if is_external else pkg.get("signatureStatus")
-        signer_fp = None if is_external else pkg.get("signerFingerprint")
-        if is_external:
-            install_source = "外部渠道安装（只读）"
-            ext_note = "该插件由外部渠道安装（非本中心托管），仅提供只读信息与安全入口，不统计占用或执行清理/升级。"
-        elif pkg.get("retainedOnly"):
-            src_label = pkg.get("sourceName") or ("内置第一方源" if pkg.get("sourceId") == "official" else "手动安装")
-            install_source = "手动安装（未签名 · 已卸载保留数据）" if sig_status == "unsigned" else f"{src_label}（已卸载 · 保留数据）"
-            ext_note = self._EXTERNAL_USER_DATA_NOTE
-        else:
-            src_label = pkg.get("sourceName") or "社区签名仓库"
-            install_source = f"{src_label}（未安装）"
-            ext_note = (
-                self._EXTERNAL_USER_DATA_NOTE
-                if storage is not None
-                else "该插件尚未安装；下载与用户数据将与程序目录隔离存放。"
-            )
-        return {
-            "id": package_id,
-            "name": pkg["name"],
-            "version": pkg["version"],
-            "installedVersion": pkg["installedVersion"],
-            "dataVersion": pkg.get("dataVersion"),
-            "minDataVersion": pkg.get("minDataVersion"),
-            "storedDataVersion": pkg.get("storedDataVersion"),
-            "storedDataVersionExplicit": bool(pkg.get("storedDataVersionExplicit")),
-            "residualData": residual,
-            "retainedOnly": bool(pkg.get("retainedOnly")),
-            "category": pkg["category"],
-            "categoryLabel": pkg["categoryLabel"],
-            "summary": pkg.get("summary", ""),
-            "extension": pkg.get("extension"),
-            "icon": pkg.get("icon", ""),
-            "status": pkg["status"],
-            "statusLabel": pkg["statusLabel"],
-            "managed": False,
-            "channel": pkg.get("channel"),
-            "installedAt": None,
-            "installSource": install_source,
-            "signatureStatus": sig_status,
-            "signatureVerified": False if is_external else bool(signer_fp),
-            "signerFingerprint": signer_fp,
-            "marketPackageAvailable": pkg["marketPackageAvailable"],
-            "port": pkg.get("port"),
-            "service": None,
-            "serviceStatus": "external" if is_external else "not_installed",
-            "unixSocket": None,
-            "nativeProjected": False,
-            "nativeProjectionAvailable": False,
-            "nativeProjectionKey": None,
-            "nativeProjectionUrl": None,
-            "installDir": None,
-            "dataDirs": storage["dataPaths"] if storage else [],
-            "externalUserDataNote": ext_note,
-            "canClearCache": False,
-            "storage": storage,
-        }
+        return catalog_query.plugin_info(
+            self,
+            package_id,
+            market_prefix=market_prefix,
+            verified_catalog=verified_catalog,
+        )
 
     def clear_plugin_cache(self, package_id: str) -> dict[str, Any]:
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
@@ -3881,285 +2734,9 @@ class HubInstaller:
         ignore_rules: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Return verified catalog enriched with unified categories, navigation, install status, and official app coexistence."""
-        catalog = verified_catalog
-        if catalog is None:
-            if self.catalog_dir == self.hub_root / "catalog" and not (self.catalog_dir / "catalog.json").exists():
-                catalog = {"schemaVersion": 1, "packages": []}
-            else:
-                try:
-                    catalog = load_verified_catalog(self.catalog_dir, self.public_key)
-                except SignatureError as exc:
-                    raise HubError(str(exc)) from exc
-
-        inv = self.inventory()
-        reg = self.registry.load()
-        managed_states = self._load_valid_managed_states()
-        managed_units = [
-            manifest["service"]
-            for _, manifest in managed_states.values()
-            if isinstance(manifest.get("service"), str) and manifest["service"].strip()
-        ]
-        service_statuses = self._inspect_services_status(managed_units)
-        suppressed_by_id: dict[str, dict[str, Any]] = {}
-        packages: dict[str, dict[str, Any]] = {}
-        for pkg in catalog["packages"]:
-            if pkg.get("suppressUpdate") is True:
-                suppressed_by_id[pkg["id"]] = pkg
-                continue
-            packages[pkg["id"]] = {**pkg, "marketPackageAvailable": True}
-        for plugin_id, (state, manifest) in managed_states.items():
-            signature_status, fingerprint = self.installed_signer(state)
-            bound = self.installed_source(state)
-            available = packages.get(plugin_id, {})
-            if (not available or available.get("sourceId", "official") != bound or not fingerprint
-                    or fingerprint != (available.get("sourceFingerprint") or self._key_fingerprint(self.public_key))):
-                suppressed_entry = suppressed_by_id.get(plugin_id)
-                suppressed_same_source = bool(
-                    suppressed_entry is not None
-                    and bound != "manual"
-                    and suppressed_entry.get("sourceId", "official") == bound
-                    and fingerprint
-                    and fingerprint == (suppressed_entry.get("sourceFingerprint") or self._key_fingerprint(self.public_key))
-                )
-                entry_payload: dict[str, Any] = {
-                    "id": plugin_id,
-                    "name": manifest["name"],
-                    "version": manifest["version"],
-                    "pluginId": manifest["pluginId"],
-                    "port": manifest["port"],
-                    "uiKey": manifest["paths"]["uiKey"],
-                    "category": manifest.get("category", "monitoring"),
-                    "summary": manifest.get("summary", ""),
-                    "extension": manifest.get("extension"),
-                    "icon": f"installed-icons/{plugin_id}.png",
-                    "marketPackageAvailable": False,
-                    "sourceId": bound,
-                    "sourceName": state.get("sourceName") or ("内置第一方源" if bound == "official" else "手动安装"),
-                    **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
-                    **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
-                }
-                if not suppressed_same_source:
-                    entry_payload["sourceIssue"] = (
-                        "此插件通过手动安装更新。" if bound == "manual" else "来源已停用、移除或下架了此插件。"
-                    )
-                packages[plugin_id] = entry_payload
-            packages[plugin_id]["signatureStatus"] = signature_status
-            packages[plugin_id]["signerFingerprint"] = fingerprint
-        retained_records = self._load_retained_records()
-        for retained_id, rec in retained_records.items():
-            if retained_id in managed_states:
-                continue
-            residual_rec = self._inspect_residual_data(retained_id, retained=rec, prune_if_empty=True)
-            if not residual_rec["present"]:
-                continue
-            if retained_id not in packages and retained_id not in inv:
-                meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
-                retained_icon = self.retained_dir / f"{retained_id}.png"
-                has_icon = retained_icon.is_file() and not retained_icon.is_symlink()
-                packages[retained_id] = {
-                    "id": retained_id,
-                    "name": str(meta.get("name") or retained_id),
-                    "version": str(meta.get("version") or rec.get("highestVersion") or "0.0.0"),
-                    "pluginId": meta.get("pluginId") or 0,
-                    "port": meta.get("port") or 0,
-                    "uiKey": str(meta.get("uiKey") or retained_id),
-                    "category": str(meta.get("category") or "monitoring"),
-                    "summary": str(meta.get("summary") or "已卸载 · 本地保留配置与数据"),
-                    "extension": meta.get("extension") if isinstance(meta.get("extension"), dict) else None,
-                    "icon": f"retained-icons/{retained_id}.png" if has_icon else "",
-                    "marketPackageAvailable": False,
-                    "retainedOnly": True,
-                    "sourceId": meta.get("sourceId"),
-                    "sourceName": meta.get("sourceName") or "手动安装",
-                    "signerFingerprint": meta.get("signerFingerprint"),
-                    "signatureStatus": meta.get("signatureStatus"),
-                    **({"dataVersion": meta["dataVersion"]} if type(meta.get("dataVersion")) is int else {}),
-                    **({"minDataVersion": meta["minDataVersion"]} if type(meta.get("minDataVersion")) is int else {}),
-                }
-        enriched: list[dict[str, Any]] = []
-
-        for raw_pkg in packages.values():
-            pkg = dict(raw_pkg)
-            pkg_id = pkg["id"]
-            state_entry = managed_states.get(pkg_id)
-            cat = str(pkg.get("category", "monitoring"))
-            pkg["category"] = cat if cat in CATEGORY_LABELS else "monitoring"
-            pkg["categoryLabel"] = pkg.get("categoryLabel") or CATEGORY_LABELS[pkg["category"]]
-
-            ui_key = str(pkg.get("uiKey") or pkg_id)
-            pkg["uiKey"] = ui_key
-            pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
-            bridge_manifest = state_entry[1] if state_entry else raw_pkg
-            bridge_active = socket_bridge_enabled(bridge_manifest)
-            if self.community_only or market_prefix is not None or bridge_manifest.get("entry"):
-                if bridge_active:
-                    prefix = market_prefix if market_prefix is not None else f"/plugin/{self.uid_num}/pluginhub"
-                    pkg["entryUrl"] = f"{prefix}/apps/{pkg_id}/index.html#/"
-                elif market_prefix is not None and state_entry and pkg["signatureStatus"] in ("thirdParty", "unsigned"):
-                    # The LAN listener only proxies the explicitly integrated Unix sockets.
-                    pkg["entryUrl"] = None
-
-            item_inv = inv.get(pkg_id)
-            if not item_inv:
-                pkg["installedVersion"] = None
-                pkg["managed"] = False
-                pkg["status"] = "not_installed"
-                pkg["retainedOnly"] = bool(pkg.get("retainedOnly"))
-                pkg["statusLabel"] = "已卸载 · 保留数据" if pkg["retainedOnly"] else "未安装"
-                source_id = pkg.get("sourceId") or ("official" if not pkg["retainedOnly"] else None)
-                if not pkg.get("signerFingerprint"):
-                    if pkg.get("sourceFingerprint"):
-                        pkg["signerFingerprint"] = pkg["sourceFingerprint"]
-                    elif source_id == "official" and not pkg["retainedOnly"]:
-                        pkg["signerFingerprint"] = self._key_fingerprint(self.public_key)
-                if not pkg.get("signatureStatus") and not pkg["retainedOnly"] and source_id:
-                    pkg["signatureStatus"] = (
-                        "official" if source_id == "official" else ("thirdParty" if pkg.get("signerFingerprint") else None)
-                    )
-            elif not item_inv.get("managed"):
-                pkg["installedVersion"] = item_inv.get("version")
-                pkg["managed"] = False
-                pkg["entryUrl"] = self._external_entry_url(
-                    ui_key, reg.get(pkg_id), market_prefix=market_prefix
-                )
-                pkg["status"] = "external"
-                pkg["statusLabel"] = "外部安装"
-            elif pkg_id not in reg and not self.community_only:
-                pkg["installedVersion"] = item_inv["version"]
-                pkg["managed"] = True
-                pkg["entryUrl"] = None
-                pkg["status"] = "entry_missing"
-                pkg["statusLabel"] = "客户端入口已移除"
-            elif self.community_only and state_entry is not None and self._missing_managed_deployment(state_entry[1]):
-                pkg["installedVersion"] = item_inv["version"]
-                pkg["managed"] = True
-                pkg["entryUrl"] = None
-                pkg["status"] = "entry_missing"
-                pkg["statusLabel"] = "部署文件缺失"
-            else:
-                installed_ver = str(item_inv.get("version") or "")
-                pkg["installedVersion"] = installed_ver
-                pkg["managed"] = True
-                try:
-                    has_update = compare_semver(str(pkg["version"]), installed_ver) > 0
-                except ValueError:
-                    has_update = False
-                raw_rule = (ignore_rules or {}).get(f"plugin:{pkg_id}")
-                active_rule: dict[str, Any] | None = None
-                update_ignored = False
-                if isinstance(raw_rule, dict):
-                    mode = raw_rule.get("mode")
-                    if mode == "all":
-                        active_rule = {
-                            "mode": "all",
-                            "ignoredAt": raw_rule.get("ignoredAt"),
-                        }
-                        if has_update:
-                            update_ignored = True
-                    elif mode == "version" and isinstance(raw_rule.get("version"), str):
-                        ignored_ver = str(raw_rule["version"])
-                        if has_update:
-                            try:
-                                if compare_semver(str(pkg["version"]), ignored_ver) <= 0:
-                                    active_rule = {
-                                        "mode": "version",
-                                        "version": ignored_ver,
-                                        "ignoredAt": raw_rule.get("ignoredAt"),
-                                    }
-                                    update_ignored = True
-                            except ValueError:
-                                pass
-                        else:
-                            try:
-                                if compare_semver(installed_ver, ignored_ver) < 0:
-                                    active_rule = {
-                                        "mode": "version",
-                                        "version": ignored_ver,
-                                        "ignoredAt": raw_rule.get("ignoredAt"),
-                                    }
-                            except ValueError:
-                                pass
-                if has_update and not update_ignored:
-                    pkg["status"] = "update_available"
-                    pkg["statusLabel"] = "可更新"
-                    pkg["updateIgnored"] = False
-                else:
-                    pkg["status"] = "installed"
-                    pkg["statusLabel"] = "已安装"
-                    if has_update and update_ignored:
-                        pkg["updateIgnored"] = True
-                        pkg["rawUpdateAvailable"] = True
-                if active_rule is not None:
-                    pkg["ignoreRule"] = active_rule
-
-            residual = self._inspect_residual_data(
-                pkg_id,
-                retained=retained_records.get(pkg_id),
-                prune_if_empty=(not item_inv),
-            )
-            pkg["residualData"] = residual
-            stored_dv = residual["storedDataVersion"]
-            stored_exp = residual["dataVersionExplicit"]
-            if stored_dv is None and state_entry is not None:
-                inst_dv = state_entry[1].get("dataVersion")
-                if type(inst_dv) is int and inst_dv >= 1:
-                    stored_dv = inst_dv
-                    stored_exp = True
-            pkg["storedDataVersion"] = stored_dv
-            pkg["storedDataVersionExplicit"] = stored_exp
-
-            proj_key = plugin_projection_key(pkg_id, bridge_manifest)
-            proj_available = bool(
-                pkg["managed"]
-                and state_entry is not None
-                and socket_bridge_enabled(state_entry[1])
-            )
-            proj_enabled = bool(proj_available and state_entry is not None and state_entry[0].get("nativeProjected") is True)
-            raw_inst_at = state_entry[0].get("installedAt") if state_entry else None
-            pkg["installedAt"] = raw_inst_at if isinstance(raw_inst_at, int) and not isinstance(raw_inst_at, bool) else None
-            pkg["nativeProjectionAvailable"] = proj_available
-            pkg["nativeProjected"] = proj_enabled
-            pkg["nativeProjectionKey"] = proj_key if proj_enabled else None
-            if pkg["managed"] and state_entry is not None:
-                raw_service = state_entry[1].get("service")
-                service_unit = raw_service.strip() if isinstance(raw_service, str) else ""
-                pkg["serviceStatus"] = service_statuses.get(service_unit, "unknown") if service_unit else "unknown"
-
-            enriched.append(pkg)
-
-        official_apps: list[dict[str, Any]] = []
-        for key, record in sorted(reg.items()):
-            if key in packages or key in ("communitystore", "pluginhub"):
-                continue
-            if not isinstance(record, dict) or not _is_official_app_installed(record):
-                continue
-            info = record.get("info") if isinstance(record.get("info"), dict) else {}
-            frontend = record.get("frontend") if isinstance(record.get("frontend"), dict) else {}
-            # RP05 reports enable=false for some running official apps.
-            status_value = str(record.get("status") or "").strip().lower() or "unknown"
-            raw_ver = info.get("version")
-            ver_str = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
-            official_apps.append(
-                {
-                    "id": key,
-                    "name": str(info.get("name") or frontend.get("title") or key),
-                    "status": status_value,
-                    "healthy": status_value == "running",
-                    "installed": True,
-                    "version": ver_str,
-                    "pluginId": info.get("id"),
-                    "system": is_official_system_app(record, info),
-                }
-            )
-
-        categories = catalog.get("categories") or [
-            {"id": k, "label": v} for k, v in CATEGORY_LABELS.items()
-        ]
-        return {
-            "schemaVersion": catalog["schemaVersion"],
-            "name": catalog.get("name", "Xiaomi NAS Plugin Hub"),
-            "generatedAt": catalog.get("generatedAt"),
-            "categories": categories,
-            "packages": enriched,
-            "officialApps": official_apps,
-        }
+        return catalog_query.catalog_status(
+            self,
+            market_prefix=market_prefix,
+            verified_catalog=verified_catalog,
+            ignore_rules=ignore_rules,
+        )

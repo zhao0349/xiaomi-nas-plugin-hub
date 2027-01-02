@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import html as html_lib
 import http.client
 import ipaddress
 import json
@@ -13,7 +12,6 @@ import math
 import os
 import re
 import secrets
-import select
 import socket
 import socketserver
 import ssl
@@ -21,16 +19,16 @@ import stat
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO
-from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
+from typing import Any, BinaryIO, Callable
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import http_delivery, log_utils, native_entry
-from . import diagnostics_v2
+from . import diagnostics_v2, http_delivery, lan_proxy, log_utils, native_entry
 from .auto_updater import AutoUpdater
-from .deploy import DeployError, _deploy_lock
+from .deploy_lock import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
     MAX_LOG_WINDOW_MINUTES,
@@ -43,11 +41,15 @@ from .diagnostics import (
 from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
-from .installer import HubError, HubInstaller
+from .installer import HubInstaller
+from .installer_primitives import HubError
+from .lan_proxy import (
+    WEBAPP_PROXY_PATH_RE,
+    WEBAPP_SHELL_PATH_RE,
+)
 from .manifest import (
     MAX_PACKAGE_BYTES,
     PLUGIN_ID_RE,
-    resolve_manifest_bridge,
     resolve_manifest_lan_routing,
 )
 from .notifications import (
@@ -65,11 +67,11 @@ from .version import HUB_VERSION
 from .native_entry import (
     UnixConnection,
     WEBAPP_PROXY_SOCKET,
-    _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
+    _norm_uid,
+    plugin_socket_path,
 )
-from .nvr_transport import relay as relay_media_stream, revoke_native_media
+from .nvr_transport import revoke_native_media
 from .web_apps import (
-    WEB_APP_COOKIE_PREFIX,
     WebAppError,
     WebAppStore,
     discover_docker_candidates,
@@ -104,6 +106,49 @@ HUB_DIR = Path(__file__).resolve().parent
 WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    """Declarative HTTP route entry mapping method, path matcher, auth tier, and handler."""
+
+    method: str
+    pattern: str | re.Pattern[str]
+    match_kind: str
+    auth_tier: str
+    handler: str | Callable[..., None]
+
+
+@dataclass(frozen=True)
+class RouteContext:
+    """Normalized request context passed to declarative route handlers."""
+
+    base_prefix: str
+    req_path: str
+    parsed_raw: Any = None
+    session: dict[str, Any] | None = None
+    match: re.Match[str] | None = None
+
+
+def match_route(
+    routes: tuple[RouteSpec, ...],
+    req_path: str,
+) -> tuple[RouteSpec, re.Match[str] | None] | None:
+    """Return the first matching RouteSpec and optional regex Match for req_path."""
+    for route in routes:
+        if route.match_kind == "exact":
+            if req_path == route.pattern:
+                return route, None
+        elif route.match_kind == "prefix":
+            if isinstance(route.pattern, str) and req_path.startswith(route.pattern):
+                return route, None
+        elif route.match_kind == "regex":
+            assert isinstance(route.pattern, re.Pattern)
+            matched = route.pattern.fullmatch(req_path)
+            if matched is not None:
+                return route, matched
+    return None
+
 _BRIDGE_KEY_FORMAT_REGEXES: dict[str, re.Pattern[str]] = {
     "timestamp-hex64": re.compile(r"[0-9]{1,12}\.[0-9a-f]{64}"),
 }
@@ -517,6 +562,8 @@ class HubWebServer(ThreadingHTTPServer):
         self.developer_mode = (shared_security_from.developer_mode if shared_security_from
                                else DeveloperModeStore(installer.security_state_dir))
         self.ssl_context = ssl_context
+        if getattr(installer, "_initial_install_failure_recorder", None) is None:
+            installer._initial_install_failure_recorder = diagnostics_v2.record_initial_install_failure
         self.static_asset_cache = (
             shared_security_from.static_asset_cache
             if shared_security_from is not None
@@ -1371,167 +1418,7 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         return None
 
     def _serve_lan_plugin(self, base_prefix: str, req_path: str) -> None:
-        # The market authenticates every hop, including static files and POSTs.
-        # Scoped companion requests on LAN direct are strictly allowlisted by manifest capability.
-        self.close_connection = True
-        path_parts = req_path.split("/", 3)
-        app_id = path_parts[2] if len(path_parts) > 2 else ""
-        subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
-        app_manifest = self._load_installed_manifest(app_id)
-        bridge_cfg = resolve_manifest_bridge(app_manifest, app_id=app_id) if app_manifest is not None else None
-        lan_cfg = resolve_manifest_lan_routing(app_manifest, app_id=app_id) if app_manifest is not None else None
-        media_relay = lan_cfg["mediaRelay"] if lan_cfg is not None else None
-        if app_manifest is not None and media_relay and subpath.startswith(media_relay["pathPrefix"]):
-            self._serve_lan_media_relay(app_id, app_manifest, media_relay, subpath)
-            return
-        if lan_cfg is not None and subpath in lan_cfg["httpsRequiredPaths"] and self.hub_server.ssl_context is None:
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_HTTPS_REQUIRED"})
-            return
-
-        auth_vals = self._header_values("Authorization")
-        if len(auth_vals) > 1:
-            if self.command == "POST":
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
-            return
-        has_bearer = bool(auth_vals and auth_vals[0].strip().lower().startswith("bearer "))
-        has_hub_session = bool(self._extract_session_token())
-
-        companion_routes = bridge_cfg["companionRoutes"] if bridge_cfg is not None else frozenset()
-        companion_anon_routes = bridge_cfg["companionAnonymousRoutes"] if bridge_cfg is not None else frozenset()
-
-        companion_auth_mode = False
-        is_lan_direct_listener = not self.hub_server.is_unix_socket and not self._is_trusted_proxy()
-        if is_lan_direct_listener and not has_hub_session:
-            if has_bearer:
-                if self._has_conflicting_client_identity():
-                    if self.command == "POST":
-                        self._drain_small_request_body()
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "IDENTITY_FORBIDDEN"})
-                    return
-                if (self.headers.get("Origin") or "").strip() or (
-                    self.headers.get("Sec-Fetch-Site") or ""
-                ).strip().lower() == "cross-site":
-                    if self.command == "POST":
-                        self._drain_small_request_body()
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
-                    )
-                    return
-                if (self.command, subpath) not in companion_routes:
-                    if self.command == "POST":
-                        self._drain_small_request_body()
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "errorCode": "COMPANION_ROUTE_FORBIDDEN"},
-                    )
-                    return
-                companion_auth_mode = True
-            elif (
-                (self.command, subpath) in companion_anon_routes
-                and not self.headers.get("Cookie")
-            ):
-                if self._has_conflicting_client_identity():
-                    self._drain_small_request_body()
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "IDENTITY_FORBIDDEN"})
-                    return
-                if (self.headers.get("Origin") or "").strip() or (
-                    self.headers.get("Sec-Fetch-Site") or ""
-                ).strip().lower() == "cross-site":
-                    self._drain_small_request_body()
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
-                    )
-                    return
-                companion_auth_mode = True
-
-        if not companion_auth_mode:
-            session = self._require_auth()
-            if session is None:
-                return
-            if session["channel"] != "lan_direct":
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
-                return
-        if not companion_auth_mode and self.command == "POST" and not self._check_same_origin_headers():
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
-            return
-        owner = self.hub_server.user_id
-        env = {
-            "USER": owner,
-            "REQUEST_URI": f"/plugin/{owner}/pluginhub" + self.path[len(base_prefix):],
-            "REQUEST_METHOD": self.command,
-            "REMOTE_ADDR": self._effective_client_ip(),
-        }
-        session_hdr = bridge_cfg["sessionHeader"][1] if bridge_cfg and bridge_cfg["sessionHeader"] else None
-        forward_headers = (
-            ("Host", "User-Agent", "Content-Type", "Content-Length", "Transfer-Encoding", "Authorization")
-            if companion_auth_mode
-            else (
-                "Host",
-                "Origin",
-                "Sec-Fetch-Site",
-                "User-Agent",
-                "Accept-Encoding",
-                "If-None-Match",
-                "Cookie",
-                "Content-Type",
-                "Content-Length",
-                "Transfer-Encoding",
-                "X-CSRF-Token",
-                *((session_hdr,) if session_hdr else ()),
-            )
-        )
-        for name in forward_headers:
-            values = self.headers.get_all(name, [])
-            if len(values) > 1:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
-                return
-            if values:
-                key = name.upper().replace("-", "_")
-                env[key if name in ("Content-Type", "Content-Length") else "HTTP_" + key] = values[0]
-        installer = self.hub_server.installer
-        try:
-            status, headers, body = page_request(
-                env,
-                self.rfile,
-                {"user_id": owner, "allowed_users": [owner]},
-                state_dir=installer.state_dir,
-                nas_root=installer.root,
-                proxy_token=self.hub_server.cgi_proxy_token,
-                lan_market_prefix=base_prefix,
-                companion_auth_mode=companion_auth_mode,
-                lan_tls_cert_path=self.hub_server.lan_tls_cert_path,
-                lan_tls_port=self.hub_server.lan_tls_port,
-            )
-        except (OSError, http.client.HTTPException, SecurityBoundaryError):
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
-            return
-        self.send_response(status)
-        has_cache_control = False
-        for name, value in headers:
-            name_text = str(name)
-            value_text = str(value)
-            if (
-                "\r" in name_text or "\n" in name_text or "\x00" in name_text
-                or "\r" in value_text or "\n" in value_text or "\x00" in value_text
-            ):
-                continue
-            if name_text.lower() == "cache-control":
-                has_cache_control = True
-            self.send_header(
-                name_text.replace("\r", "").replace("\n", ""),
-                value_text.replace("\r", "").replace("\n", ""),
-            )
-        if not has_cache_control:
-            self.send_header("Cache-Control", "no-store")
-        if int(status) not in (204, 304):
-            self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if int(status) not in (204, 304) and self.command != "HEAD":
-            self.wfile.write(body)
+        lan_proxy.serve_lan_plugin(self, base_prefix, req_path)
 
     def _serve_lan_media_relay(
         self,
@@ -1540,392 +1427,15 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         media_relay: dict[str, Any],
         subpath: str,
     ) -> None:
-        self.close_connection = True
-        if self.command not in ("GET", "HEAD"):
-            self.send_error(405)
-            return
-        session = self._verify_session()
-        if not session or session["channel"] != "lan_direct" or self._has_conflicting_client_identity():
-            self.send_error(403)
-            return
-        path_prefix = str(media_relay["pathPrefix"])
-        if (
-            not isinstance(subpath, str)
-            or not subpath.startswith(path_prefix)
-            or "\\" in subpath
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in subpath)
-            or any(
-                not seg or seg in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._%+-]+", seg)
-                for seg in subpath[1:].split("/")
-            )
-        ):
-            self.send_error(400, "Invalid media request")
-            return
-        owner = self.hub_server.user_id
-        installer = self.hub_server.installer
-        _, token, error = _load_bridged_app_runtime(
-            app_id, owner, installer.state_dir, {}, proxy_token=self.hub_server.cgi_proxy_token,
-            nas_root=installer.root, lan_market_prefix="",
+        lan_proxy.serve_lan_media_relay(
+            self, app_id, app_manifest, media_relay, subpath, unix_connection_cls=UnixConnection
         )
-        if error or not token:
-            self.send_error(403)
-            return
-        headers = {"X-Xiaomi-Authenticated-User": owner, "X-Xiaomi-LAN-Proxy-Token": token}
-        allowed_query_keys = frozenset(media_relay.get("queryKeys") or ())
-        raw_query = urlparse(self.path).query
-        safe_pairs = [
-            (k, v)
-            for k, v in parse_qsl(raw_query, keep_blank_values=True)
-            if k in allowed_query_keys and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
-        ]
-        safe_query = urlencode(safe_pairs)
-        target_path = f"/apps/{app_id}" + subpath + (f"?{safe_query}" if safe_query else "")
-        conn = UnixConnection("localhost", timeout=300, socket_path=plugin_socket_path(app_id, app_manifest))
-        relay_media_stream(self, conn, target_path, headers)
 
     def _serve_webapp_shell(self, base_prefix: str, req_path: str) -> None:
-        self.close_connection = True
-        if not self._is_trusted_client() or self._has_conflicting_client_identity():
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "FORBIDDEN", "error": "仅受信任原生入口可访问薄壳页"})
-            return
-        match = re.fullmatch(r"/web-apps/(xmhubweb[0-9]+)/shell(/.*)?", req_path)
-        store = self.hub_server.web_app_store
-        if not match or store is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        key = match[1]
-        subpath = match[2] or "/"
-        card = store.get_app(key)
-        if card is None or card.get("pinned") is not True:
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_PROJECTED", "error": "自定义 Web 卡片未启用原生投影"})
-            return
-
-        shell_prefix = f"{base_prefix}/web-apps/{key}/shell"
-        cookie_hdr: str | None = None
-        if card["openMode"] != "redirect":
-            tok, max_age = store.mint_cookie_token(self.hub_server.user_id, card)
-            cookie_hdr = (
-                f"{WEB_APP_COOKIE_PREFIX}{card['id']}={tok}; "
-                f"Path={shell_prefix}/app/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age={max_age}"
-            )
-
-        if subpath in ("/", "/index.html"):
-            shell_html_path = WEB_DIR / "webapp-shell.html"
-            if not shell_html_path.is_file():
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "webapp-shell missing"})
-                return
-            html_body = shell_html_path.read_text(encoding="utf-8")
-            html_body = html_body.replace("__WEBAPP_KEY__", key).replace(
-                "__WEBAPP_TITLE__", html_lib.escape(str(card["name"]), quote=True)
-            )
-            extra = {"Set-Cookie": cookie_hdr} if cookie_hdr else None
-            frame_src = "'none'" if card["openMode"] == "redirect" else "'self'"
-            csp = (
-                "default-src 'self'; img-src 'self' data:; style-src 'self'; "
-                f"script-src 'self'; connect-src 'self'; frame-src {frame_src}; "
-                "base-uri 'none'; form-action 'self'"
-            )
-            self._send_bytes(
-                HTTPStatus.OK,
-                html_body.encode("utf-8"),
-                "text/html; charset=utf-8",
-                extra,
-                csp=csp,
-            )
-            return
-
-        if subpath == "/shell-status":
-            public_app = store.serialize_public_app(card, self.hub_server.uid_num)
-            probe_res: dict[str, Any]
-            if card["openMode"] == "redirect":
-                probe_res = {"reachable": True}
-            else:
-                try:
-                    probe_res = probe_loopback_target(
-                        scheme=card["target"]["scheme"],
-                        port=int(card["target"]["port"]),
-                        entry_path=str(card["target"]["entryPath"]),
-                        tls_insecure=bool(card["target"].get("tlsInsecure", False)),
-                        reserved_ports=store.reserved_ports(),
-                        timeout_sec=2.0,
-                    )
-                except Exception as exc:
-                    probe_res = {"reachable": False, "errorCode": "PROBE_ERROR", "error": type(exc).__name__}
-            extra = {"Set-Cookie": cookie_hdr} if cookie_hdr else None
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "app": public_app,
-                    "reachable": bool(probe_res.get("reachable")),
-                    "statusCode": probe_res.get("statusCode"),
-                    "probeErrorCode": probe_res.get("errorCode"),
-                    "probeError": probe_res.get("error"),
-                },
-                extra,
-            )
-            return
-
-        if subpath == "/icon.png":
-            icon_bytes = store.read_icon_bytes(key)
-            if icon_bytes is not None:
-                self._send_bytes(HTTPStatus.OK, icon_bytes, "image/png")
-                return
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-
-        if subpath in ("/webapp-shell.js", "/webapp-shell.css", "/theme-init.js", "/styles.css"):
-            target = self._resolve_static(WEB_DIR, subpath)
-            if target is not None:
-                mime = "application/javascript; charset=utf-8" if subpath.endswith(".js") else "text/css; charset=utf-8"
-                if http_delivery.send_static_file(self, target, content_type=mime):
-                    return
-
-        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        lan_proxy.serve_webapp_shell(self, base_prefix, req_path, web_dir=WEB_DIR)
 
     def _serve_lan_webapp_proxy(self, base_prefix: str, req_path: str) -> None:
-        self.close_connection = True
-        srv = self.hub_server
-        proxy = getattr(srv, "webapp_proxy", None)
-        store = getattr(srv, "web_app_store", None)
-        if srv.health_only or proxy is None or store is None:
-            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_AVAILABLE"})
-            return
-
-        session = self._verify_session()
-        if not session or session.get("channel") != "lan_direct" or self._has_conflicting_client_identity():
-            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
-            return
-
-        is_ws = self.headers.get("Upgrade", "").strip().lower() == "websocket"
-        if (self.command in ("POST", "PUT", "PATCH", "DELETE") or is_ws) and not self._check_same_origin_headers():
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
-            return
-
-        match = re.fullmatch(r"/web-apps/(xmhubweb[0-9]+)/app(/.*)?", req_path)
-        if not match:
-            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_FOUND"})
-            return
-        key = match[1]
-        rest_path = match[2] or ""
-        card = store.get_app(key)
-        if card is None or card["openMode"] == "redirect":
-            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_AVAILABLE"})
-            return
-
-        if any(ord(c) < 32 or ord(c) == 127 for c in self.path) or "\\" in self.path:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
-            return
-        try:
-            parsed = urlsplit(self.path)
-        except ValueError:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
-            return
-        if parsed.scheme or parsed.netloc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
-            return
-
-        te_vals = [v.strip().lower() for v in self._header_values("Transfer-Encoding") if v.strip()]
-        cl_vals = [v.strip() for v in self._header_values("Content-Length") if v.strip()]
-        if te_vals and cl_vals:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
-            return
-        if te_vals and te_vals != ["chunked"]:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
-            return
-        req_len: int | None = None
-        if cl_vals:
-            if len(set(cl_vals)) > 1 or not cl_vals[0].isascii() or not cl_vals[0].isdigit():
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
-                return
-            req_len = int(cl_vals[0])
-
-        proxy_sock: socket.socket | None = None
-        try:
-            if proxy.socket_path is not None:
-                proxy_sock = socket.socket(getattr(socket, "AF_UNIX"), socket.SOCK_STREAM)
-                proxy_sock.settimeout(30.0)
-                proxy_sock.connect(str(proxy.socket_path))
-            elif proxy.bound_port is not None:
-                proxy_sock = socket.create_connection(("127.0.0.1", int(proxy.bound_port)), timeout=30.0)
-            else:
-                raise OSError("Proxy endpoint unavailable")
-        except OSError:
-            if proxy_sock is not None:
-                proxy_sock.close()
-            self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "errorCode": "PROXY_UNAVAILABLE"})
-            return
-
-        is_ws = (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
-        upstream_target = f"/web-apps/{key}/app{rest_path}" + (f"?{parsed.query}" if parsed.query else "")
-        public_app_prefix = f"{base_prefix}/web-apps/{key}/app"
-
-        fwd_headers: list[tuple[str, str]] = []
-        for k, v in self.headers.items():
-            kl = k.lower()
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in k) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
-                continue
-            if kl.startswith("x-xiaomi-") or kl in (
-                "x-xmhub-lan-proxy-token",
-                "x-xmhub-public-prefix",
-                "x-xmhub-webapp-hop",
-                "x-hub-session",
-                "x-csrf-token",
-                "connection",
-                "content-length",
-                "transfer-encoding",
-                "proxy-connection",
-            ):
-                continue
-            fwd_headers.append((k, v))
-
-        fwd_headers.append(("X-Xmhub-Lan-Proxy-Token", srv.lan_internal_proxy_token))
-        fwd_headers.append(("X-Xmhub-Public-Prefix", public_app_prefix))
-        fwd_headers.append(("X-Forwarded-Proto", "https" if srv.ssl_context is not None else "http"))
-        if is_ws:
-            fwd_headers.append(("Connection", "Upgrade"))
-        else:
-            fwd_headers.append(("Connection", "close"))
-            if te_vals:
-                fwd_headers.append(("Transfer-Encoding", "chunked"))
-            elif req_len is not None:
-                fwd_headers.append(("Content-Length", str(req_len)))
-
-        try:
-            head_bytes = (
-                f"{self.command} {upstream_target} HTTP/1.1\r\n"
-                + "\r\n".join(f"{k}: {v}" for k, v in fwd_headers)
-                + "\r\n\r\n"
-            ).encode("latin-1")
-            proxy_sock.sendall(head_bytes)
-
-            if not is_ws:
-                if te_vals:
-                    while True:
-                        size_line = self.rfile.readline(4096)
-                        if not size_line:
-                            raise OSError("Incomplete chunked request")
-                        proxy_sock.sendall(size_line)
-                        chunk_sz = int(size_line.split(b";", 1)[0].strip(), 16)
-                        if chunk_sz == 0:
-                            while True:
-                                tr = self.rfile.readline(4096)
-                                proxy_sock.sendall(tr)
-                                if tr in (b"\r\n", b"\n", b""):
-                                    break
-                            break
-                        rem = chunk_sz + 2
-                        while rem > 0:
-                            buf = self.rfile.read(min(65536, rem))
-                            if not buf:
-                                raise OSError("Incomplete chunked body")
-                            proxy_sock.sendall(buf)
-                            rem -= len(buf)
-                elif req_len and req_len > 0:
-                    rem = req_len
-                    while rem > 0:
-                        buf = self.rfile.read(min(65536, rem))
-                        if not buf:
-                            raise OSError("Incomplete request body")
-                        proxy_sock.sendall(buf)
-                        rem -= len(buf)
-
-                while True:
-                    chunk = proxy_sock.recv(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                return
-
-            # WebSocket 101 handling over LAN preview tunnel
-            resp_buf = bytearray()
-            while b"\r\n\r\n" not in resp_buf and len(resp_buf) < 65536:
-                part = proxy_sock.recv(4096)
-                if not part:
-                    break
-                resp_buf.extend(part)
-            sep_idx = resp_buf.find(b"\r\n\r\n")
-            if sep_idx < 0:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "errorCode": "BAD_GATEWAY"})
-                return
-            head_part = bytes(resp_buf[: sep_idx + 4])
-            tail_part = bytes(resp_buf[sep_idx + 4 :])
-            self.wfile.write(head_part)
-            if tail_part:
-                self.wfile.write(tail_part)
-            self.wfile.flush()
-
-            status_line = head_part.split(b"\r\n", 1)[0]
-            if not status_line.startswith(b"HTTP/1.1 101"):
-                while True:
-                    extra = proxy_sock.recv(65536)
-                    if not extra:
-                        break
-                    self.wfile.write(extra)
-                    self.wfile.flush()
-                return
-
-            client_conn = self.connection
-            orig_timeout = client_conn.gettimeout()
-            client_conn.setblocking(False)
-            try:
-                buffered_req = self.rfile.read1(65536)
-            except (BlockingIOError, ssl.SSLWantReadError):
-                buffered_req = b""
-            finally:
-                client_conn.settimeout(orig_timeout)
-            if buffered_req:
-                proxy_sock.sendall(buffered_req)
-
-            def _c2p() -> None:
-                try:
-                    while True:
-                        if not isinstance(client_conn, ssl.SSLSocket) or not client_conn.pending():
-                            select.select([client_conn], [], [])
-                        data = self.rfile.read1(65536)
-                        if not data:
-                            break
-                        proxy_sock.sendall(data)
-                except (ValueError, OSError):
-                    pass
-                finally:
-                    try:
-                        proxy_sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-
-            up_t = threading.Thread(target=_c2p, daemon=True, name="lan-webapp-ws-up")
-            up_t.start()
-            try:
-                while True:
-                    down = proxy_sock.recv(65536)
-                    if not down:
-                        break
-                    self.wfile.write(down)
-                    self.wfile.flush()
-            finally:
-                try:
-                    client_conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                up_t.join(timeout=2.0)
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                proxy_sock.close()
-            except OSError:
-                pass
+        lan_proxy.serve_lan_webapp_proxy(self, base_prefix, req_path)
 
     def do_HEAD(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
@@ -2112,6 +1622,112 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 _skip_error_log=True,
             )
 
+    GET_ROUTES: tuple[RouteSpec, ...] = (
+        RouteSpec("GET", "/apps/", "prefix", "custom", "_route_lan_plugin"),
+        RouteSpec("GET", WEBAPP_PROXY_PATH_RE, "regex", "custom", "_route_lan_webapp_proxy"),
+        RouteSpec("GET", WEBAPP_SHELL_PATH_RE, "regex", "custom", "_route_webapp_shell"),
+        RouteSpec("GET", "/", "exact", "custom", "_route_index_html"),
+        RouteSpec("GET", "/index.html", "exact", "custom", "_route_index_html"),
+        RouteSpec("GET", "/favicon.ico", "exact", "public", "_route_favicon"),
+        RouteSpec("GET", "/api/status", "exact", "session", "_route_api_status"),
+        RouteSpec("GET", "/api/updates", "exact", "session", "_route_api_updates"),
+        RouteSpec("GET", "/api/hub-update", "exact", "session", "_route_api_hub_update"),
+        RouteSpec("GET", "/api/developer-mode", "exact", "session", "_route_api_developer_mode"),
+        RouteSpec("GET", "/api/auth/security", "exact", "session", "_route_api_auth_security"),
+        RouteSpec("GET", "/api/sources", "exact", "session", "_route_api_sources"),
+        RouteSpec("GET", "/api/catalog", "exact", "session", "_route_api_catalog"),
+        RouteSpec("GET", "/api/plugin/info", "exact", "session", "_route_api_plugin_info"),
+        RouteSpec("GET", "/api/operations", "exact", "session", "_route_api_operations"),
+        RouteSpec("GET", "/api/notifications", "exact", "custom", "_route_api_notifications_get"),
+        RouteSpec("GET", "/api/log-settings", "exact", "session", "_route_api_log_settings_get"),
+        RouteSpec("GET", "/api/diagnostics", "exact", "session", "_route_api_diagnostics"),
+        RouteSpec("GET", "/api/diagnostics/download", "exact", "session", "_route_api_diagnostics"),
+        RouteSpec("GET", "/api/web-apps", "exact", "session", "_route_api_web_apps"),
+        RouteSpec("GET", "/api/web-apps/docker-candidates", "exact", "session", "_route_api_web_apps_docker_candidates"),
+        RouteSpec("GET", "/catalog/webapp-icons/", "prefix", "trusted_or_session", "_route_catalog_webapp_icon"),
+        RouteSpec("GET", "/catalog/installed-icons/", "prefix", "trusted_or_session", "_route_catalog_installed_icon"),
+        RouteSpec("GET", "/catalog/retained-icons/", "prefix", "trusted_or_session", "_route_catalog_retained_icon"),
+        RouteSpec("GET", "/catalog/icons/", "prefix", "public", "_route_catalog_icon"),
+    )
+
+    POST_ROUTES: tuple[RouteSpec, ...] = (
+        RouteSpec("POST", "/apps/", "prefix", "custom", "_route_lan_plugin"),
+        RouteSpec("POST", WEBAPP_PROXY_PATH_RE, "regex", "custom", "_route_lan_webapp_proxy"),
+        RouteSpec("POST", "/api/auth/login", "exact", "custom", "_route_api_auth_login"),
+        RouteSpec("POST", "/api/auth/logout", "exact", "session_mutate", "_route_api_auth_logout"),
+        RouteSpec("POST", "/api/auth/password", "exact", "session_mutate_setup", "_route_api_auth_password"),
+        RouteSpec("POST", "/api/updates/", "prefix", "session_mutate", "_route_api_updates_post"),
+        RouteSpec("POST", "/api/hub-update/auto", "exact", "session_mutate", "_route_api_hub_update_auto"),
+        RouteSpec("POST", "/api/log-settings", "exact", "session_mutate", "_route_api_log_settings_post"),
+        RouteSpec("POST", "/api/sources/", "prefix", "session_mutate", "_route_api_sources_post"),
+        RouteSpec("POST", "/api/developer-mode/", "prefix", "session_mutate", "_route_api_developer_mode_post"),
+        RouteSpec("POST", "/api/diagnostics/prepare-download", "exact", "session_mutate", "_route_api_diagnostics_prepare_download"),
+        RouteSpec("POST", "/api/web-apps/", "prefix", "session_mutate", "_route_api_web_apps_post"),
+        RouteSpec("POST", "/api/notifications/", "prefix", "custom", "_route_api_notifications_post"),
+        RouteSpec("POST", "/api/install", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/uninstall", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/native-projection", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/plugin/clear-cache", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/plugin/clean-data", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/plugin/start", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/plugin/stop", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/plugin/restart", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/install/preview", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/install/manual", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/install/discard", "exact", "session_mutate", "_route_api_plugin_action"),
+        RouteSpec("POST", "/api/install/cancel", "exact", "session_mutate", "_route_api_plugin_action"),
+    )
+
+    def _enforce_route_auth(self, auth_tier: str) -> tuple[bool, dict[str, Any] | None]:
+        if auth_tier in ("public", "custom"):
+            return True, None
+        if auth_tier == "trusted_or_session":
+            if self._is_trusted_client():
+                return True, None
+            sess = self._require_auth(mutate=False)
+            return sess is not None, sess
+        if auth_tier == "session":
+            sess = self._require_auth(mutate=False)
+            return sess is not None, sess
+        if auth_tier == "session_mutate":
+            sess = self._require_auth(mutate=True)
+            return sess is not None, sess
+        if auth_tier == "session_mutate_setup":
+            sess = self._require_auth(mutate=True, allow_password_setup=True)
+            return sess is not None, sess
+        raise ValueError(f"Unknown route auth tier: {auth_tier}")
+
+    def _dispatch_route_table(
+        self,
+        routes: tuple[RouteSpec, ...],
+        base_prefix: str,
+        req_path: str,
+        parsed_raw: Any = None,
+    ) -> bool:
+        matched = match_route(routes, req_path)
+        if matched is None:
+            return False
+        route, regex_match = matched
+        authorized, session = self._enforce_route_auth(route.auth_tier)
+        if not authorized:
+            return True
+        ctx = RouteContext(
+            base_prefix=base_prefix,
+            req_path=req_path,
+            parsed_raw=parsed_raw,
+            session=session,
+            match=regex_match,
+        )
+        handler_fn = getattr(self, route.handler) if isinstance(route.handler, str) else route.handler
+        handler_fn(ctx)
+        return True
+
+    def _serve_static_asset(self, base_dir: Path, rel_path: str) -> None:
+        target = self._resolve_static(base_dir, rel_path)
+        if target is None or not http_delivery.send_static_file(self, target):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+
     def _dispatch_get(
         self,
         base_prefix: str,
@@ -2119,24 +1735,30 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         parsed_raw: Any,
         auto_updater: Any,
     ) -> None:
-        if req_path.startswith("/apps/"):
-            self._serve_lan_plugin(base_prefix, req_path)
+        del auto_updater
+        if self._dispatch_route_table(self.GET_ROUTES, base_prefix, req_path, parsed_raw):
             return
-        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", req_path):
-            self._serve_lan_webapp_proxy(base_prefix, req_path)
-            return
-        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/shell(?:/.*)?", req_path):
-            self._serve_webapp_shell(base_prefix, req_path)
-            return
-        if base_prefix and parsed_raw.path == base_prefix:
+        self._serve_static_asset(WEB_DIR, req_path)
+
+    def _route_lan_plugin(self, ctx: RouteContext) -> None:
+        self._serve_lan_plugin(ctx.base_prefix, ctx.req_path)
+
+    def _route_lan_webapp_proxy(self, ctx: RouteContext) -> None:
+        self._serve_lan_webapp_proxy(ctx.base_prefix, ctx.req_path)
+
+    def _route_webapp_shell(self, ctx: RouteContext) -> None:
+        self._serve_webapp_shell(ctx.base_prefix, ctx.req_path)
+
+    def _route_index_html(self, ctx: RouteContext) -> None:
+        if ctx.base_prefix and ctx.parsed_raw is not None and ctx.parsed_raw.path == ctx.base_prefix:
             if self._has_conflicting_client_identity():
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "当前账号无插件中心管理权限"},
                 )
                 return
-            safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
-            redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
+            safe_query = "".join(c for c in ctx.parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
+            redirect_target = f"{ctx.base_prefix}/" + (f"?{safe_query}" if safe_query else "")
             self._send_bytes(
                 HTTPStatus.FOUND,
                 b"",
@@ -2144,341 +1766,316 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 {"Location": redirect_target},
             )
             return
-        if req_path in ("/", "/index.html"):
-            self._serve_index_html(base_prefix)
-            return
-        if req_path == "/favicon.ico":
-            target = self._resolve_static(WEB_DIR, "/icon.png")
-            if target is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-                return
-            self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
-            return
-        if req_path == "/api/status":
-            if not self._require_auth(mutate=False):
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "service": "xiaomi-nas-plugin-hub",
-                    "version": HUB_VERSION,
-                    "mode": "active",
-                },
-            )
-            return
-        if req_path == "/api/updates":
-            if self._require_auth(mutate=False):
-                uc = self.hub_server.update_center
-                if uc is None:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "更新中心未启用"})
-                else:
-                    try:
-                        snap = uc.snapshot(trigger_background_refresh=self.hub_server.online_catalog)
-                    except SecurityBoundaryError as exc:
-                        self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                    else:
-                        self._send_json(HTTPStatus.OK, {"ok": True, **snap})
-            return
-        if req_path == "/api/hub-update":
-            if self._require_auth(mutate=False):
-                try:
-                    update = self.hub_server.hub_updater.status()
-                except SecurityBoundaryError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                else:
-                    self._send_json(HTTPStatus.OK, {"ok": True, **update})
-            return
-        if req_path == "/api/developer-mode":
-            if self._require_auth(mutate=False):
-                self._send_json(HTTPStatus.OK, {"ok": True, "developerMode": self.hub_server.developer_mode.get_status()})
-            return
-        if req_path == "/api/auth/security":
-            sess = self._require_auth(mutate=False)
-            if not sess:
-                return
-            try:
-                self.hub_server.lan_auth.refresh_from_disk()
-            except SecurityBoundaryError as exc:
-                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                return
-            payload: dict[str, Any] = {
-                "ok": True,
-                **self.hub_server.lan_auth.public_status(),
-            }
-            extra_headers: dict[str, str] | None = None
-            if (
-                sess.get("channel") == "app_proxy"
-                and sess.get("epoch") != self.hub_server.lan_auth.session_epoch
-                and self._is_trusted_client()
-            ):
-                new_token, new_csrf = self._issue_session("app_proxy")
-                payload["sessionToken"] = new_token
-                payload["csrfToken"] = new_csrf
-                extra_headers = {"Set-Cookie": self._session_cookie(new_token, base_prefix)}
-            self._send_json(HTTPStatus.OK, payload, extra_headers)
-            return
-        if req_path == "/api/sources":
-            if self._require_auth(mutate=False):
-                self._send_json(HTTPStatus.OK, {"ok": True, "sources": self.hub_server.distribution.source_list()})
-            return
-        if req_path == "/api/catalog":
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            try:
-                source, source_error = self.hub_server.distribution.catalog(cached=True) if self.hub_server.online_catalog else (None, None)
-                prefix = base_prefix if session["channel"] == "lan_direct" else None
-                uc = self.hub_server.update_center
-                ignore_rules = uc.get_ignore_rules() if uc is not None else None
-                status_data = self.hub_server.installer.catalog_status(
-                    market_prefix=prefix,
-                    verified_catalog=source,
-                    ignore_rules=ignore_rules,
-                )
-                if source is not None:
-                    status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
-                if source_error:
-                    status_data["sourceError"] = source_error
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "catalog": status_data,
-                        "operations": self.hub_server.operation_coordinator.list_operations(),
-                    },
-                )
-            except HubError:
-                self._send_json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {
-                        "ok": False,
-                        "errorCode": "CATALOG_LOAD_FAILED",
-                        "error": "插件目录校验或加载失败，请检查宿主机插件仓库签名与配置",
-                    },
-                )
-            return
-        if req_path == "/api/plugin/info":
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            raw_ids = parse_qs(parsed_raw.query).get("id") or []
-            pkg_id = raw_ids[0].strip() if raw_ids else ""
-            try:
-                market_prefix = base_prefix if session["channel"] == "lan_direct" else None
-                source = self.hub_server.distribution.catalog(cached=True)[0] if self.hub_server.online_catalog else None
-                info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix, verified_catalog=source)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"ok": True, "plugin": info},
-                )
-            except HubError as exc:
-                self._send_json(
-                    exc.status_code or HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "errorCode": exc.code or "PLUGIN_INFO_FAILED", "error": str(exc)},
-                )
-            return
-        if req_path == "/api/operations":
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            qmap = parse_qs(parsed_raw.query, keep_blank_values=True)
-            unknown_keys = sorted(set(qmap.keys()) - {"id"})
-            if unknown_keys:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {
-                        "ok": False,
-                        "errorCode": "INVALID_REQUEST",
-                        "error": f"不支持的操作查询参数: {', '.join(unknown_keys)}",
-                    },
-                )
-                return
-            raw_ids = qmap.get("id") or []
-            op_id = raw_ids[0].strip() if raw_ids else ""
-            if op_id:
-                found = self.hub_server.operation_coordinator.get_operation(op_id)
-                if found is None:
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND,
-                        {
-                            "ok": False,
-                            "errorCode": "OPERATION_NOT_FOUND",
-                            "error": "未找到对应的后台操作记录",
-                        },
-                    )
-                    return
-                self._send_json(HTTPStatus.OK, found)
-            else:
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "operations": self.hub_server.operation_coordinator.list_operations(),
-                    },
-                )
-            return
-        if req_path == "/api/notifications":
-            self._handle_notifications_get(base_prefix)
-            return
-        if req_path == "/api/log-settings":
-            self._handle_log_settings(mutate=False)
-            return
-        if req_path in ("/api/diagnostics", "/api/diagnostics/download"):
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            is_download = req_path == "/api/diagnostics/download"
-            if is_download and session["channel"] != "lan_direct":
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {
-                        "ok": False,
-                        "errorCode": "CLIENT_DOWNLOAD_BRIDGE_REQUIRED",
-                        "error": "当前处于小米客户端通道，请通过客户端原生下载通道导出诊断文件",
-                    },
-                )
-                return
-            if "scope" in parse_qs(parsed_raw.query, keep_blank_values=True):
-                try:
-                    options = diagnostics_v2.query_options(parsed_raw.query, preview=not is_download)
-                    self._serve_diagnostics_v2(options, session, download=is_download)
-                except diagnostics_v2.DiagnosticsError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": str(exc)})
-                return
-            parsed_opts = self._parse_diagnostics_query(parsed_raw.query)
-            if parsed_opts is None:
-                return
-            include_logs, window_minutes, plugin_id = parsed_opts
-            report = self._diagnostic_report(
-                plugin_id=plugin_id,
-                include_logs=include_logs,
-                window_minutes=window_minutes,
-                full_logs=is_download,
-            )
-            if report is None:
-                return
-            filename = build_diagnostics_filename(report.get("generatedAt"), plugin_id)
-            if is_download:
-                payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    payload,
-                    "application/json; charset=utf-8",
-                    extra_headers={
-                        "Content-Disposition": (
-                            f'attachment; filename="{filename}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
-                        ),
-                    },
-                )
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "filename": filename,
-                    "downloadBridge": build_download_bridge_capabilities(
-                        is_lan_direct=(session["channel"] == "lan_direct")
-                    ),
-                    "diagnostics": report,
-                },
-            )
-            return
+        self._serve_index_html(ctx.base_prefix)
 
-        if req_path == "/api/web-apps":
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            store = self.hub_server.web_app_store
-            if store is None:
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
-                return
-            try:
-                apps = [store.serialize_public_app(card, self.hub_server.uid_num) for card in store.list_apps()]
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "apps": apps,
-                        "reservedPorts": sorted(store.reserved_ports()),
-                    },
-                )
-            except HubError as exc:
-                self._send_json(exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "errorCode": exc.code, "error": str(exc)})
-            return
-        if req_path == "/api/web-apps/docker-candidates":
-            session = self._require_auth(mutate=False)
-            if not session:
-                return
-            store = self.hub_server.web_app_store
-            if store is None:
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
-                return
-            try:
-                existing = store.list_apps()
-                reserved = store.reserved_ports()
-                discovery = discover_docker_candidates(existing_apps=existing, reserved_ports=reserved)
-                self._send_json(HTTPStatus.OK, {"ok": True, **discovery, "reservedPorts": sorted(reserved)})
-            except HubError as exc:
-                self._send_json(exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "errorCode": exc.code, "error": str(exc)})
-            return
-        if req_path.startswith("/catalog/webapp-icons/"):
-            if not self._is_trusted_client() and not self._require_auth(mutate=False):
-                return
-            match = re.fullmatch(r"/catalog/webapp-icons/(xmhubweb[0-9]+)\.png", req_path)
-            store = self.hub_server.web_app_store
-            if match and store is not None and web_app_key_valid(match[1]):
-                icon_bytes = store.read_icon_bytes(match[1])
-                if icon_bytes is not None:
-                    self._send_bytes(HTTPStatus.OK, icon_bytes, "image/png")
-                    return
+    def _route_favicon(self, ctx: RouteContext) -> None:
+        del ctx
+        target = self._resolve_static(WEB_DIR, "/icon.png")
+        if target is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        if req_path.startswith("/catalog/installed-icons/"):
-            if not self._is_trusted_client() and not self._require_auth(mutate=False):
+        self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+
+    def _route_api_status(self, ctx: RouteContext) -> None:
+        del ctx
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "service": "xiaomi-nas-plugin-hub",
+                "version": HUB_VERSION,
+                "mode": "active",
+            },
+        )
+
+    def _route_api_updates(self, ctx: RouteContext) -> None:
+        del ctx
+        uc = self.hub_server.update_center
+        if uc is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "更新中心未启用"})
+            return
+        try:
+            snap = uc.snapshot(trigger_background_refresh=self.hub_server.online_catalog)
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        else:
+            self._send_json(HTTPStatus.OK, {"ok": True, **snap})
+
+    def _route_api_hub_update(self, ctx: RouteContext) -> None:
+        del ctx
+        try:
+            update = self.hub_server.hub_updater.status()
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        else:
+            self._send_json(HTTPStatus.OK, {"ok": True, **update})
+
+    def _route_api_developer_mode(self, ctx: RouteContext) -> None:
+        del ctx
+        self._send_json(HTTPStatus.OK, {"ok": True, "developerMode": self.hub_server.developer_mode.get_status()})
+
+    def _route_api_auth_security(self, ctx: RouteContext) -> None:
+        sess = ctx.session or {}
+        try:
+            self.hub_server.lan_auth.refresh_from_disk()
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+            return
+        payload: dict[str, Any] = {
+            "ok": True,
+            **self.hub_server.lan_auth.public_status(),
+        }
+        extra_headers: dict[str, str] | None = None
+        if (
+            sess.get("channel") == "app_proxy"
+            and sess.get("epoch") != self.hub_server.lan_auth.session_epoch
+            and self._is_trusted_client()
+        ):
+            new_token, new_csrf = self._issue_session("app_proxy")
+            payload["sessionToken"] = new_token
+            payload["csrfToken"] = new_csrf
+            extra_headers = {"Set-Cookie": self._session_cookie(new_token, ctx.base_prefix)}
+        self._send_json(HTTPStatus.OK, payload, extra_headers)
+
+    def _route_api_sources(self, ctx: RouteContext) -> None:
+        del ctx
+        self._send_json(HTTPStatus.OK, {"ok": True, "sources": self.hub_server.distribution.source_list()})
+
+    def _route_api_catalog(self, ctx: RouteContext) -> None:
+        session = ctx.session or {}
+        try:
+            source, source_error = (
+                self.hub_server.distribution.catalog(cached=True) if self.hub_server.online_catalog else (None, None)
+            )
+            prefix = ctx.base_prefix if session.get("channel") == "lan_direct" else None
+            uc = self.hub_server.update_center
+            ignore_rules = uc.get_ignore_rules() if uc is not None else None
+            status_data = self.hub_server.installer.catalog_status(
+                market_prefix=prefix,
+                verified_catalog=source,
+                ignore_rules=ignore_rules,
+            )
+            if source is not None:
+                status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
+            if source_error:
+                status_data["sourceError"] = source_error
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "catalog": status_data,
+                    "operations": self.hub_server.operation_coordinator.list_operations(),
+                },
+            )
+        except HubError:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {
+                    "ok": False,
+                    "errorCode": "CATALOG_LOAD_FAILED",
+                    "error": "插件目录校验或加载失败，请检查宿主机插件仓库签名与配置",
+                },
+            )
+
+    def _route_api_plugin_info(self, ctx: RouteContext) -> None:
+        session = ctx.session or {}
+        raw_ids = parse_qs(ctx.parsed_raw.query).get("id") or []
+        pkg_id = raw_ids[0].strip() if raw_ids else ""
+        try:
+            market_prefix = ctx.base_prefix if session.get("channel") == "lan_direct" else None
+            source = self.hub_server.distribution.catalog(cached=True)[0] if self.hub_server.online_catalog else None
+            info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix, verified_catalog=source)
+            self._send_json(HTTPStatus.OK, {"ok": True, "plugin": info})
+        except HubError as exc:
+            self._send_json(
+                exc.status_code or HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": exc.code or "PLUGIN_INFO_FAILED", "error": str(exc)},
+            )
+
+    def _route_api_operations(self, ctx: RouteContext) -> None:
+        qmap = parse_qs(ctx.parsed_raw.query, keep_blank_values=True)
+        unknown_keys = sorted(set(qmap.keys()) - {"id"})
+        if unknown_keys:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_REQUEST",
+                    "error": f"不支持的操作查询参数: {', '.join(unknown_keys)}",
+                },
+            )
+            return
+        raw_ids = qmap.get("id") or []
+        op_id = raw_ids[0].strip() if raw_ids else ""
+        if op_id:
+            found = self.hub_server.operation_coordinator.get_operation(op_id)
+            if found is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {
+                        "ok": False,
+                        "errorCode": "OPERATION_NOT_FOUND",
+                        "error": "未找到对应的后台操作记录",
+                    },
+                )
                 return
-            match = re.fullmatch(r"/catalog/installed-icons/([a-z0-9][a-z0-9-]{2,39})\.png", req_path)
-            installer = self.hub_server.installer
-            entry = installer._load_valid_managed_states().get(match[1]) if match else None
-            if entry:
-                icon_name = entry[1]["paths"]["iconName"]
-                target = self._resolve_static(installer._host("/data/plugin/www/icon"), icon_name)
+            self._send_json(HTTPStatus.OK, found)
+        else:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "operations": self.hub_server.operation_coordinator.list_operations(),
+                },
+            )
+
+    def _route_api_notifications_get(self, ctx: RouteContext) -> None:
+        self._handle_notifications_get(ctx.base_prefix)
+
+    def _route_api_log_settings_get(self, ctx: RouteContext) -> None:
+        del ctx
+        self._handle_log_settings(mutate=False, authenticated=True)
+
+    def _route_api_diagnostics(self, ctx: RouteContext) -> None:
+        session = ctx.session or {}
+        is_download = ctx.req_path == "/api/diagnostics/download"
+        if is_download and session.get("channel") != "lan_direct":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "errorCode": "CLIENT_DOWNLOAD_BRIDGE_REQUIRED",
+                    "error": "当前处于小米客户端通道，请通过客户端原生下载通道导出诊断文件",
+                },
+            )
+            return
+        if "scope" in parse_qs(ctx.parsed_raw.query, keep_blank_values=True):
+            try:
+                options = diagnostics_v2.query_options(ctx.parsed_raw.query, preview=not is_download)
+                self._serve_diagnostics_v2(options, session, download=is_download)
+            except diagnostics_v2.DiagnosticsError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+            return
+        parsed_opts = self._parse_diagnostics_query(ctx.parsed_raw.query)
+        if parsed_opts is None:
+            return
+        include_logs, window_minutes, plugin_id = parsed_opts
+        report = self._diagnostic_report(
+            plugin_id=plugin_id,
+            include_logs=include_logs,
+            window_minutes=window_minutes,
+            full_logs=is_download,
+        )
+        if report is None:
+            return
+        filename = build_diagnostics_filename(report.get("generatedAt"), plugin_id)
+        if is_download:
+            payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                payload,
+                "application/json; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": (
+                        f'attachment; filename="{filename}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
+                    ),
+                },
+            )
+            return
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "filename": filename,
+                "downloadBridge": build_download_bridge_capabilities(
+                    is_lan_direct=(session.get("channel") == "lan_direct")
+                ),
+                "diagnostics": report,
+            },
+        )
+
+    def _route_api_web_apps(self, ctx: RouteContext) -> None:
+        del ctx
+        store = self.hub_server.web_app_store
+        if store is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
+            return
+        try:
+            apps = [store.serialize_public_app(card, self.hub_server.uid_num) for card in store.list_apps()]
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "apps": apps,
+                    "reservedPorts": sorted(store.reserved_ports()),
+                },
+            )
+        except HubError as exc:
+            self._send_json(
+                exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": exc.code, "error": str(exc)},
+            )
+
+    def _route_api_web_apps_docker_candidates(self, ctx: RouteContext) -> None:
+        del ctx
+        store = self.hub_server.web_app_store
+        if store is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
+            return
+        try:
+            existing = store.list_apps()
+            reserved = store.reserved_ports()
+            discovery = discover_docker_candidates(existing_apps=existing, reserved_ports=reserved)
+            self._send_json(HTTPStatus.OK, {"ok": True, **discovery, "reservedPorts": sorted(reserved)})
+        except HubError as exc:
+            self._send_json(
+                exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": exc.code, "error": str(exc)},
+            )
+
+    def _route_catalog_webapp_icon(self, ctx: RouteContext) -> None:
+        match = re.fullmatch(r"/catalog/webapp-icons/(xmhubweb[0-9]+)\.png", ctx.req_path)
+        store = self.hub_server.web_app_store
+        if match and store is not None and web_app_key_valid(match[1]):
+            icon_bytes = store.read_icon_bytes(match[1])
+            if icon_bytes is not None:
+                self._send_bytes(HTTPStatus.OK, icon_bytes, "image/png")
+                return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _route_catalog_installed_icon(self, ctx: RouteContext) -> None:
+        match = re.fullmatch(r"/catalog/installed-icons/([a-z0-9][a-z0-9-]{2,39})\.png", ctx.req_path)
+        installer = self.hub_server.installer
+        entry = installer._load_valid_managed_states().get(match[1]) if match else None
+        if entry:
+            icon_name = entry[1]["paths"]["iconName"]
+            target = self._resolve_static(installer._host("/data/plugin/www/icon"), icon_name)
+            if target and http_delivery.send_static_file(
+                self, target, content_type="image/png", max_file_bytes=2 * 1024 * 1024
+            ):
+                return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _route_catalog_retained_icon(self, ctx: RouteContext) -> None:
+        match = re.fullmatch(r"/catalog/retained-icons/([a-z0-9][a-z0-9-]{2,39})\.png", ctx.req_path)
+        if match:
+            raw_icon = self.hub_server.installer.retained_dir / f"{match[1]}.png"
+            if not raw_icon.is_symlink():
+                target = self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
                 if target and http_delivery.send_static_file(
                     self, target, content_type="image/png", max_file_bytes=2 * 1024 * 1024
                 ):
                     return
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        if req_path.startswith("/catalog/retained-icons/"):
-            if not self._is_trusted_client() and not self._require_auth(mutate=False):
-                return
-            match = re.fullmatch(r"/catalog/retained-icons/([a-z0-9][a-z0-9-]{2,39})\.png", req_path)
-            if match:
-                raw_icon = self.hub_server.installer.retained_dir / f"{match[1]}.png"
-                if not raw_icon.is_symlink():
-                    target = self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
-                    if target and http_delivery.send_static_file(
-                        self, target, content_type="image/png", max_file_bytes=2 * 1024 * 1024
-                    ):
-                        return
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        if req_path.startswith("/catalog/icons/"):
-            if self.hub_server.online_catalog:
-                icon = self.hub_server.distribution.icon(req_path.removeprefix("/catalog/icons/"))
-                if icon is not None:
-                    self._send_bytes(HTTPStatus.OK, icon, "image/png")
-                    return
-            target = self._resolve_static(
-                self.hub_server.installer.catalog_dir / "icons",
-                req_path.removeprefix("/catalog/icons/"),
-            )
-        else:
-            target = self._resolve_static(WEB_DIR, req_path)
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
-        if target is None or not http_delivery.send_static_file(self, target):
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
+    def _route_catalog_icon(self, ctx: RouteContext) -> None:
+        rel = ctx.req_path.removeprefix("/catalog/icons/")
+        if self.hub_server.online_catalog:
+            icon = self.hub_server.distribution.icon(rel)
+            if icon is not None:
+                self._send_bytes(HTTPStatus.OK, icon, "image/png")
+                return
+        self._serve_static_asset(self.hub_server.installer.catalog_dir / "icons", rel)
 
     def do_POST(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
@@ -2521,8 +2118,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 _skip_error_log=True,
             )
 
-    def _handle_log_settings(self, *, mutate: bool) -> None:
-        if not self._require_auth(mutate=mutate):
+    def _handle_log_settings(self, *, mutate: bool, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=mutate):
             return
         path = native_entry.hub_log_settings_path(self.hub_server.installer.root)
         if mutate:
@@ -2557,8 +2154,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             "defaults": log_utils.LOG_SETTINGS_DEFAULTS, "limits": log_utils.LOG_SETTINGS_LIMITS,
         })
 
-    def _handle_updates_mutation(self, action: str) -> None:
-        if not self._require_auth(mutate=True):
+    def _handle_updates_mutation(self, action: str, *, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=True):
             return
         uc = self.hub_server.update_center
         if uc is None:
@@ -2630,8 +2227,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         except OSError:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法保存更新中心状态"})
 
-    def _handle_auto_update_config(self) -> None:
-        if not self._require_auth(mutate=True):
+    def _handle_auto_update_config(self, *, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=True):
             return
         auto_updater = self._auto_updater()
         if auto_updater is None:
@@ -2651,8 +2248,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         else:
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
-    def _handle_sources(self, action: str) -> None:
-        if not self._require_auth(mutate=True):
+    def _handle_sources(self, action: str, *, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=True):
             return
         if not self.hub_server.online_catalog:
             self._drain_small_request_body()
@@ -2698,8 +2295,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
         except OSError:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法读写 NAS 软件源设置。"})
 
-    def _handle_developer_mode(self, route: str) -> None:
-        if not self._require_auth(mutate=True):
+    def _handle_developer_mode(self, route: str, *, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=True):
             return
         store = self.hub_server.developer_mode
         kind, _, action = route.partition("/")
@@ -2901,10 +2498,11 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
-    def _handle_diagnostics_prepare_download(self) -> None:
-        session = self._require_auth(mutate=True)
-        if not session:
-            return
+    def _handle_diagnostics_prepare_download(self, session: dict[str, Any] | None = None) -> None:
+        if session is None:
+            session = self._require_auth(mutate=True)
+            if not session:
+                return
         try:
             body = self._read_strict_json_dict(
                 max_bytes=2048,
@@ -3014,8 +2612,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
-    def _handle_web_apps_mutation(self, action: str) -> None:
-        if not self._require_auth(mutate=True):
+    def _handle_web_apps_mutation(self, action: str, *, authenticated: bool = False) -> None:
+        if not authenticated and not self._require_auth(mutate=True):
             return
         store = self.hub_server.web_app_store
         if store is None:
@@ -3157,228 +2755,219 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             )
             return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
-        if req_path.startswith("/apps/"):
-            self._serve_lan_plugin(base_prefix, req_path)
+        if self._dispatch_route_table(self.POST_ROUTES, base_prefix, req_path):
             return
-        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", req_path):
-            self._serve_lan_webapp_proxy(base_prefix, req_path)
+        self._drain_small_request_body()
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _route_api_auth_login(self, ctx: RouteContext) -> None:
+        base_prefix = ctx.base_prefix
+        if not self._check_same_origin_headers():
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源登录请求"},
+            )
             return
-        if req_path == "/api/auth/login":
-            if not self._check_same_origin_headers():
-                self._drain_small_request_body()
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源登录请求"},
+        if not self._is_lan_panel() or self._has_conflicting_client_identity():
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return
+        try:
+            body = self._read_strict_json_dict(
+                max_bytes=4096,
+                allowed_keys={"userId", "password"},
+            )
+            user_id_raw = self._require_str_field(body, "userId")
+            password = self._require_str_field(body, "password") or ""
+            user_id = (user_id_raw or "").strip()
+        except Exception:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
+            return
+        client_bucket = self._effective_client_ip()
+        src_fp = self._source_fingerprint()
+        if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
+            log_utils.log_event(self._logger(), logging.WARNING, "lan_login_rate_limited", scope="concurrency")
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {
+                    "ok": False,
+                    "errorCode": "LOGIN_RATE_LIMITED",
+                    "rateLimitScope": "concurrency",
+                    "retryAfterSec": 1,
+                    "error": "登录并发验证请求过多，请稍后重试",
+                },
+                _skip_error_log=True,
+            )
+            return
+        res_id = 0
+        settled = False
+        try:
+            allowed, retry_after, res_id, limit_scope = self.hub_server.login_limiter.try_acquire_scoped(
+                client_bucket,
+                source_fingerprint=src_fp,
+            )
+            if not allowed:
+                settled = True
+                log_utils.log_event(
+                    self._logger(),
+                    logging.WARNING,
+                    "lan_login_rate_limited",
+                    scope=limit_scope,
+                    retry_after_sec=retry_after,
                 )
-                return
-            if not self._is_lan_panel() or self._has_conflicting_client_identity():
-                self._drain_small_request_body()
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "当前账号无插件中心管理权限"},
+                err_msg = (
+                    f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
+                    if limit_scope == "global"
+                    else f"登录尝试过于频繁，请等待 {retry_after} 秒后重试"
                 )
-                return
-            try:
-                body = self._read_strict_json_dict(
-                    max_bytes=4096,
-                    allowed_keys={"userId", "password"},
-                )
-                user_id_raw = self._require_str_field(body, "userId")
-                password = self._require_str_field(body, "password") or ""
-                user_id = (user_id_raw or "").strip()
-            except Exception:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
-                return
-            client_bucket = self._effective_client_ip()
-            src_fp = self._source_fingerprint()
-            if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
-                log_utils.log_event(self._logger(), logging.WARNING, "lan_login_rate_limited", scope="concurrency")
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
                         "ok": False,
                         "errorCode": "LOGIN_RATE_LIMITED",
-                        "rateLimitScope": "concurrency",
-                        "retryAfterSec": 1,
-                        "error": "登录并发验证请求过多，请稍后重试",
+                        "rateLimitScope": limit_scope,
+                        "retryAfterSec": retry_after,
+                        "error": err_msg,
                     },
                     _skip_error_log=True,
                 )
                 return
-            res_id = 0
-            settled = False
-            try:
-                allowed, retry_after, res_id, limit_scope = self.hub_server.login_limiter.try_acquire_scoped(
-                    client_bucket,
-                    source_fingerprint=src_fp,
-                )
-                if not allowed:
-                    settled = True
-                    log_utils.log_event(
-                        self._logger(),
-                        logging.WARNING,
-                        "lan_login_rate_limited",
-                        scope=limit_scope,
-                        retry_after_sec=retry_after,
-                    )
-                    err_msg = (
-                        f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
-                        if limit_scope == "global"
-                        else f"登录尝试过于频繁，请等待 {retry_after} 秒后重试"
-                    )
-                    self._send_json(
-                        HTTPStatus.TOO_MANY_REQUESTS,
-                        {
-                            "ok": False,
-                            "errorCode": "LOGIN_RATE_LIMITED",
-                            "rateLimitScope": limit_scope,
-                            "retryAfterSec": retry_after,
-                            "error": err_msg,
-                        },
-                        _skip_error_log=True,
-                    )
-                    return
-                if (
-                    not user_id
-                    or not account_in_admin_users(user_id, self.hub_server.admin_users)
-                    or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
-                ):
-                    self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
-                    settled = True
-                    log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason="account_not_allowed")
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"}, _skip_error_log=True)
-                    return
-                login_epoch = self.hub_server.lan_auth.session_epoch
-                try:
-                    auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
-                    if auth_ok:
-                        self.hub_server.revocation_store.require_healthy()
-                except SecurityBoundaryError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                    return
-                if not auth_ok:
-                    if err_code == "INVALID_CREDENTIALS":
-                        self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
-                    else:
-                        self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                    settled = True
-                    log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason=err_code)
-                    if err_code == "PASSWORD_RESET_REQUIRED":
-                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": err_code, "error": "请刷新页面并设置管理密码"}, _skip_error_log=True)
-                        return
-                    self._send_json(
-                        HTTPStatus.UNAUTHORIZED,
-                        {"ok": False, "errorCode": err_code, "error": "管理密码不正确"},
-                        _skip_error_log=True,
-                    )
-                    return
-                self.hub_server.login_limiter.record_success(
-                    client_bucket,
-                    res_id,
-                    source_fingerprint=src_fp,
-                )
+            if (
+                not user_id
+                or not account_in_admin_users(user_id, self.hub_server.admin_users)
+                or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
+            ):
+                self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
                 settled = True
-            finally:
-                if not settled and res_id:
-                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                self.hub_server.login_concurrency_guard.release()
-            log_utils.log_event(self._logger(), logging.INFO, "lan_login_ok", channel="lan_direct", persist=True)
-            self._send_lan_session(base_prefix, login_epoch)
-            return
-        if req_path == "/api/auth/logout":
-            sess = self._require_auth(mutate=True)
-            if not sess:
+                log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason="account_not_allowed")
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"}, _skip_error_log=True)
                 return
-            self._drain_small_request_body()
-            now = int(time.time())
-            cookie_path = self._cookie_path_for(base_prefix)
-            cookie_hdr = (
-                f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
-            )
+            login_epoch = self.hub_server.lan_auth.session_epoch
             try:
-                if sess["channel"] == "app_proxy":
-                    for pid, state_file, manifest in self._iter_installed_manifests():
-                        media_relay = resolve_manifest_lan_routing(manifest, app_id=pid)["mediaRelay"]
-                        if media_relay and media_relay.get("revokeNativeMediaOnLogout"):
-                            revoke_native_media(state_file)
-                self.hub_server.revocation_store.revoke(
-                    str(sess["token"]),
-                    int(sess.get("expires", now + SESSION_TTL_SECONDS)),
-                )
-            except SecurityBoundaryError as exc:
-                self._send_json(
-                    exc.status,
-                    {"ok": False, "errorCode": exc.code, "error": exc.message},
-                    {"Set-Cookie": cookie_hdr},
-                )
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
-            return
-        if req_path == "/api/auth/password":
-            sess = self._require_auth(mutate=True, allow_password_setup=True)
-            if not sess:
-                return
-            if not self._is_lan_panel() or sess["channel"] not in ("lan_direct", "lan_setup"):
-                self._drain_small_request_body()
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请从局域网面板重置管理密码"})
-                return
-            try:
-                body = self._read_strict_json_dict(allowed_keys={"newPassword", "confirmPassword"})
-                new_password = self._require_str_field(body, "newPassword")
-                confirmation = self._require_str_field(body, "confirmPassword")
-                if new_password != confirmation:
-                    raise HubError("两次输入的新密码不一致")
-                if sess["channel"] == "lan_setup":
-                    self.hub_server.lan_auth.refresh_from_disk()
-                self.hub_server.lan_auth.reset_password(new_password, expected_epoch=sess["epoch"])
-            except HubError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
+                auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
+                if auth_ok:
+                    self.hub_server.revocation_store.require_healthy()
             except SecurityBoundaryError as exc:
                 self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                 return
-            log_utils.log_event(
-                self._logger(),
-                logging.INFO,
-                "lan_password_initialized" if sess["channel"] == "lan_setup" else "lan_password_reset",
-                persist=True,
+            if not auth_ok:
+                if err_code == "INVALID_CREDENTIALS":
+                    self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
+                else:
+                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                settled = True
+                log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason=err_code)
+                if err_code == "PASSWORD_RESET_REQUIRED":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": err_code, "error": "请刷新页面并设置管理密码"}, _skip_error_log=True)
+                    return
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "errorCode": err_code, "error": "管理密码不正确"},
+                    _skip_error_log=True,
+                )
+                return
+            self.hub_server.login_limiter.record_success(
+                client_bucket,
+                res_id,
+                source_fingerprint=src_fp,
             )
-            self._send_lan_session(base_prefix, self.hub_server.lan_auth.session_epoch)
+            settled = True
+        finally:
+            if not settled and res_id:
+                self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+            self.hub_server.login_concurrency_guard.release()
+        log_utils.log_event(self._logger(), logging.INFO, "lan_login_ok", channel="lan_direct", persist=True)
+        self._send_lan_session(base_prefix, login_epoch)
+
+    def _route_api_auth_logout(self, ctx: RouteContext) -> None:
+        sess = ctx.session or {}
+        self._drain_small_request_body()
+        now = int(time.time())
+        cookie_path = self._cookie_path_for(ctx.base_prefix)
+        cookie_hdr = (
+            f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
+        )
+        try:
+            if sess.get("channel") == "app_proxy":
+                for pid, state_file, manifest in self._iter_installed_manifests():
+                    media_relay = resolve_manifest_lan_routing(manifest, app_id=pid)["mediaRelay"]
+                    if media_relay and media_relay.get("revokeNativeMediaOnLogout"):
+                        revoke_native_media(state_file)
+            self.hub_server.revocation_store.revoke(
+                str(sess["token"]),
+                int(sess.get("expires", now + SESSION_TTL_SECONDS)),
+            )
+        except SecurityBoundaryError as exc:
+            self._send_json(
+                exc.status,
+                {"ok": False, "errorCode": exc.code, "error": exc.message},
+                {"Set-Cookie": cookie_hdr},
+            )
             return
-        if req_path.startswith("/api/updates/"):
-            self._handle_updates_mutation(req_path.removeprefix("/api/updates/"))
-            return
-        if req_path == "/api/hub-update/auto":
-            self._handle_auto_update_config()
-            return
-        if req_path == "/api/log-settings":
-            self._handle_log_settings(mutate=True)
-            return
-        if req_path.startswith("/api/sources/"):
-            self._handle_sources(req_path.removeprefix("/api/sources/"))
-            return
-        if req_path.startswith("/api/developer-mode/"):
-            self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
-            return
-        if req_path == "/api/diagnostics/prepare-download":
-            self._handle_diagnostics_prepare_download()
-            return
-        if req_path.startswith("/api/web-apps/"):
-            self._handle_web_apps_mutation(req_path.removeprefix("/api/web-apps/"))
-            return
-        if req_path.startswith("/api/notifications/"):
-            self._handle_notifications_post(req_path.removeprefix("/api/notifications/"))
-            return
-        if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
-                            "/api/plugin/clean-data", "/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart",
-                            "/api/install/preview", "/api/install/manual",
-                            "/api/install/discard", "/api/install/cancel"):
+        self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
+
+    def _route_api_auth_password(self, ctx: RouteContext) -> None:
+        sess = ctx.session or {}
+        if not self._is_lan_panel() or sess.get("channel") not in ("lan_direct", "lan_setup"):
             self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请从局域网面板重置管理密码"})
             return
-        session = self._require_auth(mutate=True)
-        if not session:
+        try:
+            body = self._read_strict_json_dict(allowed_keys={"newPassword", "confirmPassword"})
+            new_password = self._require_str_field(body, "newPassword")
+            confirmation = self._require_str_field(body, "confirmPassword")
+            if new_password != confirmation:
+                raise HubError("两次输入的新密码不一致")
+            if sess["channel"] == "lan_setup":
+                self.hub_server.lan_auth.refresh_from_disk()
+            self.hub_server.lan_auth.reset_password(new_password, expected_epoch=sess["epoch"])
+        except HubError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+            return
+        log_utils.log_event(
+            self._logger(),
+            logging.INFO,
+            "lan_password_initialized" if sess["channel"] == "lan_setup" else "lan_password_reset",
+            persist=True,
+        )
+        self._send_lan_session(ctx.base_prefix, self.hub_server.lan_auth.session_epoch)
+
+    def _route_api_updates_post(self, ctx: RouteContext) -> None:
+        self._handle_updates_mutation(ctx.req_path.removeprefix("/api/updates/"), authenticated=True)
+
+    def _route_api_hub_update_auto(self, ctx: RouteContext) -> None:
+        del ctx
+        self._handle_auto_update_config(authenticated=True)
+
+    def _route_api_log_settings_post(self, ctx: RouteContext) -> None:
+        del ctx
+        self._handle_log_settings(mutate=True, authenticated=True)
+
+    def _route_api_sources_post(self, ctx: RouteContext) -> None:
+        self._handle_sources(ctx.req_path.removeprefix("/api/sources/"), authenticated=True)
+
+    def _route_api_developer_mode_post(self, ctx: RouteContext) -> None:
+        self._handle_developer_mode(ctx.req_path.removeprefix("/api/developer-mode/"), authenticated=True)
+
+    def _route_api_diagnostics_prepare_download(self, ctx: RouteContext) -> None:
+        self._handle_diagnostics_prepare_download(session=ctx.session)
+
+    def _route_api_web_apps_post(self, ctx: RouteContext) -> None:
+        self._handle_web_apps_mutation(ctx.req_path.removeprefix("/api/web-apps/"), authenticated=True)
+
+    def _route_api_notifications_post(self, ctx: RouteContext) -> None:
+        self._handle_notifications_post(ctx.req_path.removeprefix("/api/notifications/"))
+
+    def _route_api_plugin_action(self, ctx: RouteContext) -> None:
+        req_path = ctx.req_path
+        session = ctx.session or {}
         distribution = self.hub_server.distribution
         try:
             if req_path == "/api/install/preview":
@@ -3921,6 +3510,7 @@ def main(argv: list[str] | None = None) -> int:
         root=args.root,
         execute_system=True,
         logger=hub_logger,
+        initial_install_failure_recorder=diagnostics_v2.record_initial_install_failure,
     )
     session_signing_key = load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
 

@@ -27,9 +27,9 @@ from typing import Any
 from collections.abc import Callable, Collection, Iterable, Mapping
 
 from . import log_utils
-from .installer import HubError
+from .installer_primitives import HubError
 from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
-from .native_entry import _norm_uid
+from .native_paths import _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
