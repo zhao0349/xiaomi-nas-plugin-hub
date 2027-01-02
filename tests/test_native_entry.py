@@ -1001,7 +1001,7 @@ esac""")
                 self.assertEqual(proc.stdout.strip(), expected)
 
             # verify_release blocks missing security.py and plugin-hub/ coupling
-            (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/services/dockerctl_service.py"]}), encoding="utf-8")
+            (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/log_utils.py"]}), encoding="utf-8")
             inc_cat = work / "inc_cat"
             build_catalog(output_dir=inc_cat, signing_key=signing_key, adapters_root=adapters_v, plugin_ids=["dockerctl"])
             with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/hub/security.py"):
