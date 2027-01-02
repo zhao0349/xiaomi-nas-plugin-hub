@@ -51,6 +51,7 @@ export type HyperGlassIconName =
   | 'qr-code'
   | 'folder'
   | 'folder-plus'
+  | 'chevron-up'
   | 'chevron-down'
   | 'chevron-right'
   | 'logout'
@@ -659,6 +660,9 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <line x1="9.5" y1="13.5" x2="14.5" y2="13.5" />
           </>
         );
+
+      case 'chevron-up':
+        return <polyline points="6.5 14.5 12 9 17.5 14.5" />;
 
       case 'chevron-down':
         return <polyline points="6.5 9.5 12 15 17.5 9.5" />;

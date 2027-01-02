@@ -31,6 +31,7 @@ import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackup
 import { BatchManageTasksModal } from './frontend/src/workbenches/micloudbackup/BatchManageTasksModal';
 import { AccountLoginModal, E2eeUnlockModal } from './frontend/src/workbenches/micloudbackup/AccountModals';
 import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench';
+import { ReorderList } from './frontend/src/workbenches/songloft/ReorderList';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
@@ -39,6 +40,11 @@ import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 import css from './adapters/micloudbackup/ui/styles.css';
 import nvrTimelineCss from './frontend/src/workbenches/nvr/nvrTimeline.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
+const externalHostBtn = document.createElement('button');
+externalHostBtn.id = 'sl-reorder-host-btn';
+externalHostBtn.type = 'button';
+externalHostBtn.textContent = 'External Host Button';
+document.documentElement.appendChild(externalHostBtn);
 root.appendChild(document.createElement('style')).textContent = css + '\\n' + nvrTimelineCss;
 __WAIT_FOR_JS__
 // Record popup and anchor navigation locally, including clicks inside the ShadowRoot.
@@ -142,6 +148,36 @@ function NvrFullscreenBarFixture() {
     <div style={{ width: '100%', height: 240, background: '#1e293b' }} />
   </NvrFullscreenStage>;
 }
+function ReorderFocusFixture() {
+  const [items, setItems] = useState([
+    { id: 1, title: '第一首' },
+    { id: 2, title: '第二首' },
+    { id: 3, title: '第三首' },
+  ]);
+  const [saving, setSaving] = useState(false);
+  return <section data-testid="sl-reorder-fixture">
+    <ReorderList
+      items={items}
+      editing
+      disabled={saving}
+      onMove={(move) => {
+        setSaving(true);
+        window.finishReorder = () => {
+          setItems((prev) => {
+            const moved = prev.find(i => i.id === move.songId);
+            const rest = prev.filter(i => i.id !== move.songId);
+            const anchor = rest.findIndex(i => i.id === (move.beforeId ?? move.afterId));
+            if (!moved || anchor === -1) return prev;
+            rest.splice(anchor + (move.afterId !== undefined ? 1 : 0), 0, moved);
+            return rest;
+          });
+          setSaving(false);
+        };
+      }}
+      render={(item) => <span>{item.title}</span>}
+    />
+  </section>;
+}
 function App() {
   const [modal, setModal] = useState('');
   const [diagQuery, setDiagQuery] = useState(()=>({...newDiagnosticsQuery(), scope:'all'}));
@@ -176,6 +212,8 @@ function App() {
     <button id="open-songloft" onClick={()=>{setInlineWorkbenchRuntimeContext('songloft',
       {basePath:'/fixture',marketPath:'/'});setModal('songloft')}}>Songloft</button>
     {modal==='songloft' && <SongloftWorkbench/>}
+    <button id="open-reorder-focus" onClick={()=>setModal('reorder-focus')}>ReorderFocus</button>
+    {modal==='reorder-focus' && <ReorderFocusFixture/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <NvrStageFixture/>
@@ -1427,6 +1465,98 @@ def _check_modal_recovery_and_account_modals(page: _PickerPage) -> None:
     js('(() => { if (window.__origFetchForFocusCheck) { window.fetch = window.__origFetchForFocusCheck; delete window.__origFetchForFocusCheck; } return true; })()')
 
 
+def _check_songloft_reorder_focus_and_live_region(page: _PickerPage) -> None:
+    filename = page.filename
+    js, wait, check_focus = page.js, page.wait, page.check_focus
+    # 5. Songloft ReorderList async save focus retention (ShadowRoot + Document)
+    #    and filtered vs unfiltered search live region announcements.
+    js('q("#open-reorder-focus").click()')
+    wait('!!q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]")')
+    js('q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]").focus()')
+    js('q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]").click()')
+    wait('typeof window.finishReorder === "function" && q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]").disabled')
+    js('document.getElementById("sl-reorder-host-btn").focus()')
+    wait('document.activeElement?.id === "sl-reorder-host-btn"')
+    js('(() => { window.finishReorder(); window.finishReorder = null; return true; })()')
+    wait('!q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]").disabled && q("[data-testid=sl-reorder-fixture] li:nth-child(2)").textContent.includes("第一首")')
+    js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+    assert js('document.activeElement?.id') == 'sl-reorder-host-btn', (
+        f'Async reorder stole focus from external host button in {filename}'
+    )
+    # When focus is genuinely lost during async save, boundary fallback still restores focus.
+    js('q("[data-testid=sl-reorder-fixture] button[aria-label=\\"上移《第一首》\\"]").focus()')
+    js('q("[data-testid=sl-reorder-fixture] button[aria-label=\\"上移《第一首》\\"]").click()')
+    wait('typeof window.finishReorder === "function" && q("[data-testid=sl-reorder-fixture] button[aria-label=\\"上移《第一首》\\"]").disabled')
+    js('(() => { window.finishReorder(); window.finishReorder = null; return true; })()')
+    wait('!q("[data-testid=sl-reorder-fixture] button[aria-label=\\"下移《第一首》\\"]").disabled && q("[data-testid=sl-reorder-fixture] li:nth-child(1)").textContent.includes("第一首")')
+    js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+    check_focus('[data-testid=sl-reorder-fixture] button[aria-label="下移《第一首》"]')
+
+    # Filtered vs unfiltered live region announcements in Songloft LibraryManager / Tracks.
+    js("""(() => {
+      window.__origFetchForReorderLive = window.fetch;
+      let playlistSongs = [
+        { id: 1, title: '晴天', artist: 'A' },
+        { id: 2, title: '晨光', artist: 'B' },
+        { id: 3, title: '夜曲A', artist: 'C' },
+        { id: 4, title: '星河', artist: 'D' },
+        { id: 5, title: '夜曲B', artist: 'E' },
+      ];
+      const ok = (body) => Promise.resolve(Response.json({ ok: true, ...body }));
+      window.fetch = (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.url, location.origin);
+        const path = url.pathname;
+        if (path.endsWith('/local/state')) {
+          return ok({ running: true, libraryPath: '/music' });
+        }
+        if (path.endsWith('/devices') || path.endsWith('/local/devices')) {
+          return ok({ devices: [{ id: 'spk1', name: '测试音箱' }] });
+        }
+        if (path.endsWith('/player') || path.endsWith('/local/player')) {
+          return ok({ state: 'idle' });
+        }
+        if (path.endsWith('/library/playlists')) {
+          return ok({ libraryId: 1, playlists: [{ id: 1, name: '我的歌单', count: playlistSongs.length, isLibrary: true }] });
+        }
+        if (path.endsWith('/library/songs')) {
+          const qStr = (url.searchParams.get('q') || '').trim();
+          const matched = qStr ? playlistSongs.filter(s => s.title.includes(qStr) || s.artist.includes(qStr)) : [...playlistSongs];
+          return ok({ songs: matched, total: matched.length });
+        }
+        if (path.endsWith('/library/songs/move')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const moved = playlistSongs.find(s => s.id === body.songId);
+          const rest = playlistSongs.filter(s => s.id !== body.songId);
+          const anchor = rest.findIndex(s => s.id === (body.beforeId ?? body.afterId));
+          if (moved && anchor !== -1) {
+            rest.splice(anchor + (body.afterId !== undefined ? 1 : 0), 0, moved);
+            playlistSongs = rest;
+          }
+          return ok({ ok: true });
+        }
+        return ok({});
+      };
+      return true;
+    })()""")
+    js('q("#open-songloft").click()')
+    wait('q(".sl-library .sl-tracks")?.children.length === 5')
+    js('Array.from(q(".sl-library").querySelectorAll("button")).find(b => b.textContent.includes("编辑列表")).click()')
+    wait('!!q(".sl-library button[aria-label=\\"上移《晨光》\\"]")')
+    js('q(".sl-library button[aria-label=\\"上移《晨光》\\"]").click()')
+    wait('q(".sl-library p.hg-sr-only[role=status]")?.textContent === "已将《晨光》移至第 1 位，共 5 首"')
+    js("""(() => {
+      const input = q('.sl-library input[aria-label="搜索歌曲"]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '夜曲');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()""")
+    js('q(".sl-library form[role=search] button[type=submit]").click()')
+    wait('q(".sl-library .sl-tracks")?.children.length === 2 && !!q(".sl-library button[aria-label=\\"上移《夜曲B》\\"]")')
+    js('q(".sl-library button[aria-label=\\"上移《夜曲B》\\"]").click()')
+    wait('q(".sl-library p.hg-sr-only[role=status]")?.textContent === "《夜曲B》已移至当前搜索结果第 1 位，共 2 条结果"')
+    js('(() => { if (window.__origFetchForReorderLive) { window.fetch = window.__origFetchForReorderLive; delete window.__origFetchForReorderLive; } return true; })()')
+
+
 def _check_desktop_skiplink(page: _PickerPage) -> None:
     cdp, filename = page.cdp, page.filename
     js, wait, focus, check_focus, press = (
@@ -1502,6 +1632,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
     _check_songloft_and_nvr_busy_flows(page)
     _check_micloudbackup_flows(page)
     _check_modal_recovery_and_account_modals(page)
+    _check_songloft_reorder_focus_and_live_region(page)
     _check_desktop_skiplink(page)
 
 

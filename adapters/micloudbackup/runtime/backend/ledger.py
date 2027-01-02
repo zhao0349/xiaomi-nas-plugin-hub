@@ -412,10 +412,16 @@ class AccountLedger:
             (task_id, str(album_id), str(sync_tag), int(time.time())),
         )
 
-    def reset_task_cursors(self, task_id: str) -> None:
-        with self._lock:
+    def reset_task_cursors(
+        self,
+        task_id: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if before_commit is not None:
+                before_commit()
 
     def reset_album_cursors(self, task_id: str, album_ids: Iterable[str]) -> int:
         ids = sorted({str(a or "").strip() for a in album_ids if str(a or "").strip()})
@@ -1320,6 +1326,37 @@ class AccountLedger:
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
+            if before_commit is not None:
+                before_commit()
+
+    def reset_task_album_state(
+        self,
+        task_id: str,
+        album_id: str,
+        *,
+        reset_all_cursors: bool = False,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        aid = str(album_id)
+        with self._lock, self._conn:
+            if reset_all_cursors:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ?",
+                    (task_id,),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                    (task_id, aid),
+                )
+            self._conn.execute(
+                "DELETE FROM synced_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
             if before_commit is not None:
                 before_commit()
 
