@@ -314,26 +314,6 @@ def atomic_write_bytes_file(
     return host_path, len(data), hashlib.sha1(data).hexdigest()
 
 
-def atomic_write_text_file(
-    sandbox: DataPoolSandbox,
-    logical_path: str,
-    text: str,
-    *,
-    encoding: str = "utf-8",
-    cancel_event: threading.Event | None = None,
-    overwrite: bool = True,
-    mtime_ms: int = 0,
-) -> tuple[Path, int, str]:
-    return atomic_write_bytes_file(
-        sandbox,
-        logical_path,
-        text.encode(encoding),
-        cancel_event=cancel_event,
-        overwrite=overwrite,
-        mtime_ms=mtime_ms,
-    )
-
-
 def write_structured_for_repair(
     sandbox: DataPoolSandbox,
     target_logical: str,

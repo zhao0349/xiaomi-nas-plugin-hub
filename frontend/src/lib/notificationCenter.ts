@@ -1,4 +1,10 @@
-export type NotificationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted';
+export type NotificationStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted'
+  | 'notice';
 export type NotificationProgressMode = 'determinate' | 'indeterminate';
 export type NotificationActionKind =
   | 'hub_cancel_download'
@@ -57,6 +63,8 @@ export interface NotificationSummary {
   hasError: boolean;
   badgeTone: 'danger' | 'primary';
   hasClearable: boolean;
+  clearableNoticeCount: number;
+  clearableTerminalCount: number;
 }
 
 export interface NotificationBroadcastEvent {
@@ -72,13 +80,16 @@ const VALID_STATUSES = new Set<NotificationStatus>([
   'succeeded',
   'failed',
   'interrupted',
+  'notice',
 ]);
 
 export const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
 export const NOTIFICATION_ACTIVE_POLL_MS = 1200;
 export const NOTIFICATION_IDLE_POLL_MS = 15000;
 export const NOTIFICATION_HEARTBEAT_INTERVAL_MS = 20000;
+export const MAX_RETAINED_NOTIFICATIONS = 64;
 export const TOAST_AUTO_DISMISS_MS = 5000;
+export const NOTIFICATION_RETENTION_HINT = `普通通知无时间期限，长期保留直至手动清除；通知中心最多保留 ${MAX_RETAINED_NOTIFICATIONS} 条，达到容量上限时可能清除最旧记录（批量清空会保留进行中任务）。`;
 
 export function isNotificationActive(
   item: Pick<NotificationItem, 'status'> | null | undefined,
@@ -87,6 +98,12 @@ export function isNotificationActive(
     return false;
   }
   return item.status === 'queued' || item.status === 'running';
+}
+
+export function isPlainTextNotification(
+  item: Pick<NotificationItem, 'status'> | null | undefined,
+): boolean {
+  return item?.status === 'notice';
 }
 
 const TRANSITION_STATUS_LABELS: Partial<Record<NotificationStatus, string>> = {
@@ -113,6 +130,12 @@ export function formatNotificationTransitionAnnouncement(
     if (prevStatus === item.status) {
       continue;
     }
+    if (item.status === 'notice') {
+      if (prevStatus === undefined) {
+        messages.push(item.detail ? `${item.title}：${item.detail}` : item.title);
+      }
+      continue;
+    }
     const label = TRANSITION_STATUS_LABELS[item.status];
     if (!label) {
       continue;
@@ -136,6 +159,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
   if (!label || !href || href.length > 512) {
     return null;
   }
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in notification hrefs
   if (/[\x00-\x1f\x7f\\<>"]/.test(href) || !href.startsWith('/') || href.startsWith('//')) {
     return null;
   }
@@ -157,6 +181,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
     typeof obj.download === 'string' && obj.download.trim()
       ? obj.download.trim().slice(0, 128)
       : undefined;
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in download filenames
   if (download && (/[\\/]/.test(download) || /[\x00-\x1f\x7f<>"]/.test(download))) {
     return null;
   }
@@ -191,18 +216,20 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
     ? (rawStatus as NotificationStatus)
     : 'running';
 
+  const isNotice = status === 'notice';
   const rawPercent =
-    typeof obj.percent === 'number' && Number.isFinite(obj.percent)
+    !isNotice && typeof obj.percent === 'number' && Number.isFinite(obj.percent)
       ? Math.max(0, Math.min(100, Math.round(obj.percent * 10) / 10))
       : null;
-  const rawMode =
-    obj.progressMode === 'determinate' || obj.progressMode === 'indeterminate'
+  const rawMode = isNotice
+    ? 'indeterminate'
+    : obj.progressMode === 'determinate' || obj.progressMode === 'indeterminate'
       ? obj.progressMode
       : rawPercent !== null
         ? 'determinate'
         : 'indeterminate';
   const progressMode: NotificationProgressMode =
-    rawMode === 'determinate' && rawPercent !== null ? 'determinate' : 'indeterminate';
+    !isNotice && rawMode === 'determinate' && rawPercent !== null ? 'determinate' : 'indeterminate';
   const percent = progressMode === 'determinate' ? rawPercent : null;
 
   const actionKind: NotificationActionKind | null =
@@ -227,11 +254,13 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
       ? obj.updatedAtMs
       : createdAtMs;
   const finishedAtMs =
-    typeof obj.finishedAtMs === 'number' && Number.isFinite(obj.finishedAtMs)
+    !isNotice && typeof obj.finishedAtMs === 'number' && Number.isFinite(obj.finishedAtMs)
       ? obj.finishedAtMs
       : null;
   const leaseMs =
-    typeof obj.leaseMs === 'number' && Number.isFinite(obj.leaseMs)
+    isNotificationActive({ status }) &&
+    typeof obj.leaseMs === 'number' &&
+    Number.isFinite(obj.leaseMs)
       ? obj.leaseMs
       : null;
 
@@ -345,7 +374,7 @@ export function mergeNotificationItem(
 ): NotificationItem[] {
   const next = existing.filter((item) => item.id !== incoming.id);
   next.unshift(incoming);
-  return sortNotifications(next).slice(0, 64);
+  return sortNotifications(next).slice(0, MAX_RETAINED_NOTIFICATIONS);
 }
 
 export function summarizeNotifications(items: readonly NotificationItem[]): NotificationSummary {
@@ -353,11 +382,18 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
   let activeCount = 0;
   let hasError = false;
   let hasClearable = false;
+  let clearableNoticeCount = 0;
+  let clearableTerminalCount = 0;
   for (const item of items) {
     if (isNotificationActive(item)) {
       activeCount += 1;
     } else {
       hasClearable = true;
+      if (isPlainTextNotification(item)) {
+        clearableNoticeCount += 1;
+      } else {
+        clearableTerminalCount += 1;
+      }
     }
     if (item.status === 'failed' || item.status === 'interrupted') {
       hasError = true;
@@ -370,7 +406,34 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
     hasError,
     badgeTone: hasError ? 'danger' : 'primary',
     hasClearable,
+    clearableNoticeCount,
+    clearableTerminalCount,
   };
+}
+
+export interface NotificationClearActionCopy {
+  label: string;
+  title: string;
+  ariaLabel: string;
+}
+
+export function getNotificationClearActionCopy(
+  summary: Pick<
+    NotificationSummary,
+    'activeCount' | 'clearableNoticeCount' | 'clearableTerminalCount'
+  >,
+): NotificationClearActionCopy {
+  const keepActiveSuffix = summary.activeCount > 0 ? '（进行中任务保留）' : '';
+  if (summary.clearableNoticeCount > 0 && summary.clearableTerminalCount > 0) {
+    const desc = `清空已结束任务和普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  if (summary.clearableNoticeCount > 0) {
+    const desc = `清空所有普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  const desc = `清空所有已结束任务通知${keepActiveSuffix}`;
+  return { label: '清空已结束', title: desc, ariaLabel: desc };
 }
 
 function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
@@ -815,7 +878,7 @@ export class NotificationSyncController {
         }
       }
       this.commitNotifications(restored, 'rollback');
-      this.opts.onToast?.(res.error || '清空已结束通知失败，请稍后重试');
+      this.opts.onToast?.(res.error || '清空通知失败，请稍后重试');
       await this.refresh();
       return 0;
     }
@@ -852,8 +915,142 @@ export class NotificationSyncController {
 
 export type ToastTone = 'info' | 'success' | 'warn' | 'error';
 
+export type LiveAnnouncementPoliteness = 'polite' | 'assertive';
+
 export interface ToastOptions {
   tone?: ToastTone;
+  durationMs?: number;
+}
+
+export function getToastAnnouncementPoliteness(tone: ToastTone): LiveAnnouncementPoliteness {
+  return tone === 'warn' || tone === 'error' ? 'assertive' : 'polite';
+}
+
+export function resolveToastDurationMs(options?: ToastOptions): number {
+  const custom = options?.durationMs;
+  if (typeof custom === 'number' && Number.isFinite(custom) && custom > 0) {
+    return custom;
+  }
+  return TOAST_AUTO_DISMISS_MS;
+}
+
+export type ToastPauseReason = 'hover' | 'focus' | 'hidden';
+
+export interface ToastAutoDismissControllerOptions {
+  onExpire: () => void;
+  scheduleTimer: (fn: () => void, delayMs: number) => number;
+  clearTimer: (id: number) => void;
+  now?: () => number;
+  initiallyHidden?: boolean;
+}
+
+export class ToastAutoDismissController {
+  private readonly onExpire: () => void;
+  private readonly scheduleTimer: (fn: () => void, delayMs: number) => number;
+  private readonly clearTimer: (id: number) => void;
+  private readonly now: () => number;
+
+  private active = false;
+  private remainingMs = 0;
+  private startedAtMs: number | null = null;
+  private timerId: number | null = null;
+  private hovered = false;
+  private focused = false;
+  private hidden: boolean;
+
+  constructor(opts: ToastAutoDismissControllerOptions) {
+    this.onExpire = opts.onExpire;
+    this.scheduleTimer = opts.scheduleTimer;
+    this.clearTimer = opts.clearTimer;
+    this.now = opts.now ?? (() => Date.now());
+    this.hidden = Boolean(opts.initiallyHidden);
+  }
+
+  isPaused(): boolean {
+    return this.hovered || this.focused || this.hidden;
+  }
+
+  getRemainingMs(): number {
+    if (!this.active) {
+      return 0;
+    }
+    if (this.timerId !== null && this.startedAtMs !== null) {
+      const elapsed = Math.max(0, this.now() - this.startedAtMs);
+      return Math.max(0, this.remainingMs - elapsed);
+    }
+    return this.remainingMs;
+  }
+
+  private clearActiveTimer(): void {
+    if (this.timerId !== null) {
+      this.clearTimer(this.timerId);
+      this.timerId = null;
+    }
+    this.startedAtMs = null;
+  }
+
+  private armTimer(): void {
+    if (!this.active || this.isPaused() || this.timerId !== null) {
+      return;
+    }
+    const delay = Math.max(0, this.remainingMs);
+    this.startedAtMs = this.now();
+    this.timerId = this.scheduleTimer(() => {
+      this.timerId = null;
+      this.startedAtMs = null;
+      this.active = false;
+      this.remainingMs = 0;
+      this.hovered = false;
+      this.focused = false;
+      this.onExpire();
+    }, delay);
+  }
+
+  start(durationMs: number): void {
+    this.clearActiveTimer();
+    this.active = true;
+    this.hovered = false;
+    this.focused = false;
+    this.remainingMs = Math.max(0, durationMs);
+    if (!this.isPaused()) {
+      this.armTimer();
+    }
+  }
+
+  setPausedReason(reason: ToastPauseReason, value: boolean): void {
+    if (reason === 'hover') {
+      this.hovered = value;
+    } else if (reason === 'focus') {
+      this.focused = value;
+    } else {
+      this.hidden = value;
+    }
+
+    if (!this.active) {
+      return;
+    }
+
+    if (this.isPaused()) {
+      if (this.timerId !== null && this.startedAtMs !== null) {
+        const elapsed = Math.max(0, this.now() - this.startedAtMs);
+        this.remainingMs = Math.max(0, this.remainingMs - elapsed);
+        this.clearActiveTimer();
+      }
+      return;
+    }
+
+    if (this.timerId === null) {
+      this.armTimer();
+    }
+  }
+
+  stop(): void {
+    this.clearActiveTimer();
+    this.active = false;
+    this.remainingMs = 0;
+    this.hovered = false;
+    this.focused = false;
+  }
 }
 
 export type ToastHandler = (message: string, options?: ToastOptions) => void;

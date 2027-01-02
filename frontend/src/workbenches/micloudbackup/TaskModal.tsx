@@ -4,7 +4,9 @@ import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { focusIfLost } from '../../components/useModalKeyboardFocus';
+import { focusFirstInvalidField } from '../../lib/useFormValidation';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
 import {
@@ -268,14 +270,17 @@ export function TaskModal({
   const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
   const [errorField, setErrorField] = useState<TaskErrorField | null>(null);
 
+  const formStackRef = useRef<HTMLDivElement>(null);
   const saveErrorBox = useRef<HTMLDivElement>(null);
   const saveHadFocus = useRef(false);
   useLayoutEffect(() => {
     if (error && !saving && saveHadFocus.current) {
       saveHadFocus.current = false;
-      focusIfLost(saveErrorBox.current);
+      if (errorDirTarget !== null || !focusFirstInvalidField(formStackRef.current)) {
+        focusIfLost(saveErrorBox.current);
+      }
     }
-  }, [error, errorSeq, saving]);
+  }, [error, errorDirTarget, errorSeq, saving]);
 
   const clearSaveError = useCallback(() => {
     setError('');
@@ -456,6 +461,7 @@ export function TaskModal({
       setPrivateFolderName('私密相册');
       setPrivateHideDot(true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing form reset effect deps; defer semantic review to dedicated follow-up.
   }, [isOpen, editingTask, defaultDataRoot]);
 
   useEffect(() => {
@@ -900,8 +906,16 @@ export function TaskModal({
       showValidationError('当前任务不支持原位重建，请选择空目录');
       return;
     }
-    if (!name.trim() || !accountId || !targetDir.trim()) {
-      showValidationError('请填写任务名称、所属账号和目标目录');
+    if (!name.trim()) {
+      showValidationError('请填写任务名称', 'name');
+      return;
+    }
+    if (!accountId) {
+      showValidationError('请选择所属小米账号', 'account');
+      return;
+    }
+    if (!targetDir.trim()) {
+      showValidationError('请填写或选择 NAS 备份目标目录', 'main');
       return;
     }
     const retention = parseTaskLimit(contactSnapshotRetention, 365);
@@ -923,7 +937,7 @@ export function TaskModal({
       }
     };
     if (blockingDirectoryConflicts.length > 0) {
-      showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
+      showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存', 'main');
       return;
     }
     if (isRecorder) {
@@ -1106,7 +1120,9 @@ export function TaskModal({
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-task-save-error"
               >
-                <p className="mcb-footer-alert-text">{error}</p>
+                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                  {error}
+                </ScrollableRegion>
                 {errorDirTarget ? (
                   <div className="mcb-field-row">
                     <button
@@ -1138,18 +1154,7 @@ export function TaskModal({
                   saveHadFocus.current = event.currentTarget.matches(':focus');
                   void handleSave();
                 }}
-                disabled={
-                  saving ||
-                  !name.trim() ||
-                  !accountId ||
-                  !targetDir.trim() ||
-                  blockingDirectoryConflicts.length > 0 ||
-                  (isRecorder
-                    ? selectedCategories.length === 0
-                    : isDrive
-                      ? driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles
-                      : Boolean(privateFolderValidationError))
-                }
+                disabled={saving}
                 data-testid="mcb-task-save-btn"
               >
                 {saving ? '保存中…' : '保存任务'}
@@ -1158,7 +1163,7 @@ export function TaskModal({
           </div>
         }
       >
-        <div className="mcb-form-stack">
+        <div ref={formStackRef} className="mcb-form-stack">
 
           {editingTask ? (
             <div className="mcb-field-row">
