@@ -37,7 +37,7 @@ from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandle
 from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend
-from hub.services.download_service import DownloadBackend
+from tests.helpers.download_fixtures import DownloadBackend
 from hub.services.nvr_service import NvrHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend
@@ -57,10 +57,9 @@ from tests._helpers import (
 
 
 def _load_dm_module():
-    path = REPO_ROOT / "adapters/devicemanager/runtime/server.py"
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("test_dm_auto_update_mod", path)
+    spec = importlib.util.spec_from_file_location("test_dm_auto_update_mod", REPO_ROOT / "adapters/devicemanager/runtime/server.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["test_dm_auto_update_mod"] = mod

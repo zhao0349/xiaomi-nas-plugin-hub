@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from hub.notification_reporter import HubNotificationReporter
-from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from adapters.motrix.runtime import xmhub_motrix as _xmhub_motrix  # noqa: F401
+from adapters.qbittorrent.runtime import xmhub_qbittorrent as _xmhub_qbittorrent  # noqa: F401
+from shared.plugin_families.downloader import DownloadBackend, DownloadHTTPServer
 from scripts.chromium_cdp import CDPClient, find_chromium_binary, launch_chromium
 from tests.helpers.fakes import FakeBackend, FakeReporter, FakeServer, StubDownloadDriver
 

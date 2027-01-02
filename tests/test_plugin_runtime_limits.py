@@ -26,9 +26,14 @@ from adapters.dockerctl.runtime.xmhub_dockerctl import (
     images as dk_images,
     upgrade as dk_upgrade,
 )
+from adapters.motrix.runtime import xmhub_motrix as _xmhub_motrix  # noqa: F401
+from adapters.qbittorrent.runtime import xmhub_qbittorrent as _xmhub_qbittorrent
 from hub.services import cloudsync_service as cloud
-from hub.services import download_service as download
-from hub.services.download_service import _container_path_to_host_path
+from shared.plugin_families import downloader as download
+from shared.plugin_families.downloader import managed_engine as download_engine
+from shared.plugin_families.downloader.manifest import _verify_engine_manifest_on_disk
+from shared.plugin_families.downloader.validation import _container_path_to_host_path, infer_download_task_name
+from shared.plugin_runtime.security_io import SecurityBoundaryError as PluginSecurityBoundaryError
 from hub.root_approval import RootApprovalStore
 
 
@@ -107,17 +112,17 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_smb_compatible_inferred_filename(self):
-        self.assertEqual(download.infer_download_task_name("https://example.invalid/Report%3A2026.pdf"), "Report_2026.pdf")
-        self.assertEqual(download.infer_download_task_name("https://example.invalid/NUL.pdf"), "_NUL.pdf")
+        self.assertEqual(infer_download_task_name("https://example.invalid/Report%3A2026.pdf"), "Report_2026.pdf")
+        self.assertEqual(infer_download_task_name("https://example.invalid/NUL.pdf"), "_NUL.pdf")
 
     def test_repeated_manifest_row_not_counted_as_two_files(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / "file.bin").write_bytes(b"one")
             row = {"path": "file.bin", "size": 3}
-            self.assertEqual(download._verify_engine_manifest_on_disk(root, [row]), (3, ["file.bin"]))
-            with self.assertRaises(SecurityBoundaryError) as ctx:
-                download._verify_engine_manifest_on_disk(root, [row, dict(row)])
+            self.assertEqual(_verify_engine_manifest_on_disk(root, [row]), (3, ["file.bin"]))
+            with self.assertRaises(PluginSecurityBoundaryError) as ctx:
+                _verify_engine_manifest_on_disk(root, [row, dict(row)])
             self.assertEqual(ctx.exception.code, "ENGINE_MANIFEST_INVALID")
 
     def test_rollback_engine_limits_after_save_failure(self):
@@ -396,19 +401,20 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         body.read.assert_not_called()
 
     def test_qb_known_credentials_on_custom_username_and_password_change(self):
-        stored = download._hash_qbittorrent_pbkdf2("example-before")
-        ini = download._upsert_qbittorrent_ini("",username="owner",password_hash=stored)
-        self.assertEqual(download._parse_qbittorrent_ini_kv(ini)["Preferences"]["WebUI\\Username"],"owner")
-        self.assertTrue(download._qb_password_matches(ini,"example-before"))
-        self.assertFalse(download._qb_password_matches(ini,"example-after"))
+        from adapters.qbittorrent.runtime.xmhub_qbittorrent import ini_config as qb_ini
+        stored = qb_ini._hash_qbittorrent_pbkdf2("example-before")
+        ini = qb_ini._upsert_qbittorrent_ini("",username="owner",password_hash=stored)
+        self.assertEqual(qb_ini._parse_qbittorrent_ini_kv(ini)["Preferences"]["WebUI\\Username"],"owner")
+        self.assertTrue(qb_ini._qb_password_matches(ini,"example-before"))
+        self.assertFalse(qb_ini._qb_password_matches(ini,"example-after"))
 
     def test_missing_engine_result_is_not_a_transport_error(self):
         d = Mock()
         d.resolve_pending_gid.return_value = "abc"
-        d._parse_json_response = download.QbittorrentWebApiDriver._parse_json_response
+        d._parse_json_response = _xmhub_qbittorrent.QbittorrentWebApiDriver._parse_json_response
         for raw,missing in ((b"[]",True),(b"",False),(b"{}",False)):
             d._request.return_value=(200,raw)
-            self.assertEqual(download.QbittorrentWebApiDriver.query_task_completion(d,"abc")["engineMissing"],missing)
+            self.assertEqual(_xmhub_qbittorrent.QbittorrentWebApiDriver.query_task_completion(d,"abc")["engineMissing"],missing)
 
     def test_default_engine_paths_come_from_backend(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -428,7 +434,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         b._engine_mutation_lock=threading.Lock(); b.iptables_bin="/example/iptables"
         b._read_nat_persisted_state.return_value={"enabled":True,"docker0Cidr":"172.17.0.0/16"}
         b.cmd_runner.return_value=(0,"","")
-        with patch.object(download,"_atomic_write_json_0600_fsync") as save, self.assertRaises(SecurityBoundaryError) as ctx:
+        with patch.object(download_engine,"_atomic_write_json_0600_fsync") as save, self.assertRaises(PluginSecurityBoundaryError) as ctx:
             download.DownloadBackend.set_bridge_nat_enabled(b,enabled=False,confirm_nat_mutation=True)
         self.assertEqual(ctx.exception.code,"BRIDGE_NAT_REVOKE_FAILED")
         save.assert_not_called()
@@ -455,9 +461,9 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
     def test_partial_orphan_batch_reports_completed_count_and_keeps_files(self):
         b=Mock(); b._lock=threading.RLock(); b.provider_id="motrix"
         b._detect_orphan_engine_tasks_locked.return_value=[{"engineTaskId":"one"},{"engineTaskId":"two"}]
-        b.driver.apply_action.side_effect=[None,SecurityBoundaryError("ENGINE_UNAVAILABLE","offline",503)]
+        b.driver.apply_action.side_effect=[None,PluginSecurityBoundaryError("ENGINE_UNAVAILABLE","offline",503)]
         b.driver.query_task_completion.return_value={"files":[]}
-        with self.assertRaises(SecurityBoundaryError) as ctx:
+        with self.assertRaises(PluginSecurityBoundaryError) as ctx:
             download.DownloadBackend.clear_orphan_tasks(b,delete_temp_files=True)
         self.assertEqual(ctx.exception.code,"ORPHAN_CLEAR_PARTIAL")
         self.assertIn("1 个",ctx.exception.message)
