@@ -4,7 +4,11 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
-const BROWSER_TS_FILES = ['frontend/src/**/*.{ts,tsx}', 'demo/src/**/*.{ts,tsx}'];
+const BROWSER_TS_FILES = [
+  'frontend/src/**/*.{ts,tsx}',
+  'adapters/*/frontend/**/*.{ts,tsx}',
+  'demo/src/**/*.{ts,tsx}',
+];
 const NODE_TS_FILES = ['demo/tests/**/*.ts', 'vite.config.mts'];
 const NODE_SCRIPT_FILES = ['frontend/scripts/**/*.mjs', 'demo/scripts/**/*.mjs'];
 const ALL_LINT_FILES = [...BROWSER_TS_FILES, ...NODE_TS_FILES, ...NODE_SCRIPT_FILES];
@@ -62,7 +66,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['frontend/src/**/*.test.ts'],
+    files: ['frontend/src/**/*.test.ts', 'adapters/*/frontend/**/*.test.ts'],
     languageOptions: {
       globals: {
         ...globals.browser,
