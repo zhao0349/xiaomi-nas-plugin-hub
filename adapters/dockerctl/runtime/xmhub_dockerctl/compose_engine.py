@@ -423,13 +423,13 @@ class DockerComposeEngineService:
             if total:
                 percent = round(min(99.0, done * 100.0 / total), 1)
                 detail += f" / {format_progress_bytes(total)} ({percent:.0f}%)"
-            self._backend._update_operation_progress(
+            self._backend._operation_service._update_operation_progress(
                 op_id, stage="下载 Compose 二进制",
                 progress_mode="determinate" if percent is not None else "indeterminate",
                 percent=percent, detail=detail,
             )
 
-        self._backend._update_operation_progress(
+        self._backend._operation_service._update_operation_progress(
             op_id, stage="下载 Compose 二进制", progress_mode="indeterminate", detail=source_detail,
         )
         if self._backend._compose_downloader is None:
@@ -440,7 +440,7 @@ class DockerComposeEngineService:
         else:
             received_sha, size, final_url = self._backend._compose_downloader(target_url, tmp_bin, MAX_COMPOSE_DOWNLOAD_BYTES)
 
-        self._backend._update_operation_progress(
+        self._backend._operation_service._update_operation_progress(
             op_id, stage="校验 SHA-256 与 ELF64 架构头", progress_mode="indeterminate", detail=source_detail,
         )
         on_disk_sha = _sha256_regular_file(tmp_bin, MAX_COMPOSE_DOWNLOAD_BYTES)
@@ -472,7 +472,7 @@ class DockerComposeEngineService:
         if not _lock_held:
             acquired = self._backend._compose_engine_lock.acquire(blocking=False)
             if not acquired:
-                active_view = self._backend._find_active_operation(kinds=("compose_engine_install",))
+                active_view = self._backend._operation_service._find_active_operation(kinds=("compose_engine_install",))
                 raise OperationConflictError(
                     "COMPOSE_ENGINE_BUSY",
                     "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
@@ -487,7 +487,7 @@ class DockerComposeEngineService:
         failure = None
         try:
             if op_id is None:
-                op_id, _ = self._backend._create_operation(kind="compose_engine_install", target=mode)
+                op_id, _ = self._backend._operation_service._create_operation(kind="compose_engine_install", target=mode)
                 owns_op = True
         except Exception:
             if not _lock_held:
@@ -495,7 +495,7 @@ class DockerComposeEngineService:
             raise
 
         try:
-            self._backend._update_operation_progress(
+            self._backend._operation_service._update_operation_progress(
                 op_id,
                 stage="校验下载地址与目录",
                 progress_mode="indeterminate",
@@ -517,7 +517,7 @@ class DockerComposeEngineService:
                 )
             tmp_bin = bin_dir / f".docker-compose.download.{secrets.token_hex(6)}.tmp"
             if mode == "official":
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id, stage="探测 Compose 下载源", progress_mode="indeterminate",
                     detail="正在从 NAS 并发试读 GitHub 和 DaoCloud 的 ARM64 安装文件",
                 )
@@ -592,7 +592,7 @@ class DockerComposeEngineService:
                     int(HTTPStatus.FORBIDDEN),
                 )
 
-            self._backend._update_operation_progress(
+            self._backend._operation_service._update_operation_progress(
                 op_id,
                 stage="冒烟验证并原子落盘",
                 progress_mode="indeterminate",
@@ -644,7 +644,7 @@ class DockerComposeEngineService:
                 self._backend._compose_probe_cache = None
             self._backend.invalidate_overview_cache()
             engine_status = self.detect_compose_engine()
-            self._backend._update_operation_progress(op_id, detail=f"{source_detail} · 已通过 SHA-256、架构和版本验证")
+            self._backend._operation_service._update_operation_progress(op_id, detail=f"{source_detail} · 已通过 SHA-256、架构和版本验证")
             result = {
                 "ok": True,
                 "composeEngine": engine_status,
@@ -670,9 +670,9 @@ class DockerComposeEngineService:
                 self._backend._compose_engine_lock.release()
             if owns_op:
                 if failure is not None:
-                    self._backend._finish_operation_error(op_id, failure)
+                    self._backend._operation_service._finish_operation_error(op_id, failure)
                 elif result is not None:
-                    self._backend._finish_operation_success(op_id, result)
+                    self._backend._operation_service._finish_operation_success(op_id, result)
 
     def start_compose_engine_install_operation(
         self,
@@ -692,14 +692,14 @@ class DockerComposeEngineService:
             confirmed_sha256=confirmed_sha256,
         )
         if not self._backend._compose_engine_lock.acquire(blocking=False):
-            active_view = self._backend._find_active_operation(kinds=("compose_engine_install",))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("compose_engine_install",))
             raise OperationConflictError(
                 "COMPOSE_ENGINE_BUSY",
                 "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
-        return self._backend._run_tracked_operation(
+        return self._backend._operation_service._run_tracked_operation(
             kind="compose_engine_install",
             target=mode,
             wait_timeout_sec=wait_timeout_sec,
@@ -718,7 +718,7 @@ class DockerComposeEngineService:
     def uninstall_compose_engine(self) -> dict[str, Any]:
         acquired = self._backend._compose_engine_lock.acquire(blocking=False)
         if not acquired:
-            active_view = self._backend._find_active_operation(kinds=("compose_engine_install",))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("compose_engine_install",))
             raise OperationConflictError(
                 "COMPOSE_ENGINE_BUSY",
                 "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",

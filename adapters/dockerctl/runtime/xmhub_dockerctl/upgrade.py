@@ -216,7 +216,7 @@ class DockerUpgradeService:
         target_image: str = "",
         confirm_high_risk_upgrade: bool = False,
     ) -> dict[str, Any]:
-        cleaned_ref = self._backend._validate_container_ref(container_id)
+        cleaned_ref = self._backend._container_service._validate_container_ref(container_id)
         engine = self._backend._get_engine_client()
         try:
             old_inspect = engine.inspect_container(cleaned_ref)
@@ -332,7 +332,7 @@ class DockerUpgradeService:
         resolved_image = prep["targetImage"]
 
         if not _semaphore_held and not self._backend._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._backend._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
                 "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
@@ -348,12 +348,12 @@ class DockerUpgradeService:
 
         try:
             if op_id is None:
-                op_id, _ = self._backend._create_operation(kind="container_upgrade", target=container_name)
+                op_id, _ = self._backend._operation_service._create_operation(kind="container_upgrade", target=container_name)
                 owns_op = True
             try:
-                norm_ref = self._backend._pull_docker_image_with_progress(resolved_image, op_id)
+                norm_ref = self._backend._image_service._pull_docker_image_with_progress(resolved_image, op_id)
 
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     stage="比对新旧镜像摘要",
                     progress_mode="indeterminate",
@@ -373,7 +373,7 @@ class DockerUpgradeService:
 
                 if new_image_id and old_image_id and new_image_id == old_image_id and not force_recreate:
                     summary = f"容器 {container_name} 已运行目标最新镜像，无需重建。"
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="镜像已是最新",
                         progress_mode="determinate",
@@ -400,7 +400,7 @@ class DockerUpgradeService:
                         "operationStatus": "succeeded",
                     }
                     if owns_op:
-                        self._backend._finish_operation_success(op_id, res)
+                        self._backend._operation_service._finish_operation_success(op_id, res)
                     return res
 
                 old_img_inspect: dict[str, Any] | None = None
@@ -439,7 +439,7 @@ class DockerUpgradeService:
                 mutation_attempted = False
                 try:
                     if was_running:
-                        self._backend._update_operation_progress(
+                        self._backend._operation_service._update_operation_progress(
                             op_id,
                             stage="停止旧容器",
                             progress_mode="determinate",
@@ -452,7 +452,7 @@ class DockerUpgradeService:
                         tx_record["stage"] = "old_stopped"
                         self._save_container_upgrade_tx(tx_record)
 
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="备份重命名旧容器",
                         progress_mode="determinate",
@@ -465,7 +465,7 @@ class DockerUpgradeService:
                     tx_record["stage"] = "old_renamed"
                     self._save_container_upgrade_tx(tx_record)
 
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="按原配置重建新容器",
                         progress_mode="determinate",
@@ -481,7 +481,7 @@ class DockerUpgradeService:
                         engine.connect_network(net_name, new_cid, ep_cfg)
 
                     if was_running:
-                        self._backend._update_operation_progress(
+                        self._backend._operation_service._update_operation_progress(
                             op_id,
                             stage="启动新容器",
                             progress_mode="determinate",
@@ -537,7 +537,7 @@ class DockerUpgradeService:
                                     )
                                 remaining = max(0, math.ceil(wait_budget - elapsed))
                                 pct = 65.0 + min(30.0, (elapsed / max(1.0, wait_budget)) * 30.0)
-                                self._backend._update_operation_progress(
+                                self._backend._operation_service._update_operation_progress(
                                     op_id,
                                     stage="等待 HEALTHCHECK 健康就绪",
                                     progress_mode="determinate",
@@ -549,7 +549,7 @@ class DockerUpgradeService:
                                     break
                                 remaining = max(0, math.ceil(wait_budget - elapsed))
                                 pct = 65.0 + min(30.0, (elapsed / max(1.0, wait_budget)) * 30.0)
-                                self._backend._update_operation_progress(
+                                self._backend._operation_service._update_operation_progress(
                                     op_id,
                                     stage="核验进程稳定运行",
                                     progress_mode="determinate",
@@ -611,7 +611,7 @@ class DockerUpgradeService:
                         if isinstance(mut_exc, (SecurityBoundaryError, DockerEngineApiError))
                         else str(mut_exc) or type(mut_exc).__name__
                     )
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="核验失败，正在自动回滚",
                         progress_mode="indeterminate",
@@ -658,7 +658,7 @@ class DockerUpgradeService:
                         int(HTTPStatus.BAD_GATEWAY),
                     ) from mut_exc
 
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     stage="清理旧备份容器",
                     progress_mode="determinate",
@@ -672,7 +672,7 @@ class DockerUpgradeService:
                         raise classify_engine_api_error(exc, "BACKUP_CLEANUP_FAILED") from exc
                 self._delete_container_upgrade_tx(tx_id)
 
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     stage="升级完成",
                     progress_mode="determinate",
@@ -699,7 +699,7 @@ class DockerUpgradeService:
                     "operationStatus": "succeeded",
                 }
                 if owns_op:
-                    self._backend._finish_operation_success(op_id, res)
+                    self._backend._operation_service._finish_operation_success(op_id, res)
                 _dk_log(
                     logging.INFO,
                     "container_upgrade_ok",
@@ -719,7 +719,7 @@ class DockerUpgradeService:
                     exc_type=type(exc).__name__,
                 )
                 if owns_op and op_id is not None:
-                    self._backend._finish_operation_error(op_id, exc)
+                    self._backend._operation_service._finish_operation_error(op_id, exc)
                 raise
         finally:
             if not _semaphore_held:
@@ -741,14 +741,14 @@ class DockerUpgradeService:
         )
         container_name = prep["containerName"]
         if not self._backend._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._backend._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
                 "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
-        return self._backend._run_tracked_operation(
+        return self._backend._operation_service._run_tracked_operation(
             kind="container_upgrade",
             target=container_name,
             wait_timeout_sec=wait_timeout_sec,

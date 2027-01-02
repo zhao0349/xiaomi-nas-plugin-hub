@@ -533,7 +533,7 @@ class DockerContainerService:
         if not targets or len(targets) > 32:
             raise SecurityBoundaryError("INVALID_TARGETS", "请指定 1 到 32 个目标容器", int(HTTPStatus.BAD_REQUEST))
         cleaned_targets = [self._validate_container_ref(t) for t in targets]
-        for tx in self._backend._load_all_container_upgrade_txs():
+        for tx in self._backend._upgrade_service._load_all_container_upgrade_txs():
             ids = tuple(str(tx.get(k) or "").lower() for k in ("originalContainerId", "newContainerId"))
             reserved = {str(tx.get(k) or "") for k in ("backupContainerName", "containerName")} - {""}
             for target in cleaned_targets:

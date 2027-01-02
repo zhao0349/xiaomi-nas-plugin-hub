@@ -335,7 +335,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
 
     def test_auto_remove_container_cannot_enter_reversible_upgrade(self):
         b = Mock()
-        b._validate_container_ref.return_value = "demo"
+        b._container_service._validate_container_ref.return_value = "demo"
         b._get_engine_client.return_value.inspect_container.return_value = {
             "Name":"/demo","Id":"abc","HostConfig":{"AutoRemove":True}}
         with self.assertRaises(SecurityBoundaryError) as ctx:
@@ -366,7 +366,7 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
 
     def test_reserved_container_and_busy_image_report_conflicts(self):
         b = Mock()
-        b._load_all_container_upgrade_txs.return_value = [{"containerName":"app","originalContainerId":"abcd1234ef",
+        b._upgrade_service._load_all_container_upgrade_txs.return_value = [{"containerName":"app","originalContainerId":"abcd1234ef",
                                                             "backupContainerName":"app-backup"}]
         c_svc = dk_containers.DockerContainerService(b)
         c_svc._validate_container_ref = Mock(side_effect=lambda x: x)

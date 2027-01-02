@@ -4,82 +4,29 @@ from __future__ import annotations
 
 from tests._helpers import start_test_server
 
-import copy
-import hashlib
-import io
 import json
 import os
-import stat
-import subprocess
-import sys
 import tempfile
-import threading
 import time
 import unittest
-import urllib.error
-import urllib.parse
-import urllib.request
-from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from adapters.dockerctl.runtime.xmhub_dockerctl import (
-    DockerCtlBackend,
     DockerCtlHTTPServer,
-    cli_errors,
-    compose_audit,
-    compose_deploy,
-    compose_engine,
-    compose_installer,
-    compose_parser,
-    compose_paths,
-    http_server,
-    operations,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import (
     HostPrivilegeConfirmationRequired,
-    HostPrivilegeStore,
-    _sanitized_docker_subprocess_env,
-    is_protected_container_name,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.compose_audit import (
     audit_and_rewrite_compose_yaml,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
-    DEFAULT_COMPOSE_ARM64_SHA256,
-    DEFAULT_COMPOSE_ARM64_URL,
-    _is_trusted_host_compose_binary,
-    normalize_optional_sha256,
-    validate_compose_download_url,
-    verify_elf64_aarch64_binary,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_parser import (
-    parse_compose_document,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.images import (
-    _parse_iso_timestamp_ms,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
-    ContainerUpgradeConfirmationRequired,
-    DockerEngineApiError,
-    DockerEngineClient,
-    build_recreate_spec,
-    compute_healthcheck_timeout_sec,
-)
-from hub.notification_reporter import HubNotificationReporter
-from hub.operations import (
-    DockerPullProgressParser,
-    OperationConflictError,
-    save_operation_state_snapshot,
 )
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from tests.helpers.dockerctl_fixtures import (
     DockerCtlTestMixin,
     _approve_host_privilege,
     _bootstrap_http_tokens,
-    _host_privilege_cli,
-    _http_get_json,
     _http_post_json,
 )
 
@@ -521,7 +468,7 @@ class DockerCtlComposeAuditTest(DockerCtlTestMixin, unittest.TestCase):
 
             with self.subTest("ordinary_looking_plan_rechecks_live_volume_ownership_after_revoke"):
                 enabled = [True]
-                orig_probe = dk._probe_compose_engine
+                orig_probe = dk._compose_engine_service._probe_compose_engine
                 def revoke_after_probe():
                     result = orig_probe()
                     enabled[0] = False
@@ -530,7 +477,7 @@ class DockerCtlComposeAuditTest(DockerCtlTestMixin, unittest.TestCase):
                     if not allow_host_privilege:
                         raise SecurityBoundaryError("UNOWNED_DOCKER_VOLUME", "synthetic changed ownership", 403)
                 with mock.patch.object(dk, "is_host_privilege_enabled", side_effect=lambda: enabled[0]), \
-                     mock.patch.object(dk, "_probe_compose_engine", side_effect=revoke_after_probe), \
+                     mock.patch.object(dk._compose_engine_service, "_probe_compose_engine", side_effect=revoke_after_probe), \
                      mock.patch.object(dk._compose_deploy_service, "_verify_compose_volume_ownership", side_effect=check_volume):
                     with self.assertRaises(SecurityBoundaryError) as lost:
                         dk.deploy_compose_stack(stack_name="ordinary", yaml_text="services:\n  app:\n    image: alpine:3.20")

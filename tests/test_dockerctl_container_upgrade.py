@@ -5,82 +5,24 @@ from __future__ import annotations
 import secrets
 from tests._helpers import start_test_server
 
-import copy
-import hashlib
-import io
 import json
-import os
-import stat
-import subprocess
-import sys
 import tempfile
-import threading
-import time
 import unittest
-import urllib.error
-import urllib.parse
-import urllib.request
-from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from adapters.dockerctl.runtime.xmhub_dockerctl import (
-    DockerCtlBackend,
     DockerCtlHTTPServer,
-    cli_errors,
-    compose_audit,
-    compose_deploy,
-    compose_engine,
-    compose_installer,
-    compose_parser,
-    compose_paths,
-    http_server,
-    operations,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import (
-    HostPrivilegeConfirmationRequired,
-    HostPrivilegeStore,
-    _sanitized_docker_subprocess_env,
-    is_protected_container_name,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_audit import (
-    audit_and_rewrite_compose_yaml,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
-    DEFAULT_COMPOSE_ARM64_SHA256,
-    DEFAULT_COMPOSE_ARM64_URL,
-    _is_trusted_host_compose_binary,
-    normalize_optional_sha256,
-    validate_compose_download_url,
-    verify_elf64_aarch64_binary,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_parser import (
-    parse_compose_document,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.images import (
-    _parse_iso_timestamp_ms,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
-    ContainerUpgradeConfirmationRequired,
-    DockerEngineApiError,
-    DockerEngineClient,
     build_recreate_spec,
     compute_healthcheck_timeout_sec,
 )
-from hub.notification_reporter import HubNotificationReporter
-from hub.operations import (
-    DockerPullProgressParser,
-    OperationConflictError,
-    save_operation_state_snapshot,
-)
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.security import SecurityBoundaryError
 from tests.helpers.dockerctl_fixtures import (
     DockerCtlTestMixin,
-    _approve_host_privilege,
     _bootstrap_http_tokens,
-    _host_privilege_cli,
-    _http_get_json,
     _http_post_json,
 )
 
@@ -537,7 +479,7 @@ class DockerCtlContainerUpgradeTest(DockerCtlTestMixin, unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError) as lost:
                 bk_lost.upgrade_container(container_id="web", target_image="nginx:1.27")
             self.assertEqual(lost.exception.code, "CONTAINER_UPGRADE_RECOVERY_REQUIRED")
-            self.assertEqual(bk_lost._load_all_container_upgrade_txs()[0]["originalContainerId"], cid_lost)
+            self.assertEqual(bk_lost._upgrade_service._load_all_container_upgrade_txs()[0]["originalContainerId"], cid_lost)
 
             # A rename can take effect before the response is lost. A partial
             # transaction flag cannot prove the old name is still in place.

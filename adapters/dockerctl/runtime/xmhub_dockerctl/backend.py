@@ -2,43 +2,49 @@
 
 from __future__ import annotations
 
-import shutil
-import socket
-from http import HTTPStatus
-from collections.abc import Collection
-from hub.operations import ACTIVE_OP_STATUSES, reconcile_interrupted_operations
-from hub.security import ensure_private_dir
-from .cli_errors import COMPOSE_PROBE_CACHE_TTL_SEC, MAX_RETAINED_OPERATIONS, VALID_IMAGE_SORTS
-from .compose_installer import EXTERNAL_COMPOSE_SEARCH_PATH, TRUSTED_COMPOSE_ARM64_SHA256S, _is_trusted_host_compose_binary
-from .upgrade_engine import NO_HEALTHCHECK_STABILITY_SEC, UPGRADE_POLL_INTERVAL_SEC
-
 import copy
 import os
+import shutil
+import socket
 import threading
 import time
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 from hub.notification_reporter import HubNotificationReporter
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.operations import ACTIVE_OP_STATUSES, reconcile_interrupted_operations
+from hub.security import DataPoolSandbox, SecurityBoundaryError, ensure_private_dir
 
 from .cli_errors import (
+    COMPOSE_PROBE_CACHE_TTL_SEC,
+    MAX_RETAINED_OPERATIONS,
     OVERVIEW_CACHE_TTL_SEC,
     OVERVIEW_PROBE_WORKERS,
+    VALID_IMAGE_SORTS,
     HostPrivilegeStore,
     _ContainerInspectResult,
     _default_cmd_runner,
 )
 from .compose_deploy import DockerComposeDeployService
 from .compose_engine import DockerComposeEngineService
+from .compose_installer import (
+    EXTERNAL_COMPOSE_SEARCH_PATH,
+    TRUSTED_COMPOSE_ARM64_SHA256S,
+    _is_trusted_host_compose_binary,
+)
 from .compose_service import DockerComposeService
 from .containers import DockerContainerService
 from .images import DockerImageService
 from .operations import DockerOperationService
 from .upgrade import DockerUpgradeService
-from .upgrade_engine import DockerEngineClient
+from .upgrade_engine import (
+    NO_HEALTHCHECK_STABILITY_SEC,
+    UPGRADE_POLL_INTERVAL_SEC,
+    DockerEngineClient,
+)
 
 
 class DockerCtlBackend:
@@ -128,7 +134,7 @@ class DockerCtlBackend:
         self._native_compose_plugin_finder = (
             native_compose_plugin_finder
             if native_compose_plugin_finder is not None
-            else self._default_find_trusted_native_compose_plugin
+            else self._compose_engine_service._default_find_trusted_native_compose_plugin
         )
         self._lock = threading.RLock()
         self._pull_semaphore = threading.BoundedSemaphore(1)
@@ -175,8 +181,8 @@ class DockerCtlBackend:
             }
             self._op_order.append(oid)
             if oid in interrupted_id_set:
-                self._report_operation_notification(item)
-        self._pulled_at_map: dict[str, int] = self._load_image_meta()
+                self._operation_service._report_operation_notification(item)
+        self._pulled_at_map: dict[str, int] = self._image_service._load_image_meta()
 
     def get_host_privilege_status(self) -> dict[str, Any]:
         return self.host_privilege.get_status()
@@ -254,22 +260,22 @@ class DockerCtlBackend:
         return self._engine_client
 
     def _build_overview_uncached(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
-        rows = self._container_rows()
+        rows = self._container_service._container_rows()
         container_ids = [
             str(item.get("ID") or "").strip()
             for item in rows
             if isinstance(item, dict) and str(item.get("ID") or "").strip()
         ]
         executor = self._get_overview_executor()
-        f_stats = executor.submit(self._fetch_container_stats)
+        f_stats = executor.submit(self._container_service._fetch_container_stats)
         f_inspect = (
-            executor.submit(self._probe_containers_snapshot, container_ids, timeout_sec=15.0)
+            executor.submit(self._container_service._probe_containers_snapshot, container_ids, timeout_sec=15.0)
             if container_ids
             else None
         )
-        f_images = executor.submit(self._fetch_raw_images_output)
-        f_volumes = executor.submit(self._inspect_resources, "volume")
-        f_networks = executor.submit(self._inspect_resources, "network")
+        f_images = executor.submit(self._image_service._fetch_raw_images_output)
+        f_volumes = executor.submit(self._container_service._inspect_resources, "volume")
+        f_networks = executor.submit(self._container_service._inspect_resources, "network")
         f_compose = executor.submit(self.detect_compose_engine)
 
         ordered_futures = [f for f in (f_inspect, f_stats, f_images, f_volumes, f_networks, f_compose) if f is not None]
@@ -386,65 +392,14 @@ class DockerCtlBackend:
         finally:
             done_ev.set()
 
-    def _report_operation_notification(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._report_operation_notification(*args, **kwargs)
-
-    def _remove_operation_notification(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._remove_operation_notification(*args, **kwargs)
-
-    def _persist_operations_locked(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._persist_operations_locked(*args, **kwargs)
-
-    def _prune_operations_locked(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._prune_operations_locked(*args, **kwargs)
-
-    def _create_operation(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._create_operation(*args, **kwargs)
-
-    def _update_operation_progress(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._update_operation_progress(*args, **kwargs)
-
-    def _find_active_operation(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._find_active_operation(*args, **kwargs)
-
-    def _finish_operation_success(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._finish_operation_success(*args, **kwargs)
-
-    def _finish_operation_error(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._finish_operation_error(*args, **kwargs)
-
     def get_operation(self, *args: Any, **kwargs: Any) -> Any:
         return self._operation_service.get_operation(*args, **kwargs)
 
     def list_operations(self, *args: Any, **kwargs: Any) -> Any:
         return self._operation_service.list_operations(*args, **kwargs)
 
-    def _run_tracked_operation(self, *args: Any, **kwargs: Any) -> Any:
-        return self._operation_service._run_tracked_operation(*args, **kwargs)
-
-    def _validate_container_ref(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._validate_container_ref(*args, **kwargs)
-
-    def _container_rows(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._container_rows(*args, **kwargs)
-
-    def _fetch_container_stats(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._fetch_container_stats(*args, **kwargs)
-
-    def _probe_containers_snapshot(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._probe_containers_snapshot(*args, **kwargs)
-
-    def _inspect_containers_snapshot(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._inspect_containers_snapshot(*args, **kwargs)
-
     def list_containers(self, *args: Any, **kwargs: Any) -> Any:
         return self._container_service.list_containers(*args, **kwargs)
-
-    def _safe_containers_snapshot(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._safe_containers_snapshot(*args, **kwargs)
-
-    def _inspect_resources(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._inspect_resources(*args, **kwargs)
 
     def list_storage_topology(self, *args: Any, **kwargs: Any) -> Any:
         return self._container_service.list_storage_topology(*args, **kwargs)
@@ -458,12 +413,6 @@ class DockerCtlBackend:
     def remove_resource(self, *args: Any, **kwargs: Any) -> Any:
         return self._container_service.remove_resource(*args, **kwargs)
 
-    def _targets_include_protected_container(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._targets_include_protected_container(*args, **kwargs)
-
-    def _assert_not_protected_target(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._assert_not_protected_target(*args, **kwargs)
-
     def container_action(self, *args: Any, **kwargs: Any) -> Any:
         return self._container_service.container_action(*args, **kwargs)
 
@@ -473,20 +422,8 @@ class DockerCtlBackend:
     def get_container_logs(self, *args: Any, **kwargs: Any) -> Any:
         return self._container_service.get_container_logs(*args, **kwargs)
 
-    def _validate_log_since(self, *args: Any, **kwargs: Any) -> Any:
-        return self._container_service._validate_log_since(*args, **kwargs)
-
-    def _load_image_meta(self, *args: Any, **kwargs: Any) -> Any:
-        return self._image_service._load_image_meta(*args, **kwargs)
-
-    def _fetch_raw_images_output(self, *args: Any, **kwargs: Any) -> Any:
-        return self._image_service._fetch_raw_images_output(*args, **kwargs)
-
     def list_images(self, *args: Any, **kwargs: Any) -> Any:
         return self._image_service.list_images(*args, **kwargs)
-
-    def _pull_docker_image_with_progress(self, *args: Any, **kwargs: Any) -> Any:
-        return self._image_service._pull_docker_image_with_progress(*args, **kwargs)
 
     def pull_image(self, *args: Any, **kwargs: Any) -> Any:
         return self._image_service.pull_image(*args, **kwargs)
@@ -496,27 +433,6 @@ class DockerCtlBackend:
 
     def remove_image(self, *args: Any, **kwargs: Any) -> Any:
         return self._image_service.remove_image(*args, **kwargs)
-
-    def _managed_compose_bin_path(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._managed_compose_bin_path(*args, **kwargs)
-
-    def _is_managed_compose_regular_file(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._is_managed_compose_regular_file(*args, **kwargs)
-
-    def _load_compose_engine_meta(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._load_compose_engine_meta(*args, **kwargs)
-
-    def _default_find_trusted_native_compose_plugin(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._default_find_trusted_native_compose_plugin(*args, **kwargs)
-
-    def _verify_managed_compose_binary(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._verify_managed_compose_binary(*args, **kwargs)
-
-    def _probe_compose_engine(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._probe_compose_engine(*args, **kwargs)
-
-    def _probe_installed_engines(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_engine_service._probe_installed_engines(*args, **kwargs)
 
     def detect_compose_engine(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_engine_service.detect_compose_engine(*args, **kwargs)
@@ -529,24 +445,6 @@ class DockerCtlBackend:
 
     def uninstall_compose_engine(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_engine_service.uninstall_compose_engine(*args, **kwargs)
-
-    def _verify_compose_volume_ownership(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._verify_compose_volume_ownership(*args, **kwargs)
-
-    def _validate_stack_name(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._validate_stack_name(*args, **kwargs)
-
-    def _load_existing_stack_env(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._load_existing_stack_env(*args, **kwargs)
-
-    def _require_compose_engine(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._require_compose_engine(*args, **kwargs)
-
-    def _build_compose_confirm_error(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._build_compose_confirm_error(*args, **kwargs)
-
-    def _audit_compose_for_deploy(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_deploy_service._audit_compose_for_deploy(*args, **kwargs)
 
     def deploy_compose_stack(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_deploy_service.deploy_compose_stack(*args, **kwargs)
@@ -566,35 +464,14 @@ class DockerCtlBackend:
     def compose_stack_action(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_service.compose_stack_action(*args, **kwargs)
 
-    def pull_compose_stack(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_service.pull_compose_stack(*args, **kwargs)
-
     def start_compose_pull_operation(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_service.start_compose_pull_operation(*args, **kwargs)
-
-    def down_compose_stack(self, *args: Any, **kwargs: Any) -> Any:
-        return self._compose_service.down_compose_stack(*args, **kwargs)
 
     def start_compose_down_operation(self, *args: Any, **kwargs: Any) -> Any:
         return self._compose_service.start_compose_down_operation(*args, **kwargs)
 
-    def _container_upgrade_tx_path(self, *args: Any, **kwargs: Any) -> Any:
-        return self._upgrade_service._container_upgrade_tx_path(*args, **kwargs)
-
-    def _save_container_upgrade_tx(self, *args: Any, **kwargs: Any) -> Any:
-        return self._upgrade_service._save_container_upgrade_tx(*args, **kwargs)
-
-    def _load_all_container_upgrade_txs(self, *args: Any, **kwargs: Any) -> Any:
-        return self._upgrade_service._load_all_container_upgrade_txs(*args, **kwargs)
-
-    def _try_inspect_container(self, *args: Any, **kwargs: Any) -> Any:
-        return self._upgrade_service._try_inspect_container(*args, **kwargs)
-
     def list_pending_container_upgrades(self, *args: Any, **kwargs: Any) -> Any:
         return self._upgrade_service.list_pending_container_upgrades(*args, **kwargs)
-
-    def _prepare_container_upgrade(self, *args: Any, **kwargs: Any) -> Any:
-        return self._upgrade_service._prepare_container_upgrade(*args, **kwargs)
 
     def upgrade_container(self, *args: Any, **kwargs: Any) -> Any:
         return self._upgrade_service.upgrade_container(*args, **kwargs)

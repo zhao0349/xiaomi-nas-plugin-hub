@@ -5,83 +5,21 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from hub.security import atomic_write_private_json
 
-import copy
-import hashlib
-import io
-import json
-import os
-import stat
-import subprocess
-import sys
 import tempfile
 import threading
-import time
 import unittest
-import urllib.error
-import urllib.parse
-import urllib.request
-from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
-from adapters.dockerctl.runtime.xmhub_dockerctl import (
-    DockerCtlBackend,
-    DockerCtlHTTPServer,
-    cli_errors,
-    compose_audit,
-    compose_deploy,
-    compose_engine,
-    compose_installer,
-    compose_parser,
-    compose_paths,
-    http_server,
-    operations,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import (
-    HostPrivilegeConfirmationRequired,
-    HostPrivilegeStore,
-    _sanitized_docker_subprocess_env,
-    is_protected_container_name,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_audit import (
-    audit_and_rewrite_compose_yaml,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
-    DEFAULT_COMPOSE_ARM64_SHA256,
-    DEFAULT_COMPOSE_ARM64_URL,
-    _is_trusted_host_compose_binary,
-    normalize_optional_sha256,
-    validate_compose_download_url,
-    verify_elf64_aarch64_binary,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_parser import (
-    parse_compose_document,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.images import (
-    _parse_iso_timestamp_ms,
-)
 from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
-    ContainerUpgradeConfirmationRequired,
     DockerEngineApiError,
-    DockerEngineClient,
-    build_recreate_spec,
-    compute_healthcheck_timeout_sec,
 )
-from hub.notification_reporter import HubNotificationReporter
 from hub.operations import (
-    DockerPullProgressParser,
     OperationConflictError,
-    save_operation_state_snapshot,
 )
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.security import SecurityBoundaryError
 from tests.helpers.dockerctl_fixtures import (
     DockerCtlTestMixin,
-    _approve_host_privilege,
-    _bootstrap_http_tokens,
-    _host_privilege_cli,
-    _http_get_json,
-    _http_post_json,
 )
 
 
@@ -300,17 +238,17 @@ class DockerCtlUpgradeRecoveryTest(DockerCtlTestMixin, unittest.TestCase):
                 dk = self._make_backend(state_dir=root / "state", compose_dir=root / "compose",
                                       pool_mount=root, owner_id="u10001", engine_client=eng,
                                       cmd_runner=lambda _args, _timeout: (0, "", ""))
-                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
+                dk._upgrade_service._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
                     "backupContainerName": "web-backup", "originalContainerId": old, "wasRunning": True})
                 with self.assertRaises(SecurityBoundaryError) as failed:
                     dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
                 self.assertEqual(failed.exception.code, "RECOVER_ROLLBACK_FAILED")
-                self.assertTrue(dk._container_upgrade_tx_path(tx_id).is_file())
+                self.assertTrue(dk._upgrade_service._container_upgrade_tx_path(tx_id).is_file())
                 self.assertEqual(eng.containers[old]["Name"], "/web")
 
                 eng.containers[old]["State"] = {"Running": True, "Status": "running"}
                 self.assertTrue(dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")["ok"])
-                self.assertFalse(dk._container_upgrade_tx_path(tx_id).exists())
+                self.assertFalse(dk._upgrade_service._container_upgrade_tx_path(tx_id).exists())
 
     def test_pending_upgrade_inspect_failure_is_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,7 +263,7 @@ class DockerCtlUpgradeRecoveryTest(DockerCtlTestMixin, unittest.TestCase):
                                   pool_mount=root, owner_id="u10001", engine_client=eng,
                                   cmd_runner=lambda _args, _timeout: (0, "", ""))
             for tx_id, name, orig_id, new_id in [(one, "one", a, ""), (two, "two", b, c)]:
-                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": name,
+                dk._upgrade_service._save_container_upgrade_tx({"transactionId": tx_id, "containerName": name,
                                                 "originalContainerId": orig_id, "newContainerId": new_id})
             inspect = eng.inspect_container
             def temporary_error(ref):
@@ -345,10 +283,10 @@ class DockerCtlUpgradeRecoveryTest(DockerCtlTestMixin, unittest.TestCase):
                 self.assertTrue(result["ok"])
                 self.assertNotIn("containers", result)  # unavailable is not an empty inventory
                 self.assertEqual(result["pendingContainerUpgrades"], rows[1:])
-                self.assertFalse(dk._container_upgrade_tx_path(one).exists())
+                self.assertFalse(dk._upgrade_service._container_upgrade_tx_path(one).exists())
                 with self.assertRaises(SecurityBoundaryError):
                     dk.recover_container_upgrade(transaction_id=two, action="finalize")
-                self.assertTrue(dk._container_upgrade_tx_path(two).is_file())
+                self.assertTrue(dk._upgrade_service._container_upgrade_tx_path(two).is_file())
                 self.assertIn(c, eng.containers)
             # A subsequent refresh gets a genuine 404 for the backup, not unknown.
             row, = dk.list_pending_container_upgrades()

@@ -6,16 +6,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import HostPrivilegeStore
 from adapters.dockerctl.runtime.xmhub_dockerctl.http_server import run_dockerctl_cli
 
-import copy
 import io
 import json
-import os
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,16 +18,12 @@ from typing import Any
 
 from adapters.dockerctl.runtime.xmhub_dockerctl import (
     DockerCtlBackend,
-    DockerCtlHTTPServer,
-    cli_errors,
-    http_server,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
     DockerEngineApiError,
     DockerEngineClient,
 )
 from hub.notification_reporter import HubNotificationReporter
-from hub.security import SecurityBoundaryError
 
 def _bootstrap_http_tokens(port: int) -> dict[str, str]:
     base = f"http://127.0.0.1:{port}/plugin/u10001/dockerctl"

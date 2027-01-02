@@ -10,47 +10,26 @@ from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
 )
 from tests._helpers import start_test_server
 
-import copy
 import hashlib
 import io
 import json
 import os
 import stat
-import subprocess
-import sys
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.parse
-import urllib.request
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 from adapters.dockerctl.runtime.xmhub_dockerctl import (
-    DockerCtlBackend,
     DockerCtlHTTPServer,
-    cli_errors,
-    compose_audit,
-    compose_deploy,
     compose_engine,
     compose_installer,
-    compose_parser,
-    compose_paths,
-    http_server,
-    operations,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import (
     HostPrivilegeConfirmationRequired,
-    HostPrivilegeStore,
-    _sanitized_docker_subprocess_env,
-    is_protected_container_name,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_audit import (
-    audit_and_rewrite_compose_yaml,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
     DEFAULT_COMPOSE_ARM64_SHA256,
@@ -60,31 +39,11 @@ from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
     validate_compose_download_url,
     verify_elf64_aarch64_binary,
 )
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_parser import (
-    parse_compose_document,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.images import (
-    _parse_iso_timestamp_ms,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
-    ContainerUpgradeConfirmationRequired,
-    DockerEngineApiError,
-    DockerEngineClient,
-    build_recreate_spec,
-    compute_healthcheck_timeout_sec,
-)
-from hub.notification_reporter import HubNotificationReporter
-from hub.operations import (
-    DockerPullProgressParser,
-    OperationConflictError,
-    save_operation_state_snapshot,
-)
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.security import SecurityBoundaryError
 from tests.helpers.dockerctl_fixtures import (
     DockerCtlTestMixin,
     _approve_host_privilege,
     _bootstrap_http_tokens,
-    _host_privilege_cli,
     _http_get_json,
     _http_post_json,
 )
@@ -247,7 +206,7 @@ class DockerCtlComposeEngineTest(DockerCtlTestMixin, unittest.TestCase):
             with self.subTest("native_finder_bypasses_docker_config_and_missing_engine_fails_closed"):
                 self.assertEqual(self._make_backend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
                 with mock.patch.dict("os.environ", {"HOME": "/tmp/evil-home", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False):
-                    self.assertEqual(dk._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
+                    self.assertEqual(dk._compose_engine_service._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
                 self.assertEqual((dk.detect_compose_engine()["available"], recorded_cmds), (False, []))
                 with self.assertRaises(SecurityBoundaryError) as ctx_miss:
                     dk.deploy_compose_stack(stack_name="demo", yaml_text=valid_yaml)

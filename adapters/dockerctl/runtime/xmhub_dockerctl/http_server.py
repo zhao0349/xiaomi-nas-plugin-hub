@@ -189,7 +189,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                     int(HTTPStatus.BAD_REQUEST),
                 )
             raw_since = (params.get("since", [""])[0] or "").strip()
-            since = self.dk_server.backend._validate_log_since(raw_since) if raw_since else None
+            since = self.dk_server.backend._container_service._validate_log_since(raw_since) if raw_since else None
             self._send_json(
                 HTTPStatus.OK,
                 self.dk_server.backend.get_container_logs(

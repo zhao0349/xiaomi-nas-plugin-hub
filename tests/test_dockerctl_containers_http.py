@@ -10,82 +10,32 @@ from hub.security import atomic_write_private_json
 from tests._helpers import start_test_server
 from tests.helpers.dockerctl_fixtures import _NO_PROXY_OPEN
 
-import copy
-import hashlib
-import io
 import json
-import os
-import stat
-import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 from adapters.dockerctl.runtime.xmhub_dockerctl import (
-    DockerCtlBackend,
     DockerCtlHTTPServer,
     cli_errors,
-    compose_audit,
-    compose_deploy,
-    compose_engine,
-    compose_installer,
-    compose_parser,
-    compose_paths,
-    http_server,
-    operations,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.cli_errors import (
     HostPrivilegeConfirmationRequired,
-    HostPrivilegeStore,
     _sanitized_docker_subprocess_env,
-    is_protected_container_name,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_audit import (
-    audit_and_rewrite_compose_yaml,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_installer import (
-    DEFAULT_COMPOSE_ARM64_SHA256,
-    DEFAULT_COMPOSE_ARM64_URL,
-    _is_trusted_host_compose_binary,
-    normalize_optional_sha256,
-    validate_compose_download_url,
-    verify_elf64_aarch64_binary,
-)
-from adapters.dockerctl.runtime.xmhub_dockerctl.compose_parser import (
-    parse_compose_document,
 )
 from adapters.dockerctl.runtime.xmhub_dockerctl.images import (
     _parse_iso_timestamp_ms,
 )
-from adapters.dockerctl.runtime.xmhub_dockerctl.upgrade_engine import (
-    ContainerUpgradeConfirmationRequired,
-    DockerEngineApiError,
-    DockerEngineClient,
-    build_recreate_spec,
-    compute_healthcheck_timeout_sec,
-)
 from hub.notification_reporter import HubNotificationReporter
-from hub.operations import (
-    DockerPullProgressParser,
-    OperationConflictError,
-    save_operation_state_snapshot,
-)
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.security import SecurityBoundaryError
 from tests.helpers.dockerctl_fixtures import (
     DockerCtlTestMixin,
-    _approve_host_privilege,
     _bootstrap_http_tokens,
-    _host_privilege_cli,
-    _http_get_json,
     _http_post_json,
 )
 
@@ -620,22 +570,22 @@ class DockerCtlContainersHttpTest(DockerCtlTestMixin, unittest.TestCase):
             self.assertEqual(boot_ids["dockerctl:op:dk-op-interrupted"]["status"], "interrupted")
 
             # Active -> progress -> succeeded
-            op_id, _ = dk._create_operation(kind="pull_image", target="alpine:3.20")
+            op_id, _ = dk._operation_service._create_operation(kind="pull_image", target="alpine:3.20")
             self.assertTrue(rep.flush(timeout=2.0))
-            dk._update_operation_progress(op_id, stage="下载中", progress_mode="determinate", percent=55, detail="55%")
+            dk._operation_service._update_operation_progress(op_id, stage="下载中", progress_mode="determinate", percent=55, detail="55%")
             self.assertTrue(rep.flush(timeout=2.0))
             mid = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(mid[f"dockerctl:op:{op_id}"]["percent"], 55.0)
-            dk._finish_operation_success(op_id, {"ok": True})
+            dk._operation_service._finish_operation_success(op_id, {"ok": True})
             self.assertTrue(rep.flush(timeout=2.0))
             done = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(done[f"dockerctl:op:{op_id}"]["status"], "succeeded")
 
             # Confirmation-required exception removes notification rather than leaving failed alert
-            confirm_op_id, _ = dk._create_operation(kind="compose_up", target="stack-a")
+            confirm_op_id, _ = dk._operation_service._create_operation(kind="compose_up", target="stack-a")
             self.assertTrue(rep.flush(timeout=2.0))
             self.assertIn(f"dockerctl:op:{confirm_op_id}", {i["id"] for i in center.list_visible()})
-            dk._finish_operation_error(
+            dk._operation_service._finish_operation_error(
                 confirm_op_id,
                 HostPrivilegeConfirmationRequired(
                     "需要确认",
@@ -647,8 +597,8 @@ class DockerCtlContainersHttpTest(DockerCtlTestMixin, unittest.TestCase):
             self.assertNotIn(f"dockerctl:op:{confirm_op_id}", {i["id"] for i in center.list_visible()})
 
             # Normal failure reports failed
-            fail_op_id, _ = dk._create_operation(kind="pull_image", target="bad:img")
-            dk._finish_operation_error(fail_op_id, SecurityBoundaryError("PULL_FAILED", "拉取失败", 502))
+            fail_op_id, _ = dk._operation_service._create_operation(kind="pull_image", target="bad:img")
+            dk._operation_service._finish_operation_error(fail_op_id, SecurityBoundaryError("PULL_FAILED", "拉取失败", 502))
             self.assertTrue(rep.flush(timeout=2.0))
             failed_items = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed_items[f"dockerctl:op:{fail_op_id}"]["status"], "failed")

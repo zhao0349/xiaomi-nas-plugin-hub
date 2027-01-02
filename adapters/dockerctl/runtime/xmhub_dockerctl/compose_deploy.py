@@ -246,7 +246,7 @@ class DockerComposeDeployService:
 
     def _require_compose_engine(self) -> tuple[dict[str, Any], list[str], bool]:
         self._backend._invalidate_compose_probe_cache()
-        engine_payload, compose_cmd_prefix, native_probe_err = self._backend._probe_compose_engine()
+        engine_payload, compose_cmd_prefix, native_probe_err = self._backend._compose_engine_service._probe_compose_engine()
         if compose_cmd_prefix is None:
             if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
                 raise SecurityBoundaryError(
@@ -304,7 +304,7 @@ class DockerComposeDeployService:
                 out_pending_dirs=pending_host_dirs,
                 allow_host_privilege=allow_priv,
                 out_host_privilege_findings=findings,
-                targets_include_protected_container=self._backend._targets_include_protected_container,
+                targets_include_protected_container=self._backend._container_service._targets_include_protected_container,
                 env_vars=resolved_env,
             )
         except SecurityBoundaryError as exc:
@@ -352,7 +352,7 @@ class DockerComposeDeployService:
 
         with self._backend._get_stack_lock(cleaned_stack):
             if not _semaphore_held and not self._backend._pull_semaphore.acquire(timeout=0.01):
-                active_view = self._backend._find_active_operation(
+                active_view = self._backend._operation_service._find_active_operation(
                     kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
                 )
                 raise OperationConflictError(
@@ -366,7 +366,7 @@ class DockerComposeDeployService:
             owns_op = False
             try:
                 if op_id is None:
-                    op_id, _ = self._backend._create_operation(kind="compose_up", target=cleaned_stack)
+                    op_id, _ = self._backend._operation_service._create_operation(kind="compose_up", target=cleaned_stack)
                     owns_op = True
             except Exception:
                 if not _semaphore_held:
@@ -374,7 +374,7 @@ class DockerComposeDeployService:
                 raise
 
             try:
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     stage="校验 Compose 配置与安全策略",
                     progress_mode="indeterminate",
@@ -451,7 +451,7 @@ class DockerComposeDeployService:
                             pass
 
                 try:
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="准备编排目录与候选配置",
                         progress_mode="indeterminate",
@@ -527,7 +527,7 @@ class DockerComposeDeployService:
                     _, compose_cmd_prefix, managed_engine = self._require_compose_engine()
                     with self._backend._compose_engine_lock if managed_engine else nullcontext():
                         if managed_engine:
-                            trusted, _, reason, _, _ = self._backend._verify_managed_compose_binary()
+                            trusted, _, reason, _, _ = self._backend._compose_engine_service._verify_managed_compose_binary()
                             if not trusted:
                                 raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
                         if live_host_priv and not self._backend.is_host_privilege_enabled():
@@ -541,11 +541,11 @@ class DockerComposeDeployService:
                                 stack_name=cleaned_stack,
                                 create_host_dirs=False,
                                 allow_host_privilege=False,
-                                targets_include_protected_container=self._backend._targets_include_protected_container,
+                                targets_include_protected_container=self._backend._container_service._targets_include_protected_container,
                                 env_vars=resolved_env,
                             )
                             self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
-                        self._backend._update_operation_progress(
+                        self._backend._operation_service._update_operation_progress(
                             op_id,
                             stage="启动编排容器",
                             progress_mode="indeterminate",
@@ -557,7 +557,7 @@ class DockerComposeDeployService:
                         )
                     if rc != 0:
                         raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
-                    self._backend._update_operation_progress(
+                    self._backend._operation_service._update_operation_progress(
                         op_id,
                         stage="提交正式配置",
                         progress_mode="indeterminate",
@@ -629,7 +629,7 @@ class DockerComposeDeployService:
                         except (OSError, SecurityBoundaryError):
                             pass
                     raise
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     detail=f"Compose 编排栈 {cleaned_stack} 已部署并提交正式配置",
                 )
@@ -641,7 +641,7 @@ class DockerComposeDeployService:
                     "operationStatus": "succeeded",
                 }
                 if owns_op:
-                    self._backend._finish_operation_success(op_id, res)
+                    self._backend._operation_service._finish_operation_success(op_id, res)
                 _dk_log(
                     logging.INFO,
                     "compose_deploy_ok",
@@ -660,7 +660,7 @@ class DockerComposeDeployService:
                     persist=True,
                 )
                 if owns_op and op_id is not None:
-                    self._backend._finish_operation_error(op_id, exc)
+                    self._backend._operation_service._finish_operation_error(op_id, exc)
                 raise
             finally:
                 if not _semaphore_held:
@@ -685,7 +685,7 @@ class DockerComposeDeployService:
             env_vars=resolved_env,
         )
         if not self._backend._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._backend._find_active_operation(
+            active_view = self._backend._operation_service._find_active_operation(
                 kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
             )
             raise OperationConflictError(
@@ -694,7 +694,7 @@ class DockerComposeDeployService:
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
-        return self._backend._run_tracked_operation(
+        return self._backend._operation_service._run_tracked_operation(
             kind="compose_up",
             target=cleaned_stack,
             wait_timeout_sec=wait_timeout_sec,

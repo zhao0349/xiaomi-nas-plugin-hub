@@ -237,7 +237,7 @@ class DockerImageService:
             if now_mono - last_emit[0] < 0.2:
                 return
             last_emit[0] = now_mono
-            self._backend._update_operation_progress(
+            self._backend._operation_service._update_operation_progress(
                 op_id,
                 stage=snap["stage"],
                 progress_mode=snap["progressMode"],
@@ -245,7 +245,7 @@ class DockerImageService:
                 detail=snap["detail"],
             )
 
-        self._backend._update_operation_progress(
+        self._backend._operation_service._update_operation_progress(
             op_id,
             stage="连接镜像仓库并拉取镜像层",
             progress_mode="indeterminate",
@@ -270,7 +270,7 @@ class DockerImageService:
                 parser.feed_text(err, stream="stderr")
         final_snap = parser.flush() or parser.snapshot()
         if final_snap["progressMode"] == "determinate":
-            self._backend._update_operation_progress(
+            self._backend._operation_service._update_operation_progress(
                 op_id,
                 stage=final_snap["stage"],
                 progress_mode=final_snap["progressMode"],
@@ -297,7 +297,7 @@ class DockerImageService:
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
         if not _semaphore_held and not self._backend._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._backend._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
                 "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
@@ -308,11 +308,11 @@ class DockerImageService:
         owns_op = False
         try:
             if op_id is None:
-                op_id, _ = self._backend._create_operation(kind="pull_image", target=cleaned_ref)
+                op_id, _ = self._backend._operation_service._create_operation(kind="pull_image", target=cleaned_ref)
                 owns_op = True
             try:
                 norm_ref = self._pull_docker_image_with_progress(cleaned_ref, op_id)
-                self._backend._update_operation_progress(
+                self._backend._operation_service._update_operation_progress(
                     op_id,
                     stage="更新本地镜像索引",
                     progress_mode="determinate",
@@ -327,7 +327,7 @@ class DockerImageService:
                     "operationStatus": "succeeded",
                 }
                 if owns_op:
-                    self._backend._finish_operation_success(op_id, res)
+                    self._backend._operation_service._finish_operation_success(op_id, res)
                 _dk_log(logging.INFO, "image_pull_ok", image=norm_ref)
                 return res
             except Exception as exc:
@@ -339,7 +339,7 @@ class DockerImageService:
                     exc_type=type(exc).__name__,
                 )
                 if owns_op and op_id is not None:
-                    self._backend._finish_operation_error(op_id, exc)
+                    self._backend._operation_service._finish_operation_error(op_id, exc)
                 raise
         finally:
             if not _semaphore_held:
@@ -355,14 +355,14 @@ class DockerImageService:
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
         if not self._backend._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._backend._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            active_view = self._backend._operation_service._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
                 "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
-        return self._backend._run_tracked_operation(
+        return self._backend._operation_service._run_tracked_operation(
             kind="pull_image",
             target=cleaned_ref,
             wait_timeout_sec=wait_timeout_sec,
