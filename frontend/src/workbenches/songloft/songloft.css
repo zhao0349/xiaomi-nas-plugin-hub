@@ -18,7 +18,12 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-disc span { width: 19px; height: 19px; border-radius: 50%; background: radial-gradient(circle,#432d3f 0 2px,#ffc3a1 3px 100%); }
 .sl-tracks { margin: 0; padding: 0; list-style: none; }
 .sl-tracks li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border-hairline); }
+.sl-tracks li[aria-current="true"] { margin-inline: -10px; padding-inline: 10px; border-radius: 12px; border-top-color: transparent; background: var(--status-system-bg, rgba(22, 100, 255, 0.12)); }
+.sl-tracks li[aria-current="true"] + li { border-top-color: transparent; }
+.sl-tracks li[aria-current="true"] .sl-number,
+.sl-tracks li[aria-current="true"] .sl-song strong { color: var(--status-system-text, #0B4FD4); }
 .sl-number { text-align: center; min-width: 2ch; color: var(--text-muted); font-variant-numeric: tabular-nums; font-size: 13px; }
+.sl-playing-indicator { display: inline-flex; align-items: center; justify-content: center; }
 .sl-song { display: grid; gap: 3px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .sl-song small { color: var(--text-secondary); }
 .sl-tracks .hg-btn { flex-shrink: 0; }

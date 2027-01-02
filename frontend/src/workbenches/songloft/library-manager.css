@@ -14,22 +14,33 @@
 .sl-source-options legend { font-weight: 600; margin-bottom: 6px; }
 .sl-sortable { isolation: isolate; }
 .sl-sortable li { min-height: 54px; }
+.sl-reorder-controls { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sl-move-btn {
+  display: grid; place-items: center; flex: 0 0 34px; min-width: 34px; min-height: 34px; width: 34px; height: 34px; padding: 0; border: 0;
+  border-radius: 9px; color: var(--text-secondary); background: transparent; cursor: pointer; user-select: none;
+}
+.sl-move-btn:hover:not(:disabled), .sl-move-btn:focus-visible { color: var(--accent-primary); background: var(--surface-recessed); }
+.sl-move-btn:disabled { cursor: default; opacity: .35; }
 .sl-grip {
   display: grid; place-items: center; flex: 0 0 44px; width: 44px; height: 44px; padding: 0; border: 0;
   border-radius: 10px; color: var(--text-secondary); background: transparent; cursor: grab; touch-action: none; user-select: none;
 }
 .sl-grip:hover, .sl-grip:focus-visible { color: var(--accent-primary); background: var(--surface-recessed); }
+.sl-move-btn:focus-visible, .sl-grip:focus-visible { outline: 2px solid var(--sl-accent, var(--accent-primary)); outline-offset: 2px; }
 .sl-grip:disabled { cursor: default; opacity: .45; }
 .sl-reordering { user-select: none; overflow-anchor: none; }
 .sl-reordering > li { transition: transform 210ms cubic-bezier(.2,.8,.25,1); }
-.sl-reordering > .sl-dragging {
-  position: relative; z-index: 1; border-radius: 10px; background: var(--surface-glass-2-fallback);
+.sl-tracks.sl-reordering > li.sl-dragging {
+  position: relative; z-index: 1; border-radius: 10px; border-top-color: transparent; background: var(--surface-glass-2-fallback);
   box-shadow: var(--shadow-card); transition: none;
 }
 .sl-dragging .sl-grip { cursor: grabbing; color: var(--accent-primary); }
 @media (prefers-reduced-motion: reduce) { .sl-reordering > li { transition: none; } }
 @media (max-width: 480px) {
   .sl-library .sl-tracks li { gap: 8px; }
+  .sl-reorder-controls { gap: 1px; }
+  .sl-move-btn { flex-basis: 32px; min-width: 32px; min-height: 32px; width: 32px; height: 32px; }
+  .sl-grip { flex-basis: 36px; width: 36px; height: 36px; }
   .sl-library-controls, .sl-library-controls .sl-row { gap: 6px; }
   .sl-library-controls .hg-picker-trigger { min-width: 0; }
   .sl-library-dialog .hg-segmented-item { padding-inline: 8px; }

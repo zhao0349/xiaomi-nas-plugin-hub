@@ -492,6 +492,7 @@ export function joinAliasRootAndFileServicePath(aliasRoot: string, fileServicePa
     return '';
   }
   const segments = [...cleanAlias.split('/'), ...cleanFile.split('/')].filter(Boolean);
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in path segments
   if (segments.some((part) => part === '.' || part === '..' || /[\x00-\x1f\x7f]/.test(part))) {
     return '';
   }
