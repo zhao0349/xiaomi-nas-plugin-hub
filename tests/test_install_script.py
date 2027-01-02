@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hub import online_installer as stage2_mod
 from hub.deploy import detect_owner_user_ids
 from hub.installer import HubInstaller
 from hub.manifest import catalog_document, copy_catalog_index
@@ -208,7 +209,7 @@ class InstallScriptTest(unittest.TestCase):
                 tty_output.write(prompt)
                 return next(secret_inputs)
 
-            fake_tty = mod.InteractiveTerminal(
+            fake_tty = stage2_mod.InteractiveTerminal(
                 read_line=lambda: "",
                 read_secret=read_secret,
                 write=tty_output.write,
@@ -429,7 +430,7 @@ class InstallScriptTest(unittest.TestCase):
                 self.assertEqual(exc.exception.code, "NON_OFFICIAL_TRUST_ANCHOR")
 
     def test_owner_detection_multi_user_and_override(self) -> None:
-        mod = self.mod
+        mod = stage2_mod
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plugin_dir = root / "data/plugin"
@@ -469,22 +470,22 @@ class InstallScriptTest(unittest.TestCase):
     def test_initial_password_requires_echo_control_or_redirected_input(self) -> None:
         reader = io.BytesIO(b"unread\n")
         writer = io.StringIO()
-        tty = self.mod._wrap_tty_stream(0, reader, writer)
-        with patch.object(self.mod, "termios", None), self.assertRaises(self.mod.InstallerError) as error:
+        tty = stage2_mod._wrap_tty_stream(0, reader, writer)
+        with patch.object(stage2_mod, "termios", None), self.assertRaises(stage2_mod.InstallerError) as error:
             tty.read_secret("password: ")
         self.assertEqual(error.exception.code, "LAN_PASSWORD_REQUIRED")
         self.assertEqual(reader.tell(), 0)
         self.assertEqual(writer.getvalue(), "")
 
         # A piped shell script leaves no password on the saved stdin descriptor.
-        with tempfile.TemporaryFile() as source, patch.object(self.mod, "_ORIG_STDIN_FD", source.fileno()):
-            with self.assertRaises(self.mod.InstallerError) as error:
-                self.mod.read_password_from_stdin()
+        with tempfile.TemporaryFile() as source, patch.object(stage2_mod, "_ORIG_STDIN_FD", source.fileno()):
+            with self.assertRaises(stage2_mod.InstallerError) as error:
+                stage2_mod.read_password_from_stdin()
             self.assertEqual(error.exception.code, "LAN_PASSWORD_REQUIRED")
             self.assertIn("curl | sh", str(error.exception))
             source.write("测试首次部署的非 ASCII 密码\n".encode("utf-8"))
             source.seek(0)
-            self.assertEqual(self.mod.read_password_from_stdin(), "测试首次部署的非 ASCII 密码")
+            self.assertEqual(stage2_mod.read_password_from_stdin(), "测试首次部署的非 ASCII 密码")
 
     @unittest.skipUnless(os.name == "posix", "POSIX SSH shell")
     def test_invalid_password_encoding_stops_both_installers_before_saving(self) -> None:
@@ -510,7 +511,7 @@ class InstallScriptTest(unittest.TestCase):
                     source.seek(0)
                     with (patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem),
                           patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp),
-                          patch.object(mod, "_ORIG_STDIN_FD", source.fileno()),
+                          patch.dict(os.environ, {"XMHUB_INSTALLER_STDIN_FD": str(source.fileno())}),
                           contextlib.redirect_stdout(io.StringIO()),
                           self.assertRaisesRegex(mod.InstallerError, "UTF-8") as failure):
                         mod.run_installer(args, opener=opener, tty_factory=lambda: None)
@@ -531,7 +532,7 @@ class InstallScriptTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX SSH terminal")
     def test_password_prompt_stops_on_echo_errors_and_restores_after_interrupt(self) -> None:
-        mod = self.mod
+        mod = stage2_mod
         termios = mod.termios
         reader, writer = io.BytesIO(b"unread\n"), io.StringIO()
         tty = mod._wrap_tty_stream(0, reader, writer)
@@ -570,7 +571,7 @@ class InstallScriptTest(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "openpty"), "POSIX SSH terminal")
     def test_tty_invalid_password_bytes_and_sigterm_at_echo_change(self) -> None:
-        mod = self.mod
+        mod = stage2_mod
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -644,7 +645,7 @@ class InstallScriptTest(unittest.TestCase):
             self.assertTrue(auth.authenticate_login(password)[0])
 
     def test_shell_preamble_and_deploy_env_supplement_sbin_path(self) -> None:
-        mod = self.mod
+        mod = stage2_mod
         install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
         deploy_sh = (REPO_ROOT / "scripts/deploy.sh").read_text(encoding="utf-8")
         for script_text in (install_sh, deploy_sh):

@@ -377,6 +377,8 @@ class CnbMirrorSyncTest(unittest.TestCase):
             shutil.copyfile(pub, gh_tree / sync.OFFICIAL_PUBLIC_KEY_REL)
             (gh_tree / "scripts").mkdir()
             shutil.copyfile(REPO_ROOT / "scripts/cnb_mirror_sync.py", gh_tree / "scripts/cnb_mirror_sync.py")
+            shutil.copyfile(REPO_ROOT / "scripts/cnb_mirror_api.py", gh_tree / "scripts/cnb_mirror_api.py")
+            shutil.copyfile(REPO_ROOT / "scripts/cnb_mirror_releases.py", gh_tree / "scripts/cnb_mirror_releases.py")
             (gh_tree / "hub").mkdir()
             (gh_tree / "hub/secret.py").write_text("should_not_mirror = True\n", encoding="utf-8")
             _git(gh_tree, "add", ".")
@@ -527,7 +529,17 @@ class CnbMirrorSyncTest(unittest.TestCase):
             main_files = set(_git(cnb_bare, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines())
             self.assertEqual(
                 main_files,
-                {"README.md", "LICENSE", "COPYING.md", ".cnb.yml", ".github/release-signing.pub", "install.sh", "scripts/cnb_mirror_sync.py"},
+                {
+                    "README.md",
+                    "LICENSE",
+                    "COPYING.md",
+                    ".cnb.yml",
+                    ".github/release-signing.pub",
+                    "install.sh",
+                    "scripts/cnb_mirror_sync.py",
+                    "scripts/cnb_mirror_api.py",
+                    "scripts/cnb_mirror_releases.py",
+                },
             )
             self.assertTrue(_git(cnb_bare, "ls-tree", "refs/heads/main", "install.sh").startswith("100755 "))
             cnb_readme = _git(cnb_bare, "show", "refs/heads/main:README.md")

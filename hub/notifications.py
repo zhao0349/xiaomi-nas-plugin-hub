@@ -4,33 +4,59 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import os
-import re
-import socket
-import socketserver
-import stat
-import struct
 import threading
 import time
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
-from urllib.parse import unquote
 
 from .notification_format import (
-    DEFAULT_HUB_OWNER_LABEL,
+    DEFAULT_HUB_OWNER_LABEL as DEFAULT_HUB_OWNER_LABEL,
     build_notification_public_view,
-    format_default_owner_label,
-    format_hub_operation_display_text,
+    format_default_owner_label as format_default_owner_label,
+    format_hub_operation_display_text as format_hub_operation_display_text,
     notification_sort_key,
+)
+from .notification_server import (
+    InternalNotificationServer as InternalNotificationServer,
+    _InternalNotificationHandler as _InternalNotificationHandler,
+    _check_internal_peer_cred as _check_internal_peer_cred,
+)
+from .notification_validation import (
+    ACTIVE_ACTION_KINDS as ACTIVE_ACTION_KINDS,
+    ACTIVE_NOTIFICATION_STATUSES as ACTIVE_NOTIFICATION_STATUSES,
+    DEFAULT_INTERNAL_NOTIFICATION_SOCKET as DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
+    DEFAULT_LEASE_MS as DEFAULT_LEASE_MS,
+    GC_INTERVAL_SEC as GC_INTERVAL_SEC,
+    MAX_LEASE_MS as MAX_LEASE_MS,
+    MAX_RETAINED_NOTIFICATIONS as MAX_RETAINED_NOTIFICATIONS,
+    MIN_LEASE_MS as MIN_LEASE_MS,
+    RECOVERY_ACTION_KINDS as RECOVERY_ACTION_KINDS,
+    STATELESS_NOTIFICATION_STATUSES as STATELESS_NOTIFICATION_STATUSES,
+    TERMINAL_NOTIFICATION_STATUSES as TERMINAL_NOTIFICATION_STATUSES,
+    TERMINAL_RETENTION_MS as TERMINAL_RETENTION_MS,
+    VALID_ACTION_KINDS as VALID_ACTION_KINDS,
+    VALID_NOTIFICATION_STATUSES as VALID_NOTIFICATION_STATUSES,
+    VALID_PROGRESS_MODES as VALID_PROGRESS_MODES,
+    NotificationActiveError as NotificationActiveError,
+    NotificationValidationError as NotificationValidationError,
+    _CONTROL_OR_UNSAFE_RE as _CONTROL_OR_UNSAFE_RE,
+    _ID_RE as _ID_RE,
+    _INTERNAL_ALLOWED_HEARTBEAT_KEYS as _INTERNAL_ALLOWED_HEARTBEAT_KEYS,
+    _INTERNAL_ALLOWED_REMOVE_KEYS as _INTERNAL_ALLOWED_REMOVE_KEYS,
+    _INTERNAL_ALLOWED_UPSERT_KEYS as _INTERNAL_ALLOWED_UPSERT_KEYS,
+    _INTERNAL_MAX_CONTROL_BYTES as _INTERNAL_MAX_CONTROL_BYTES,
+    _INTERNAL_MAX_UPSERT_BYTES as _INTERNAL_MAX_UPSERT_BYTES,
+    _OWNER_ID_RE as _OWNER_ID_RE,
+    _normalize_lease_ms as _normalize_lease_ms,
+    _parse_notification_fields as _parse_notification_fields,
+    _require_clean_str as _require_clean_str,
+    _validate_link_action as _validate_link_action,
+    _validate_safe_same_origin_href as _validate_safe_same_origin_href,
 )
 from .security import (
     atomic_write_private_bytes,
     ensure_private_dir,
-    prepare_unix_socket_path,
     read_private_json,
 )
 
@@ -39,251 +65,7 @@ try:
 except ImportError:  # pragma: no cover - optional when notifications.py is isolated
     log_utils = None  # type: ignore[assignment]
 
-MAX_RETAINED_NOTIFICATIONS = 64
-TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000
-DEFAULT_LEASE_MS = 90_000
-MIN_LEASE_MS = 15_000
-MAX_LEASE_MS = 600_000
-GC_INTERVAL_SEC = 30.0
-DEFAULT_INTERNAL_NOTIFICATION_SOCKET = "/run/xiaomi-plugin-hub/notifications.sock"
-_INTERNAL_ALLOWED_UPSERT_KEYS = frozenset({
-    "id",
-    "ownerPluginId",
-    "ownerLabel",
-    "title",
-    "status",
-    "stage",
-    "progressMode",
-    "percent",
-    "detail",
-    "error",
-    "linkAction",
-    "testId",
-    "leaseMs",
-})
-_INTERNAL_ALLOWED_HEARTBEAT_KEYS = frozenset({"id", "ownerPluginId"})
-_INTERNAL_ALLOWED_REMOVE_KEYS = frozenset({"id", "ownerPluginId"})
-_INTERNAL_MAX_UPSERT_BYTES = 8192
-_INTERNAL_MAX_CONTROL_BYTES = 2048
-
-ACTIVE_NOTIFICATION_STATUSES = frozenset({"queued", "running"})
-TERMINAL_NOTIFICATION_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
-STATELESS_NOTIFICATION_STATUSES = frozenset({"notice"})
-VALID_NOTIFICATION_STATUSES = (
-    ACTIVE_NOTIFICATION_STATUSES
-    | TERMINAL_NOTIFICATION_STATUSES
-    | STATELESS_NOTIFICATION_STATUSES
-)
-VALID_PROGRESS_MODES = frozenset({"determinate", "indeterminate"})
-ACTIVE_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
-RECOVERY_ACTION_KINDS = frozenset({"hub_open_update_center"})
-VALID_ACTION_KINDS = ACTIVE_ACTION_KINDS | RECOVERY_ACTION_KINDS
-
-_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
-_OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
-_CONTROL_OR_UNSAFE_RE = re.compile(r'[\x00-\x1f\x7f\\<>"]')
-
-
-class NotificationValidationError(ValueError):
-    """Raised when incoming notification payload fails schema or safety checks."""
-
-
-class NotificationActiveError(Exception):
-    """Raised when a caller attempts to dismiss an active (queued/running) notification."""
-
-
 OwnerLivenessProbe = Callable[[str, bool], tuple[bool, bool | None]]
-
-
-def _require_clean_str(
-    value: Any,
-    field: str,
-    *,
-    required: bool = False,
-    max_len: int = 256,
-    default: str = "",
-) -> str:
-    if value is None:
-        if required:
-            raise NotificationValidationError(f"缺少字段 {field}")
-        return default
-    if not isinstance(value, str):
-        raise NotificationValidationError(f"字段 {field} 必须为字符串")
-    cleaned = value.strip()
-    if required and not cleaned:
-        raise NotificationValidationError(f"字段 {field} 不能为空")
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len]
-    return cleaned
-
-
-def _validate_safe_same_origin_href(raw_href: Any) -> str:
-    if not isinstance(raw_href, str):
-        raise NotificationValidationError("linkAction.href 必须为字符串")
-    href = raw_href.strip()
-    if not href or len(href) > 512:
-        raise NotificationValidationError("linkAction.href 长度无效")
-    if _CONTROL_OR_UNSAFE_RE.search(href):
-        raise NotificationValidationError("linkAction.href 包含非法字符")
-    if not href.startswith("/") or href.startswith("//"):
-        raise NotificationValidationError("linkAction.href 必须为同源绝对路径")
-    path_part = href.split("?", 1)[0].split("#", 1)[0]
-    try:
-        decoded_path = unquote(path_part)
-    except Exception as exc:
-        raise NotificationValidationError("linkAction.href 编码无效") from exc
-    if "\\" in decoded_path or ".." in path_part.split("/") or ".." in decoded_path.split("/"):
-        raise NotificationValidationError("linkAction.href 不允许包含路径穿越片段")
-    return href
-
-
-def _validate_link_action(raw: Any) -> dict[str, str] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise NotificationValidationError("linkAction 必须为对象")
-    allowed = {"label", "href", "download"}
-    extra = set(raw.keys()) - allowed
-    if extra:
-        raise NotificationValidationError(f"linkAction 包含未授权字段: {', '.join(sorted(extra))}")
-    label = _require_clean_str(raw.get("label"), "linkAction.label", required=True, max_len=48)
-    href = _validate_safe_same_origin_href(raw.get("href"))
-    out: dict[str, str] = {"label": label, "href": href}
-    if "download" in raw and raw["download"] is not None:
-        dl = _require_clean_str(raw.get("download"), "linkAction.download", required=False, max_len=128)
-        if dl:
-            if "/" in dl or "\\" in dl or _CONTROL_OR_UNSAFE_RE.search(dl):
-                raise NotificationValidationError("linkAction.download 文件名无效")
-            out["download"] = dl
-    return out
-
-
-def _normalize_lease_ms(
-    raw_lease: Any,
-    *,
-    has_key: bool,
-    status: str,
-    allow_unleased: bool,
-) -> int | None:
-    if status not in ACTIVE_NOTIFICATION_STATUSES:
-        return None
-    if not has_key or raw_lease is None:
-        return None if allow_unleased else DEFAULT_LEASE_MS
-    if isinstance(raw_lease, bool) or not isinstance(raw_lease, (int, float)) or not math.isfinite(raw_lease):
-        raise NotificationValidationError("leaseMs 必须为有限数字")
-    return max(MIN_LEASE_MS, min(MAX_LEASE_MS, int(raw_lease)))
-
-
-def _parse_notification_fields(
-    raw: dict[str, Any],
-    *,
-    allow_unleased: bool | None = None,
-    strict_progress: bool = True,
-) -> dict[str, Any]:
-    nid = _require_clean_str(raw.get("id"), "id", required=True, max_len=96)
-    if not _ID_RE.fullmatch(nid):
-        raise NotificationValidationError("id 格式无效")
-    owner_id = _require_clean_str(raw.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
-    if not _OWNER_ID_RE.fullmatch(owner_id):
-        raise NotificationValidationError("ownerPluginId 格式无效")
-    default_owner_label = format_default_owner_label(owner_id)
-    owner_label = (
-        _require_clean_str(
-            raw.get("ownerLabel"),
-            "ownerLabel",
-            required=False,
-            max_len=64,
-            default=default_owner_label,
-        )
-        or default_owner_label
-    )
-    title = _require_clean_str(raw.get("title"), "title", required=True, max_len=160)
-    status = _require_clean_str(raw.get("status"), "status", required=True, max_len=32)
-    if status not in VALID_NOTIFICATION_STATUSES:
-        raise NotificationValidationError("status 无效")
-    stage = _require_clean_str(raw.get("stage"), "stage", required=False, max_len=120, default="")
-    detail = _require_clean_str(raw.get("detail"), "detail", required=False, max_len=320, default="")
-    error = _require_clean_str(raw.get("error"), "error", required=False, max_len=400, default="") or None
-
-    if status in STATELESS_NOTIFICATION_STATUSES:
-        progress_mode = "indeterminate"
-        pct_val = None
-    else:
-        pct_raw = raw.get("percent")
-        pct_val = None
-        if pct_raw is not None:
-            if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
-                if strict_progress:
-                    raise NotificationValidationError("percent 必须为有限数字")
-            else:
-                pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
-
-        raw_mode = raw.get("progressMode")
-        if raw_mode is not None:
-            if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
-                if strict_progress:
-                    raise NotificationValidationError("progressMode 无效")
-                progress_mode = "determinate" if pct_val is not None else "indeterminate"
-            else:
-                progress_mode = raw_mode
-        else:
-            progress_mode = "determinate" if pct_val is not None else "indeterminate"
-        if progress_mode == "determinate" and pct_val is None:
-            progress_mode = "indeterminate"
-        elif progress_mode == "indeterminate":
-            pct_val = None
-
-    action_kind: str | None = None
-    action_target: str | None = None
-    action_kind_raw = raw.get("actionKind")
-    if action_kind_raw is not None:
-        ak = _require_clean_str(action_kind_raw, "actionKind", required=True, max_len=48)
-        if ak not in VALID_ACTION_KINDS:
-            raise NotificationValidationError("actionKind 不受支持")
-        at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
-        if not _ID_RE.fullmatch(at):
-            raise NotificationValidationError("actionTarget 格式无效")
-        if (ak in ACTIVE_ACTION_KINDS and status in ACTIVE_NOTIFICATION_STATUSES) or (
-            ak in RECOVERY_ACTION_KINDS and status in ("failed", "interrupted")
-        ):
-            action_kind = ak
-            action_target = at
-
-    link_action = _validate_link_action(raw.get("linkAction"))
-
-    test_id: str | None = None
-    test_id_raw = raw.get("testId")
-    if test_id_raw is not None:
-        tid = _require_clean_str(test_id_raw, "testId", required=False, max_len=96)
-        if tid:
-            if not _ID_RE.fullmatch(tid):
-                raise NotificationValidationError("testId 格式无效")
-            test_id = tid
-
-    effective_allow_unleased = (owner_id == "hub") if allow_unleased is None else allow_unleased
-    lease_ms = _normalize_lease_ms(
-        raw.get("leaseMs"),
-        has_key="leaseMs" in raw,
-        status=status,
-        allow_unleased=effective_allow_unleased,
-    )
-    return {
-        "id": nid,
-        "ownerPluginId": owner_id,
-        "ownerLabel": owner_label,
-        "title": title,
-        "status": status,
-        "stage": stage,
-        "progressMode": progress_mode,
-        "percent": pct_val,
-        "detail": detail,
-        "error": error,
-        "actionKind": action_kind,
-        "actionTarget": action_target,
-        "linkAction": link_action,
-        "testId": test_id,
-        "leaseMs": lease_ms,
-    }
 
 
 class NotificationCenter:
@@ -790,385 +572,3 @@ class NotificationCenter:
         self._gc_thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
-
-
-def _check_internal_peer_cred(sock: socket.socket) -> bool:
-    """Verify Unix socket peer UID is root or the Hub process EUID on Linux."""
-    so_peercred = getattr(socket, "SO_PEERCRED", None)
-    if so_peercred is None or not hasattr(os, "geteuid"):
-        return True
-    try:
-        cred_size = struct.calcsize("3i")
-        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, cred_size)
-        _pid, peer_uid, _peer_gid = struct.unpack("3i", raw)
-    except OSError:
-        return False
-    return peer_uid == 0 or peer_uid == os.geteuid()
-
-
-class _InternalNotificationHandler(BaseHTTPRequestHandler):
-    server_version = "HubInternalNotifications/1"
-
-    @property
-    def notif_server(self) -> InternalNotificationServer:
-        return self.server  # type: ignore[return-value]
-
-    def address_string(self) -> str:
-        addr = getattr(self, "client_address", None)
-        if isinstance(addr, tuple) and addr:
-            return str(addr[0])
-        return "unix"
-
-    def log_message(self, format_str: str, *args: Any) -> None:
-        return
-
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            if self.close_connection:
-                self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
-        except OSError:
-            self.close_connection = True
-
-    def _drain_small_body(self, max_bytes: int = 8192) -> None:
-        if self.headers.get_all("Transfer-Encoding"):
-            self.close_connection = True
-            return
-        cl_values = self.headers.get_all("Content-Length") or []
-        if not cl_values:
-            return
-        if len(cl_values) != 1:
-            self.close_connection = True
-            return
-        raw_cl = cl_values[0].strip()
-        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-            self.close_connection = True
-            return
-        try:
-            remaining = min(max_bytes, int(raw_cl))
-            if remaining > 0:
-                self.rfile.read(remaining)
-        except (OSError, ValueError):
-            self.close_connection = True
-
-    def _read_strict_json(
-        self,
-        *,
-        max_bytes: int,
-        allowed_keys: frozenset[str],
-    ) -> dict[str, Any]:
-        if self.headers.get_all("Transfer-Encoding"):
-            self.close_connection = True
-            raise NotificationValidationError("不支持分块传输请求体")
-        cl_values = self.headers.get_all("Content-Length") or []
-        if len(cl_values) != 1:
-            self.close_connection = True
-            raise NotificationValidationError("请求长度头无效")
-        raw_cl = cl_values[0].strip()
-        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-            self.close_connection = True
-            raise NotificationValidationError("请求长度头格式无效")
-        length = int(raw_cl)
-        if length <= 0 or length > max_bytes:
-            if length > 0:
-                self._drain_small_body(max_bytes=16384)
-            self.close_connection = True
-            raise NotificationValidationError("请求体大小超出限制")
-        raw_bytes = self.rfile.read(length)
-        if len(raw_bytes) != length:
-            self.close_connection = True
-            raise NotificationValidationError("请求体不完整")
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise NotificationValidationError("请求体不是有效 JSON") from exc
-        if not isinstance(parsed, dict):
-            raise NotificationValidationError("请求体必须为 JSON 对象")
-        extra = set(parsed.keys()) - allowed_keys
-        if extra:
-            raise NotificationValidationError(f"包含未授权字段: {', '.join(sorted(extra))}")
-        return parsed
-
-    def _authorize_peer(self) -> bool:
-        if self.notif_server.is_unix_socket and not _check_internal_peer_cred(self.connection):
-            self._drain_small_body()
-            self._send_json(
-                int(HTTPStatus.FORBIDDEN),
-                {"ok": False, "errorCode": "FORBIDDEN_PEER", "error": "仅允许本机 root 或同 UID 进程访问"},
-            )
-            return False
-        return True
-
-    def _reject_method(self) -> None:
-        self._drain_small_body()
-        self._send_json(
-            int(HTTPStatus.METHOD_NOT_ALLOWED),
-            {"ok": False, "errorCode": "METHOD_NOT_ALLOWED", "error": "仅支持 POST 请求"},
-        )
-
-    def do_GET(self) -> None:
-        self._reject_method()
-
-    def do_HEAD(self) -> None:
-        self._reject_method()
-
-    def do_PUT(self) -> None:
-        self._reject_method()
-
-    def do_DELETE(self) -> None:
-        self._reject_method()
-
-    def do_PATCH(self) -> None:
-        self._reject_method()
-
-    def do_POST(self) -> None:
-        if not self._authorize_peer():
-            return
-        path = self.path.split("?", 1)[0]
-        if path not in (
-            "/internal/notifications/upsert",
-            "/internal/notifications/heartbeat",
-            "/internal/notifications/remove",
-        ):
-            self._drain_small_body()
-            self._send_json(
-                int(HTTPStatus.NOT_FOUND),
-                {"ok": False, "errorCode": "NOT_FOUND", "error": "not found"},
-            )
-            return
-
-        center = self.notif_server.center
-        try:
-            if path == "/internal/notifications/upsert":
-                body = self._read_strict_json(
-                    max_bytes=_INTERNAL_MAX_UPSERT_BYTES,
-                    allowed_keys=_INTERNAL_ALLOWED_UPSERT_KEYS,
-                )
-                owner_id = _require_clean_str(
-                    body.get("ownerPluginId"),
-                    "ownerPluginId",
-                    required=True,
-                    max_len=64,
-                )
-                if owner_id == "hub":
-                    self._send_json(
-                        int(HTTPStatus.FORBIDDEN),
-                        {
-                            "ok": False,
-                            "errorCode": "FORBIDDEN_OWNER",
-                            "error": "内部插件通道不允许使用 hub 作为发布者",
-                        },
-                    )
-                    return
-                item = center.upsert(body)
-                self._send_json(
-                    int(HTTPStatus.OK),
-                    {
-                        "ok": True,
-                        "notification": item,
-                        "serverNowMs": center.now_ms(),
-                    },
-                )
-                return
-
-            if path == "/internal/notifications/heartbeat":
-                body = self._read_strict_json(
-                    max_bytes=_INTERNAL_MAX_CONTROL_BYTES,
-                    allowed_keys=_INTERNAL_ALLOWED_HEARTBEAT_KEYS,
-                )
-                nid = _require_clean_str(body.get("id"), "id", required=True, max_len=96)
-                owner_id = _require_clean_str(
-                    body.get("ownerPluginId"),
-                    "ownerPluginId",
-                    required=True,
-                    max_len=64,
-                )
-                if owner_id == "hub":
-                    self._send_json(
-                        int(HTTPStatus.FORBIDDEN),
-                        {
-                            "ok": False,
-                            "errorCode": "FORBIDDEN_OWNER",
-                            "error": "内部插件通道不允许使用 hub 作为发布者",
-                        },
-                    )
-                    return
-                alive = center.heartbeat(nid, owner_plugin_id=owner_id)
-                self._send_json(int(HTTPStatus.OK), {"ok": True, "alive": alive})
-                return
-
-            body = self._read_strict_json(
-                max_bytes=_INTERNAL_MAX_CONTROL_BYTES,
-                allowed_keys=_INTERNAL_ALLOWED_REMOVE_KEYS,
-            )
-            nid = _require_clean_str(body.get("id"), "id", required=True, max_len=96)
-            owner_id = _require_clean_str(
-                body.get("ownerPluginId"),
-                "ownerPluginId",
-                required=True,
-                max_len=64,
-            )
-            if owner_id == "hub":
-                self._send_json(
-                    int(HTTPStatus.FORBIDDEN),
-                    {
-                        "ok": False,
-                        "errorCode": "FORBIDDEN_OWNER",
-                        "error": "内部插件通道不允许使用 hub 作为发布者",
-                    },
-                )
-                return
-            removed = center.remove(nid, owner_plugin_id=owner_id)
-            self._send_json(int(HTTPStatus.OK), {"ok": True, "removed": removed})
-        except NotificationValidationError as exc:
-            self._send_json(
-                int(HTTPStatus.BAD_REQUEST),
-                {"ok": False, "errorCode": "INVALID_NOTIFICATION", "error": str(exc)},
-            )
-        except Exception:
-            self._send_json(
-                int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "处理通知请求失败"},
-            )
-
-
-class InternalNotificationServer(ThreadingHTTPServer):
-    """Private 0600 Unix-socket (or loopback TCP in tests) endpoint for plugin backend reporters."""
-
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def __init__(
-        self,
-        address: str | Path | tuple[str, int],
-        center: NotificationCenter,
-        *,
-        logger: logging.Logger | None = None,
-        max_concurrent_requests: int = 16,
-        request_timeout_sec: float = 5.0,
-    ) -> None:
-        self.center = center
-        self.logger = logger
-        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
-        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
-        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
-        self._bound_unix_socket = False
-        self._bound_socket_identity: tuple[int, int] | None = None
-        self._thread: threading.Thread | None = None
-        self._lifecycle_lock = threading.Lock()
-        self._stopped = False
-
-        if isinstance(address, (str, Path)):
-            if not hasattr(socket, "AF_UNIX"):
-                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
-            self.is_unix_socket = True
-            self.socket_path: Path | None = Path(address)
-            self.address_family = getattr(socket, "AF_UNIX")
-            bind_addr: Any = str(self.socket_path)
-        else:
-            self.is_unix_socket = False
-            self.socket_path = None
-            bind_addr = address
-        super().__init__(bind_addr, _InternalNotificationHandler)
-
-    def server_bind(self) -> None:
-        if self.is_unix_socket and self.socket_path is not None:
-            prepare_unix_socket_path(self.socket_path, socket_group="", manage_existing_dir=False)
-            old_umask = os.umask(0o177)
-            try:
-                socketserver.TCPServer.server_bind(self)
-                self._bound_unix_socket = True
-                try:
-                    st_bound = os.lstat(self.socket_path)
-                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
-                except OSError:
-                    self._bound_socket_identity = None
-            finally:
-                os.umask(old_umask)
-            try:
-                os.chmod(self.socket_path, 0o600)
-            except OSError:
-                pass
-            self.server_name = "localhost"
-            self.server_port = 0
-        else:
-            super().server_bind()
-
-    def get_request(self) -> tuple[Any, tuple[str, int]]:
-        sock, addr = super().get_request()
-        if not isinstance(addr, tuple) or len(addr) < 2:
-            addr = ("unix", 0)
-        return sock, addr
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._request_slots.acquire(blocking=False):
-            try:
-                request.close()
-            except OSError:
-                pass
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._request_slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            try:
-                request.settimeout(self.request_timeout_sec)
-            except OSError:
-                pass
-            super().process_request_thread(request, client_address)
-        finally:
-            self._request_slots.release()
-
-    def start(self) -> None:
-        with self._lifecycle_lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stopped = False
-            self._thread = threading.Thread(
-                target=self.serve_forever,
-                name="hub-internal-notifications",
-                daemon=True,
-            )
-            self._thread.start()
-
-    def stop(self) -> None:
-        with self._lifecycle_lock:
-            if self._stopped:
-                return
-            self._stopped = True
-            thread = self._thread
-            self._thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            try:
-                self.shutdown()
-            except Exception:
-                pass
-            thread.join(timeout=2.0)
-        self.server_close()
-
-    def server_close(self) -> None:
-        try:
-            super().server_close()
-        finally:
-            if self.socket_path is not None and self._bound_unix_socket:
-                self._bound_unix_socket = False
-                try:
-                    st = os.lstat(self.socket_path)
-                    if stat.S_ISSOCK(st.st_mode) and (
-                        self._bound_socket_identity is None
-                        or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
-                    ):
-                        self.socket_path.unlink()
-                except OSError:
-                    pass

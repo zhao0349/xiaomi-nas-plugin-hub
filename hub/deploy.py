@@ -2,26 +2,20 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import getpass
-import ipaddress
 import json
 import logging
 import os
-import platform
-import re
-import shutil
-import socket
-import stat
+import shutil as shutil
 import subprocess
 import sys
 import tempfile
 import time
 import warnings
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Iterator
 
 try:
     import fcntl
@@ -33,58 +27,62 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from . import log_utils, native_entry
+from . import deploy_cli, deploy_maintenance, deploy_preflight, log_utils, native_entry
+from .deploy_cli import (
+    _build_parser as _build_parser,
+    _detect_lan_ipv4_addresses as _detect_lan_ipv4_addresses,
+    _print_human as _print_human,
+    _read_lan_cert_fingerprint as _read_lan_cert_fingerprint,
+    _resolve_cli_user_id as _resolve_cli_user_id,
+)
+from .deploy_preflight import (
+    CATALOG_POSIX as CATALOG_POSIX,
+    CURRENT_POSIX as CURRENT_POSIX,
+    DEPLOY_LOCK_POSIX as DEPLOY_LOCK_POSIX,
+    EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 as EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
+    HUB_BASE_POSIX as HUB_BASE_POSIX,
+    LIST_FILENAME_RE as LIST_FILENAME_RE,
+    MIN_DISK_FREE_BYTES as MIN_DISK_FREE_BYTES,
+    NGINX_BIN_CANDIDATES as NGINX_BIN_CANDIDATES,
+    NGINX_CONF_POSIX as NGINX_CONF_POSIX,
+    RECOMMENDED_DISK_FREE_BYTES as RECOMMENDED_DISK_FREE_BYTES,
+    SHA256_HEX_RE as SHA256_HEX_RE,
+    SOURCE_PUBLISHER_FILE as SOURCE_PUBLISHER_FILE,
+    SYSTEMCTL_BIN_CANDIDATES as SYSTEMCTL_BIN_CANDIDATES,
+    TRUST_ANCHOR_FILENAME as TRUST_ANCHOR_FILENAME,
+    TRUST_ANCHOR_PATH as TRUST_ANCHOR_PATH,
+    TRUSTED_PUBLIC_KEY_POSIX as TRUSTED_PUBLIC_KEY_POSIX,
+    USER_ID_RE as USER_ID_RE,
+    DeployError as DeployError,
+    _find_system_tool as _find_system_tool,
+    _load_catalog_public_key_bytes as _load_catalog_public_key_bytes,
+    _nearest_existing_dir as _nearest_existing_dir,
+    _normalize_sha256_arg as _normalize_sha256_arg,
+    _normalize_user_id as _normalize_user_id,
+    _read_public_key_bytes as _read_public_key_bytes,
+    _repair_runtime as _repair_runtime,
+    _safe_hub_current_target as _safe_hub_current_target,
+    _safe_target as _safe_target,
+    _validate_root as _validate_root,
+    _verify_anchor_permissions as _verify_anchor_permissions,
+    _verify_catalog_with_pem_bytes as _verify_catalog_with_pem_bytes,
+    detect_owner_user_ids as detect_owner_user_ids,
+)
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
-from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
+from .manifest import copy_catalog_index, validate_manifest
 from .registry import RegistryError, atomic_write_json
 from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
-from .signing import SignatureError, find_openssl, public_key_der_sha256
+from .signing import find_openssl as find_openssl
 
-USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
-LIST_FILENAME_RE = re.compile(r"^u([0-9]{1,20})\.list$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-# The signed bootstrap carries the release key's SPKI fingerprint. Source builds leave it empty.
-EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
-    Path(__file__).with_name("official-release-key.sha256").read_text(encoding="ascii").strip() or None
-)
-
-HUB_BASE_POSIX = "/data/plugin/plugin-hub"
-TRUST_ANCHOR_FILENAME = "trusted-repository-public.pem"
-TRUST_ANCHOR_PATH = f"{HUB_BASE_POSIX}/{TRUST_ANCHOR_FILENAME}"
-TRUSTED_PUBLIC_KEY_POSIX = TRUST_ANCHOR_PATH
-SOURCE_PUBLISHER_FILE = "initial-publisher.sha256"
-CATALOG_POSIX = f"{HUB_BASE_POSIX}/catalog"
-CURRENT_POSIX = f"{HUB_BASE_POSIX}/current"
-NGINX_CONF_POSIX = "/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"
-DEPLOY_LOCK_POSIX = "/run/lock/xiaomi-plugin-hub-deploy.lock"
-
-MIN_DISK_FREE_BYTES = 128 * 1024 * 1024
-RECOMMENDED_DISK_FREE_BYTES = 256 * 1024 * 1024
-
-SYSTEMCTL_BIN_CANDIDATES: tuple[str, ...] = ("/usr/bin/systemctl", "/bin/systemctl")
-NGINX_BIN_CANDIDATES: tuple[str, ...] = (
-    "/usr/sbin/nginx",
-    "/sbin/nginx",
-    "/usr/local/sbin/nginx",
-    "/usr/bin/nginx",
-)
-
-
-def _find_system_tool(name: str, trusted_paths: tuple[str, ...]) -> str | None:
-    if os.name != "nt":
-        for candidate in trusted_paths:
-            path = Path(candidate)
-            if path.is_file() and os.access(path, os.X_OK):
-                return candidate
-    return shutil.which(name)
+CLI_HANDLED_ERRORS = (HubError, RegistryError, SecurityBoundaryError)
 
 
 def find_nginx() -> str | None:
-    return _find_system_tool("nginx", NGINX_BIN_CANDIDATES)
+    return deploy_preflight.find_nginx(which_fn=shutil.which)
 
 
 def find_systemctl() -> str | None:
-    return _find_system_tool("systemctl", SYSTEMCTL_BIN_CANDIDATES)
+    return deploy_preflight.find_systemctl(which_fn=shutil.which)
 
 
 def _nginx_bin() -> str:
@@ -95,137 +93,47 @@ def _systemctl_bin() -> str:
     return find_systemctl() or "/usr/bin/systemctl"
 
 
-class DeployError(RuntimeError):
-    """Structured fail-closed deployment error with stable machine code and exit code."""
-
-    def __init__(self, code: str, message: str, *, exit_code: int = 1, details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = exit_code
-        self.details = details or {}
-
-
-def _normalize_user_id(user_id: str) -> tuple[str, str]:
-    raw = (user_id or "").strip()
-    if not USER_ID_RE.fullmatch(raw):
-        raise DeployError("INVALID_USER_ID", f"Invalid Xiaomi NAS user ID: {user_id!r}")
-    uid = raw if raw.startswith("u") else f"u{raw}"
-    return uid, uid.lstrip("u")
-
-
-def detect_owner_user_ids(resolved_root: Path) -> tuple[str | None, list[str]]:
-    """Detect already-bound Hub owner ID and /data/plugin/u*.list owner candidates."""
-    installed_uid: str | None = None
-    for abs_posix, key_path in (
-        (f"{HUB_BASE_POSIX}/native-access.json", ("user_id",)),
-        (f"{HUB_BASE_POSIX}/native-entry.json", ("info", "user_id")),
-    ):
-        try:
-            target = _safe_target(resolved_root, abs_posix)
-        except DeployError:
-            target = None
-        if target is not None and target.is_file() and not target.is_symlink():
-            with contextlib.suppress(OSError, ValueError, TypeError, SecurityBoundaryError, DeployError):
-                raw = read_regular_file_bytes(target, max_bytes=256 * 1024)
-                obj = json.loads(raw.decode("utf-8"))
-                val: Any = obj
-                for key in key_path:
-                    val = val.get(key) if isinstance(val, dict) else None
-                if isinstance(val, str):
-                    installed_uid = _normalize_user_id(val)[0]
-                    break
-
-    candidates: list[str] = []
-    try:
-        plugin_dir = _safe_target(resolved_root, "/data/plugin")
-    except DeployError:
-        plugin_dir = None
-    if plugin_dir is not None and plugin_dir.is_dir() and not plugin_dir.is_symlink():
-        for entry in sorted(plugin_dir.iterdir(), key=lambda p: p.name):
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            match = LIST_FILENAME_RE.fullmatch(entry.name)
-            if match:
-                candidates.append(f"u{match.group(1)}")
-    candidates.sort(key=lambda uid: (int(uid[1:]), uid))
-    return installed_uid, candidates
+def resolve_and_verify_trust_anchor(
+    *,
+    resolved_root: Path,
+    isolated_root: bool,
+    catalog_dir: Path,
+    trusted_public_key: Path | None = None,
+    public_key_sha256: str | None = None,
+    trust_catalog_key: bool = False,
+    rotate_trust_anchor: bool = False,
+    require_existing: bool = False,
+    allow_rotation: bool = False,
+) -> dict[str, Any]:
+    return deploy_preflight.resolve_and_verify_trust_anchor(
+        resolved_root=resolved_root,
+        isolated_root=isolated_root,
+        catalog_dir=catalog_dir,
+        trusted_public_key=trusted_public_key,
+        public_key_sha256=public_key_sha256,
+        trust_catalog_key=trust_catalog_key,
+        rotate_trust_anchor=rotate_trust_anchor,
+        require_existing=require_existing,
+        allow_rotation=allow_rotation,
+        embedded_official_key_sha256=EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
+        verify_anchor_permissions_fn=_verify_anchor_permissions,
+    )
 
 
-def _validate_root(root: Path) -> tuple[Path, bool]:
-    if root.is_symlink():
-        raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink target root: {root}")
-    if root.exists() and not root.is_dir():
-        raise DeployError("INVALID_ROOT", f"Target root is not a directory: {root}")
-    resolved_root = root.resolve()
-    isolated = resolved_root != Path("/").resolve()
-    return resolved_root, isolated
+def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict[str, Any]:
+    return deploy_preflight.run_preflight(
+        root,
+        user_id=user_id,
+        validate_root_fn=_validate_root,
+        verify_anchor_permissions_fn=_verify_anchor_permissions,
+        find_systemctl_fn=find_systemctl,
+        find_nginx_fn=find_nginx,
+        embedded_official_key_sha256=EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256,
+    )
 
 
-def _safe_target(resolved_root: Path, abs_posix: str) -> Path:
-    if not abs_posix.startswith("/"):
-        raise DeployError("INVALID_PATH", f"Expected absolute POSIX path, got {abs_posix!r}")
-    parts = [p for p in abs_posix.lstrip("/").split("/") if p]
-    if any(p in (".", "..") for p in parts):
-        raise DeployError("INVALID_PATH", f"Traversal segment not allowed in {abs_posix!r}")
-    cur = resolved_root
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink along managed path: {cur}")
-    try:
-        cur.resolve(strict=False).relative_to(resolved_root)
-    except ValueError as exc:
-        raise DeployError("PATH_ESCAPE", f"Path escaped managed root: {abs_posix}") from exc
-    return cur
-
-
-def _safe_hub_current_target(resolved_root: Path) -> Path:
-    """Resolve /data/plugin/plugin-hub/current allowing only regular dir or internal releases/ symlink."""
-    hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
-    cur_dir = hub_base / "current"
-    if cur_dir.is_symlink():
-        releases_dir = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/releases")
-        try:
-            target = cur_dir.resolve(strict=True)
-            target.relative_to(releases_dir)
-        except (OSError, ValueError) as exc:
-            raise DeployError("UNSAFE_SYMLINK", f"Refusing unsafe symlink for {cur_dir}") from exc
-    return cur_dir
-
-
-def _repair_runtime(resolved_root: Path) -> Path:
-    current = _safe_hub_current_target(resolved_root)
-    if not current.is_dir():
-        raise DeployError("HUB_RUNTIME_MISSING", f"Repair requires an installed runtime directory: {current}")
-    return current.resolve(strict=True)
-
-
-def _verify_anchor_permissions(anchor_path: Path, *, isolated_root: bool) -> None:
-    if os.name == "nt":
-        return
-    try:
-        parent_st = os.lstat(anchor_path.parent)
-        file_st = os.lstat(anchor_path)
-    except OSError as exc:
-        raise DeployError("TRUST_ANCHOR_UNREADABLE", f"Cannot stat trust anchor: {exc}") from exc
-    if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
-        raise DeployError("UNSAFE_SYMLINK", f"Trust anchor must be a regular file: {anchor_path}")
-    if (parent_st.st_mode & 0o022) != 0:
-        raise DeployError(
-            "UNSAFE_TRUST_ANCHOR_PERMISSIONS",
-            f"Trust anchor parent directory {anchor_path.parent} must not be group/world-writable",
-        )
-    if (file_st.st_mode & 0o022) != 0:
-        raise DeployError(
-            "UNSAFE_TRUST_ANCHOR_PERMISSIONS",
-            f"Trust anchor file {anchor_path} must not be group/world-writable",
-        )
-    if not isolated_root and os.geteuid() == 0:
-        if parent_st.st_uid != 0 or file_st.st_uid != 0:
-            raise DeployError(
-                "UNSAFE_TRUST_ANCHOR_OWNER",
-                f"Trust anchor and {anchor_path.parent} must be owned by root (uid=0)",
-            )
+def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
+    return deploy_cli._resolve_cli_catalog(explicit_catalog, source_root=native_entry.SOURCE)
 
 
 @contextlib.contextmanager
@@ -287,366 +195,6 @@ def _deploy_lock(resolved_root: Path) -> Iterator[None]:
         except OSError:
             pass
 
-
-def _normalize_sha256_arg(value: str | None) -> str | None:
-    if value is None:
-        return None
-    cleaned = value.strip().lower()
-    if cleaned.startswith("sha256:"):
-        cleaned = cleaned.split(":", 1)[1].strip()
-    if not SHA256_HEX_RE.fullmatch(cleaned):
-        raise DeployError(
-            "INVALID_FINGERPRINT",
-            "Expected --public-key-sha256 to be a 64-character lowercase/uppercase SHA-256 hex digest",
-        )
-    return cleaned
-
-
-def _read_public_key_bytes(key_path: Path) -> tuple[bytes, str]:
-    pem_bytes = read_regular_file_bytes(key_path, max_bytes=64 * 1024)
-    # Fingerprint the same bytes that will be verified and pinned.
-    with tempfile.TemporaryDirectory(prefix="xmhub-key-") as tmp_dir:
-        snapshot = Path(tmp_dir) / "public.pem"
-        snapshot.write_bytes(pem_bytes)
-        return pem_bytes, public_key_der_sha256(snapshot)
-
-
-def _load_catalog_public_key_bytes(catalog_dir: Path) -> tuple[bytes, str]:
-    try:
-        return _read_public_key_bytes(catalog_dir / "repository-public.pem")
-    except FileNotFoundError as exc:
-        raise DeployError("MISSING_CATALOG_PUBLIC_KEY", "Catalog is missing repository-public.pem") from exc
-    except (OSError, SecurityBoundaryError, SignatureError) as exc:
-        raise DeployError("INVALID_CATALOG_PUBLIC_KEY", f"Invalid catalog repository-public.pem: {exc}") from exc
-
-
-def _verify_catalog_with_pem_bytes(catalog_dir: Path, pem_bytes: bytes, fingerprint: str) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="xmhub-verify-") as tmp_dir:
-        tmp_pem = Path(tmp_dir) / "trusted-public.pem"
-        tmp_pem.write_bytes(pem_bytes)
-        try:
-            verified = verify_signed_catalog_dir(catalog_dir, tmp_pem)
-            if verified["publicKeySha256"] != fingerprint:
-                raise SignatureError("Verified key differs from the selected fingerprint")
-            return verified
-        except SignatureError as exc:
-            raise DeployError("CATALOG_VERIFICATION_FAILED", f"Catalog signature/checksum verification failed: {exc}") from exc
-
-
-def resolve_and_verify_trust_anchor(
-    *,
-    resolved_root: Path,
-    isolated_root: bool,
-    catalog_dir: Path,
-    trusted_public_key: Path | None = None,
-    public_key_sha256: str | None = None,
-    trust_catalog_key: bool = False,
-    rotate_trust_anchor: bool = False,
-    require_existing: bool = False,
-    allow_rotation: bool = False,
-) -> dict[str, Any]:
-    """Verify the signed catalog with the selected key before pinning, reusing, or rotating it."""
-    if trust_catalog_key and (trusted_public_key is not None or public_key_sha256 is not None):
-        raise DeployError(
-            "CONFLICTING_TRUST_OPTIONS",
-            "--trust-catalog-key cannot be combined with --trusted-public-key or --public-key-sha256",
-        )
-    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
-        raise DeployError("INVALID_CATALOG", f"Catalog path is not a regular directory: {catalog_dir}")
-    resolved_catalog = catalog_dir.resolve()
-    if rotate_trust_anchor and not allow_rotation:
-        raise DeployError("ROTATION_NOT_ALLOWED", "Trust anchor rotation is not allowed for this operation")
-
-    anchor_path = _safe_target(resolved_root, TRUST_ANCHOR_PATH)
-    anchor_exists = anchor_path.exists()
-    if not anchor_exists and (rotate_trust_anchor or require_existing):
-        raise DeployError("TRUST_ANCHOR_MISSING", f"No trust anchor is pinned at {anchor_path}")
-
-    source = "explicit"
-    expected_sha256 = _normalize_sha256_arg(public_key_sha256)
-    provided_pem_bytes: bytes | None = None
-    provided_fp: str | None = None
-    if trusted_public_key is not None:
-        if expected_sha256 is None and trusted_public_key.resolve().is_relative_to(resolved_catalog):
-            raise DeployError("TRUST_SOURCE_REQUIRED", "Use a trusted key outside the catalog or an independently obtained fingerprint")
-        try:
-            provided_pem_bytes, provided_fp = _read_public_key_bytes(trusted_public_key)
-        except (OSError, SecurityBoundaryError, SignatureError) as exc:
-            raise DeployError("INVALID_TRUSTED_PUBLIC_KEY", f"Invalid trusted public key: {exc}") from exc
-        if expected_sha256 is not None and provided_fp != expected_sha256:
-            raise DeployError(
-                "TRUST_ANCHOR_FINGERPRINT_MISMATCH",
-                f"--trusted-public-key fingerprint {provided_fp} does not match --public-key-sha256 {expected_sha256}",
-            )
-    elif trust_catalog_key:
-        provided_pem_bytes, provided_fp = _load_catalog_public_key_bytes(resolved_catalog)
-        source = "catalog_key"
-
-    pinned_fp = None
-    if anchor_exists:
-        _verify_anchor_permissions(anchor_path, isolated_root=isolated_root)
-        try:
-            pinned_bytes, pinned_fp = _read_public_key_bytes(anchor_path)
-        except (OSError, SecurityBoundaryError, SignatureError) as exc:
-            raise DeployError(
-                "TRUST_ANCHOR_CORRUPTED",
-                f"Existing pinned trust anchor is invalid or corrupted: {exc}",
-            ) from exc
-
-        if not rotate_trust_anchor:
-            candidate_check_fp = provided_fp or expected_sha256
-            if candidate_check_fp is not None and candidate_check_fp != pinned_fp:
-                raise DeployError(
-                    "TRUST_ANCHOR_MISMATCH",
-                    f"Existing pinned trust anchor ({pinned_fp}) differs from supplied source ({candidate_check_fp}); pass --rotate-trust-anchor explicitly to rotate",
-                )
-            verified = _verify_catalog_with_pem_bytes(resolved_catalog, pinned_bytes, pinned_fp)
-            return {
-                "action": "reused",
-                "source": "pinned",
-                "anchorPath": str(anchor_path),
-                "sha256": pinned_fp,
-                "previousSha256": pinned_fp,
-                "pemBytes": pinned_bytes,
-                "verifiedCatalog": verified,
-            }
-
-        if provided_pem_bytes is None and expected_sha256 is None:
-            raise DeployError(
-                "TRUST_SOURCE_REQUIRED",
-                "Rotating the trust anchor requires --trusted-public-key, --public-key-sha256 or --trust-catalog-key",
-            )
-    elif provided_pem_bytes is None and expected_sha256 is None:
-        if not EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
-            raise DeployError(
-                "TRUST_SOURCE_REQUIRED",
-                "For a self-built catalog use --trust-catalog-key, or supply --trusted-public-key or --public-key-sha256",
-            )
-        expected_sha256 = EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256.lower()
-        source = "embedded_official"
-
-    if provided_pem_bytes is None:
-        provided_pem_bytes, provided_fp = _load_catalog_public_key_bytes(resolved_catalog)
-        if provided_fp != expected_sha256:
-            if source == "embedded_official":
-                message = (
-                    "Catalog repository-public.pem does not match the embedded official public key fingerprint. "
-                    "For a self-built catalog use --trust-catalog-key, or supply --trusted-public-key or --public-key-sha256."
-                )
-            else:
-                message = f"Catalog repository-public.pem fingerprint {provided_fp} does not match --public-key-sha256 {expected_sha256}"
-            raise DeployError("TRUST_ANCHOR_FINGERPRINT_MISMATCH", message)
-
-    assert provided_fp is not None
-    verified = _verify_catalog_with_pem_bytes(resolved_catalog, provided_pem_bytes, provided_fp)
-    action = "pinned"
-    if anchor_exists:
-        action = "reused" if provided_fp == pinned_fp else "rotated"
-    return {
-        "action": action,
-        "source": source,
-        "anchorPath": str(anchor_path),
-        "sha256": provided_fp,
-        "previousSha256": pinned_fp,
-        "pemBytes": provided_pem_bytes,
-        "verifiedCatalog": verified,
-    }
-
-
-def _nearest_existing_dir(target: Path) -> Path:
-    cur = target
-    while not cur.exists():
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return cur
-
-
-def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict[str, Any]:
-    """Strictly read-only environment compatibility and trust-anchor check."""
-    checks: list[dict[str, Any]] = []
-    try:
-        resolved_root, isolated_root = _validate_root(root)
-    except DeployError as exc:
-        return {
-            "ok": False,
-            "isolatedRoot": False,
-            "root": str(root),
-            "summary": {"pass": 0, "warn": 0, "fail": 1, "info": 0},
-            "checks": [{"id": "root", "status": "fail", "summary": str(exc)}],
-        }
-
-    if user_id is not None:
-        try:
-            uid, _ = _normalize_user_id(user_id)
-            checks.append({"id": "user_id", "status": "pass", "summary": f"Valid user id {uid}"})
-        except DeployError as exc:
-            checks.append({"id": "user_id", "status": "fail", "summary": str(exc)})
-
-    if isolated_root:
-        checks.append(
-            {
-                "id": "root_privilege",
-                "status": "info",
-                "summary": f"Isolated root mode ({resolved_root}); host systemd/nginx commands automatically disabled",
-            }
-        )
-    elif hasattr(os, "geteuid"):
-        is_root = os.geteuid() == 0
-        checks.append(
-            {
-                "id": "root_privilege",
-                "status": "pass" if is_root else "fail",
-                "summary": "Running as root (uid=0)" if is_root else f"Must run as root on / (current uid={os.geteuid()})",
-            }
-        )
-    else:
-        checks.append(
-            {
-                "id": "root_privilege",
-                "status": "fail",
-                "summary": "Live NAS deployment on / requires POSIX root environment",
-            }
-        )
-
-    py_ver = sys.version_info
-    py_str = f"{py_ver.major}.{py_ver.minor}.{py_ver.micro}"
-    checks.append(
-        {
-            "id": "python_version",
-            "status": "pass" if (py_ver.major, py_ver.minor) >= (3, 10) else "fail",
-            "summary": f"Python {py_str}",
-        }
-    )
-
-    arch = (platform.machine() or "unknown").lower()
-    is_arm64 = arch in ("aarch64", "arm64")
-    checks.append(
-        {
-            "id": "architecture",
-            "status": "pass" if is_arm64 else ("info" if isolated_root else "warn"),
-            "summary": f"Host architecture: {arch}" + ("" if is_arm64 else " (RP05 NAS target is aarch64)"),
-        }
-    )
-
-    try:
-        openssl_path = find_openssl()
-        checks.append({"id": "openssl", "status": "pass", "summary": f"openssl available: {openssl_path}"})
-    except SignatureError as exc:
-        checks.append({"id": "openssl", "status": "fail", "summary": str(exc)})
-
-    probe_dir = _nearest_existing_dir(resolved_root / "data")
-    try:
-        usage = shutil.disk_usage(probe_dir)
-        free_bytes = int(usage.free)
-        if free_bytes >= RECOMMENDED_DISK_FREE_BYTES:
-            disk_status = "pass"
-        elif free_bytes >= MIN_DISK_FREE_BYTES:
-            disk_status = "warn"
-        else:
-            disk_status = "fail"
-        checks.append(
-            {
-                "id": "disk_space",
-                "status": disk_status,
-                "freeBytes": free_bytes,
-                "summary": f"Free space at {probe_dir}: {free_bytes // (1024 * 1024)} MiB",
-            }
-        )
-    except OSError as exc:
-        checks.append({"id": "disk_space", "status": "warn", "summary": f"Unable to query disk usage: {exc}"})
-
-    symlink_issues: list[str] = []
-    for p in ("/data/plugin", "/data/plugin/plugin-hub", "/etc/nginx/conf.d/luci", "/etc/systemd/system", "/run/lock"):
-        try:
-            _safe_target(resolved_root, p)
-        except DeployError as exc:
-            symlink_issues.append(f"{p}: {exc}")
-    if symlink_issues:
-        checks.append({"id": "system_paths", "status": "fail", "summary": "; ".join(symlink_issues)})
-    else:
-        checks.append({"id": "system_paths", "status": "pass", "summary": "Managed target paths contain no symlinks"})
-
-    try:
-        anchor_path = _safe_target(resolved_root, TRUST_ANCHOR_PATH)
-        if anchor_path.exists():
-            _verify_anchor_permissions(anchor_path, isolated_root=isolated_root)
-            fp = public_key_der_sha256(anchor_path)
-            checks.append(
-                {
-                    "id": "trust_anchor",
-                    "status": "pass",
-                    "sha256": fp,
-                    "summary": f"Pinned trust anchor verified (sha256={fp[:16]}...)",
-                }
-            )
-        else:
-            checks.append(
-                {
-                    "id": "trust_anchor",
-                    "status": "info",
-                    "summary": (
-                        "First install uses the embedded official public key fingerprint by default"
-                        if EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
-                        else "First install requires --trust-catalog-key for a self-built catalog, "
-                        "or --trusted-public-key or --public-key-sha256"
-                    ),
-                }
-            )
-    except (DeployError, SignatureError) as exc:
-        checks.append({"id": "trust_anchor", "status": "fail", "summary": str(exc)})
-
-    try:
-        hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
-        if not hub_base.is_symlink() and hub_base.is_dir():
-            stale_backups = sorted(
-                p.name for p in hub_base.iterdir() if p.name.startswith(".deploy-backup-")
-            )
-            if stale_backups:
-                checks.append(
-                    {
-                        "id": "stale_deploy_backup",
-                        "status": "warn",
-                        "paths": stale_backups,
-                        "summary": (
-                            "Found deploy backup directory(ies): "
-                            f"{', '.join(stale_backups)}; if no deployment is currently running, "
-                            "inspect/clean them or run deploy.sh repair to remove stale backups"
-                        ),
-                    }
-                )
-    except (DeployError, OSError):
-        pass
-
-    if not isolated_root:
-        tool_lookups = (
-            ("systemctl", find_systemctl),
-            ("nginx", find_nginx),
-        )
-        missing_tools = [name for name, finder in tool_lookups if not finder()]
-        checks.append(
-            {
-                "id": "system_tools",
-                "status": "warn" if missing_tools else "pass",
-                "summary": (
-                    f"Missing host system tools: {', '.join(missing_tools)}"
-                    if missing_tools
-                    else "systemctl and nginx available"
-                ),
-            }
-        )
-
-    summary = {"pass": 0, "warn": 0, "fail": 0, "info": 0}
-    for item in checks:
-        st = item["status"]
-        summary[st] = summary.get(st, 0) + 1
-    return {
-        "ok": summary["fail"] == 0,
-        "isolatedRoot": isolated_root,
-        "root": str(resolved_root),
-        "summary": summary,
-        "checks": checks,
-    }
 
 
 def _run_sys(cmd: list[str], *, check_label: str) -> None:
@@ -1213,6 +761,8 @@ def deploy_upgrade(
     )
 
 
+
+
 def deploy_repair(
     *,
     user_id: str,
@@ -1221,128 +771,13 @@ def deploy_repair(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Repair current installed Hub & managed plugins without upgrading or rotating trust anchor."""
-    uid, _ = _normalize_user_id(user_id)
-    resolved_root, isolated_root = _validate_root(root)
-    effective_execute_system = False if isolated_root else bool(execute_system)
-
-    _run_preflight_or_raise(resolved_root, uid)
-
-    installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
-    anchor_res = resolve_and_verify_trust_anchor(
-        resolved_root=resolved_root,
-        isolated_root=isolated_root,
-        catalog_dir=installed_catalog,
-        rotate_trust_anchor=False,
-        require_existing=True,
-        allow_rotation=False,
+    return deploy_maintenance.run_deploy_repair(
+        deps=sys.modules[__name__],
+        user_id=user_id,
+        root=root,
+        execute_system=execute_system,
+        dry_run=dry_run,
     )
-    anchor_path = Path(anchor_res["anchorPath"])
-    managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
-
-    planned_actions = [
-        f"verify_installed_catalog_against_anchor({anchor_res['sha256']})",
-        "rematerialize_hub_runtime_and_boot_restore",
-        f"restore_managed_plugins({len(managed_ids)})",
-    ]
-    if effective_execute_system:
-        planned_actions.extend(["systemctl_daemon_reload", "nginx_test", "restart_hub_service", "reload_nginx", "healthcheck"])
-
-    result: dict[str, Any] = {
-        "ok": True,
-        "action": "repair",
-        "dryRun": bool(dry_run),
-        "userId": uid,
-        "root": str(resolved_root),
-        "isolatedRoot": isolated_root,
-        "executeSystem": effective_execute_system,
-        "trustAnchorSha256": anchor_res["sha256"],
-        "managedPlugins": managed_ids,
-        "plannedActions": planned_actions,
-    }
-    if dry_run:
-        _repair_runtime(resolved_root)
-        return result
-
-    deploy_logger = log_utils.configure_service_logger(
-        "hub-deploy",
-        root=resolved_root,
-        default_log_dir=native_entry.hub_log_dir(resolved_root),
-        settings_path=native_entry.hub_log_settings_path(resolved_root),
-    )
-    log_utils.log_event(
-        deploy_logger,
-        logging.INFO,
-        "hub_repair_started",
-        user_id=uid,
-        plugins=len(managed_ids),
-        persist=True,
-    )
-    with _deploy_lock(resolved_root):
-        _run_preflight_or_raise(resolved_root, uid)
-        installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
-        locked_anchor_res = resolve_and_verify_trust_anchor(
-            resolved_root=resolved_root,
-            isolated_root=isolated_root,
-            catalog_dir=installed_catalog,
-            rotate_trust_anchor=False,
-            require_existing=True,
-            allow_rotation=False,
-        )
-        if locked_anchor_res["sha256"] != anchor_res["sha256"]:
-            raise DeployError(
-                "TRUST_ANCHOR_CHANGED",
-                "Pinned trust anchor changed concurrently before lock acquisition; please re-run",
-                exit_code=2,
-            )
-        anchor_path = Path(locked_anchor_res["anchorPath"])
-        managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
-        result["managedPlugins"] = managed_ids
-        installed_runtime = _repair_runtime(resolved_root)
-        native_entry.install(uid, resolved_root, installed_catalog, source_root=installed_runtime)
-        installer = HubInstaller(
-            catalog_dir=installed_catalog,
-            public_key=anchor_path,
-            user_id=uid,
-            root=resolved_root,
-            execute_system=effective_execute_system,
-            logger=deploy_logger,
-        )
-        restore_res = installer.restore_managed()
-        result["restore"] = restore_res
-        if not restore_res.get("ok"):
-            log_utils.log_event(
-                deploy_logger,
-                logging.ERROR,
-                "hub_repair_failed",
-                failed_count=len(restore_res.get("failed") or []),
-                persist=True,
-            )
-            raise DeployError(
-                "REPAIR_RESTORE_FAILED",
-                f"Repair failed while restoring managed plugins: {restore_res.get('failed')}",
-                details={"repair": result},
-            )
-        if effective_execute_system:
-            systemctl_bin = _systemctl_bin()
-            _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
-            _run_sys([systemctl_bin, "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
-            _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
-            _probe_hub_health(resolved_root)
-
-        cleaned_backups = _cleanup_stale_deploy_backups(_safe_target(resolved_root, HUB_BASE_POSIX))
-        if cleaned_backups:
-            result["cleanedStaleBackups"] = cleaned_backups
-
-    log_utils.log_event(
-        deploy_logger,
-        logging.INFO,
-        "hub_repair_succeeded",
-        user_id=uid,
-        restored_count=len(restore_res.get("restored") or []),
-        persist=True,
-    )
-    return result
 
 
 def deploy_uninstall(
@@ -1356,278 +791,15 @@ def deploy_uninstall(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Controlled withdrawal of Hub entry while preserving user data, configs, and trust anchor by default."""
-    uid, _ = _normalize_user_id(user_id)
-    resolved_root, isolated_root = _validate_root(root)
-    effective_execute_system = False if isolated_root else bool(execute_system)
-
-    managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
-    preserved = ["/nas/pool0 (all user data)", "Docker containers/volumes/networks", "official Xiaomi apps"]
-    if not clean_security:
-        preserved.append("Hub security state & session signing key")
-    if not remove_trust_anchor:
-        preserved.append(TRUST_ANCHOR_PATH)
-    if not uninstall_plugins:
-        preserved.append("installed managed plugins & configs")
-    else:
-        preserved.append("uninstalled plugins' persistent configs & state")
-
-    result: dict[str, Any] = {
-        "ok": True,
-        "action": "uninstall",
-        "dryRun": bool(dry_run),
-        "userId": uid,
-        "root": str(resolved_root),
-        "isolatedRoot": isolated_root,
-        "executeSystem": effective_execute_system,
-        "managedPlugins": managed_ids,
-        "willUninstallPlugins": managed_ids if uninstall_plugins else [],
-        "willCleanSecurity": bool(clean_security),
-        "willRemoveTrustAnchor": bool(remove_trust_anchor),
-        "preservedResources": preserved,
-    }
-    def check_withdrawal(packages: list[str]) -> bool:
-        try:
-            return native_entry.plan_withdrawal(
-                resolved_root, clean_security=clean_security, remove_trust_anchor=remove_trust_anchor,
-                removing=tuple(packages) if uninstall_plugins else (),
-            ).remove_restore
-        except (RuntimeError, OSError) as exc:
-            raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
-
-    if dry_run:
-        check_withdrawal(managed_ids)
-        return result
-
-    deploy_logger = log_utils.configure_service_logger(
-        "hub-deploy",
-        root=resolved_root,
-        default_log_dir=native_entry.hub_log_dir(resolved_root),
-        settings_path=native_entry.hub_log_settings_path(resolved_root),
-    )
-    log_utils.log_event(
-        deploy_logger,
-        logging.INFO,
-        "hub_uninstall_started",
-        user_id=uid,
-        uninstall_plugins=bool(uninstall_plugins),
-        clean_security=bool(clean_security),
-        remove_trust_anchor=bool(remove_trust_anchor),
-        persist=True,
-    )
-    with _deploy_lock(resolved_root):
-        managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
-        result["managedPlugins"] = managed_ids
-        result["willUninstallPlugins"] = managed_ids if uninstall_plugins else []
-        withdraw_restore = check_withdrawal(managed_ids)
-        uninstalled: list[str] = []
-        if uninstall_plugins and managed_ids:
-            installer = HubInstaller(
-                catalog_dir=_safe_target(resolved_root, CATALOG_POSIX),
-                public_key=_safe_target(resolved_root, TRUST_ANCHOR_PATH),
-                user_id=uid,
-                root=resolved_root,
-                execute_system=effective_execute_system,
-                logger=deploy_logger,
-            )
-            for pkg_id in managed_ids:
-                installer.uninstall(pkg_id, clean_mode="none")
-                uninstalled.append(pkg_id)
-        result["uninstalledPlugins"] = uninstalled
-        systemctl_bin = _systemctl_bin()
-
-        if effective_execute_system:
-            actions = {"xiaomi-plugin-hub.service": ["disable", "--now"], "xiaomi-plugin-hub-update.service": ["stop"]}
-            if withdraw_restore:
-                actions["xiaomi-plugin-hub-restore.service"] = ["disable", "--now"]
-            for unit, args in actions.items():
-                if _safe_target(resolved_root, f"/etc/systemd/system/{unit}").is_file():
-                    _run_sys([systemctl_bin, *args, unit], check_label=f"stop {unit}")
-
-        # Finish this process's pending writes before withdraw removes Hub logs.
-        # If withdraw fails, leave the handler available to record that failure.
-        persistent_handlers = [h for h in deploy_logger.handlers
-                               if isinstance(h, log_utils.SafePersistentRotatingHandler)]
-        for handler in persistent_handlers:
-            handler.flush()
-        try:
-            native_entry.withdraw(
-                resolved_root,
-                clean_security=clean_security,
-                remove_trust_anchor=remove_trust_anchor,
-            )
-        except RuntimeError as exc:
-            log_utils.log_event(
-                deploy_logger,
-                logging.ERROR,
-                "hub_uninstall_failed",
-                exc_type=type(exc).__name__,
-                error=str(exc),
-                persist=True,
-            )
-            raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
-
-        # The standard logging shutdown hook must not recreate withdrawn files.
-        for handler in persistent_handlers:
-            deploy_logger.removeHandler(handler)
-            handler.close()
-
-        if effective_execute_system:
-            _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
-            _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
-
-    # Emit completion to journald only so we do not recreate hub-deploy.log after withdraw() removed it.
-    log_utils.log_event(
-        deploy_logger,
-        logging.INFO,
-        "hub_uninstall_succeeded",
-        user_id=uid,
-        uninstalled_count=len(uninstalled),
-        persist=False,
-    )
-    return result
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="hub.deploy",
-        description="Xiaomi NAS Plugin Hub one-click deploy, preflight, trust-anchor, repair & uninstall tool",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    def add_common(p: argparse.ArgumentParser, *, allow_dry_run: bool = True) -> None:
-        p.add_argument("--root", type=Path, default=Path("/"), help="Filesystem root for isolated testing")
-        p.add_argument("--no-system", action="store_true", help="Skip systemctl/nginx/health commands")
-        p.add_argument("--json", action="store_true", help="Emit stable machine-readable JSON output")
-        if allow_dry_run:
-            p.add_argument("--dry-run", action="store_true", help="Validate and preview plan without making changes")
-
-    pre_p = sub.add_parser("preflight", help="Read-only environment & trust-anchor compatibility checks")
-    pre_p.add_argument("--user-id", default=None, help="Optional NAS user ID to validate")
-    add_common(pre_p, allow_dry_run=False)
-
-    for cmd_name, cmd_help in (
-        ("install", "Verify signed catalog, pin trust anchor, and install Hub"),
-        ("upgrade", "Verify new signed catalog against pinned trust anchor and upgrade Hub"),
-    ):
-        cp = sub.add_parser(cmd_name, help=cmd_help)
-        cp.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
-        cp.add_argument("--catalog", type=Path, default=None, help="Signed catalog directory path (defaults to ./catalog beside deploy.sh)")
-        cp.add_argument("--trusted-public-key", type=Path, default=None, help="Out-of-band trusted PEM public key")
-        cp.add_argument("--public-key-sha256", default=None, help="Out-of-band trusted DER public key SHA-256 hex digest")
-        cp.add_argument("--trust-catalog-key", action="store_true", help="Explicitly trust repository-public.pem from your self-built catalog")
-        cp.add_argument("--rotate-trust-anchor", action="store_true", help="Explicitly rotate pinned trust anchor")
-        if cmd_name == "install":
-            cp.add_argument(
-                "--lan-password-stdin", action="store_true",
-                help="Read the initial LAN password from one line of stdin for unattended setup",
-            )
-        add_common(cp)
-
-    rep_p = sub.add_parser("repair", help="Verify installed catalog against pinned anchor and repair Hub/plugins")
-    rep_p.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
-    add_common(rep_p)
-
-    un_p = sub.add_parser("uninstall", help="Withdraw Hub native entry cleanly while preserving user data")
-    un_p.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
-    un_p.add_argument("--clean-security", action="store_true", help="Also clear Hub security state & session signing key")
-    un_p.add_argument("--remove-trust-anchor", action="store_true", help="Explicitly remove pinned trust anchor PEM")
-    un_p.add_argument(
-        "--uninstall-plugins",
-        action="store_true",
-        help="Also uninstall managed plugins safely (clean_mode=none, preserves configs & /nas/pool0)",
-    )
-    add_common(un_p)
-
-    return parser
-
-
-def _resolve_cli_user_id(
-    root: Path,
-    explicit_user_id: str | None,
-    *,
-    interactive: bool,
-    as_json: bool,
-) -> str:
-    if explicit_user_id is not None:
-        return _normalize_user_id(explicit_user_id)[0]
-    resolved_root, _ = _validate_root(root)
-    installed_uid, candidates = detect_owner_user_ids(resolved_root)
-    if installed_uid is not None:
-        if not as_json:
-            print(f"已自动沿用已绑定机主账号：{installed_uid}", flush=True)
-        return installed_uid
-    if len(candidates) == 1:
-        if not as_json:
-            print(f"已自动识别机主账号：{candidates[0]}", flush=True)
-        return candidates[0]
-    if len(candidates) > 1:
-        if not interactive:
-            raise DeployError(
-                "AMBIGUOUS_USER_ID",
-                f"检测到多个 NAS 账号（{', '.join(candidates)}），请通过 --user-id 指定机主账号。",
-                details={"candidates": candidates},
-            )
-        print("检测到多个 NAS 用户登记文件，请选择机主账号：", flush=True)
-        for idx, uid in enumerate(candidates, start=1):
-            pool_hint = "（存在数据池目录）" if (resolved_root / "nas" / "pool0" / uid / "data").is_dir() else ""
-            print(f"  [{idx}] {uid}{pool_hint}", flush=True)
-        while True:
-            sys.stdout.write(f"请输入序号 [1-{len(candidates)}]（默认 1）：")
-            sys.stdout.flush()
-            try:
-                raw = sys.stdin.readline()
-            except KeyboardInterrupt as exc:
-                raise DeployError("USER_ID_CANCELLED", "已取消操作。") from exc
-            if raw == "":
-                raise DeployError("USER_ID_CANCELLED", "未能读取账号选择，已取消操作。")
-            choice = raw.strip() or "1"
-            if choice.isdigit():
-                num = int(choice)
-                if 1 <= num <= len(candidates):
-                    return candidates[num - 1]
-            if USER_ID_RE.fullmatch(choice):
-                norm = _normalize_user_id(choice)[0]
-                if norm in candidates:
-                    return norm
-            print("输入无效，请输入列表中的序号或完整账号 ID。", file=sys.stderr, flush=True)
-
-    if not interactive:
-        raise DeployError(
-            "USER_ID_REQUIRED",
-            "未能自动探测到机主账号（未找到 /data/plugin/u*.list），请通过 --user-id 指定。",
-        )
-    print("未在 /data/plugin/ 下找到 u*.list 登记文件。", flush=True)
-    while True:
-        sys.stdout.write("请输入机主账号 ID（例如 u10001）：")
-        sys.stdout.flush()
-        try:
-            raw = sys.stdin.readline()
-        except KeyboardInterrupt as exc:
-            raise DeployError("USER_ID_CANCELLED", "已取消操作。") from exc
-        if raw == "":
-            raise DeployError("USER_ID_CANCELLED", "未能读取机主账号，已取消操作。")
-        try:
-            return _normalize_user_id(raw)[0]
-        except DeployError as exc:
-            print(f"{exc}", file=sys.stderr, flush=True)
-
-
-def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
-    if explicit_catalog is not None:
-        return explicit_catalog
-    default_catalog = native_entry.SOURCE / "catalog"
-    manifest = default_catalog / "catalog.json"
-    if (
-        not default_catalog.is_symlink()
-        and default_catalog.is_dir()
-        and not manifest.is_symlink()
-        and manifest.is_file()
-    ):
-        return default_catalog
-    raise DeployError(
-        "CATALOG_REQUIRED",
-        "未指定 --catalog，且部署目录下未找到默认的 catalog/ 目录。",
+    return deploy_maintenance.run_deploy_uninstall(
+        deps=sys.modules[__name__],
+        user_id=user_id,
+        root=root,
+        execute_system=execute_system,
+        clean_security=clean_security,
+        remove_trust_anchor=remove_trust_anchor,
+        uninstall_plugins=uninstall_plugins,
+        dry_run=dry_run,
     )
 
 
@@ -1700,237 +872,10 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
     raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。")
 
 
-def _detect_lan_ipv4_addresses() -> list[str]:
-    ips: list[str] = []
-    seen: set[str] = set()
-    ip_bin = next((p for p in ("/usr/sbin/ip", "/sbin/ip", shutil.which("ip")) if p and Path(p).is_file()), None)
-    if ip_bin:
-        res = subprocess.run([ip_bin, "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 4:
-                    iface = parts[1].rstrip(":")
-                    if iface == "docker0" or iface.startswith(("veth", "br-")):
-                        continue
-                    ip_str = parts[3].split("/", 1)[0]
-                    with contextlib.suppress(ValueError):
-                        addr = ipaddress.ip_address(ip_str)
-                        if not addr.is_loopback and not addr.is_link_local and ip_str not in seen:
-                            seen.add(ip_str)
-                            ips.append(ip_str)
-    if not ips:
-        for target in ("223.5.5.5", "1.1.1.1"):
-            sock = None
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.connect((target, 80))
-                candidate = sock.getsockname()[0]
-                addr = ipaddress.ip_address(candidate)
-                if not addr.is_loopback and not addr.is_link_local and candidate not in seen:
-                    seen.add(candidate)
-                    ips.append(candidate)
-                    break
-            except OSError:
-                continue
-            finally:
-                if sock is not None:
-                    with contextlib.suppress(OSError):
-                        sock.close()
-    return ips
-
-
-def _read_lan_cert_fingerprint(root_str: str | None) -> str | None:
-    if not root_str:
-        return None
-    cert_path = Path(root_str) / HUB_BASE_POSIX.lstrip("/") / "tls" / "lan-cert.pem"
-    if cert_path.is_symlink() or not cert_path.is_file():
-        return None
-    try:
-        openssl = find_openssl()
-    except SignatureError:
-        return None
-    res = subprocess.run(
-        [openssl, "x509", "-in", str(cert_path), "-noout", "-fingerprint", "-sha256"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        return None
-    line = (res.stdout or "").strip()
-    return line.split("=", 1)[1].strip() if "=" in line else (line or None)
-
-
-def _print_human(result: dict[str, Any]) -> None:
-    if "checks" in result:
-        print(f"Preflight ok={result['ok']} root={result['root']}")
-        for item in result["checks"]:
-            print(f"  [{item['status'].upper()}] {item['id']}: {item['summary']}")
-        return
-    print(f"[{result.get('action', 'deploy')}] ok={result.get('ok')} dryRun={result.get('dryRun', False)}")
-    if "trustAnchor" in result:
-        ta = result["trustAnchor"]
-        print(f"  trustAnchor={ta.get('action')} sha256={ta.get('sha256')} source={ta.get('source')}")
-    if "catalog" in result:
-        print(f"  packages={result['catalog'].get('packageCount')}")
-    if "lanPassword" in result:
-        print("  局域网管理密码已设置。" if result["lanPassword"] == "configured" else "  已保留现有局域网管理密码。")
-    if result.get("ok") and not result.get("dryRun") and result.get("action") in ("install", "upgrade", "repair"):
-        lan_ips = [] if result.get("isolatedRoot") else _detect_lan_ipv4_addresses()
-        if lan_ips:
-            for ip_addr in lan_ips:
-                print(f"  局域网管理面板：https://{ip_addr}:18443")
-        else:
-            print("  局域网管理面板：https://<NAS内网IP>:18443")
-        cert_fp = _read_lan_cert_fingerprint(result.get("root"))
-        if cert_fp:
-            print(f"  本机 HTTPS 证书 SHA-256 指纹：{cert_fp}")
-        print("  也可在小米智能存储客户端（登录机主账号）点击「社区插件市场」进入。")
 
 
 def main(argv: list[str] | None = None) -> int:
-    os.umask(0o077)
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    as_json = bool(getattr(args, "json", False))
-    try:
-        if args.command == "preflight":
-            result = run_preflight(args.root, user_id=args.user_id)
-            exit_code = 0 if result["ok"] else 1
-        elif args.command == "install":
-            user_id = _resolve_cli_user_id(
-                args.root,
-                args.user_id,
-                interactive=sys.stdin.isatty() and not as_json,
-                as_json=as_json,
-            )
-            catalog_dir = _resolve_cli_catalog(args.catalog)
-            password_reader = None
-            if args.lan_password_stdin or sys.stdin.isatty():
-                password_reader = lambda: _read_install_password(from_stdin=args.lan_password_stdin)
-            result = deploy_install(
-                user_id=user_id,
-                catalog_dir=catalog_dir,
-                root=args.root,
-                execute_system=not args.no_system,
-                trusted_public_key=args.trusted_public_key,
-                public_key_sha256=args.public_key_sha256,
-                trust_catalog_key=args.trust_catalog_key,
-                rotate_trust_anchor=bool(args.rotate_trust_anchor),
-                dry_run=bool(args.dry_run),
-                initial_password_reader=password_reader,
-            )
-            exit_code = 0
-        elif args.command == "upgrade":
-            user_id = _resolve_cli_user_id(
-                args.root,
-                args.user_id,
-                interactive=sys.stdin.isatty() and not as_json,
-                as_json=as_json,
-            )
-            catalog_dir = _resolve_cli_catalog(args.catalog)
-            result = deploy_upgrade(
-                user_id=user_id,
-                catalog_dir=catalog_dir,
-                root=args.root,
-                execute_system=not args.no_system,
-                trusted_public_key=args.trusted_public_key,
-                public_key_sha256=args.public_key_sha256,
-                trust_catalog_key=args.trust_catalog_key,
-                rotate_trust_anchor=bool(args.rotate_trust_anchor),
-                dry_run=bool(args.dry_run),
-            )
-            exit_code = 0
-        elif args.command == "repair":
-            user_id = _resolve_cli_user_id(
-                args.root,
-                args.user_id,
-                interactive=sys.stdin.isatty() and not as_json,
-                as_json=as_json,
-            )
-            result = deploy_repair(
-                user_id=user_id,
-                root=args.root,
-                execute_system=not args.no_system,
-                dry_run=bool(args.dry_run),
-            )
-            exit_code = 0
-        else:
-            user_id = _resolve_cli_user_id(
-                args.root,
-                args.user_id,
-                interactive=sys.stdin.isatty() and not as_json,
-                as_json=as_json,
-            )
-            result = deploy_uninstall(
-                user_id=user_id,
-                root=args.root,
-                execute_system=not args.no_system,
-                clean_security=bool(args.clean_security),
-                remove_trust_anchor=bool(args.remove_trust_anchor),
-                uninstall_plugins=bool(args.uninstall_plugins),
-                dry_run=bool(args.dry_run),
-            )
-            exit_code = 0
-    except DeployError as exc:
-        if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
-            try:
-                err_logger = log_utils.configure_service_logger(
-                    "hub-deploy",
-                    root=args.root,
-                    default_log_dir=native_entry.hub_log_dir(args.root),
-                    settings_path=native_entry.hub_log_settings_path(args.root),
-                )
-                log_utils.log_event(
-                    err_logger,
-                    logging.ERROR,
-                    "hub_deploy_cli_failed",
-                    command=args.command,
-                    error_code=exc.code,
-                    error=str(exc),
-                )
-            except Exception:
-                pass
-        err_payload: dict[str, Any] = {"ok": False, "errorCode": exc.code, "error": str(exc)}
-        if exc.details:
-            err_payload["details"] = exc.details
-        if as_json:
-            print(json.dumps(err_payload, ensure_ascii=False))
-        else:
-            print(f"ERROR [{exc.code}]: {exc}", file=sys.stderr)
-        return exc.exit_code
-    except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
-        if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
-            try:
-                err_logger = log_utils.configure_service_logger(
-                    "hub-deploy",
-                    root=args.root,
-                    default_log_dir=native_entry.hub_log_dir(args.root),
-                    settings_path=native_entry.hub_log_settings_path(args.root),
-                )
-                log_utils.log_event(
-                    err_logger,
-                    logging.ERROR,
-                    "hub_deploy_cli_failed",
-                    command=args.command,
-                    exc_type=type(exc).__name__,
-                    error=str(exc),
-                )
-            except Exception:
-                pass
-        err_payload = {"ok": False, "errorCode": "DEPLOY_ERROR", "error": str(exc)}
-        if as_json:
-            print(json.dumps(err_payload, ensure_ascii=False))
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    if as_json:
-        print(json.dumps(result, ensure_ascii=False))
-    else:
-        _print_human(result)
-    return exit_code
+    return deploy_cli.run_cli_main(argv, deps=sys.modules[__name__])
 
 
 if __name__ == "__main__":

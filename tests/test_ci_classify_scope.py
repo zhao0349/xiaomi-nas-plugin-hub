@@ -126,6 +126,8 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/nvr/assets/nvr.png",
             "scripts/ui_smoke_session.py",
             "scripts/ui_smoke_walkthrough.py",
+            "scripts/ui_smoke/loader.py",
+            "scripts/ui_smoke/fixtures.py",
             "tests/webapp_shell_copy.html",
         )
         for path in ui_smoke_only_paths:
@@ -134,15 +136,19 @@ class CiClassifyScopeTest(unittest.TestCase):
                 self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
 
     def test_ui_smoke_walkthrough_direct_hub_imports_trigger_ui_smoke(self) -> None:
-        walkthrough = REPO_ROOT / "scripts" / "ui_smoke_walkthrough.py"
-        tree = ast.parse(walkthrough.read_text(encoding="utf-8"))
+        smoke_files = [
+            REPO_ROOT / "scripts" / "ui_smoke_walkthrough.py",
+            *sorted((REPO_ROOT / "scripts" / "ui_smoke").glob("*.py")),
+        ]
         hub_modules: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("hub."):
-                rel = Path(*node.module.split(".")).with_suffix(".py").as_posix()
-                if (REPO_ROOT / rel).is_file():
-                    hub_modules.add(rel)
-        self.assertTrue(hub_modules, "Expected direct hub.* imports in scripts/ui_smoke_walkthrough.py")
+        for smoke_file in smoke_files:
+            tree = ast.parse(smoke_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("hub."):
+                    rel = Path(*node.module.split(".")).with_suffix(".py").as_posix()
+                    if (REPO_ROOT / rel).is_file():
+                        hub_modules.add(rel)
+        self.assertTrue(hub_modules, "Expected direct hub.* imports in UI smoke modules")
         for path in sorted(hub_modules):
             with self.subTest(hub_module=path):
                 self.assertTrue(
@@ -155,6 +161,8 @@ class CiClassifyScopeTest(unittest.TestCase):
             "tests/test_adapter_frontend_tooling.py",
             "tests/test_frontend_build_gate.py",
             "scripts/check_picker_interactions.py",
+            "scripts/picker_checks/fixture.tsx",
+            "scripts/picker_checks/mobile_checks.py",
             "eslint.config.mjs",
             "eslint.config.js",
             "eslint.config.cjs",
