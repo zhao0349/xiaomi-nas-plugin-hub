@@ -1,10 +1,12 @@
 import {
   inferDownloadTaskName,
+  type DownloadTaskItem,
+} from '../../../frontend/src/workbenches/download/model';
+import {
   normalizeDownloadSpeedSchedule,
   type DownloadSpeedMode,
   type DownloadSpeedSchedule,
-  type DownloadTaskItem,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/workbenches/download/speedScheduleModel';
 import {
   errorResponse,
   jsonResponse,
