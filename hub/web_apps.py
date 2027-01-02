@@ -28,13 +28,17 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 
 from . import log_utils
 from .installer import HubError
-from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
+from .manifest import (
+    HUB_RESERVED_PORTS,
+    HUB_SELF_APP_ID,
+    RESERVED_FIRST_PARTY_PROJECTION_IDS,
+    WEB_APP_ID_MAX,
+    WEB_APP_ID_MIN,
+)
 from .native_entry import _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
-WEB_APP_ID_MIN = 12001
-WEB_APP_ID_MAX = 12999
 MAX_WEB_APPS = 64
 WEB_APP_KEY_PREFIX = "xmhubweb"
 WEB_APP_KEY_RE = re.compile(r"^xmhubweb(12[0-9]{3})$")
@@ -59,9 +63,7 @@ WEBAPP_ICONS_DIRNAME = "webapp-icons"
 DEFAULT_DOCKER_SOCKET_CANDIDATES: tuple[str, ...] = ("/var/run/docker.sock", "/run/docker.sock")
 DOCKER_ENGINE_API_VERSION = "v1.41"
 
-HUB_RESERVED_PORTS = frozenset({18119, 18443})
 RESERVED_PORTS_CACHE_TTL_SEC = 2.0
-HUB_SELF_APP_ID = 11002
 ENTRY_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,127}$")
 _SAFE_COOKIE_EPOCH_RE = re.compile(r"^[0-9a-f]{16,64}$")
 

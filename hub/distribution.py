@@ -22,7 +22,13 @@ from typing import Any, BinaryIO
 from collections.abc import Callable, Sequence
 
 from .installer import HubError, HubInstaller
-from .manifest import MANIFEST_FORMAT_DECLARATIVE, MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
+from .manifest import (
+    MANIFEST_FORMAT_DECLARATIVE,
+    MAX_PACKAGE_BYTES,
+    PLUGIN_ID_RE,
+    ManifestResourceConflictError,
+    validate_manifest,
+)
 from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG as RAW_CATALOG, Source, open_static_url
 from .mirror_transport import (
     COMPAT_CATALOG_BRANCH,
@@ -522,6 +528,8 @@ class PluginDistribution:
                     description = manifest.get("summary") or manifest["registry"].get("frontend", {}).get("desc", "")
                     if not isinstance(description, str):
                         raise ValueError("Invalid plugin description")
+            except ManifestResourceConflictError as exc:
+                raise HubError(str(exc), code="PLUGIN_RESOURCE_CONFLICT", status_code=409) from exc
             except (KeyError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError) as exc:
                 raise HubError("插件包内容校验失败，请检查清单和图标。",
                                code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
