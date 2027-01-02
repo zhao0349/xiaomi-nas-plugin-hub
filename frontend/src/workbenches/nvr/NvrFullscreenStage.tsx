@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { useIsomorphicLayoutEffect } from '../../lib/useIsomorphicLayoutEffect';
 import {
   isTransientModalLayerTop,
   registerTransientModalLayer,
@@ -23,7 +24,6 @@ import {
 export { NvrPlayIcon };
 
 const GRAVITY_DEBOUNCE_MS = 250;
-const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 function isStageNativeFullscreen(el: HTMLDivElement): boolean {
   return el.matches(':fullscreen') || el.ownerDocument.fullscreenElement === el;

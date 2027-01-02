@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import math
@@ -21,6 +20,13 @@ from typing import Any
 from collections.abc import Callable
 from urllib.parse import unquote
 
+from .notification_format import (
+    DEFAULT_HUB_OWNER_LABEL,
+    build_notification_public_view,
+    format_default_owner_label,
+    format_hub_operation_display_text,
+    notification_sort_key,
+)
 from .security import (
     atomic_write_private_bytes,
     ensure_private_dir,
@@ -76,12 +82,6 @@ VALID_ACTION_KINDS = ACTIVE_ACTION_KINDS | RECOVERY_ACTION_KINDS
 _ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
 _OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
 _CONTROL_OR_UNSAFE_RE = re.compile(r'[\x00-\x1f\x7f\\<>"]')
-
-_INSTALL_STAGE_TEXT = {
-    "queued": "正在准备",
-    "downloading": "正在下载",
-    "installing": "正在安装",
-}
 
 
 class NotificationValidationError(ValueError):
@@ -186,7 +186,7 @@ def _parse_notification_fields(
     owner_id = _require_clean_str(raw.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
     if not _OWNER_ID_RE.fullmatch(owner_id):
         raise NotificationValidationError("ownerPluginId 格式无效")
-    default_owner_label = "插件中心" if owner_id == "hub" else owner_id
+    default_owner_label = format_default_owner_label(owner_id)
     owner_label = (
         _require_clean_str(
             raw.get("ownerLabel"),
@@ -284,35 +284,6 @@ def _parse_notification_fields(
         "testId": test_id,
         "leaseMs": lease_ms,
     }
-
-
-def build_notification_public_view(rec: dict[str, Any]) -> dict[str, Any]:
-    view: dict[str, Any] = {
-        "id": str(rec["id"]),
-        "ownerPluginId": str(rec["ownerPluginId"]),
-        "ownerLabel": str(rec["ownerLabel"]),
-        "title": str(rec["title"]),
-        "status": str(rec["status"]),
-        "stage": str(rec.get("stage") or ""),
-        "progressMode": str(rec.get("progressMode") or "indeterminate"),
-        "percent": rec.get("percent"),
-        "detail": str(rec.get("detail") or ""),
-        "error": rec.get("error"),
-        "actionKind": rec.get("actionKind"),
-        "actionTarget": rec.get("actionTarget"),
-        "linkAction": copy.deepcopy(rec["linkAction"]) if rec.get("linkAction") is not None else None,
-        "testId": rec.get("testId"),
-        "leaseMs": rec.get("leaseMs"),
-        "createdAtMs": int(rec["createdAtMs"]),
-        "updatedAtMs": int(rec["updatedAtMs"]),
-        "finishedAtMs": rec.get("finishedAtMs"),
-    }
-    return view
-
-
-def _record_sort_key(rec: dict[str, Any]) -> tuple[int, int, int]:
-    is_active = rec["status"] in ACTIVE_NOTIFICATION_STATUSES
-    return (0 if is_active else 1, -int(rec["updatedAtMs"]), -int(rec["createdAtMs"]))
 
 
 class NotificationCenter:
@@ -553,7 +524,7 @@ class NotificationCenter:
         hub_payload = {
             **payload,
             "ownerPluginId": "hub",
-            "ownerLabel": str(payload.get("ownerLabel") or "插件中心"),
+            "ownerLabel": str(payload.get("ownerLabel") or DEFAULT_HUB_OWNER_LABEL),
             "leaseMs": None,
         }
         return self._upsert_internal(hub_payload, allow_unleased=True)
@@ -664,10 +635,14 @@ class NotificationCenter:
             status = "running"
         target = str(op_view.get("target") or "").strip()
         raw_stage = str(op_view.get("stage") or "")
-        raw_detail = str(op_view.get("detail") or "")
+        display = format_hub_operation_display_text(
+            kind=kind,
+            target=target,
+            title=op_view.get("title"),
+            raw_stage=raw_stage,
+            raw_detail=op_view.get("detail"),
+        )
         if kind == "plugin_install":
-            stage = _INSTALL_STAGE_TEXT.get(raw_stage, raw_stage)
-            detail = "" if raw_detail in _INSTALL_STAGE_TEXT else raw_detail
             action_kind = (
                 "hub_cancel_download"
                 if (status in ACTIVE_NOTIFICATION_STATUSES and raw_stage == "downloading")
@@ -675,8 +650,6 @@ class NotificationCenter:
             )
             action_target = op_id if action_kind else None
         else:
-            stage = raw_stage
-            detail = raw_detail
             action_kind = None
             action_target = None
 
@@ -694,17 +667,17 @@ class NotificationCenter:
         payload: dict[str, Any] = {
             "id": notif_id,
             "ownerPluginId": "hub",
-            "ownerLabel": "插件中心",
-            "title": str(op_view.get("title") or target or kind or "后台任务"),
+            "ownerLabel": display["ownerLabel"],
+            "title": display["title"],
             "status": status,
-            "stage": stage,
+            "stage": display["stage"],
             "progressMode": str(op_view.get("progressMode") or "indeterminate"),
             "percent": op_view.get("percent"),
-            "detail": detail,
+            "detail": display["detail"],
             "error": op_view.get("error"),
             "actionKind": action_kind,
             "actionTarget": action_target,
-            "testId": f"hub-operation-card-{target or kind}",
+            "testId": display["testId"],
             "leaseMs": None,
         }
         try:
@@ -784,7 +757,12 @@ class NotificationCenter:
                     if ref_ts > 0 and (now_ms - ref_ts) > self._terminal_retention_ms:
                         continue
                 visible.append(rec)
-            visible.sort(key=_record_sort_key)
+            visible.sort(
+                key=lambda rec: notification_sort_key(
+                    rec,
+                    active_statuses=ACTIVE_NOTIFICATION_STATUSES,
+                )
+            )
             return [build_notification_public_view(rec) for rec in visible]
 
     def start_gc_thread(self) -> None:

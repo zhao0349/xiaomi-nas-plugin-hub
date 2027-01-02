@@ -1,6 +1,7 @@
 import React from 'react';
-import { stepNumberInputValue } from '../lib/pluginWorkbenches';
+import { stepNumberInputValue } from '../lib/pickerState';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import './HyperGlassNumberInput.css';
 
 type NativeNumberProps = Omit<
   React.InputHTMLAttributes<HTMLInputElement>,

@@ -159,7 +159,9 @@ jobs:
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
             base="$PR_BASE"
           elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             base="$BEFORE"
@@ -172,10 +174,15 @@ jobs:
             echo "Skipping refactor gate: no parent/base commit available."
             exit 0
           fi
+          gate_script="$RUNNER_TEMP/check_refactor_gate_base.py"
+          if ! git show "$base:scripts/check_refactor_gate.py" > "$gate_script"; then
+            echo "Refactor gate baseline script missing at $base:scripts/check_refactor_gate.py" >&2
+            exit 1
+          fi
           if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/refactor" ]]; then
-            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD --first-parent-chain
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD --first-parent-chain
           else
-            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD
           fi
 
       - name: Scan documentation changes with the release privacy rules
@@ -235,7 +242,7 @@ jobs:
 
       - name: Run Python lint (Ruff)
         if: ${{ matrix.shard == 1 }}
-        run: ruff check hub scripts companion plugin_sdk shared tests
+        run: ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
