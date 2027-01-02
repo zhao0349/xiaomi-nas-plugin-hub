@@ -11,9 +11,8 @@ import {
   hasActivePcBackupJobs,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
 } from './model';
+import { assertNoDemoComparisonCopy } from '../../../frontend/src/lib/testAssertions';
 import { PcBackupWorkbench } from './PcBackupWorkbench';
-
-const FORBIDDEN_DEMO_COPY_PATTERN = /演示数据|示例数据|假数据|模拟数据|演示模式对比/;
 
 test('PCBackup paired devices, authorized source selection, and workbench static markup', () => {
   assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
@@ -56,7 +55,7 @@ test('PCBackup paired devices, authorized source selection, and workbench static
   assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
-  assert.equal(FORBIDDEN_DEMO_COPY_PATTERN.test(pcbLiveHtml), false, 'PcBackupWorkbench should not contain demo copy');
+  assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
