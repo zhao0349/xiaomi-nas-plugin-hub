@@ -1,4 +1,4 @@
-"""CI gate verifying Node toolchain (.nvmrc), TypeScript typecheck, unit tests, and production bundle freshness."""
+"""CI gate verifying Node toolchain (.nvmrc), ESLint, TypeScript typecheck, unit tests, and production bundle freshness."""
 
 from __future__ import annotations
 
@@ -30,6 +30,53 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _comma_pseudo_lines(css: str) -> list[int]:
+    """Track functional selectors across newlines and nested parentheses."""
+    stack: list[int | None] = []
+    lines = set()
+    for token in re.finditer(r"""/\*.*?\*/|"[^"]*"|'[^']*'|:(?:not|is|where|has)\(|[(),]""", css, re.I | re.S):
+        value = token[0]
+        if value.endswith("("):
+            stack.append(token.start() if value.startswith(":") else None)
+        elif value == ")" and stack:
+            stack.pop()
+        elif value == "," and stack and stack[-1] is not None:
+            lines.add(css.count("\n", 0, stack[-1]) + 1)
+    return sorted(lines)
+
+
+def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[dict[str, object]]:
+    """Invoke the TypeScript AST JSX scanner for ARIA 1.2 naming-prohibited HTML tags."""
+    script = REPO_ROOT / "frontend" / "scripts" / "check-prohibited-aria-labels.mjs"
+    env = _build_node_env()
+    node_bin = shutil.which("node", path=env.get("PATH"))
+    if not node_bin:
+        raise AssertionError("node must be available in CI/test environment")
+    cmd = [node_bin, str(script.relative_to(REPO_ROOT).as_posix())]
+    if source_text is not None:
+        cmd.append("--stdin")
+    proc = subprocess.run(
+        cmd,
+        input=source_text,
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return json.loads(proc.stdout)
+
+
+def _skip_frontend_build_gate() -> bool:
+    return os.environ.get("SKIP_FRONTEND_BUILD_GATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -46,6 +93,8 @@ def _build_node_env() -> dict[str, str]:
 
 class FrontendBuildGateTest(unittest.TestCase):
     def test_frontend_typecheck_unit_tests_and_bundle_freshness(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/npm frontend build gate")
         env = _build_node_env()
         npm_bin = shutil.which("npm", path=env.get("PATH"))
         self.assertIsNotNone(npm_bin, "npm must be available in CI/test environment")
@@ -85,14 +134,30 @@ class FrontendBuildGateTest(unittest.TestCase):
                     REPO_ROOT / "adapters" / pid / "ui" / ("icon.png" if pid == "motrix" else "icon.svg"),
                 ]
             )
+        nvr_chunks_dir = REPO_ROOT / "adapters" / "nvr" / "ui" / "assets" / "chunks"
+
+        def _collect_nvr_chunks() -> list[Path]:
+            return sorted(nvr_chunks_dir.glob("*.js")) if nvr_chunks_dir.is_dir() else []
+
+        nvr_chunks_before = _collect_nvr_chunks()
+        self.assertTrue(nvr_chunks_before, f"Expected code-split NVR chunks in {nvr_chunks_dir}")
+        tracked_bundles.extend(nvr_chunks_before)
+
         for path in tracked_bundles:
             self.assertTrue(path.is_file(), f"Required static closure file missing: {path}")
 
         hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
-        # The production build runs tsc --noEmit before bundling.
-        for task in ("test:unit", "build"):
+        # Run ESLint, unit tests, and the production build (which runs tsc --noEmit before bundling).
+        for task in ("lint", "test:unit", "build"):
             subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
+
+        nvr_chunks_after = _collect_nvr_chunks()
+        self.assertEqual(
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
+            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        )
 
         for path, digest_before in hashes_before.items():
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -101,6 +166,51 @@ class FrontendBuildGateTest(unittest.TestCase):
                 digest_before,
                 f"{rel} is out of sync with frontend/src; run 'npm run build'",
             )
+
+    def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node frontend unit test discovery")
+        package_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+        test_unit_script = package_json.get("scripts", {}).get("test:unit", "")
+        self.assertEqual(
+            test_unit_script,
+            "node frontend/scripts/run-unit-tests.mjs",
+            "package.json scripts.test:unit must invoke the dynamic discovery runner",
+        )
+        self.assertNotIn(
+            ".test.ts",
+            test_unit_script,
+            "package.json scripts.test:unit must not hardcode *.test.ts paths",
+        )
+
+        runner_script = REPO_ROOT / "frontend" / "scripts" / "run-unit-tests.mjs"
+        self.assertTrue(runner_script.is_file(), f"Missing frontend unit test runner: {runner_script}")
+
+        env = _build_node_env()
+        node_bin = shutil.which("node", path=env.get("PATH"))
+        self.assertIsNotNone(node_bin, "node must be available in CI/test environment")
+
+        proc = subprocess.run(
+            [node_bin, str(runner_script.relative_to(REPO_ROOT).as_posix()), "--list"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        discovered = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        expected = sorted(
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in (REPO_ROOT / "frontend" / "src").rglob("*.test.ts")
+        )
+        self.assertTrue(expected, "Expected at least one frontend/src/**/*.test.ts file")
+        self.assertEqual(
+            discovered,
+            expected,
+            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src/**/*.test.ts file",
+        )
 
     def test_form_controls_use_shared_primitives(self) -> None:
         """Native select/number/textarea/checkbox/radio break HyperGlass appearance (docs/UI_UX_DESIGN.md §2.3, §2.5)."""
@@ -162,6 +272,72 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
+
+    def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
+        """ARIA 1.2 prohibits naming on generic/text roles (WCAG 2.2 SC 4.1.2 / axe aria-prohibited-attr)."""
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
+        violations = [
+            f"{item['file']}:{item['line']} <{item['tag']}> cannot use aria-label/aria-labelledby "
+            f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
+            f"{item['snippet']}"
+            for item in _run_prohibited_aria_label_scanner()
+        ]
+        self.assertEqual(
+            violations,
+            [],
+            "Prohibited aria-label/aria-labelledby on unroled HTML elements:\n" + "\n".join(violations),
+        )
+
+    def test_prohibited_aria_label_gate_scanner_cases(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
+        sample = "\n".join(
+            [
+                "export function Sample() {",
+                '  // <div aria-label="注释示例" />',
+                "  return (",
+                "    <>",
+                '      <div data-role="card" aria-label="分组" />',
+                '      <div data-aria-label="marker" />',
+                '      <div role="group" aria-label="选择受管插件" />',
+                '      <nav aria-label="日志分页"><button aria-label="上一页" /></nav>',
+                '      <time aria-labelledby="lbl">12:00</time>',
+                "    </>",
+                "  );",
+                "}",
+            ]
+        )
+        self.assertEqual(
+            _run_prohibited_aria_label_scanner(sample),
+            [
+                {"line": 5, "tag": "div", "snippet": '<div data-role="card" aria-label="分组" />'},
+                {"line": 9, "tag": "time", "snippet": '<time aria-labelledby="lbl">'},
+            ],
+        )
+
+    def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
+        """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
+        src = REPO_ROOT / "frontend" / "src"
+        violations = []
+        for path in sorted(src.rglob("*.css")):
+            rel = path.relative_to(src).as_posix()
+            css = path.read_text(encoding="utf-8")
+            lines = css.splitlines()
+            for lineno in _comma_pseudo_lines(css):
+                violations.append(f"frontend/src/{rel}:{lineno}: {lines[lineno - 1].strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Comma-separated functional pseudo-classes break micro-app CSS scoping:\n"
+            + "\n".join(violations),
+        )
+
+    def test_css_gate_distinguishes_nested_lists_from_chained_selectors(self) -> None:
+        self.assertEqual(_comma_pseudo_lines(".a:not(\n :disabled,\n [aria-disabled]) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:has(:not(:disabled), .b) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:is(:where(.b,\n.c)) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines("/* :not(a, b) */ .a:not(.x):not(:focus-visible), .b {}"), [])
 
     def test_plugin_workbenches_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
@@ -262,6 +438,17 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertRegex(tag, r'\bsrc=["\']', f"Inline script violates CSP in {pid}: {tag}")
 
                 bundle_js = (ui_dir / "assets" / f"{pid}.js").read_text(encoding="utf-8")
+                self.assertRegex(
+                    bundle_js,
+                    rf'pluginId:"{re.escape(pid)}"[^}}]*?port:{int(spec["port"])}\b',
+                    f"{pid}.js published entry metadata does not match spec.json port {spec['port']}",
+                )
+                if pid == "motrix":
+                    self.assertRegex(
+                        bundle_js,
+                        r'pluginId:"motrix"[^}]*?iconFile:"icon\.png"',
+                        "motrix.js published entry metadata missing iconFile:'icon.png'",
+                    )
                 for marker in forbidden_demo_markers:
                     self.assertNotIn(
                         marker,
@@ -285,6 +472,24 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertNotIn("download-workbench-", bundle_js)
                 if pid not in ("115sync", "aliyundrivesync"):
                     self.assertNotIn("cloudsync-workbench-", bundle_js)
+                if pid == "nvr":
+                    nvr_decoder_markers = ("LevelController", "FLVDemuxer", "TransmuxingController")
+                    for marker in nvr_decoder_markers:
+                        self.assertNotIn(
+                            marker,
+                            bundle_js,
+                            f"nvr.js entry bundle should not inline video decoder symbol {marker!r}",
+                        )
+                    chunks_dir = ui_dir / "assets" / "chunks"
+                    chunk_files = sorted(chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
+                    self.assertTrue(chunk_files, f"Expected split decoder chunks under {chunks_dir}")
+                    chunks_combined = "\n".join(p.read_text(encoding="utf-8") for p in chunk_files)
+                    for marker in nvr_decoder_markers:
+                        self.assertIn(
+                            marker,
+                            chunks_combined,
+                            f"Expected split NVR chunks to contain video decoder symbol {marker!r}",
+                        )
 
     def test_walkthrough_strict_inner_checks_gate(self) -> None:
         from scripts.ui_smoke_walkthrough import validate_expected_inner_checks
@@ -300,7 +505,9 @@ class FrontendBuildGateTest(unittest.TestCase):
             (wheel_screen, {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}, "wheel deltaY"),
             ("05_pc_app_inline_dockerctl_light", {"brandLogo": {"isImg": True, "hasSpanLogo": True, "loaded": True}}, "invalid brandLogo image state"),
             ("08a_desktop_chromium_lan_reset_light", {"lanAuthCard": {"width": 250.0}}, "invalid lanAuthCard"),
-            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "boundary": 2.5}}, "recessed restart picker must have raised fill and 3:1 boundary"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": False, "hasSubtleBorder": True, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": False, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": True, "hasElevation": False}}, "recessed restart picker must have raised fill with subtle border and elevation"),
         )
         for screen, probes, expected_error in cases:
             with self.subTest(screen=screen, error=expected_error):

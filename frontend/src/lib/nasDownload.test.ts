@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import {
   dispatchNasDownload,
@@ -94,7 +95,35 @@ test('dispatchNasDownload routes lan_browser through direct HTTP or Blob without
   }
 });
 
-test('dispatchNasDownload checks mobile bridge before lazy prepareNativeFile and blocks fallback', async () => {
+test('browser preparation saves the returned file or reports its error without starting a download', async (t) => {
+  const clicked: Array<{ href: string; download: string }> = [];
+  const options = {
+    win: { location: { pathname: '/', protocol: 'https:' }, document: createFakeDom(clicked) },
+    filename: 'preview.zip',
+    prepareNativeFile: t.mock.fn(async () => { throw new Error('unexpected native preparation'); }),
+  };
+  const saved = await dispatchNasDownload({
+    ...options, prepareBrowserFile: async () => ({ blob: new Blob(['exported bytes']), filename: 'export.zip' }),
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.dispatchedVia, 'browser_blob');
+  assert.equal(clicked.length, 1);
+  assert.equal(clicked[0].download, 'export.zip');
+  assert.equal(await resolveObjectURL(clicked[0].href)?.text(), 'exported bytes');
+
+  const failed = await dispatchNasDownload({
+    ...options, prepareBrowserFile: async () => { throw new Error('export unavailable'); },
+  });
+  assert.deepEqual(failed, {
+    ok: false, state: 'failed', platform: 'lan_browser', dispatchedVia: 'none',
+    message: 'export unavailable', error: 'export unavailable', fallbackBrowserUrl: null,
+  });
+  assert.equal(clicked.length, 1);
+  assert.equal(options.prepareNativeFile.mock.callCount(), 0);
+});
+
+test('dispatchNasDownload checks mobile bridge before lazy prepareNativeFile and blocks fallback', async (t) => {
+  const prepareBrowserFile = t.mock.fn(async () => ({ blob: new Blob(), filename: 'unused.zip' }));
   let prepareCalls = 0;
   const missingBridgeWin = {
     location: { pathname: '/plugin/10001/pluginhub/', protocol: 'https:' },
@@ -139,6 +168,7 @@ test('dispatchNasDownload checks mobile bridge before lazy prepareNativeFile and
     capabilities: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
     ctx: { basePath: '/plugin/10001/pluginhub' },
     win: androidWin,
+    prepareBrowserFile,
     prepareNativeFile: async () => {
       prepareCalls += 1;
       return {
@@ -149,6 +179,7 @@ test('dispatchNasDownload checks mobile bridge before lazy prepareNativeFile and
       };
     },
   });
+  assert.equal(prepareBrowserFile.mock.callCount(), 0);
   assert.equal(okRes.ok, true);
   assert.equal(okRes.state, 'acknowledged');
   assert.equal(okRes.dispatchedVia, 'android_normal_download');
@@ -161,7 +192,8 @@ test('dispatchNasDownload checks mobile bridge before lazy prepareNativeFile and
   ]);
 });
 
-test('dispatchNasDownload verifies desktop get_pool_info before prepareNativeFile and blocks browserHttp=false fallback', async () => {
+test('dispatchNasDownload verifies desktop get_pool_info before prepareNativeFile and blocks browserHttp=false fallback', async (t) => {
+  const prepareBrowserFile = t.mock.fn(async () => ({ blob: new Blob(), filename: 'unused.zip' }));
   let prepareCalls = 0;
   const dispatched: unknown[] = [];
   const desktopWin = {
@@ -201,6 +233,7 @@ test('dispatchNasDownload verifies desktop get_pool_info before prepareNativeFil
     capabilities: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
     ctx: { basePath: '/plugin/10001/xmhubnvr', assetBase: 'https://192.168.31.10/plugin/10001/xmhubnvr/' },
     win: desktopWin,
+    prepareBrowserFile,
     fetchImpl: async (url) => {
       assert.equal(url, 'https://192.168.31.10/cgi-bin/luci/filemgr/get_pool_info');
       return new Response(JSON.stringify({ data: { webDAV: { alias_root: '/dav/sata0' } } }), { status: 200 });
@@ -240,7 +273,9 @@ test('dispatchNasDownload verifies desktop get_pool_info before prepareNativeFil
     capabilities: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
     ctx: { basePath: '' },
     win: { location: { pathname: '/', protocol: 'https:' } } as unknown as NasWindowBridgeEnv,
+    prepareBrowserFile,
   });
+  assert.equal(prepareBrowserFile.mock.callCount(), 0);
   assert.equal(blockedRes.ok, false);
   assert.equal(blockedRes.dispatchedVia, 'none');
   assert.equal(blockedRes.fallbackBrowserUrl, null);

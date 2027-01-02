@@ -15,7 +15,10 @@
     "ui": "ui"
   },
   "vendorModules": [
-    "hub/log_utils.py"
+    "hub/log_utils.py",
+    "hub/notification_reporter.py",
+    "hub/security.py",
+    "hub/http_delivery.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-device-manager.service",
@@ -24,6 +27,54 @@
   "nginx": "xiaomi-device-manager.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-device-manager/http.sock",
+    "sessionHeader": "X-DeviceManager-Session",
+    "sessionCookie": "xiaomi_devicemanager_session",
+    "projectionKey": "xmhubdevicemanager",
+    "projectionId": 11101
+  },
+  "lanRouting": {
+    "httpsRequiredPaths": [
+      "/api/ups/pairing"
+    ],
+    "internalSocketBridges": [
+      {
+        "publicPath": "/api/ups-monitor/sample",
+        "upstreamPath": "/internal/ups-monitor/sample",
+        "method": "GET",
+        "keyHeader": "X-UPS-Monitor-Key",
+        "keyFormat": "timestamp-hex64",
+        "errorCode": "UPS_TICKET_INVALID",
+        "allowedOrigins": [
+          "null",
+          "file://"
+        ],
+        "timeoutSeconds": 4,
+        "requireHttps": true
+      }
+    ]
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/plugin/xiaomi-device-manager/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-device-manager.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "requireVendoredSecurity": false
+  },
   "registry": {
     "icon": "/icon/xiaomi-device-manager.icon?v=1.0.4",
     "progress": "100",

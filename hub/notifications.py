@@ -17,7 +17,8 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 from urllib.parse import unquote
 
 from .security import (
@@ -61,9 +62,16 @@ _INTERNAL_MAX_CONTROL_BYTES = 2048
 
 ACTIVE_NOTIFICATION_STATUSES = frozenset({"queued", "running"})
 TERMINAL_NOTIFICATION_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
-VALID_NOTIFICATION_STATUSES = ACTIVE_NOTIFICATION_STATUSES | TERMINAL_NOTIFICATION_STATUSES
+STATELESS_NOTIFICATION_STATUSES = frozenset({"notice"})
+VALID_NOTIFICATION_STATUSES = (
+    ACTIVE_NOTIFICATION_STATUSES
+    | TERMINAL_NOTIFICATION_STATUSES
+    | STATELESS_NOTIFICATION_STATUSES
+)
 VALID_PROGRESS_MODES = frozenset({"determinate", "indeterminate"})
-VALID_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
+ACTIVE_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
+RECOVERY_ACTION_KINDS = frozenset({"hub_open_update_center"})
+VALID_ACTION_KINDS = ACTIVE_ACTION_KINDS | RECOVERY_ACTION_KINDS
 
 _ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
 _OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
@@ -197,29 +205,33 @@ def _parse_notification_fields(
     detail = _require_clean_str(raw.get("detail"), "detail", required=False, max_len=320, default="")
     error = _require_clean_str(raw.get("error"), "error", required=False, max_len=400, default="") or None
 
-    pct_raw = raw.get("percent")
-    pct_val: float | None = None
-    if pct_raw is not None:
-        if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
-            if strict_progress:
-                raise NotificationValidationError("percent 必须为有限数字")
-        else:
-            pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
-
-    raw_mode = raw.get("progressMode")
-    if raw_mode is not None:
-        if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
-            if strict_progress:
-                raise NotificationValidationError("progressMode 无效")
-            progress_mode = "determinate" if pct_val is not None else "indeterminate"
-        else:
-            progress_mode = raw_mode
-    else:
-        progress_mode = "determinate" if pct_val is not None else "indeterminate"
-    if progress_mode == "determinate" and pct_val is None:
+    if status in STATELESS_NOTIFICATION_STATUSES:
         progress_mode = "indeterminate"
-    elif progress_mode == "indeterminate":
         pct_val = None
+    else:
+        pct_raw = raw.get("percent")
+        pct_val = None
+        if pct_raw is not None:
+            if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
+                if strict_progress:
+                    raise NotificationValidationError("percent 必须为有限数字")
+            else:
+                pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
+
+        raw_mode = raw.get("progressMode")
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
+                if strict_progress:
+                    raise NotificationValidationError("progressMode 无效")
+                progress_mode = "determinate" if pct_val is not None else "indeterminate"
+            else:
+                progress_mode = raw_mode
+        else:
+            progress_mode = "determinate" if pct_val is not None else "indeterminate"
+        if progress_mode == "determinate" and pct_val is None:
+            progress_mode = "indeterminate"
+        elif progress_mode == "indeterminate":
+            pct_val = None
 
     action_kind: str | None = None
     action_target: str | None = None
@@ -231,7 +243,9 @@ def _parse_notification_fields(
         at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
         if not _ID_RE.fullmatch(at):
             raise NotificationValidationError("actionTarget 格式无效")
-        if status in ACTIVE_NOTIFICATION_STATUSES:
+        if (ak in ACTIVE_ACTION_KINDS and status in ACTIVE_NOTIFICATION_STATUSES) or (
+            ak in RECOVERY_ACTION_KINDS and status in ("failed", "interrupted")
+        ):
             action_kind = ak
             action_target = at
 
@@ -442,11 +456,11 @@ class NotificationCenter:
 
         if len(self._items) > self._max_retained:
             def _eviction_priority(rec: dict[str, Any]) -> tuple[int, int]:
-                # Drop dismissed terminal first, then completed/failed, then interrupted, active last.
+                # Drop dismissed non-active first, then completed/failed, then interrupted/notice, active last.
                 if rec["status"] not in ACTIVE_NOTIFICATION_STATUSES:
                     if rec["dismissed"]:
                         rank = 0
-                    elif rec["status"] != "interrupted":
+                    elif rec["status"] not in ("interrupted", "notice"):
                         rank = 1
                     else:
                         rank = 2
@@ -492,7 +506,7 @@ class NotificationCenter:
                 else (explicit_created_ms if explicit_created_ms and explicit_created_ms > 0 else now_ms)
             )
             updated_ms = explicit_updated_ms if explicit_updated_ms and explicit_updated_ms > 0 else now_ms
-            if status in ACTIVE_NOTIFICATION_STATUSES:
+            if status in ACTIVE_NOTIFICATION_STATUSES or status in STATELESS_NOTIFICATION_STATUSES:
                 finished_ms: int | None = None
             elif explicit_finished_ms is not None and explicit_finished_ms > 0:
                 finished_ms = explicit_finished_ms
@@ -501,12 +515,21 @@ class NotificationCenter:
             else:
                 finished_ms = updated_ms
 
-            # Anti-resurrection guard: keep dismissed=True against stale terminal updates.
+            # Anti-resurrection guard: keep dismissed=True against stale terminal/notice updates.
             dismissed = bool(
                 existing is not None and existing["dismissed"] and status not in ACTIVE_NOTIFICATION_STATUSES
             )
 
             prev_status = existing["status"] if existing is not None else None
+            content_changed = (
+                existing is not None
+                and status in STATELESS_NOTIFICATION_STATUSES
+                and (
+                    existing.get("title") != base["title"]
+                    or existing.get("detail") != base["detail"]
+                    or existing.get("error") != base["error"]
+                )
+            )
             rec = {
                 **base,
                 "createdAtMs": created_ms,
@@ -517,8 +540,8 @@ class NotificationCenter:
             }
             self._items[nid] = rec
             pruned = self._prune_locked(now_ms=now_ms)
-            # Flash protection: persist only on creation, status transitions, or pruning.
-            if existing is None or prev_status != status or pruned:
+            # Flash protection: persist only on creation, status transitions, stateless content updates, or pruning.
+            if existing is None or prev_status != status or content_changed or pruned:
                 self._persist_locked()
             return build_notification_public_view(rec)
 

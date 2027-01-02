@@ -1,3 +1,5 @@
+import { formatByteSize } from '../../lib/byteFormat';
+
 export interface MiCloudAccountSummary {
   accountId: string;
   maskedUserId: string;
@@ -50,6 +52,9 @@ export interface MiCloudTaskProgress {
   processed?: number;
   totalItems?: number | null;
   percent?: number | null;
+  mode?: string;
+  reused?: number;
+  conflicts?: number;
 }
 
 export type MiCloudTaskType =
@@ -192,6 +197,7 @@ export interface MiCloudTaskSummary {
   lastRunMessage: string;
   blockedCode?: string;
   blockedReason?: string;
+  rebuildPending?: boolean;
   runtimeState: 'idle' | 'queued' | 'running';
   progress: MiCloudTaskProgress | null;
 }
@@ -210,7 +216,10 @@ export interface MiCloudRunRecord {
   failedCount: number;
   bytesTransferred: number;
   message: string;
+  localOnlyReportPath?: string | null;
 }
+
+export type MiCloudRebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
 
 export interface MiCloudFailedItem {
   itemId: string;
@@ -219,6 +228,11 @@ export interface MiCloudFailedItem {
   fileName: string;
   errorCode: string;
   errorMessage: string;
+  isRebuildConflict?: boolean;
+  relPath?: string;
+  allowedDecisions?: MiCloudRebuildDecision[];
+  anchorItemId?: string;
+  dependsOnItemIds?: string[];
   attempts: number;
   updatedAt: number;
 }
@@ -238,14 +252,11 @@ export interface MiCloudStateResponse {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
-    return '—';
-  }
-  if (bytes === 0) return '0 B';
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB'],
+    invalidFallback: '—',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {
@@ -257,6 +268,14 @@ export function formatTimestamp(ts: number | null | undefined): string {
   } catch {
     return '—';
   }
+}
+
+export function formatIsoTimestamp(ts: number | null | undefined): string | null {
+  if (!ts || !Number.isFinite(ts)) return null;
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const iso = d.toISOString();
+  return /^\d{4,}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(iso) ? iso : null;
 }
 
 export function formatCompactTimestamp(ts: number | null | undefined, nowMs: number = Date.now()): string {
@@ -441,6 +460,11 @@ export function triggerLabel(triggerType: string): string {
       return '实时';
     case 'retry':
       return '重试';
+    case 'rebuild':
+    case 'rebuild_sync':
+      return '重建';
+    case 'resolve_conflicts':
+      return '处理冲突';
     case 'verify':
       return '校验';
     case 'repair':
@@ -467,6 +491,73 @@ export function realtimeStatusMeta(
     default:
       return null;
   }
+}
+
+export interface MiCloudFailedRecoveryGuidance {
+  reason: string;
+  action: string;
+}
+
+const FAILED_ITEM_RECOVERY_MAP: Record<string, MiCloudFailedRecoveryGuidance> = {
+  BLOCK_DOWNLOAD_FAILED: {
+    reason: '分块下载未完成',
+    action: '请按上方错误详情排查后重试。',
+  },
+  BLOCK_HTTP_ERROR: {
+    reason: '分块下载返回 HTTP 异常',
+    action: '云端链路波动或临时限流可能导致失败，建议稍后点击“重试全部失败项”。',
+  },
+  BLOCK_SHA1_MISMATCH: {
+    reason: '分块内容校验不一致',
+    action: '传输过程中可能出现数据损坏，建议点击“重试全部失败项”重新下载。',
+  },
+  FILE_SHA1_MISMATCH: {
+    reason: '完整文件校验不一致',
+    action: '下载后的文件与云端摘要不符，建议点击“重试全部失败项”重新拉取。',
+  },
+  NETWORK_ERROR: {
+    reason: '网络连接异常或请求超时',
+    action: '请确认 NAS 网络连通后点击“重试全部失败项”。',
+  },
+  STORAGE_META_FAILED: {
+    reason: '读取云端存储元数据失败',
+    action: '可能是云端接口临时波动或登录态失效，建议稍后重试或刷新账号状态。',
+  },
+  DOWNLOAD_FAILED: {
+    reason: '文件下载失败',
+    action: '建议检查网络与目标磁盘空间后点击“重试全部失败项”。',
+  },
+  TARGET_NAME_CONFLICT: {
+    reason: '目标目录存在同名文件冲突',
+    action: '请检查 NAS 目标目录中的同名文件后，再点击“重试全部失败项”。',
+  },
+  NOTE_NAME_CONFLICT: {
+    reason: '云笔记导出文件名冲突',
+    action: '请检查目标目录中的同名笔记文件，确认无需保留冲突后重试。',
+  },
+  TODO_WRITE_FAILED: {
+    reason: '待办事项写入 NAS 失败',
+    action: '请检查目标目录权限与剩余空间后点击“重试全部失败项”。',
+  },
+  CONTACT_AVATAR_FAILED: {
+    reason: '联系人头像下载或保存失败',
+    action: '联系人主体信息不受影响，可稍后点击“重试全部失败项”补拉头像。',
+  },
+};
+
+const DEFAULT_FAILED_ITEM_RECOVERY: MiCloudFailedRecoveryGuidance = {
+  reason: '本次同步处理未成功',
+  action: '建议先点击“重试全部失败项”；若持续失败，请结合上方错误详情排查网络、账号状态或目标目录权限。',
+};
+
+export function failedItemRecoveryGuidance(errorCode?: string | null): MiCloudFailedRecoveryGuidance {
+  const key = (errorCode || '').trim().toUpperCase();
+  return FAILED_ITEM_RECOVERY_MAP[key] ?? DEFAULT_FAILED_ITEM_RECOVERY;
+}
+
+export function formatFailedItemRecoveryHint(errorCode?: string | null): string {
+  const { reason, action } = failedItemRecoveryGuidance(errorCode);
+  return `建议操作：${reason}，${action}`;
 }
 
 export function runStatusMeta(status: string): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } {
@@ -638,7 +729,57 @@ export function shouldAllowRunMessageExpand(message: string | null | undefined):
   return trimmed.length > 0 && (trimmed.includes('\n') || trimmed.length > 36);
 }
 
-export type MiCloudBatchTaskAction = 'run' | 'verify_quick' | 'verify_deep' | 'delete';
+export type MiCloudBatchTaskAction = 'run' | 'retry_failed' | 'verify_quick' | 'verify_deep' | 'delete';
+
+export interface MiCloudRetryFailedResponse {
+  queued?: boolean;
+  alreadyRunning?: boolean;
+  alreadyQueued?: boolean;
+  rebuildPending?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  mode?: string;
+}
+
+export type MiCloudBatchRetryFailedOutcome =
+  | { outcome: 'queued' }
+  | { outcome: 'skipped_rebuild_pending' }
+  | { outcome: 'skipped_active' }
+  | { outcome: 'failed'; message: string };
+
+export function classifyBatchRetryFailedResponse(
+  resp: MiCloudRetryFailedResponse | null | undefined,
+): MiCloudBatchRetryFailedOutcome {
+  if (resp?.queued === true && resp.mode === 'retry_failed') {
+    return { outcome: 'queued' };
+  }
+  if (resp?.queued === false && (resp.rebuildPending || resp.reason === 'rebuild_pending')) {
+    return { outcome: 'skipped_rebuild_pending' };
+  }
+  if (resp?.queued === false && (resp.alreadyRunning || resp.alreadyQueued)) {
+    return { outcome: 'skipped_active' };
+  }
+  if (resp?.queued === true) {
+    return {
+      outcome: 'failed',
+      message: '后端未按普通失败项重试入队，请刷新任务状态后检查是否已转为待重建',
+    };
+  }
+  return {
+    outcome: 'failed',
+    message: '未能加入失败项重试队列',
+  };
+}
+
+export function resolveBatchTaskStatusMeta(
+  task: Pick<MiCloudTaskSummary, 'runtimeState' | 'lastRunStatus' | 'failedCount'>,
+): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } {
+  const idle = task.runtimeState === 'idle';
+  if (idle && task.lastRunStatus === 'succeeded' && task.failedCount > 0) {
+    return { label: '上次运行成功', tone: 'warning' };
+  }
+  return runStatusMeta(idle ? task.lastRunStatus : task.runtimeState);
+}
 
 export function toggleTaskSelection(selectedIds: readonly string[], taskId: string): string[] {
   if (selectedIds.includes(taskId)) {
@@ -665,9 +806,21 @@ export function pruneTaskSelection(
 
 export function formatBatchTaskActionToast(
   action: MiCloudBatchTaskAction,
-  summary: { succeeded: number; skippedActive: number; failed: number },
+  summary: {
+    succeeded: number;
+    skippedActive: number;
+    failed: number;
+    skippedNoFailed?: number;
+    skippedRebuildPending?: number;
+  },
 ): string {
-  const { succeeded, skippedActive, failed } = summary;
+  const {
+    succeeded,
+    skippedActive,
+    failed,
+    skippedNoFailed = 0,
+    skippedRebuildPending = 0,
+  } = summary;
   if (action === 'delete') {
     if (succeeded > 0 && failed === 0) {
       return `已删除 ${succeeded} 个备份任务（NAS 已备份文件保持不变）`;
@@ -678,11 +831,13 @@ export function formatBatchTaskActionToast(
     return `删除失败（${failed} 个任务未能删除）`;
   }
   const label =
-    action === 'verify_deep'
-      ? '深度校验队列'
-      : action === 'verify_quick'
-        ? '快速校验队列'
-        : '备份队列';
+    action === 'retry_failed'
+      ? '失败项重试队列'
+      : action === 'verify_deep'
+        ? '深度校验队列'
+        : action === 'verify_quick'
+          ? '快速校验队列'
+          : '备份队列';
   const parts: string[] = [];
   if (succeeded > 0) {
     parts.push(`已将 ${succeeded} 个任务加入${label}`);
@@ -690,18 +845,25 @@ export function formatBatchTaskActionToast(
   if (skippedActive > 0) {
     parts.push(`${skippedActive} 个已在运行或排队中`);
   }
+  if (skippedNoFailed > 0) {
+    parts.push(`${skippedNoFailed} 个无失败项已跳过`);
+  }
+  if (skippedRebuildPending > 0) {
+    parts.push(`${skippedRebuildPending} 个待完成重建已跳过`);
+  }
   if (failed > 0) {
     parts.push(`${failed} 个失败`);
   }
   return parts.length > 0 ? parts.join('，') : '未执行任何任务操作';
 }
 
-export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both';
+export type MiCloudBatchToolbarMode = 'full' | 'collapse-left' | 'collapse-both' | 'stack-compact';
 
 export interface MiCloudBatchToolbarMetrics {
   fullLeftWidth: number;
   compactLeftWidth: number;
   fullRightWidth: number;
+  compactRightWidth?: number;
   minGap: number;
 }
 
@@ -718,5 +880,136 @@ export function resolveBatchToolbarMode(
   if (availableWidth >= metrics.compactLeftWidth + metrics.fullRightWidth + metrics.minGap) {
     return 'collapse-left';
   }
+  if (
+    typeof metrics.compactRightWidth === 'number' &&
+    Number.isFinite(metrics.compactRightWidth) &&
+    availableWidth < metrics.compactLeftWidth + metrics.compactRightWidth + metrics.minGap
+  ) {
+    return 'stack-compact';
+  }
   return 'collapse-both';
+}
+
+export type MiCloudTaskPrimaryCtaMode = 'create_task' | 'add_account_first';
+
+export interface MiCloudToolbarState {
+  showTabCounts: boolean;
+  canManageTasks: boolean;
+  canCreateTask: boolean;
+  canAddAccount: boolean;
+  taskPrimaryCtaMode: MiCloudTaskPrimaryCtaMode;
+  taskPrimaryCtaLabel: '新建备份任务' | '先添加小米账号';
+}
+
+export function deriveMiCloudToolbarState(
+  state: Pick<MiCloudStateResponse, 'accounts' | 'tasks' | 'recentRuns'> | null,
+): MiCloudToolbarState {
+  if (!state) {
+    return {
+      showTabCounts: false,
+      canManageTasks: false,
+      canCreateTask: false,
+      canAddAccount: false,
+      taskPrimaryCtaMode: 'create_task',
+      taskPrimaryCtaLabel: '新建备份任务',
+    };
+  }
+
+  const needsAccountFirst = state.accounts.length === 0;
+  return {
+    showTabCounts: true,
+    canManageTasks: state.tasks.length > 0,
+    canCreateTask: true,
+    canAddAccount: true,
+    taskPrimaryCtaMode: needsAccountFirst ? 'add_account_first' : 'create_task',
+    taskPrimaryCtaLabel: needsAccountFirst ? '先添加小米账号' : '新建备份任务',
+  };
+}
+
+export type MiCloudReadErrorScope = 'state' | 'tasks' | 'accounts';
+
+export interface MiCloudReadErrorState {
+  state: string;
+  tasks: string;
+  accounts: string;
+  lastScope: MiCloudReadErrorScope | null;
+}
+
+export interface MiCloudActiveReadError {
+  scope: MiCloudReadErrorScope;
+  message: string;
+}
+
+export function createEmptyMiCloudReadErrors(): MiCloudReadErrorState {
+  return {
+    state: '',
+    tasks: '',
+    accounts: '',
+    lastScope: null,
+  };
+}
+
+export function applyMiCloudReadFailure(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+  message: string,
+): MiCloudReadErrorState {
+  const normalized = message.trim() || '无法读取小米云备份状态';
+  return {
+    ...prev,
+    [scope]: normalized,
+    lastScope: scope,
+  };
+}
+
+export function applyMiCloudReadSuccess(
+  prev: MiCloudReadErrorState,
+  scope: MiCloudReadErrorScope,
+): MiCloudReadErrorState {
+  if (scope === 'state') {
+    return createEmptyMiCloudReadErrors();
+  }
+  const next: MiCloudReadErrorState = {
+    ...prev,
+    [scope]: '',
+  };
+  if (next.lastScope === scope) {
+    next.lastScope = next.state
+      ? 'state'
+      : next.tasks
+        ? 'tasks'
+        : next.accounts
+          ? 'accounts'
+          : null;
+  }
+  return next;
+}
+
+export function getActiveMiCloudReadError(
+  errors: MiCloudReadErrorState,
+): MiCloudActiveReadError | null {
+  if (errors.lastScope) {
+    const lastMsg = errors[errors.lastScope].trim();
+    if (lastMsg.length > 0) {
+      return { scope: errors.lastScope, message: lastMsg };
+    }
+  }
+  for (const scope of ['state', 'tasks', 'accounts'] as const) {
+    const msg = errors[scope].trim();
+    if (msg.length > 0) {
+      return { scope, message: msg };
+    }
+  }
+  return null;
+}
+
+export function resolveMiCloudRetryScope(
+  activeError: MiCloudActiveReadError | null,
+  currentTab: 'tasks' | 'accounts' | 'runs',
+  hasState: boolean,
+): MiCloudReadErrorScope {
+  if (!hasState || !activeError) return 'state';
+  if (activeError.scope === 'state') return 'state';
+  if (activeError.scope === currentTab) return activeError.scope;
+  return 'state';
 }

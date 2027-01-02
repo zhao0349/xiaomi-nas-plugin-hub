@@ -6,7 +6,7 @@
   justify-self: start;
   padding: 0 4px 0 9px;
   min-height: 40px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   border-radius: 10px;
   background: var(--surface-recessed);
   color: var(--text-primary);
@@ -14,9 +14,9 @@
 .hg-time-field:focus-within { border-color: var(--accent-primary); }
 .hg-time-field[data-disabled] { opacity: .55; }
 .hg-time-field input {
-  box-sizing: content-box;
-  width: 2ch;
-  min-width: 0;
+  box-sizing: border-box;
+  width: max(24px, calc(2ch + 8px));
+  min-width: 24px;
   height: 32px;
   padding: 0 2px;
   margin: 0;
@@ -28,9 +28,12 @@
   color: inherit;
   background: transparent;
 }
-.hg-time-field input:focus { outline: 0; }
+.hg-time-field input:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
 .hg-time-field input[aria-invalid="true"] { color: var(--status-danger-text); text-decoration: underline; }
-.hg-time-field input::selection { background: var(--accent-primary); color: white; }
+.hg-time-field input::selection { background: var(--btn-primary-bg-color); color: white; }
 .hg-time-colon { color: var(--text-secondary); }
 .hg-time-trigger {
   display: grid;
@@ -45,7 +48,10 @@
   color: var(--text-secondary);
   cursor: pointer;
 }
-.hg-time-trigger:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
+.hg-time-trigger:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
 .hg-time-mobile-trigger {
   gap: 8px;
   min-height: 40px;
@@ -57,9 +63,7 @@
 }
 .hg-time-mobile-trigger:hover:not(:disabled) { border-color: var(--accent-primary); }
 .hg-time-mobile-trigger:focus-visible {
-  outline: none;
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 .hg-time-mobile-trigger:disabled { opacity: .55; cursor: not-allowed; }
 .hg-time-mobile-value { font-weight: 600; letter-spacing: 0.02em; }

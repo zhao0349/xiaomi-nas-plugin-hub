@@ -21,7 +21,7 @@ from xmp import render_xmp_sidecar
 from auth import MiCloudError
 
 
-def _gallery_items(client, task, cancel, cursors):
+def _gallery_items(client, task, cancel, cursors, progress=None):
     albums = list_albums(client, strict_complete=True, cancel_event=cancel)
     names = {(a["albumId"], a["isShared"]): a["name"] for a in albums["albums"]}
     if albums["privateAlbum"]["present"]:
@@ -32,6 +32,7 @@ def _gallery_items(client, task, cancel, cursors):
     selected = [(aid, False) for aid in sorted(personal)]
     selected += [(aid, True) for aid in sorted(set(task.get("selectedSharedAlbumIds") or ()))]
     seen = {}
+    pages, count = 0, 0
     for aid, shared in selected:
         if (aid, shared) not in names:
             raise RebuildError("所选相册已不在当前云端列表，请重新选择", code="REBUILD_CHANGED")
@@ -43,6 +44,10 @@ def _gallery_items(client, task, cancel, cursors):
         # In particular, a later page can delete an item on an earlier page.
         active = {}
         for rows in batches:
+            pages += 1
+            count += len(rows)
+            if progress:
+                progress(phase="scanning", scannedPages=pages, processed=count, totalItems=None, percent=None)
             for item in rows:
                 iid = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
                 if not shared and item.get("status") not in (None, "custom"):
@@ -62,9 +67,11 @@ def _gallery_items(client, task, cancel, cursors):
             yield iid, item, aid, shared, names[aid, shared]
 
 
-def _recordings(client, task, cancel):
+def _recordings(client, task, cancel, progress=None):
     selected = set(task.get("selectedCategories") or VALID_RECORDER_CATEGORIES)
-    items, truncated = list_recordings_ex(client, cancel_event=cancel, strict_complete=True)
+    items, truncated = list_recordings_ex(client, cancel_event=cancel, strict_complete=True,
+                                         on_page=(lambda pages, count: progress(phase="scanning", scannedPages=pages,
+                                                   processed=count, totalItems=None, percent=None)) if progress else None)
     if truncated:
         raise RebuildError("录音列表超过分页上限，未执行重建", code="REBUILD_INCOMPLETE")
     for item in items:
@@ -73,7 +80,7 @@ def _recordings(client, task, cancel):
 
 
 class _MediaSource:
-    def __init__(self, service, task, evidence, cancel):
+    def __init__(self, service, task, evidence, cancel, progress=None):
         self.service = service
         self.task = task
         self.recorder = task["taskType"] == "recorder"
@@ -83,8 +90,8 @@ class _MediaSource:
         self.side_suffix = (".json" if self.recorder and task.get("metadataSidecar") else
                             ".xmp" if not self.recorder and task.get("xmpSidecar") else "")
         cursors = {}
-        listing = (_recordings(self.client, task, cancel) if self.recorder else
-                   _gallery_items(self.client, task, cancel, cursors))
+        listing = (_recordings(self.client, task, cancel, progress) if self.recorder else
+                   _gallery_items(self.client, task, cancel, cursors, progress))
         rows = []
         old = {r["itemId"]: r for r in evidence}
         for iid, item, album, shared, album_name in listing:
@@ -167,6 +174,10 @@ class _MediaSource:
             return render_recorder_sidecar(item)
         return render_xmp_sidecar(item, album_name=self.album_names[metadata["albumId"], metadata["isShared"]])
 
+    def failure_payload(self, entry, metadata):
+        item = self.items.get(entry.item_id)
+        return dict(item) if item is not None else None
+
     def fetch(self, entry, *, metadata, cancel):
         if entry.item_id not in self.items:
             return self._sidecar(metadata["anchor"], metadata)
@@ -205,8 +216,8 @@ class _MediaSource:
         apply_media_timestamp(path, metadata["dateTakenMs"])
 
 
-def build_source(service, task, *, drive_segments, evidence, cancel):
-    return _MediaSource(service, task, evidence, cancel)
+def build_source(service, task, *, drive_segments, evidence, cancel, progress=None):
+    return _MediaSource(service, task, evidence, cancel, progress)
 
 def repair_sidecar_payload(client, task, primary, expected, recorder_items, album_names, cache, requested_ids, cancel):
     """Repair only the recorded sidecar bytes for the confirmed cloud version."""

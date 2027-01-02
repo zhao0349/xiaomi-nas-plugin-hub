@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { useToast } from '../../components/NotificationCenterProvider';
+import { SrOnly } from '../../components/SrOnly';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -13,7 +14,7 @@ import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 import { NVR_PLAYBACK_RATES } from './NvrPlayerControls';
 import { captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
-import { deviceDate, formatDeviceClockTime } from './nvrTimelineWindow';
+import { deviceDate, formatDeviceClockTime, isValidClockTime } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
 
 export interface NvrPlaybackViewProps {
@@ -36,7 +37,7 @@ const DAY = 86_400_000;
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY).toISOString().slice(0, 10);
 }
-function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
+function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
   NvrPlaybackViewProps & { cameraId: string }) {
   const [bounds, setBounds] = useState<Bounds | null>(null);
   const [days, setDays] = useState<string[]>([]);
@@ -117,12 +118,22 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
     return () => { request.abort(); window.clearTimeout(timer); };
   }, [cameraId, runtimeCtx, deviceTimeZone, revision]);
 
-  const loadCoverage = useCallback(async (fromMs: number, toMs: number, signal: AbortSignal): Promise<NvrTimelineGap[]> => {
-    if (!runtimeCtx) return [];
+  const loadCoverage = useCallback(async (fromMs: number, toMs: number, signal: AbortSignal): Promise<{
+    coverage: NvrTimelineGap[];
+    motionEvents: NvrTimelineGap[];
+  }> => {
+    if (!runtimeCtx) return { coverage: [], motionEvents: [] };
     const q = new URLSearchParams({ cameraId, from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() });
-    const r = await workbenchApiGet<{ coverage: NvrTimelineGap[] }>(runtimeCtx, `/api/recordings/coverage?${q}`, { signal });
+    const r = await workbenchApiGet<{ coverage: NvrTimelineGap[]; motionEvents?: NvrTimelineGap[] }>(
+      runtimeCtx,
+      `/api/recordings/coverage?${q}`,
+      { signal },
+    );
     if (!r.ok || !r.data) throw new Error(r.error || '无法载入时间轴');
-    return r.data.coverage;
+    return {
+      coverage: r.data.coverage ?? [],
+      motionEvents: r.data.motionEvents ?? [],
+    };
   }, [cameraId, runtimeCtx]);
 
   const latestLookup = useRef<AbortController | null>(null);
@@ -212,10 +223,16 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
             canPlay,
             onTogglePlay: toggle,
             playTestId: 'nvr-playback-play-toggle-btn',
-            leftSlot: (
-              <time className="nvr-player-time hg-tabular-nums" aria-label="当前回看时间">
+            leftSlot: isValidClockTime(playbackClock) ? (
+              <time className="nvr-player-time hg-tabular-nums" dateTime={playbackClock}>
+                <SrOnly>当前回看时间 </SrOnly>
                 {playbackClock}
               </time>
+            ) : (
+              <span className="nvr-player-time hg-tabular-nums">
+                <SrOnly>当前回看时间 </SrOnly>
+                {playbackClock}
+              </span>
             ),
             snapshot: {
               busy: snapshotBusy,
@@ -244,6 +261,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
         >
           <NvrPlaybackVideo
             clip={queue.activeClip}
+            cameraName={cameras.find((c) => c.id === cameraId)?.name}
             playing={queue.playing}
             rate={queue.rate}
             muted={queue.muted}
@@ -283,6 +301,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
       {bounds && <NvrTimelineBar timeMs={queue.timeMs} selectedDate={selectedDate} deviceToday={today}
         deviceTimeZone={zone} deviceUtcOffsetMinutes={offset} recordedDays={days} bounds={bounds}
         cacheKey={`${cameraId}/${revision}`} loadCoverage={loadCoverage}
+        isMotionCamera={cameras.find((c) => c.id === cameraId)?.recordingMode === 'motion'}
         onLatest={() => void seekLatest()} onSeek={ms => seek(ms)} onSelectDate={date => seek(recordingDayStartMs(date, zone, offset), recordingDayStartMs(shiftDate(date, 1), zone, offset))} />}
     </div>
   );

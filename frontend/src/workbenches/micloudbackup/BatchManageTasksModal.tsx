@@ -4,17 +4,19 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { mcbPost } from './client';
 import {
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   invertTaskSelection,
   pruneTaskSelection,
+  resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
-  runStatusMeta,
   taskTypeLabel,
   toggleTaskSelection,
   type MiCloudAccountSummary,
   type MiCloudBatchTaskAction,
   type MiCloudBatchToolbarMetrics,
   type MiCloudBatchToolbarMode,
+  type MiCloudRetryFailedResponse,
   type MiCloudTaskSummary,
 } from './types';
 
@@ -142,11 +144,49 @@ export function BatchManageTasksModal({
   const activeRunRef = useRef<symbol | null>(null);
   const metricsRef = useRef<MiCloudBatchToolbarMetrics | null>(null);
   const [toolbarMode, setToolbarMode] = useState<MiCloudBatchToolbarMode>('full');
+  const selectAllBtnRef = useRef<HTMLButtonElement | null>(null);
+  const clearAllBtnRef = useRef<HTMLButtonElement | null>(null);
+  const runBtnRef = useRef<HTMLButtonElement | null>(null);
+  const verifyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const verifyCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const errorDismissBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusRef = useRef<
+    | null
+    | 'select-all'
+    | 'clear-all'
+    | 'run'
+    | 'verify-btn'
+    | 'delete-btn'
+    | 'verify-panel'
+    | 'delete-panel'
+    | 'error-dismiss'
+    | 'dialog'
+  >(null);
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const requestFocus = (
+    target:
+      | 'select-all'
+      | 'clear-all'
+      | 'run'
+      | 'verify-btn'
+      | 'delete-btn'
+      | 'verify-panel'
+      | 'delete-panel'
+      | 'error-dismiss'
+      | 'dialog',
+  ) => {
+    pendingFocusRef.current = target;
+    setFocusSeq((s) => s + 1);
+  };
 
   useLayoutEffect(() => () => { activeRunRef.current = null; }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
+      pendingFocusRef.current = null;
       setRawSelectedIds([]);
       setPendingPanel(null);
       setBusy(false);
@@ -164,7 +204,8 @@ export function BatchManageTasksModal({
 
     const syncClasses = (mode: MiCloudBatchToolbarMode) => {
       toolbarEl.classList.toggle('is-left-compact', mode !== 'full');
-      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both');
+      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both' || mode === 'stack-compact');
+      toolbarEl.classList.toggle('is-stacked', mode === 'stack-compact');
     };
 
     const measureAndApply = () => {
@@ -173,17 +214,19 @@ export function BatchManageTasksModal({
       const rightEl = rightGroupRef.current;
       if (!leftEl || !rightEl) return;
 
-      toolbarEl.classList.remove('is-left-compact', 'is-right-compact');
+      toolbarEl.classList.remove('is-left-compact', 'is-right-compact', 'is-stacked');
       const fullLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
       const fullRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
-      toolbarEl.classList.add('is-left-compact');
+      toolbarEl.classList.add('is-left-compact', 'is-right-compact');
       const compactLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
+      const compactRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
       const metrics: MiCloudBatchToolbarMetrics = {
         fullLeftWidth,
         compactLeftWidth,
         fullRightWidth,
+        compactRightWidth,
         minGap: currentGap(),
       };
       metricsRef.current = metrics;
@@ -220,11 +263,7 @@ export function BatchManageTasksModal({
         : [];
     const handleMqChange = () => measureAndApply();
     for (const mq of mediaQueries) {
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', handleMqChange);
-      } else if (typeof mq.addListener === 'function') {
-        mq.addListener(handleMqChange);
-      }
+      mq.addEventListener('change', handleMqChange);
     }
 
     if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -242,16 +281,16 @@ export function BatchManageTasksModal({
         window.removeEventListener('resize', applyFromCache);
       }
       for (const mq of mediaQueries) {
-        if (typeof mq.removeEventListener === 'function') {
-          mq.removeEventListener('change', handleMqChange);
-        } else if (typeof mq.removeListener === 'function') {
-          mq.removeListener(handleMqChange);
-        }
+        mq.removeEventListener('change', handleMqChange);
       }
     };
   }, [isOpen, toolbarEl]);
 
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks]);
+  const failedTaskIds = useMemo(
+    () => tasks.filter((t) => t.failedCount > 0).map((t) => t.id),
+    [tasks],
+  );
   const selectedIds = useMemo(
     () => pruneTaskSelection(taskIds, rawSelectedIds),
     [taskIds, rawSelectedIds],
@@ -266,6 +305,89 @@ export function BatchManageTasksModal({
 
   const allSelected = tasks.length > 0 && selectedIds.length === tasks.length;
   const hasSelection = selectedIds.length > 0;
+  const hasFailedTasks = failedTaskIds.length > 0;
+  const hasSelectedFailed = useMemo(
+    () => tasks.some((t) => selectedSet.has(t.id) && t.failedCount > 0),
+    [tasks, selectedSet],
+  );
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      pendingFocusRef.current = null;
+      return;
+    }
+    const target = pendingFocusRef.current;
+    if (!target) {
+      return;
+    }
+    if (busy && target !== 'dialog') {
+      return;
+    }
+    const dialogEl = toolbarEl?.closest<HTMLElement>('[role="dialog"]') ?? null;
+    const isUsable = (el: HTMLButtonElement | null): el is HTMLButtonElement =>
+      Boolean(el && el.isConnected && !el.disabled);
+
+    let focusTarget: HTMLElement | null = null;
+    switch (target) {
+      case 'select-all':
+        focusTarget = isUsable(selectAllBtnRef.current)
+          ? selectAllBtnRef.current
+          : isUsable(clearAllBtnRef.current)
+            ? clearAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'clear-all':
+        focusTarget = isUsable(clearAllBtnRef.current)
+          ? clearAllBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'run':
+        focusTarget = isUsable(runBtnRef.current)
+          ? runBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'verify-btn':
+        focusTarget = isUsable(verifyBtnRef.current)
+          ? verifyBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'delete-btn':
+        focusTarget = isUsable(deleteBtnRef.current)
+          ? deleteBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'verify-panel':
+        focusTarget = isUsable(verifyCancelBtnRef.current) ? verifyCancelBtnRef.current : null;
+        break;
+      case 'delete-panel':
+        focusTarget = isUsable(deleteCancelBtnRef.current) ? deleteCancelBtnRef.current : null;
+        break;
+      case 'error-dismiss':
+        focusTarget = isUsable(errorDismissBtnRef.current) ? errorDismissBtnRef.current : null;
+        break;
+      case 'dialog':
+        focusTarget = dialogEl;
+        break;
+    }
+
+    if (!focusTarget) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    const root = focusTarget.getRootNode?.() as Document | ShadowRoot | undefined;
+    const activeEl = (root && 'activeElement' in root ? root.activeElement : null) ?? document.activeElement;
+    if (activeEl !== focusTarget) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, [isOpen, focusSeq, busy, pendingPanel, batchErrors.length, hasSelection, allSelected, tasks.length, toolbarEl]);
 
   const handleToggleOne = (taskId: string) => {
     if (busy) return;
@@ -284,9 +406,12 @@ export function BatchManageTasksModal({
     setBusy(true);
     setPendingPanel(null);
     setBatchErrors([]);
+    requestFocus('dialog');
 
     let succeeded = 0;
     let skippedActive = 0;
+    let skippedNoFailed = 0;
+    let skippedRebuildPending = 0;
     const failures: BatchErrorEntry[] = [];
 
     for (let i = 0; i < targets.length; i += 1) {
@@ -296,6 +421,16 @@ export function BatchManageTasksModal({
       const task = targets[i];
       setProgressText(`正在处理 ${i + 1} / ${targets.length}：${task.name}`);
       try {
+        if (action === 'retry_failed') {
+          if (task.failedCount <= 0) {
+            skippedNoFailed += 1;
+            continue;
+          }
+          if (task.rebuildPending) {
+            skippedRebuildPending += 1;
+            continue;
+          }
+        }
         if (task.blockedCode === 'REBUILD_REVIEW_REQUIRED' && action !== 'delete') {
           throw new Error('旧版重建记录不能直接用于备份或校验');
         }
@@ -312,6 +447,25 @@ export function BatchManageTasksModal({
             skippedActive += 1;
           } else {
             succeeded += 1;
+          }
+        } else if (action === 'retry_failed') {
+          const resp = await mcbPost<MiCloudRetryFailedResponse>('tasks/retry-failed', {
+            taskId: task.id,
+            retryFailedOnly: true,
+          });
+          const outcome = classifyBatchRetryFailedResponse(resp);
+          if (outcome.outcome === 'queued') {
+            succeeded += 1;
+          } else if (outcome.outcome === 'skipped_rebuild_pending') {
+            skippedRebuildPending += 1;
+          } else if (outcome.outcome === 'skipped_active') {
+            skippedActive += 1;
+          } else {
+            failures.push({
+              taskId: task.id,
+              taskName: task.name,
+              message: outcome.message,
+            });
           }
         } else {
           const mode = action === 'verify_deep' ? 'deep' : 'quick';
@@ -353,16 +507,21 @@ export function BatchManageTasksModal({
         succeeded,
         skippedActive,
         failed: failures.length,
+        skippedNoFailed,
+        skippedRebuildPending,
       }),
     );
 
     if (failures.length > 0) {
       setBatchErrors(failures);
       setRawSelectedIds(failures.map((f) => f.taskId));
+      requestFocus('error-dismiss');
     } else {
       setRawSelectedIds([]);
       if (action === 'delete' && remaining?.length === 0) {
         onClose();
+      } else {
+        requestFocus('select-all');
       }
     }
   };
@@ -381,31 +540,39 @@ export function BatchManageTasksModal({
       <div className="mcb-batch-shell">
         <div
           ref={setToolbarEl}
-          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' ? ' is-right-compact' : ''}`}
+          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' || toolbarMode === 'stack-compact' ? ' is-right-compact' : ''}${toolbarMode === 'stack-compact' ? ' is-stacked' : ''}`}
           data-toolbar-mode={toolbarMode}
           role="toolbar"
           aria-label="批量选择与操作"
         >
           <div ref={leftGroupRef} className="mcb-batch-select-group">
             <button
+              ref={selectAllBtnRef}
               type="button"
               className="hg-btn mcb-batch-btn"
               disabled={busy || tasks.length === 0 || allSelected}
               aria-label="全选"
               title="全选"
-              onClick={() => setRawSelectedIds(taskIds)}
+              onClick={() => {
+                setRawSelectedIds(taskIds);
+                requestFocus('clear-all');
+              }}
               data-testid="mcb-batch-select-all"
             >
               <SelectAllIcon />
               <span className="mcb-batch-btn-label">全选</span>
             </button>
             <button
+              ref={clearAllBtnRef}
               type="button"
               className="hg-btn mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="取消全选"
               title="取消全选"
-              onClick={() => setRawSelectedIds([])}
+              onClick={() => {
+                setRawSelectedIds([]);
+                requestFocus('select-all');
+              }}
               data-testid="mcb-batch-clear-all"
             >
               <DeselectAllIcon />
@@ -423,10 +590,23 @@ export function BatchManageTasksModal({
               <InvertSelectIcon />
               <span className="mcb-batch-btn-label">反选</span>
             </button>
+            <button
+              type="button"
+              className="hg-btn mcb-batch-btn"
+              disabled={busy || !hasFailedTasks}
+              aria-label="选失败"
+              title="选失败"
+              onClick={() => setRawSelectedIds(failedTaskIds)}
+              data-testid="mcb-batch-select-failed"
+            >
+              <HyperGlassIcon name="alert-triangle" size={15} className="mcb-batch-btn-icon" />
+              <span className="mcb-batch-btn-label">选失败</span>
+            </button>
           </div>
 
           <div ref={rightGroupRef} className="mcb-batch-action-group">
             <button
+              ref={runBtnRef}
               type="button"
               className="hg-btn hg-btn-primary mcb-batch-btn"
               disabled={busy || !hasSelection}
@@ -441,24 +621,50 @@ export function BatchManageTasksModal({
             <button
               type="button"
               className="hg-btn mcb-batch-btn"
+              disabled={busy || !hasSelectedFailed}
+              aria-label="重试失败项"
+              title="重试失败项"
+              onClick={() => void executeBatchAction('retry_failed')}
+              data-testid="mcb-batch-retry-failed"
+            >
+              <HyperGlassIcon name="refresh" size={15} className="mcb-batch-btn-icon" />
+              <span className="mcb-batch-btn-label">重试失败项</span>
+            </button>
+            <button
+              ref={verifyBtnRef}
+              type="button"
+              className="hg-btn mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="校验"
               title="校验"
               aria-expanded={pendingPanel === 'verify'}
-              onClick={() => setPendingPanel((prev) => (prev === 'verify' ? null : 'verify'))}
+              onClick={() => {
+                const next = pendingPanel === 'verify' ? null : 'verify';
+                setPendingPanel(next);
+                if (next === 'verify') {
+                  requestFocus('verify-panel');
+                }
+              }}
               data-testid="mcb-batch-verify"
             >
               <HyperGlassIcon name="shield-check" size={15} className="mcb-batch-btn-icon" />
               <span className="mcb-batch-btn-label">校验</span>
             </button>
             <button
+              ref={deleteBtnRef}
               type="button"
               className="hg-btn hg-btn-danger-subtle mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="删除"
               title="删除"
               aria-expanded={pendingPanel === 'delete'}
-              onClick={() => setPendingPanel((prev) => (prev === 'delete' ? null : 'delete'))}
+              onClick={() => {
+                const next = pendingPanel === 'delete' ? null : 'delete';
+                setPendingPanel(next);
+                if (next === 'delete') {
+                  requestFocus('delete-panel');
+                }
+              }}
               data-testid="mcb-batch-delete"
             >
               <HyperGlassIcon name="trash-uninstall" size={15} className="mcb-batch-btn-icon" />
@@ -474,10 +680,14 @@ export function BatchManageTasksModal({
             </p>
             <div className="mcb-batch-inline-panel-actions">
               <button
+                ref={verifyCancelBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
                 disabled={busy}
-                onClick={() => setPendingPanel(null)}
+                onClick={() => {
+                  setPendingPanel(null);
+                  requestFocus('verify-btn');
+                }}
               >
                 取消
               </button>
@@ -510,10 +720,14 @@ export function BatchManageTasksModal({
             </p>
             <div className="mcb-batch-inline-panel-actions">
               <button
+                ref={deleteCancelBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
                 disabled={busy}
-                onClick={() => setPendingPanel(null)}
+                onClick={() => {
+                  setPendingPanel(null);
+                  requestFocus('delete-btn');
+                }}
               >
                 取消
               </button>
@@ -541,9 +755,13 @@ export function BatchManageTasksModal({
             <div className="mcb-batch-error-header">
               <strong>部分任务操作失败（已保留勾选方便重试）</strong>
               <button
+                ref={errorDismissBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
-                onClick={() => setBatchErrors([])}
+                onClick={() => {
+                  setBatchErrors([]);
+                  requestFocus(hasSelection ? 'run' : 'select-all');
+                }}
               >
                 知道了
               </button>
@@ -564,9 +782,7 @@ export function BatchManageTasksModal({
           <div className="mcb-batch-list" role="list" aria-label="备份任务选择列表">
             {tasks.map((task) => {
               const checked = selectedSet.has(task.id);
-              const stMeta = runStatusMeta(
-                task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-              );
+              const stMeta = resolveBatchTaskStatusMeta(task);
               const verifySum = task.lastVerifySummary;
               const verifyAnomaly = verifySum
                 ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount

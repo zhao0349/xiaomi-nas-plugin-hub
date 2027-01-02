@@ -1,3 +1,5 @@
+import { formatByteSize } from './byteFormat';
+
 export type PollingChannel = 'live' | 'details';
 
 export interface PollingChannelState {
@@ -175,21 +177,16 @@ export function clampPercent(value: number | null | undefined): number {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) {
-    return '不可用';
-  }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  let val = Math.max(0, Number(bytes));
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB', 'TB', 'PB'],
+    invalidFallback: '不可用',
+    negativeHandling: 'clamp',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatRateBps(bps: number | null | undefined): string {
-  if (bps === null || bps === undefined || Number.isNaN(Number(bps))) {
+  if (typeof bps !== 'number' || !Number.isFinite(bps)) {
     return '不可用';
   }
   return `${formatBytes(bps)}/s`;
@@ -867,6 +864,81 @@ export interface HistoryPoint {
   diskIoBps: number | null;
 }
 
+function isSameHistoryPoint(a: HistoryPoint, b: HistoryPoint): boolean {
+  return (
+    a.at === b.at &&
+    a.cpuPercent === b.cpuPercent &&
+    a.memoryPercent === b.memoryPercent &&
+    a.storagePercent === b.storagePercent &&
+    (a.storageUsedBytes ?? null) === (b.storageUsedBytes ?? null) &&
+    a.maxTempCelsius === b.maxTempCelsius &&
+    (a.maxFanRpm ?? null) === (b.maxFanRpm ?? null) &&
+    a.networkBps === b.networkBps &&
+    a.diskIoBps === b.diskIoBps
+  );
+}
+
+function areHistoryPointsEqual(
+  a: ReadonlyArray<HistoryPoint>,
+  b: ReadonlyArray<HistoryPoint>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  if (a.length === 0) {
+    return true;
+  }
+  if (!isSameHistoryPoint(a[a.length - 1], b[b.length - 1])) {
+    return false;
+  }
+  for (let i = 0; i < a.length - 1; i += 1) {
+    if (!isSameHistoryPoint(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Merges incoming `/api/details` history points into the client buffer while:
+ * - Preserving the exact `prevPoints` array reference when zero new points arrive
+ *   or when a full fallback snapshot matches the existing buffer.
+ * - Appending server-verified contiguous incremental points in exact server order
+ *   and trimming to `maxPoints`.
+ */
+export function mergeHistoryPoints(
+  prevPoints: HistoryPoint[],
+  incomingPoints: ReadonlyArray<HistoryPoint> | null | undefined,
+  options?: { incremental?: boolean; maxPoints?: number },
+): HistoryPoint[] {
+  const incoming = Array.isArray(incomingPoints) ? incomingPoints : [];
+  const rawLimit = options?.maxPoints;
+  const limit =
+    rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 0
+      ? Math.floor(rawLimit)
+      : 1440;
+
+  if (options?.incremental === true) {
+    if (limit === 0) {
+      return prevPoints.length === 0 ? prevPoints : [];
+    }
+    if (incoming.length === 0) {
+      return prevPoints.length <= limit ? prevPoints : prevPoints.slice(-limit);
+    }
+    const combined = [...prevPoints, ...incoming];
+    return combined.length > limit ? combined.slice(-limit) : combined;
+  }
+
+  const next = limit === 0 ? [] : incoming.length > limit ? incoming.slice(-limit) : incoming;
+  if (areHistoryPointsEqual(prevPoints, next)) {
+    return prevPoints;
+  }
+  return Array.isArray(next) ? [...next] : [];
+}
+
 export interface HistoryMetricMeta {
   key: HistoryMetricKey;
   label: string;
@@ -1198,43 +1270,6 @@ export function deriveChartGeometry(
 }
 
 /**
- * Reconciles the user's pinned or hovered sample timestamp across polling updates.
- * Ensures that 2s/15s background polling does not reset or jump the user's active
- * inspection point on the 24h InteractiveChart.
- */
-export function reconcileSelectedPoint(
-  plottedPoints: ReadonlyArray<PlottedHistoryPoint>,
-  pinnedAt: number | null,
-  hoveredAt: number | null,
-): PlottedHistoryPoint | null {
-  if (plottedPoints.length === 0) {
-    return null;
-  }
-  const targetAt = pinnedAt ?? hoveredAt;
-  if (targetAt === null) {
-    return plottedPoints[plottedPoints.length - 1];
-  }
-  const exact = plottedPoints.find((pt) => pt.at === targetAt);
-  if (exact) {
-    return exact;
-  }
-  // If the exact point was updated in-place within the same 60s bucket, pick closest within 90s
-  let closest: PlottedHistoryPoint | null = null;
-  let minDiff = Infinity;
-  for (const pt of plottedPoints) {
-    const diff = Math.abs(pt.at - targetAt);
-    if (diff < minDiff) {
-      minDiff = diff;
-      closest = pt;
-    }
-  }
-  if (closest && minDiff <= 90_000) {
-    return closest;
-  }
-  return plottedPoints[plottedPoints.length - 1];
-}
-
-/**
  * Resolves only an actively hovered, touched, or pinned point for floating popover inspection.
  * Returns null when nothing is hovered or pinned (e.g. dismissed by clicking outside).
  */
@@ -1411,4 +1446,179 @@ export function deriveDockerHeaderLabel(
     return `资源统计（${secs} 秒缓存）`;
   }
   return `资源统计上次读取 ${formatWallClockTime(cachedAtMs, true)}（${secs} 秒缓存）`;
+}
+
+export type SmartTestAction = 'short' | 'long' | 'abort';
+export type SmartScheduleFrequency = 'daily' | 'weekly' | 'monthly';
+
+export interface SmartActiveTest {
+  id: string;
+  device: string;
+  model: string;
+  testType: 'short' | 'long';
+  source: 'manual' | 'scheduled';
+  status: 'running';
+  startedAtMs: number;
+  updatedAtMs: number;
+  progressPercent: number;
+  estimatedDurationSec: number;
+  remainingSec: number;
+  detail: string;
+}
+
+export interface SmartTestHistoryItem {
+  id: string;
+  device: string;
+  model: string;
+  testType: 'short' | 'long';
+  source: 'manual' | 'scheduled';
+  status: 'passed' | 'failed' | 'aborted' | 'unknown';
+  startedAtMs: number;
+  finishedAtMs: number;
+  detail: string;
+}
+
+export interface SmartScheduleEntry {
+  enabled: boolean;
+  frequency: SmartScheduleFrequency;
+  dayOfWeek: number;
+  dayOfMonth: number;
+  hour: number;
+  minute: number;
+}
+
+export interface SmartScheduleConfig {
+  quick: SmartScheduleEntry;
+  extended: SmartScheduleEntry;
+  skipStandby: boolean;
+  devices: string[];
+  lastRunSlots?: Record<string, string>;
+}
+
+export interface SmartTestsPayload {
+  active: Record<string, SmartActiveTest>;
+  history: SmartTestHistoryItem[];
+  schedule: SmartScheduleConfig;
+}
+
+export interface AlertThresholdRule {
+  enabled: boolean;
+  warn: number;
+  critical: number;
+}
+
+export interface AlertRulesConfig {
+  cooldownSec: number;
+  webhook: {
+    enabled: boolean;
+    url: string;
+  };
+  rules: {
+    driveTemp: AlertThresholdRule;
+    sensorTemp: AlertThresholdRule;
+    badSectors: AlertThresholdRule;
+    smartHealth: { enabled: boolean };
+    storageUsage: AlertThresholdRule;
+  };
+}
+
+export interface ActiveAlertItem {
+  key: string;
+  rule: string;
+  target: string;
+  severity: 'warning' | 'critical';
+  title: string;
+  detail: string;
+  value: number | boolean;
+  threshold: number | boolean;
+  updatedAtMs: number;
+}
+
+export interface AlertEventItem {
+  id: string;
+  source: string;
+  event: string;
+  key: string;
+  rule: string;
+  target: string;
+  severity: 'warning' | 'critical';
+  title: string;
+  detail: string;
+  value: number | boolean;
+  threshold: number | boolean;
+  timestampMs: number;
+}
+
+export interface AlertsPayload {
+  rules: AlertRulesConfig;
+  activeAlerts: ActiveAlertItem[];
+  recentEvents: AlertEventItem[];
+}
+
+export interface AlertSummaryPayload {
+  activeCount: number;
+  criticalCount: number;
+  warningCount: number;
+  activeAlerts: ActiveAlertItem[];
+}
+
+export interface SmartTestSummaryPayload {
+  activeCount: number;
+  activeDevices: string[];
+}
+
+export function createDefaultSmartSchedule(): SmartScheduleConfig {
+  return {
+    quick: {
+      enabled: false,
+      frequency: 'weekly',
+      dayOfWeek: 6,
+      dayOfMonth: 1,
+      hour: 3,
+      minute: 0,
+    },
+    extended: {
+      enabled: false,
+      frequency: 'monthly',
+      dayOfWeek: 6,
+      dayOfMonth: 1,
+      hour: 4,
+      minute: 0,
+    },
+    skipStandby: true,
+    devices: [],
+  };
+}
+
+export function createDefaultAlertRules(): AlertRulesConfig {
+  return {
+    cooldownSec: 900,
+    webhook: {
+      enabled: false,
+      url: '',
+    },
+    rules: {
+      driveTemp: { enabled: true, warn: 50, critical: 60 },
+      sensorTemp: { enabled: true, warn: 75, critical: 85 },
+      badSectors: { enabled: true, warn: 1, critical: 10 },
+      smartHealth: { enabled: true },
+      storageUsage: { enabled: true, warn: 80, critical: 90 },
+    },
+  };
+}
+
+export function formatRemainingDurationZh(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) {
+    return '估算中';
+  }
+  const clean = Math.max(0, Math.floor(Number(sec)));
+  if (clean < 60) {
+    return `约 ${clean} 秒`;
+  }
+  const hours = Math.floor(clean / 3600);
+  const mins = Math.ceil((clean % 3600) / 60);
+  if (hours > 0) {
+    return `约 ${hours} 小时 ${mins} 分钟`;
+  }
+  return `约 ${mins} 分钟`;
 }

@@ -70,12 +70,6 @@ export function setInlineWorkbenchRuntimeContext(
   });
 }
 
-export function getInlineWorkbenchRuntimeContext(
-  pluginId: StandaloneWorkbenchPluginId,
-): WorkbenchRuntimeContext | null {
-  return inlineRuntimeContextMap.get(pluginId) ?? null;
-}
-
 export interface WorkbenchApiResult<T> {
   ok: boolean;
   status: number;
@@ -92,6 +86,7 @@ function cleanSafeSameOriginPath(rawValue: string | null | undefined): string {
     return '';
   }
   if (
+    // eslint-disable-next-line no-control-regex -- reject ASCII control characters in API paths
     /[\x00-\x1f\x7f\\]/.test(trimmed) ||
     /^\/\//.test(trimmed) ||
     /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)

@@ -21,9 +21,9 @@ export class BindingAttempt {
     this.lifetime.abort();
   }
 
-  cancel(): Promise<boolean> {
+  cancel(): Promise<boolean | null> {
     this.lifetime.abort(); // Ignore an already in-flight poll immediately.
-    if (!this.id) return Promise.resolve(false);
+    if (!this.id) return Promise.resolve(null); // No QR session was presented to the user.
     this.cancellation ??= this.cancelRemote(this.id).then(() => true, () => false);
     return this.cancellation;
   }

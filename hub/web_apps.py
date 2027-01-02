@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
 import http.client
@@ -18,13 +19,17 @@ import threading
 import time
 import urllib.parse
 import zlib
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Mapping
+from types import MappingProxyType
+from typing import Any
+from collections.abc import Callable, Collection, Iterable, Mapping
 
 from . import log_utils
 from .installer import HubError
-from .native_entry import MANAGED_APP_PROJECTION_IDS, _norm_uid
+from .manifest import RESERVED_FIRST_PARTY_PROJECTION_IDS
+from .native_entry import _norm_uid
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, derive_domain_key, read_regular_file_bytes
 
@@ -55,6 +60,7 @@ DEFAULT_DOCKER_SOCKET_CANDIDATES: tuple[str, ...] = ("/var/run/docker.sock", "/r
 DOCKER_ENGINE_API_VERSION = "v1.41"
 
 HUB_RESERVED_PORTS = frozenset({18119, 18443})
+RESERVED_PORTS_CACHE_TTL_SEC = 2.0
 HUB_SELF_APP_ID = 11002
 ENTRY_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,127}$")
 _SAFE_COOKIE_EPOCH_RE = re.compile(r"^[0-9a-f]{16,64}$")
@@ -906,6 +912,7 @@ class _LoopbackHttpsConn(http.client.HTTPSConnection):
         super().__init__("127.0.0.1", port, timeout=timeout, context=context)
 
 
+@functools.lru_cache(maxsize=2)
 def _build_loopback_ssl_context(tls_insecure: bool) -> ssl.SSLContext:
     if tls_insecure:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -1463,6 +1470,48 @@ def discover_docker_candidates(
     }
 
 
+_UNSET = object()
+_SYMLINK_FILE_SIG = (-1, -1, -1, -1)
+_STALE_FILE_SIG = (-2, -2, -2, -2)
+_SYMLINK_DIR_SIG = (-1, -1, -1)
+
+
+def _freeze_card(card: Mapping[str, Any]) -> Mapping[str, Any]:
+    frozen = dict(card)
+    target = frozen.get("target")
+    if isinstance(target, Mapping):
+        frozen["target"] = MappingProxyType(dict(target))
+    container = frozen.get("container")
+    if isinstance(container, Mapping):
+        frozen["container"] = MappingProxyType(dict(container))
+    return MappingProxyType(frozen)
+
+
+def _thaw_card(card: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(card)
+    target = out.get("target")
+    if isinstance(target, Mapping):
+        out["target"] = dict(target)
+    container = out.get("container")
+    if isinstance(container, Mapping):
+        out["container"] = dict(container)
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _WebAppSnapshot:
+    cards_by_key: Mapping[str, Mapping[str, Any]]
+    cards_order: tuple[Mapping[str, Any], ...]
+    file_signature: tuple[int, int, int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReservedPortsSnapshot:
+    ports: frozenset[int]
+    dir_signature: tuple[int, int, int] | None
+    loaded_at: float
+
+
 class WebAppStore:
     """Thread-safe atomic persistence and HMAC proxy cookie manager for custom Web app cards."""
 
@@ -1478,6 +1527,7 @@ class WebAppStore:
         registry_path: Path | None = None,
         extra_reserved_ports: Collection[int] = (),
         sync_projections_cb: Callable[[], Any] | None = None,
+        reserved_ports_cache_ttl: float = RESERVED_PORTS_CACHE_TTL_SEC,
         logger: logging.Logger | None = None,
     ) -> None:
         self.hub_root = Path(hub_root)
@@ -1488,12 +1538,19 @@ class WebAppStore:
         self.allowed_users = base_allowed or {self.user_id}
         self.state_dir = Path(state_dir) if state_dir is not None else (self.hub_root / "state")
         self.registry_path = Path(registry_path) if registry_path is not None else (self.nas_root / "data" / "plugin" / f"{self.user_id}.list")
-        self._extra_reserved_ports = {int(p) for p in extra_reserved_ports if isinstance(p, int)}
+        self._extra_reserved_ports = frozenset(int(p) for p in extra_reserved_ports if isinstance(p, int))
         self._sync_projections_cb = sync_projections_cb
         self._logger = logger
         self._lock = threading.RLock()
+        self._active_mutations = 0
+        self._snapshot: _WebAppSnapshot | None = None
+        self._reserved_ports_cache_ttl = max(0.0, float(reserved_ports_cache_ttl))
+        self._reserved_ports_lock = threading.Lock()
+        self._reserved_ports_snapshot: _ReservedPortsSnapshot | None = None
         key_material = cookie_secret if cookie_secret is not None else secrets.token_bytes(32)
         self._cookie_key = derive_domain_key(key_material, "hub-webapp-proxy-cookie")
+        self._try_load_initial_snapshot()
+        self.reserved_ports()
 
     @property
     def db_path(self) -> Path:
@@ -1503,7 +1560,92 @@ class WebAppStore:
     def icons_dir(self) -> Path:
         return self.hub_root / WEBAPP_ICONS_DIRNAME
 
-    def reserved_ports(self) -> set[int]:
+    def _db_file_signature(self) -> tuple[int, int, int, int] | None:
+        if self.hub_root.is_symlink():
+            return _SYMLINK_FILE_SIG
+        try:
+            st = os.lstat(self.db_path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return _SYMLINK_FILE_SIG
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return _SYMLINK_FILE_SIG
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def _state_dir_signature(self) -> tuple[int, int, int] | None:
+        try:
+            st = os.lstat(self.state_dir)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return _SYMLINK_DIR_SIG
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return _SYMLINK_DIR_SIG
+        return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+
+    def _publish_snapshot_unlocked(
+        self,
+        doc: Mapping[str, Any],
+        *,
+        file_signature: Any = _UNSET,
+    ) -> _WebAppSnapshot:
+        frozen_cards = tuple(_freeze_card(item) for item in doc["apps"])
+        cards_by_key = MappingProxyType({str(card["key"]): card for card in frozen_cards})
+        sig = self._db_file_signature() if file_signature is _UNSET else file_signature
+        snap = _WebAppSnapshot(
+            cards_by_key=cards_by_key,
+            cards_order=frozen_cards,
+            file_signature=sig,
+        )
+        self._snapshot = snap
+        return snap
+
+    def _refresh_snapshot_from_disk_unlocked(self) -> _WebAppSnapshot:
+        sig_before = self._db_file_signature()
+        doc = load_web_apps_document(self.hub_root)
+        sig_after = self._db_file_signature()
+        return self._publish_snapshot_unlocked(
+            doc,
+            file_signature=sig_after if sig_before == sig_after else sig_before,
+        )
+
+    def _try_load_initial_snapshot(self) -> None:
+        try:
+            with self._lock:
+                self._refresh_snapshot_from_disk_unlocked()
+        except WebAppError:
+            self._snapshot = None
+
+    def _get_snapshot(self) -> _WebAppSnapshot:
+        snap = self._snapshot
+        if snap is not None:
+            if self._active_mutations > 0:
+                return snap
+            cur_sig = self._db_file_signature()
+            if cur_sig == snap.file_signature:
+                return snap
+            if not self._lock.acquire(blocking=False):
+                return snap
+            try:
+                latest = self._snapshot
+                if self._active_mutations > 0 and latest is not None:
+                    return latest
+                sig_before = self._db_file_signature()
+                if latest is not None and sig_before == latest.file_signature:
+                    return latest
+                return self._refresh_snapshot_from_disk_unlocked()
+            finally:
+                self._lock.release()
+
+        with self._lock:
+            latest = self._snapshot
+            sig_before = self._db_file_signature()
+            if latest is not None and sig_before == latest.file_signature:
+                return latest
+            return self._refresh_snapshot_from_disk_unlocked()
+
+    def _scan_reserved_ports_unlocked(self) -> frozenset[int]:
         reserved = set(HUB_RESERVED_PORTS) | set(self._extra_reserved_ports)
         if self.state_dir.is_dir() and not self.state_dir.is_symlink():
             for state_file in sorted(self.state_dir.glob("*.json")):
@@ -1521,10 +1663,39 @@ class WebAppStore:
                             reserved.add(port)
                 except (SecurityBoundaryError, ValueError, OSError):
                     continue
-        return reserved
+        return frozenset(reserved)
+
+    def reserved_ports(self) -> frozenset[int]:
+        snap = self._reserved_ports_snapshot
+        cur_sig = self._state_dir_signature()
+        now = time.monotonic()
+        if (
+            snap is not None
+            and snap.dir_signature == cur_sig
+            and (now - snap.loaded_at) < self._reserved_ports_cache_ttl
+        ):
+            return snap.ports
+        with self._reserved_ports_lock:
+            snap = self._reserved_ports_snapshot
+            sig_before = self._state_dir_signature()
+            now = time.monotonic()
+            if (
+                snap is not None
+                and snap.dir_signature == sig_before
+                and (now - snap.loaded_at) < self._reserved_ports_cache_ttl
+            ):
+                return snap.ports
+            ports = self._scan_reserved_ports_unlocked()
+            sig_after = self._state_dir_signature()
+            self._reserved_ports_snapshot = _ReservedPortsSnapshot(
+                ports=ports,
+                dir_signature=sig_after if sig_before == sig_after else sig_before,
+                loaded_at=time.monotonic(),
+            )
+            return ports
 
     def _occupied_numeric_ids(self, current_apps: Iterable[Mapping[str, Any]]) -> set[int]:
-        used = {HUB_SELF_APP_ID, *MANAGED_APP_PROJECTION_IDS.values()}
+        used = {HUB_SELF_APP_ID, *RESERVED_FIRST_PARTY_PROJECTION_IDS.values()}
         for app in current_apps:
             if type(app.get("id")) is int:
                 used.add(int(app["id"]))
@@ -1672,19 +1843,15 @@ class WebAppStore:
         }
 
     def list_apps(self) -> list[dict[str, Any]]:
-        with self._lock:
-            doc = load_web_apps_document(self.hub_root)
-            return [dict(item) for item in doc["apps"]]
+        snap = self._get_snapshot()
+        return [_thaw_card(item) for item in snap.cards_order]
 
     def get_app(self, key: str) -> dict[str, Any] | None:
         if not web_app_key_valid(key):
             return None
-        with self._lock:
-            doc = load_web_apps_document(self.hub_root)
-            for item in doc["apps"]:
-                if item["key"] == key:
-                    return dict(item)
-        return None
+        snap = self._get_snapshot()
+        card = snap.cards_by_key.get(key)
+        return _thaw_card(card) if card is not None else None
 
     def serialize_public_app(self, card: Mapping[str, Any], uid_num: str | None = None) -> dict[str, Any]:
         key = str(card["key"])
@@ -1722,46 +1889,62 @@ class WebAppStore:
         icon_bytes: bytes | None = None,
         removed_key: str | None = None,
     ) -> None:
-        _mkdir_mode(self.hub_root, 0o755)
-        old_icon_bytes: bytes | None = None
-        if sync_card is not None and icon_bytes is not None:
-            _mkdir_mode(self.icons_dir, 0o755)
-            icon_file = _safe_child_path(self.icons_dir, f"{sync_card['key']}.png")
-            if icon_file.is_file():
-                old_icon_bytes = read_regular_file_bytes(icon_file, max_bytes=MAX_ICON_UPLOAD_BYTES)
-        committed_document = False
-        try:
-            if sync_card is not None and icon_bytes is not None:
-                _atomic_write_public_bytes(icon_file, icon_bytes, mode=0o644)
-            if sync_card is not None:
-                sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
-            atomic_write_json(self.db_path, next_doc, mode=0o600)
-            committed_document = True
-            if self._sync_projections_cb is not None:
-                self._sync_projections_cb()
-        except Exception:
-            if committed_document:
+        with self._lock:
+            self._active_mutations += 1
+            try:
+                _mkdir_mode(self.hub_root, 0o755)
+                old_icon_bytes: bytes | None = None
+                if sync_card is not None and icon_bytes is not None:
+                    _mkdir_mode(self.icons_dir, 0o755)
+                    icon_file = _safe_child_path(self.icons_dir, f"{sync_card['key']}.png")
+                    if icon_file.is_file():
+                        old_icon_bytes = read_regular_file_bytes(icon_file, max_bytes=MAX_ICON_UPLOAD_BYTES)
+                committed_document = False
+                written_sig: tuple[int, int, int, int] | None = None
                 try:
-                    atomic_write_json(self.db_path, previous_doc, mode=0o600)
-                except Exception:
-                    pass  # Keep original failure visible; continue restoring the icon.
-            if sync_card is not None:
-                try:
-                    if old_icon_bytes is not None:
-                        _atomic_write_public_bytes(
-                            _safe_child_path(self.icons_dir, f"{sync_card['key']}.png"),
-                            old_icon_bytes,
-                            mode=0o644,
-                        )
+                    if sync_card is not None and icon_bytes is not None:
+                        _atomic_write_public_bytes(icon_file, icon_bytes, mode=0o644)
+                    if sync_card is not None:
                         sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
-                    elif icon_bytes is not None:
-                        _remove_card_icon_files(self.hub_root, self.nas_root, sync_card["key"])
+                    atomic_write_json(self.db_path, next_doc, mode=0o600)
+                    written_sig = self._db_file_signature()
+                    committed_document = True
+                    if self._sync_projections_cb is not None:
+                        self._sync_projections_cb()
                 except Exception:
-                    pass
-            raise
+                    if committed_document:
+                        try:
+                            atomic_write_json(self.db_path, previous_doc, mode=0o600)
+                            rollback_sig = self._db_file_signature()
+                            self._publish_snapshot_unlocked(previous_doc, file_signature=rollback_sig)
+                        except Exception:
+                            pass  # Keep original failure visible; continue restoring the icon.
+                    if sync_card is not None:
+                        try:
+                            if old_icon_bytes is not None:
+                                _atomic_write_public_bytes(
+                                    _safe_child_path(self.icons_dir, f"{sync_card['key']}.png"),
+                                    old_icon_bytes,
+                                    mode=0o644,
+                                )
+                                sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
+                            elif icon_bytes is not None:
+                                _remove_card_icon_files(self.hub_root, self.nas_root, sync_card["key"])
+                        except Exception:
+                            pass
+                    raise
 
-        if removed_key:
-            _remove_card_icon_files(self.hub_root, self.nas_root, removed_key)
+                if self._sync_projections_cb is not None:
+                    try:
+                        self._refresh_snapshot_from_disk_unlocked()
+                    except WebAppError:
+                        self._publish_snapshot_unlocked(next_doc, file_signature=_STALE_FILE_SIG)
+                else:
+                    self._publish_snapshot_unlocked(next_doc, file_signature=written_sig)
+                if removed_key:
+                    _remove_card_icon_files(self.hub_root, self.nas_root, removed_key)
+            finally:
+                self._active_mutations -= 1
 
     def create_app(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:

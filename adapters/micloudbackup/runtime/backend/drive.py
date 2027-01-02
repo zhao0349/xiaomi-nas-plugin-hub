@@ -21,12 +21,12 @@ import os
 import stat as _stat
 import tempfile
 import threading
-import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
-from auth import MiCloudClient, MiCloudError
+from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from gallery import (
     ItemDeletedOnCloudError,
     TEMP_STAGING_DIR_NAME,
@@ -73,22 +73,6 @@ def _safe_ms(raw: Any) -> int:
     if 0 < val <= _MAX_SAFE_INT_MS:
         return val
     return 0
-
-
-def _unwrap_drive_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-    raw_code = payload.get("code")
-    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
-        code: int | None = int(raw_code)
-    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
-        code = raw_code
-    else:
-        code = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return code, data
-    if "code" not in payload:
-        return code, payload
-    return code, {}
 
 
 def _raise_for_drive_error(st: int, code: int | None, context_msg: str) -> None:
@@ -166,7 +150,7 @@ def list_drive_root_summary(
             }
         )
         st, payload = client.get_json(f"/drive/v2/user/folders/children?{qs}")
-        code, data = _unwrap_drive_payload(payload)
+        code, data = unwrap_api_payload(payload)
         _raise_for_drive_error(st, code, "获取云盘根目录列表失败")
         if "records" in data and isinstance(data["records"], list):
             batch = data["records"]
@@ -215,6 +199,7 @@ def sync_drive_records_ex(
     max_pages: int = 500,
     require_full_metadata: bool = False,
     reject_ambiguous_empty: bool = False,
+    on_page=None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """Pull incremental or full Drive records, keeping the latest state per node ID."""
     merged: dict[str, dict[str, Any]] = {}
@@ -229,7 +214,7 @@ def sync_drive_records_ex(
             raise TaskCancelledError("任务已停止")
         qs = urllib.parse.urlencode({"limit": str(page_limit), "syncToken": cur_token})
         st, payload = client.get_json(f"/drive/v2/user/records/sync?{qs}")
-        code, data = _unwrap_drive_payload(payload)
+        code, data = unwrap_api_payload(payload)
         _raise_for_drive_error(st, code, "同步云盘变更记录失败")
         raw_list = data.get("list")
         if not isinstance(raw_list, list):
@@ -256,6 +241,8 @@ def sync_drive_records_ex(
                 merged[norm["id"]] = norm
             else:
                 truncated = True
+        if on_page:
+            on_page(page_idx + 1, len(merged))
         if require_full_metadata and (type(data.get("hasMore")) not in (int, bool)
                                       or data["hasMore"] not in (False, True)):
             truncated = True
@@ -542,7 +529,7 @@ def fetch_drive_download_meta(client: MiCloudClient, file_id: str) -> dict[str, 
         raise ItemDeletedOnCloudError("云盘文件 ID 为空")
     qs = urllib.parse.urlencode({"ids": json.dumps([clean_id])})
     st, payload = client.get_json(f"/drive/v2/user/files/download?{qs}")
-    code, data = _unwrap_drive_payload(payload)
+    code, data = unwrap_api_payload(payload)
     if st == 401:
         raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
     if code == DRIVE_PRIVACY_WITHDRAWN_CODE:
@@ -627,6 +614,7 @@ def _commit_zero_byte_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    before_replace_hook: Callable[[Path], None] | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
@@ -715,6 +703,7 @@ def _commit_zero_byte_drive_file(
             owner_ids,
             cancel_event,
             overwrite=(repair_mode == "overwrite"),
+            before_replace_hook=before_replace_hook if repair_mode == "overwrite" else None,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -757,6 +746,7 @@ def download_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    before_replace_hook: Callable[[Path], None] | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Download, decrypt (E2EE/RC4), SHA-1 verify, and atomically publish a Drive file."""
@@ -775,6 +765,7 @@ def download_drive_file(
             force_target_path=force_target_path,
             repair_mode=repair_mode,
             before_commit_hook=before_commit_hook,
+            before_replace_hook=before_replace_hook,
             path_allowed=path_allowed,
         )
     return download_and_decrypt_kss_file(
@@ -797,6 +788,7 @@ def download_drive_file(
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         before_commit_hook=before_commit_hook,
+        before_replace_hook=before_replace_hook,
         path_allowed=path_allowed,
     )
 

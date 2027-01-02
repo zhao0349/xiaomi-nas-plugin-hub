@@ -13,8 +13,8 @@ import time
 import urllib.parse
 from typing import Any
 
-from auth import MiCloudClient, MiCloudError
-from e2ee import decrypt_e2ee_text
+from auth import MiCloudClient, MiCloudError, unwrap_api_payload
+from hub.services.xiaomi_e2ee import decrypt_e2ee_text
 from gallery import TaskCancelledError
 from structured_io import (
     build_utf8_bom_csv,
@@ -38,22 +38,6 @@ CALL_TYPE_LABELS: dict[str, str] = {
 
 def _millis() -> int:
     return int(time.time() * 1000)
-
-
-def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-    raw_code = payload.get("code")
-    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
-        code: int | None = int(raw_code)
-    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
-        code = raw_code
-    else:
-        code = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return code, data
-    if "code" not in payload:
-        return code, payload
-    return code, {}
 
 
 def list_calllogs(
@@ -86,7 +70,7 @@ def list_calllogs(
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
         if not isinstance(payload, dict) or not payload:
             raise MiCloudError("PAGINATION_INCOMPLETE", "拉取通话记录响应为空或非有效 JSON 对象", 502)
-        code, data = _unwrap_payload(payload)
+        code, data = unwrap_api_payload(payload)
         if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
             raise MiCloudError("CALLLOG_API_FAILED", f"拉取通话记录失败（HTTP {st}, code={code}）", 502)
         if "code" in payload and not isinstance(payload.get("data"), dict):

@@ -1,4 +1,5 @@
 import {
+  buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -46,4 +47,16 @@ export async function mcbPost<T>(path: string, body: unknown = {}, signal?: Abor
     throw new MiCloudApiError(result.error || '操作失败，请重试。', result.errorCode, result.status);
   }
   return result.data;
+}
+
+export async function mcbFetchRebuildReport(taskId: string, runId: string, signal: AbortSignal): Promise<Response> {
+  const ctx = getContext();
+  const url = buildEndpointUrl(ctx.basePath,
+    `/api/tasks/rebuild-report?taskId=${encodeURIComponent(taskId)}&runId=${encodeURIComponent(runId)}`,
+    ctx.assetBase);
+  const response = await fetch(url, { credentials: 'include', signal });
+  if (!response.ok || !/^text\/plain(?:;|$)/i.test(response.headers.get('Content-Type') || '')) {
+    throw new MiCloudApiError('无法读取本地文件清单，请确认运行记录和清单仍然存在。', null, response.status);
+  }
+  return response;
 }

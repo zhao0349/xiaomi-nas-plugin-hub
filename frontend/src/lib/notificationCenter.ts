@@ -1,6 +1,15 @@
-export type NotificationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted';
+export type NotificationStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted'
+  | 'notice';
 export type NotificationProgressMode = 'determinate' | 'indeterminate';
-export type NotificationActionKind = 'hub_cancel_download' | 'hub_cancel_batch_update';
+export type NotificationActionKind =
+  | 'hub_cancel_download'
+  | 'hub_cancel_batch_update'
+  | 'hub_open_update_center';
 
 export interface NotificationLinkAction {
   label: string;
@@ -54,6 +63,8 @@ export interface NotificationSummary {
   hasError: boolean;
   badgeTone: 'danger' | 'primary';
   hasClearable: boolean;
+  clearableNoticeCount: number;
+  clearableTerminalCount: number;
 }
 
 export interface NotificationBroadcastEvent {
@@ -69,13 +80,16 @@ const VALID_STATUSES = new Set<NotificationStatus>([
   'succeeded',
   'failed',
   'interrupted',
+  'notice',
 ]);
 
 export const NOTIFICATION_CHANNEL_NAME = 'xiaomi_nas_notifications_v1';
 export const NOTIFICATION_ACTIVE_POLL_MS = 1200;
 export const NOTIFICATION_IDLE_POLL_MS = 15000;
 export const NOTIFICATION_HEARTBEAT_INTERVAL_MS = 20000;
+export const MAX_RETAINED_NOTIFICATIONS = 64;
 export const TOAST_AUTO_DISMISS_MS = 5000;
+export const NOTIFICATION_RETENTION_HINT = `普通通知无时间期限，长期保留直至手动清除；通知中心最多保留 ${MAX_RETAINED_NOTIFICATIONS} 条，达到容量上限时可能清除最旧记录（批量清空会保留进行中任务）。`;
 
 export function isNotificationActive(
   item: Pick<NotificationItem, 'status'> | null | undefined,
@@ -84,6 +98,55 @@ export function isNotificationActive(
     return false;
   }
   return item.status === 'queued' || item.status === 'running';
+}
+
+export function isPlainTextNotification(
+  item: Pick<NotificationItem, 'status'> | null | undefined,
+): boolean {
+  return item?.status === 'notice';
+}
+
+const TRANSITION_STATUS_LABELS: Partial<Record<NotificationStatus, string>> = {
+  succeeded: '已完成',
+  failed: '已失败',
+  interrupted: '重启中断',
+};
+
+/**
+ * Formats a concise screen-reader announcement for meaningful notification status transitions
+ * (e.g. entering succeeded / failed / interrupted) while ignoring routine progress ticks.
+ */
+export function formatNotificationTransitionAnnouncement(
+  prev: readonly NotificationItem[],
+  next: readonly NotificationItem[],
+): string | null {
+  const prevById = new Map<string, NotificationStatus>();
+  for (const item of prev) {
+    prevById.set(item.id, item.status);
+  }
+  const messages: string[] = [];
+  for (const item of next) {
+    const prevStatus = prevById.get(item.id);
+    if (prevStatus === item.status) {
+      continue;
+    }
+    if (item.status === 'notice') {
+      if (prevStatus === undefined) {
+        messages.push(item.detail ? `${item.title}：${item.detail}` : item.title);
+      }
+      continue;
+    }
+    const label = TRANSITION_STATUS_LABELS[item.status];
+    if (!label) {
+      continue;
+    }
+    const detail =
+      item.status === 'failed' || item.status === 'interrupted'
+        ? item.error || item.detail
+        : '';
+    messages.push(detail ? `${item.title}：${label}，${detail}` : `${item.title}：${label}`);
+  }
+  return messages.length > 0 ? messages.join('；') : null;
 }
 
 export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAction | null {
@@ -96,6 +159,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
   if (!label || !href || href.length > 512) {
     return null;
   }
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in notification hrefs
   if (/[\x00-\x1f\x7f\\<>"]/.test(href) || !href.startsWith('/') || href.startsWith('//')) {
     return null;
   }
@@ -117,6 +181,7 @@ export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAc
     typeof obj.download === 'string' && obj.download.trim()
       ? obj.download.trim().slice(0, 128)
       : undefined;
+  // eslint-disable-next-line no-control-regex -- reject ASCII control characters in download filenames
   if (download && (/[\\/]/.test(download) || /[\x00-\x1f\x7f<>"]/.test(download))) {
     return null;
   }
@@ -151,25 +216,30 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
     ? (rawStatus as NotificationStatus)
     : 'running';
 
+  const isNotice = status === 'notice';
   const rawPercent =
-    typeof obj.percent === 'number' && Number.isFinite(obj.percent)
+    !isNotice && typeof obj.percent === 'number' && Number.isFinite(obj.percent)
       ? Math.max(0, Math.min(100, Math.round(obj.percent * 10) / 10))
       : null;
-  const rawMode =
-    obj.progressMode === 'determinate' || obj.progressMode === 'indeterminate'
+  const rawMode = isNotice
+    ? 'indeterminate'
+    : obj.progressMode === 'determinate' || obj.progressMode === 'indeterminate'
       ? obj.progressMode
       : rawPercent !== null
         ? 'determinate'
         : 'indeterminate';
   const progressMode: NotificationProgressMode =
-    rawMode === 'determinate' && rawPercent !== null ? 'determinate' : 'indeterminate';
+    !isNotice && rawMode === 'determinate' && rawPercent !== null ? 'determinate' : 'indeterminate';
   const percent = progressMode === 'determinate' ? rawPercent : null;
 
   const actionKind: NotificationActionKind | null =
     isNotificationActive({ status }) &&
     (obj.actionKind === 'hub_cancel_download' || obj.actionKind === 'hub_cancel_batch_update')
       ? obj.actionKind
-      : null;
+      : (status === 'failed' || status === 'interrupted') &&
+          obj.actionKind === 'hub_open_update_center'
+        ? obj.actionKind
+        : null;
   const actionTarget =
     actionKind && typeof obj.actionTarget === 'string' && obj.actionTarget.trim()
       ? obj.actionTarget.trim().slice(0, 96)
@@ -184,11 +254,13 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
       ? obj.updatedAtMs
       : createdAtMs;
   const finishedAtMs =
-    typeof obj.finishedAtMs === 'number' && Number.isFinite(obj.finishedAtMs)
+    !isNotice && typeof obj.finishedAtMs === 'number' && Number.isFinite(obj.finishedAtMs)
       ? obj.finishedAtMs
       : null;
   const leaseMs =
-    typeof obj.leaseMs === 'number' && Number.isFinite(obj.leaseMs)
+    isNotificationActive({ status }) &&
+    typeof obj.leaseMs === 'number' &&
+    Number.isFinite(obj.leaseMs)
       ? obj.leaseMs
       : null;
 
@@ -215,6 +287,57 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
     updatedAtMs,
     finishedAtMs,
   };
+}
+
+export interface NotificationRelativeTime {
+  label: string;
+  title: string;
+  dateTime: string;
+}
+
+export function formatNotificationRelativeTime(
+  item: Pick<NotificationItem, 'createdAtMs' | 'updatedAtMs' | 'finishedAtMs'>,
+  nowMs: number = Date.now(),
+): NotificationRelativeTime | null {
+  const candidates = [item.finishedAtMs, item.updatedAtMs, item.createdAtMs];
+  let tsMs = 0;
+  for (const cand of candidates) {
+    if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
+      tsMs = cand;
+      break;
+    }
+  }
+  if (tsMs <= 0) {
+    return null;
+  }
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const title = `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+  const dateTime = date.toISOString();
+
+  const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diffMs = Math.max(0, effectiveNow - tsMs);
+  let label: string;
+  if (diffMs < 60_000) {
+    label = '刚刚';
+  } else if (diffMs < 3_600_000) {
+    label = `${Math.floor(diffMs / 60_000)} 分钟前`;
+  } else if (diffMs < 86_400_000) {
+    label = `${Math.floor(diffMs / 3_600_000)} 小时前`;
+  } else if (diffMs < 7 * 86_400_000) {
+    label = `${Math.floor(diffMs / 86_400_000)} 天前`;
+  } else {
+    label = `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  }
+  return { label, title, dateTime };
 }
 
 export function sortNotifications(items: readonly NotificationItem[]): NotificationItem[] {
@@ -251,7 +374,7 @@ export function mergeNotificationItem(
 ): NotificationItem[] {
   const next = existing.filter((item) => item.id !== incoming.id);
   next.unshift(incoming);
-  return sortNotifications(next).slice(0, 64);
+  return sortNotifications(next).slice(0, MAX_RETAINED_NOTIFICATIONS);
 }
 
 export function summarizeNotifications(items: readonly NotificationItem[]): NotificationSummary {
@@ -259,11 +382,18 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
   let activeCount = 0;
   let hasError = false;
   let hasClearable = false;
+  let clearableNoticeCount = 0;
+  let clearableTerminalCount = 0;
   for (const item of items) {
     if (isNotificationActive(item)) {
       activeCount += 1;
     } else {
       hasClearable = true;
+      if (isPlainTextNotification(item)) {
+        clearableNoticeCount += 1;
+      } else {
+        clearableTerminalCount += 1;
+      }
     }
     if (item.status === 'failed' || item.status === 'interrupted') {
       hasError = true;
@@ -276,7 +406,34 @@ export function summarizeNotifications(items: readonly NotificationItem[]): Noti
     hasError,
     badgeTone: hasError ? 'danger' : 'primary',
     hasClearable,
+    clearableNoticeCount,
+    clearableTerminalCount,
   };
+}
+
+export interface NotificationClearActionCopy {
+  label: string;
+  title: string;
+  ariaLabel: string;
+}
+
+export function getNotificationClearActionCopy(
+  summary: Pick<
+    NotificationSummary,
+    'activeCount' | 'clearableNoticeCount' | 'clearableTerminalCount'
+  >,
+): NotificationClearActionCopy {
+  const keepActiveSuffix = summary.activeCount > 0 ? '（进行中任务保留）' : '';
+  if (summary.clearableNoticeCount > 0 && summary.clearableTerminalCount > 0) {
+    const desc = `清空已结束任务和普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  if (summary.clearableNoticeCount > 0) {
+    const desc = `清空所有普通通知${keepActiveSuffix}`;
+    return { label: '清空通知', title: desc, ariaLabel: desc };
+  }
+  const desc = `清空所有已结束任务通知${keepActiveSuffix}`;
+  return { label: '清空已结束', title: desc, ariaLabel: desc };
 }
 
 function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
@@ -443,6 +600,7 @@ export interface NotificationSyncControllerOptions {
   ownerLabel: string;
   client: NotificationSyncClient;
   onNotificationsChange: (items: NotificationItem[]) => void;
+  onAnnounce?: (message: string) => void;
   onToast?: (message: string) => void;
   onBroadcast?: (event: Omit<NotificationBroadcastEvent, 'sourceTabId' | 'ts'>) => void;
 }
@@ -452,6 +610,8 @@ export class NotificationSyncController {
   private ownerLabel: string;
   private suspended = false;
   private notifications: NotificationItem[] = [];
+  private baselineInitialized = false;
+  private baselineNotifications: NotificationItem[] = [];
   private syncSeq = 0;
   private activeTokenSeq = 0;
   private readonly publishedActiveOwners = new Map<string, string>();
@@ -479,8 +639,14 @@ export class NotificationSyncController {
     return this.publishedActiveOwners;
   }
 
+  resetAnnouncementBaseline(): void {
+    this.baselineInitialized = false;
+    this.baselineNotifications = [];
+  }
+
   clearNotifications(): void {
     this.syncSeq += 1;
+    this.resetAnnouncementBaseline();
     if (this.notifications.length > 0) {
       this.notifications = [];
       this.opts.onNotificationsChange([]);
@@ -498,12 +664,37 @@ export class NotificationSyncController {
     this.syncSeq += 1;
     const filtered = this.notifications.filter((item) => !idSet.has(item.id));
     if (filtered.length !== this.notifications.length) {
-      this.commitNotifications(filtered);
+      this.commitNotifications(filtered, 'optimistic');
     }
   }
 
-  private commitNotifications(next: NotificationItem[]): void {
+  private commitNotifications(
+    next: NotificationItem[],
+    mode: 'sync' | 'optimistic' | 'rollback' = 'sync',
+  ): void {
     this.notifications = next;
+    if (mode === 'sync') {
+      if (!this.baselineInitialized) {
+        this.baselineInitialized = true;
+        this.baselineNotifications = next;
+      } else {
+        const message = formatNotificationTransitionAnnouncement(this.baselineNotifications, next);
+        this.baselineNotifications = next;
+        if (message) {
+          this.opts.onAnnounce?.(message);
+        }
+      }
+    } else if (mode === 'optimistic') {
+      if (this.baselineInitialized) {
+        const message = formatNotificationTransitionAnnouncement(this.baselineNotifications, next);
+        this.baselineNotifications = next;
+        if (message) {
+          this.opts.onAnnounce?.(message);
+        }
+      }
+    } else if (this.baselineInitialized) {
+      this.baselineNotifications = next;
+    }
     this.opts.onNotificationsChange(next);
   }
 
@@ -517,7 +708,7 @@ export class NotificationSyncController {
       return;
     }
     if (res.ok && res.notifications) {
-      this.commitNotifications(res.notifications);
+      this.commitNotifications(res.notifications, 'sync');
     }
   }
 
@@ -555,7 +746,7 @@ export class NotificationSyncController {
         finishedAtMs: isActive ? null : nowMs,
       });
       if (optimistic) {
-        this.commitNotifications(mergeNotificationItem(this.notifications, optimistic));
+        this.commitNotifications(mergeNotificationItem(this.notifications, optimistic), 'optimistic');
       }
     }
 
@@ -579,7 +770,10 @@ export class NotificationSyncController {
       if (isActive || wasActive) {
         if (!wasActive && reqSeq === this.syncSeq) {
           this.syncSeq += 1;
-          this.commitNotifications(this.notifications.filter((item) => item.id !== input.id));
+          this.commitNotifications(
+            this.notifications.filter((item) => item.id !== input.id),
+            'rollback',
+          );
         }
         void this.refresh();
       }
@@ -587,7 +781,7 @@ export class NotificationSyncController {
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -602,12 +796,15 @@ export class NotificationSyncController {
     this.activeTokens.delete(id);
     this.locallyDismissedIds.delete(id);
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => item.id !== id));
+    this.commitNotifications(
+      this.notifications.filter((item) => item.id !== id),
+      'optimistic',
+    );
 
     const res = await this.opts.client.remove(id, this.ownerPluginId);
     if (res.ok && res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -622,14 +819,17 @@ export class NotificationSyncController {
     }
     this.locallyDismissedIds.add(id);
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => item.id !== id));
+    this.commitNotifications(
+      this.notifications.filter((item) => item.id !== id),
+      'optimistic',
+    );
 
     const res = await this.opts.client.dismiss({ id });
     if (!res.ok) {
       this.locallyDismissedIds.delete(id);
       this.syncSeq += 1;
       if (target) {
-        this.commitNotifications(mergeNotificationItem(this.notifications, target));
+        this.commitNotifications(mergeNotificationItem(this.notifications, target), 'rollback');
       }
       this.opts.onToast?.(
         res.error || (res.conflict ? '进行中的通知暂不可清除' : '清除通知失败，请稍后重试'),
@@ -639,7 +839,7 @@ export class NotificationSyncController {
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -659,7 +859,10 @@ export class NotificationSyncController {
       this.locallyDismissedIds.add(id);
     }
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => !clearableSet.has(item.id)));
+    this.commitNotifications(
+      this.notifications.filter((item) => !clearableSet.has(item.id)),
+      'optimistic',
+    );
 
     const res = await this.opts.client.dismiss({ clearFinished: true });
     if (!res.ok) {
@@ -674,14 +877,14 @@ export class NotificationSyncController {
           restored = mergeNotificationItem(restored, item);
         }
       }
-      this.commitNotifications(restored);
-      this.opts.onToast?.(res.error || '清空已结束通知失败，请稍后重试');
+      this.commitNotifications(restored, 'rollback');
+      this.opts.onToast?.(res.error || '清空通知失败，请稍后重试');
       await this.refresh();
       return 0;
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -710,16 +913,158 @@ export class NotificationSyncController {
   }
 }
 
-export interface GlobalToastHost {
-  __hgShowToast?: (message: string) => void;
+export type ToastTone = 'info' | 'success' | 'warn' | 'error';
+
+export type LiveAnnouncementPoliteness = 'polite' | 'assertive';
+
+export interface ToastOptions {
+  tone?: ToastTone;
+  durationMs?: number;
 }
 
-const globalToastStacks = new WeakMap<GlobalToastHost, Array<(message: string) => void>>();
+export function getToastAnnouncementPoliteness(tone: ToastTone): LiveAnnouncementPoliteness {
+  return tone === 'warn' || tone === 'error' ? 'assertive' : 'polite';
+}
+
+export function resolveToastDurationMs(options?: ToastOptions): number {
+  const custom = options?.durationMs;
+  if (typeof custom === 'number' && Number.isFinite(custom) && custom > 0) {
+    return custom;
+  }
+  return TOAST_AUTO_DISMISS_MS;
+}
+
+export type ToastPauseReason = 'hover' | 'focus' | 'hidden';
+
+export interface ToastAutoDismissControllerOptions {
+  onExpire: () => void;
+  scheduleTimer: (fn: () => void, delayMs: number) => number;
+  clearTimer: (id: number) => void;
+  now?: () => number;
+  initiallyHidden?: boolean;
+}
+
+export class ToastAutoDismissController {
+  private readonly onExpire: () => void;
+  private readonly scheduleTimer: (fn: () => void, delayMs: number) => number;
+  private readonly clearTimer: (id: number) => void;
+  private readonly now: () => number;
+
+  private active = false;
+  private remainingMs = 0;
+  private startedAtMs: number | null = null;
+  private timerId: number | null = null;
+  private hovered = false;
+  private focused = false;
+  private hidden: boolean;
+
+  constructor(opts: ToastAutoDismissControllerOptions) {
+    this.onExpire = opts.onExpire;
+    this.scheduleTimer = opts.scheduleTimer;
+    this.clearTimer = opts.clearTimer;
+    this.now = opts.now ?? (() => Date.now());
+    this.hidden = Boolean(opts.initiallyHidden);
+  }
+
+  isPaused(): boolean {
+    return this.hovered || this.focused || this.hidden;
+  }
+
+  getRemainingMs(): number {
+    if (!this.active) {
+      return 0;
+    }
+    if (this.timerId !== null && this.startedAtMs !== null) {
+      const elapsed = Math.max(0, this.now() - this.startedAtMs);
+      return Math.max(0, this.remainingMs - elapsed);
+    }
+    return this.remainingMs;
+  }
+
+  private clearActiveTimer(): void {
+    if (this.timerId !== null) {
+      this.clearTimer(this.timerId);
+      this.timerId = null;
+    }
+    this.startedAtMs = null;
+  }
+
+  private armTimer(): void {
+    if (!this.active || this.isPaused() || this.timerId !== null) {
+      return;
+    }
+    const delay = Math.max(0, this.remainingMs);
+    this.startedAtMs = this.now();
+    this.timerId = this.scheduleTimer(() => {
+      this.timerId = null;
+      this.startedAtMs = null;
+      this.active = false;
+      this.remainingMs = 0;
+      this.hovered = false;
+      this.focused = false;
+      this.onExpire();
+    }, delay);
+  }
+
+  start(durationMs: number): void {
+    this.clearActiveTimer();
+    this.active = true;
+    this.hovered = false;
+    this.focused = false;
+    this.remainingMs = Math.max(0, durationMs);
+    if (!this.isPaused()) {
+      this.armTimer();
+    }
+  }
+
+  setPausedReason(reason: ToastPauseReason, value: boolean): void {
+    if (reason === 'hover') {
+      this.hovered = value;
+    } else if (reason === 'focus') {
+      this.focused = value;
+    } else {
+      this.hidden = value;
+    }
+
+    if (!this.active) {
+      return;
+    }
+
+    if (this.isPaused()) {
+      if (this.timerId !== null && this.startedAtMs !== null) {
+        const elapsed = Math.max(0, this.now() - this.startedAtMs);
+        this.remainingMs = Math.max(0, this.remainingMs - elapsed);
+        this.clearActiveTimer();
+      }
+      return;
+    }
+
+    if (this.timerId === null) {
+      this.armTimer();
+    }
+  }
+
+  stop(): void {
+    this.clearActiveTimer();
+    this.active = false;
+    this.remainingMs = 0;
+    this.hovered = false;
+    this.focused = false;
+  }
+}
+
+export type ToastHandler = (message: string, options?: ToastOptions) => void;
+
+export interface GlobalToastHost {
+  __hgShowToast?: ToastHandler;
+}
+
+const globalToastStacks = new WeakMap<GlobalToastHost, Array<ToastHandler>>();
 
 /** Bind a global Toast callback onto `target`, restoring the previous live callback on unbind. */
 export function bindGlobalToastHandler(
   target: GlobalToastHost | null | undefined,
-  handler: (message: string) => void,
+  handler: ToastHandler,
 ): () => void {
   if (!target) {
     return () => {};

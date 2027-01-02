@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { focusIfLost } from './useModalKeyboardFocus';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { focusIfLost, useModalKeyboardFocus } from './useModalKeyboardFocus';
 import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import {
@@ -9,13 +9,16 @@ import {
   type AutoUpdateConfig,
 } from '../lib/autoUpdateState';
 import {
+  collectRetryableBatchTargets,
   computeBatchOverallPercent,
   defaultSelectedTargets,
   formatIgnoreRuleLabel,
   formatUpdateSummaryText,
   isBatchActive,
   partitionUpdateItems,
+  resolveFocusedBatchStatus,
   type BatchItemStatus,
+  type FocusedBatchVerificationState,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
@@ -24,7 +27,11 @@ import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
 import { ProgressBar } from './ProgressBar';
-import { SegmentedControl } from './SegmentedControl';
+import {
+  SegmentedControl,
+  segmentedPanelId,
+  segmentedTabId,
+} from './SegmentedControl';
 
 interface Props {
   snapshot: UpdateCenterSnapshot | null;
@@ -33,6 +40,10 @@ interface Props {
   ignoringTargetKey: string | null;
   batchBusy: boolean;
   reconnectingHub: boolean;
+  focusedBatchId?: string | null;
+  focusedBatchState?: FocusedBatchVerificationState;
+  onRetryVerifyFocusedBatch?: () => void;
+  onClearFocusedBatch?: () => void;
   coveredByNestedModal?: boolean;
   iconUrl: (relPath: string) => string;
   onCheckAll: () => Promise<void>;
@@ -57,6 +68,19 @@ const BATCH_STATUS_LABELS: Record<BatchItemStatus, string> = {
   interrupted: '已中断',
 };
 
+const HUB_UPGRADE_GUIDANCE_TEXT = '需先更新 Hub 或与 Hub 一并勾选批量更新';
+
+export function triggerRowUpdate(
+  entry: UnifiedUpdateEntry,
+  onTrigger: (targets: string[]) => void,
+): boolean {
+  if (entry.kind === 'plugin' && entry.item.requiresHubUpgrade) {
+    return false;
+  }
+  onTrigger([entry.item.targetKey]);
+  return true;
+}
+
 function UpdateRowMenu({ focusedRow, children }: {
   focusedRow: React.RefObject<HTMLDivElement | null>;
   children: (menu: ReturnType<typeof useMenuKeyboard>, open: boolean) => ReactNode;
@@ -79,6 +103,10 @@ export function UpdateCenterDialog({
   ignoringTargetKey,
   batchBusy,
   reconnectingHub,
+  focusedBatchId = null,
+  focusedBatchState = 'idle',
+  onRetryVerifyFocusedBatch,
+  onClearFocusedBatch,
   coveredByNestedModal = false,
   iconUrl,
   onCheckAll,
@@ -100,6 +128,19 @@ export function UpdateCenterDialog({
 
   const focusedRow = useRef<HTMLDivElement | null>(null);
   const checkAllButton = useRef<HTMLButtonElement | null>(null);
+  const confirmDialogRef = useRef<HTMLDivElement | null>(null);
+  const confirmTriggerRef = useRef<HTMLElement | null>(null);
+  const confirmDescId = `hg-uc-hub-confirm-desc-${useId()}`;
+
+  const { restoreTriggerFocus: restoreConfirmTriggerFocus } = useModalKeyboardFocus({
+    layerId: 'update-center-hub-confirm',
+    layerKind: 'alertdialog',
+    isOpen: Boolean(confirmHubBatch),
+    dialogRef: confirmDialogRef,
+    triggerRef: confirmTriggerRef,
+    disabled: batchBusy || reconnectingHub,
+    onCancel: () => setConfirmHubBatch(null),
+  });
 
   useLayoutEffect(() => {
     const previous = focusedRow.current;
@@ -158,6 +199,19 @@ export function UpdateCenterDialog({
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
+  const focusedBatchStatus = useMemo(
+    () => resolveFocusedBatchStatus(snapshot, focusedBatchId, focusedBatchState),
+    [snapshot, focusedBatchId, focusedBatchState],
+  );
+  const isFocusedBatchVerifying = focusedBatchStatus === 'checking';
+  const isFocusedBatchUnverified = focusedBatchStatus === 'unverified';
+  const isFocusedBatchStale = focusedBatchStatus === 'stale';
+  const retryableTargets = useMemo(() => {
+    if (isFocusedBatchVerifying || isFocusedBatchUnverified || isFocusedBatchStale) {
+      return [];
+    }
+    return collectRetryableBatchTargets(snapshot, focusedBatchId);
+  }, [snapshot, focusedBatchId, isFocusedBatchVerifying, isFocusedBatchUnverified, isFocusedBatchStale]);
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
   const someSelected = selectedTargets.length > 0 && !allSelected;
@@ -176,6 +230,10 @@ export function UpdateCenterDialog({
       return;
     }
     if (targets.includes('hub')) {
+      const root = checkAllButton.current?.getRootNode?.() as (Document | ShadowRoot) | undefined;
+      confirmTriggerRef.current =
+        ((root && 'activeElement' in root ? root.activeElement : null) ??
+          (typeof document !== 'undefined' ? document.activeElement : null)) as HTMLElement | null;
       setConfirmHubBatch(targets);
       return;
     }
@@ -333,6 +391,22 @@ export function UpdateCenterDialog({
   };
 
   const batchProgress = batch ? computeBatchOverallPercent(batch) : null;
+  const batchFailureErrors =
+    batch && batch.status === 'failed'
+      ? batch.items
+          .filter(
+            (item) =>
+              (item.status === 'failed' || item.status === 'interrupted') &&
+              Boolean(item.error),
+          )
+          .map((item) => `${item.name}：${item.error}`)
+      : [];
+  const batchFailureAlertText =
+    batch && batch.status === 'failed' && batchProgress
+      ? batchFailureErrors.length > 0
+        ? `批量更新未全部完成（${batchProgress.doneCount}/${batchProgress.totalCount}）：${batchFailureErrors.join('；')}`
+        : `批量更新未全部完成（${batchProgress.doneCount}/${batchProgress.totalCount}）`
+      : '';
   const hubConfirmVersion = snapshot?.hub.latestVersion || '';
   const confirmRemainingCount = confirmHubBatch
     ? confirmHubBatch.filter((k) => k !== 'hub').length
@@ -416,8 +490,16 @@ export function UpdateCenterDialog({
       </div>
 
       {confirmHubBatch && (
-        <div className="hg-uc-confirm-card" role="alertdialog" aria-label="确认包含 Hub 的批量更新" data-testid="hg-uc-hub-confirm">
-          <div>
+        <div
+          ref={confirmDialogRef}
+          className="hg-uc-confirm-card"
+          role="alertdialog"
+          aria-label="确认包含 Hub 的批量更新"
+          aria-describedby={confirmDescId}
+          tabIndex={-1}
+          data-testid="hg-uc-hub-confirm"
+        >
+          <div id={confirmDescId}>
             本次更新包含 Hub 本体（{snapshot?.hub.currentVersion} → {hubConfirmVersion}）。升级期间管理面板会短暂断开重连
             {confirmRemainingCount > 0
               ? `，重启后系统将在后台自动继续更新其余 ${confirmRemainingCount} 款插件（关闭页面也不会中断）。`
@@ -428,7 +510,10 @@ export function UpdateCenterDialog({
             <button
               type="button"
               className="hg-btn hg-btn-glass hg-btn-sm"
-              onClick={() => setConfirmHubBatch(null)}
+              onClick={() => {
+                setConfirmHubBatch(null);
+                restoreConfirmTriggerFocus();
+              }}
             >
               取消
             </button>
@@ -449,36 +534,138 @@ export function UpdateCenterDialog({
         </div>
       )}
 
-      {batch && batchProgress && (
+      {isFocusedBatchVerifying ? (
+        <div
+          className="hg-uc-batch-banner"
+          role="status"
+          data-testid="hg-uc-focus-batch-checking"
+        >
+          <div className="hg-uc-batch-head">
+            <span className="hg-uc-batch-head-left">
+              <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+              <span>正在核对通知对应的更新批次状态…</span>
+            </span>
+          </div>
+        </div>
+      ) : isFocusedBatchUnverified ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-unverified-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>无法核对通知对应的批量更新状态</span>
+          </div>
+          <div>
+            当前无法读取最新更新状态，为避免误操作过期批次，已禁用从此通知直接重试。请重新读取状态，或转到当前更新中心查看。
+          </div>
+          {(onRetryVerifyFocusedBatch || onClearFocusedBatch) && (
+            <div className="hg-uc-stale-batch-actions">
+              {onRetryVerifyFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary hg-btn-sm"
+                  data-testid="hg-uc-retry-verify-batch-btn"
+                  onClick={onRetryVerifyFocusedBatch}
+                >
+                  重新读取
+                </button>
+              )}
+              {onClearFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm"
+                  data-testid="hg-uc-view-current-update-center-btn"
+                  onClick={onClearFocusedBatch}
+                >
+                  转到当前更新中心
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : isFocusedBatchStale ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-stale-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>该通知对应的批量更新已过期</span>
+          </div>
+          <div>
+            {batch
+              ? '当前更新中心已记录更新的批量任务，为避免误操作其他批次，无法直接从此通知重试原批次失败项。'
+              : '原批量更新记录已不存在，无法直接从此通知重试原批次失败项。'}
+          </div>
+          {onClearFocusedBatch && (
+            <div className="hg-uc-stale-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-sm"
+                data-testid="hg-uc-view-current-update-center-btn"
+                onClick={onClearFocusedBatch}
+              >
+                查看更新中心
+              </button>
+            </div>
+          )}
+        </div>
+      ) : batch && batchProgress && (
         <div
           className={`hg-uc-batch-banner ${activeBatch ? 'is-active' : ''} ${batch.status === 'failed' ? 'is-failed' : ''}`}
           data-testid="hg-uc-batch-banner"
         >
-          <div className="hg-uc-batch-head">
-            <span className="hg-uc-batch-head-left">
-              {activeBatch ? (
-                <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-              ) : batch.status === 'failed' ? (
-                <HyperGlassIcon name="alert-triangle" size={15} />
-              ) : (
-                <HyperGlassIcon name="check-circle" size={15} />
-              )}
-              <span>
-                {batch.status === 'waiting_hub_restart'
-                  ? '正在升级 Hub 本体并等待重启续跑'
-                  : batch.status === 'running'
-                    ? '批量更新执行中'
-                    : batch.status === 'cancelled'
-                      ? '批量更新已取消'
-                      : batch.status === 'failed'
-                        ? '批量更新未全部完成'
+          {batch.status === 'failed' ? (
+            <>
+              <div
+                className="hg-sr-only"
+                role="alert"
+                aria-atomic="true"
+                data-testid="hg-uc-batch-alert"
+              >
+                {batchFailureAlertText}
+              </div>
+              <div key="batch-head-failed" className="hg-uc-batch-head">
+                <span className="hg-uc-batch-head-left">
+                  <HyperGlassIcon name="alert-triangle" size={15} />
+                  <span>批量更新未全部完成</span>
+                </span>
+                <span className="tabular-nums">
+                  {batchProgress.doneCount}/{batchProgress.totalCount}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div
+              key="batch-head-status"
+              className="hg-uc-batch-head"
+              role="status"
+              aria-atomic="true"
+            >
+              <span className="hg-uc-batch-head-left">
+                {activeBatch ? (
+                  <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                ) : (
+                  <HyperGlassIcon name="check-circle" size={15} />
+                )}
+                <span>
+                  {batch.status === 'waiting_hub_restart'
+                    ? '正在升级 Hub 本体并等待重启续跑'
+                    : batch.status === 'running'
+                      ? '批量更新执行中'
+                      : batch.status === 'cancelled'
+                        ? '批量更新已取消'
                         : '最近一次批量更新已完成'}
+                </span>
               </span>
-            </span>
-            <span className="tabular-nums">
-              {batchProgress.doneCount}/{batchProgress.totalCount}
-            </span>
-          </div>
+              <span className="tabular-nums">
+                {batchProgress.doneCount}/{batchProgress.totalCount}
+              </span>
+            </div>
+          )}
 
           {batchProgress.mode === 'determinate' ? (
             <ProgressBar
@@ -505,27 +692,70 @@ export function UpdateCenterDialog({
           )}
 
           <ul className="hg-uc-batch-items">
-            {batch.items.map((item) => (
-              <li key={item.targetKey} className="hg-uc-batch-item">
-                <span className="hg-uc-batch-item-name">
-                  <span>{item.name}</span>
-                  <small className="tabular-nums">
-                    {formatVersionTransition(item.fromVersion, item.toVersion)}
-                  </small>
-                </span>
-                <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
-                  {item.status === 'running' && item.percent != null
-                    ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
-                    : item.stage || BATCH_STATUS_LABELS[item.status]}
-                </span>
-              </li>
-            ))}
+            {batch.items.map((item) => {
+              const showItemError =
+                (item.status === 'failed' || item.status === 'interrupted') &&
+                Boolean(item.error);
+              return (
+                <li
+                  key={item.targetKey}
+                  className={`hg-uc-batch-item${showItemError ? ' has-error' : ''}`}
+                >
+                  <div className="hg-uc-batch-item-main">
+                    <span className="hg-uc-batch-item-name">
+                      <span>{item.name}</span>
+                      <small className="tabular-nums">
+                        {formatVersionTransition(item.fromVersion, item.toVersion)}
+                      </small>
+                    </span>
+                    <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
+                      {item.status === 'running' && item.percent != null
+                        ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
+                        : item.stage || BATCH_STATUS_LABELS[item.status]}
+                    </span>
+                  </div>
+                  {showItemError && (
+                    <div
+                      className="hg-uc-batch-item-error"
+                      data-testid={`hg-uc-batch-error-${item.targetKey}`}
+                    >
+                      {item.error}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
+
+          {!activeBatch && retryableTargets.length > 0 && (
+            <div className="hg-uc-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary hg-btn-sm"
+                data-testid="hg-uc-retry-failed-btn"
+                disabled={batchBusy || reconnectingHub}
+                onClick={() => triggerBatch(retryableTargets)}
+              >
+                <HyperGlassIcon
+                  name={batchBusy ? 'spinner' : 'refresh'}
+                  size={14}
+                  className={batchBusy ? 'hg-spin' : undefined}
+                />
+                <span>
+                  {retryableTargets.length > 1
+                    ? `重试失败项（${retryableTargets.length}）`
+                    : '重试失败项'}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       <div className="hg-uc-tabs-wrap">
         <SegmentedControl
+          role="tablist"
+          idPrefix="hg-uc"
           ariaLabel="更新中心视图切换"
           value={activeTab}
           onChange={setActiveTab}
@@ -545,8 +775,15 @@ export function UpdateCenterDialog({
         />
       </div>
 
-      {activeTab === 'updates' ? (
-        <div data-testid="hg-uc-panel-updates">
+      <div
+        role="tabpanel"
+        id={segmentedPanelId('hg-uc', 'updates')}
+        aria-labelledby={segmentedTabId('hg-uc', 'updates')}
+        hidden={activeTab !== 'updates'}
+        data-testid={activeTab === 'updates' ? 'hg-uc-panel-updates' : undefined}
+      >
+        {activeTab === 'updates' ? (
+          <>
           <section className="hg-uc-section">
             <div className="hg-uc-section-head">
               <div className="hg-uc-section-title">
@@ -576,6 +813,10 @@ export function UpdateCenterDialog({
                     entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
                   const toVer = entry.item.latestVersion || fromVer;
                   const canSelect = entry.item.eligible && !activeBatch && !batchBusy && !reconnectingHub;
+                  const requiresHubUpgrade =
+                    entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade);
+                  const hubReqId = requiresHubUpgrade ? `hg-uc-hub-req-${key}` : undefined;
+                  const rowActionLocked = activeBatch || batchBusy || reconnectingHub;
 
                   return (
                     <div
@@ -598,13 +839,18 @@ export function UpdateCenterDialog({
                         <div className="hg-uc-row-title-line">
                           <span className="hg-uc-row-name">{entry.item.name}</span>
                           {renderSourcePill(entry)}
-                          {entry.kind === 'plugin' && entry.item.requiresHubUpgrade && (
+                          {requiresHubUpgrade && (
                             <span className="hg-uc-pill is-third">需先升 Hub</span>
                           )}
                         </div>
                         <div className="hg-uc-row-sub tabular-nums">
                           {formatVersionTransition(fromVer, toVer)}
                         </div>
+                        {requiresHubUpgrade && (
+                          <div id={hubReqId} className="hg-uc-row-warn">
+                            {HUB_UPGRADE_GUIDANCE_TEXT}
+                          </div>
+                        )}
                         {entry.item.ineligibleReason && (
                           <div className="hg-uc-row-warn">{entry.item.ineligibleReason}</div>
                         )}
@@ -614,13 +860,12 @@ export function UpdateCenterDialog({
                           <button
                             type="button"
                             className="hg-btn hg-btn-primary hg-btn-sm"
-                            disabled={activeBatch || batchBusy || reconnectingHub || (entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade))}
-                            title={
-                              entry.kind === 'plugin' && entry.item.requiresHubUpgrade
-                                ? '需先更新 Hub 或与 Hub 一并勾选批量更新'
-                                : undefined
-                            }
-                            onClick={() => triggerBatch([key])}
+                            disabled={rowActionLocked}
+                            aria-disabled={requiresHubUpgrade ? 'true' : undefined}
+                            aria-describedby={hubReqId}
+                            onClick={() => {
+                              triggerRowUpdate(entry, triggerBatch);
+                            }}
                           >
                             更新
                           </button>
@@ -742,9 +987,20 @@ export function UpdateCenterDialog({
               )}
             </section>
           )}
-        </div>
-      ) : (
-        <div className="hg-uc-auto-panel" data-testid="hg-uc-panel-auto">
+          </>
+        ) : null}
+      </div>
+
+      <div
+        className="hg-uc-auto-panel"
+        role="tabpanel"
+        id={segmentedPanelId('hg-uc', 'auto')}
+        aria-labelledby={segmentedTabId('hg-uc', 'auto')}
+        hidden={activeTab !== 'auto'}
+        data-testid={activeTab === 'auto' ? 'hg-uc-panel-auto' : undefined}
+      >
+        {activeTab === 'auto' ? (
+          <>
           <div className="hg-uc-auto-switches">
             <label className="hg-ups-switch-label hg-uc-switch-row" htmlFor="hub-auto-update-switch">
               <span className="hg-ups-switch-copy">
@@ -883,8 +1139,9 @@ export function UpdateCenterDialog({
               </div>
             </>
           )}
-        </div>
-      )}
+          </>
+        ) : null}
+      </div>
     </HyperGlassModal>
   );
 }

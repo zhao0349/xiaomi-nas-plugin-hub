@@ -38,6 +38,7 @@ function toSafeLinkAction(href: string | null | undefined, filename?: string): N
       return null;
     }
   }
+  // eslint-disable-next-line no-control-regex -- sanitize ASCII control characters in download filenames
   const cleanDownload = filename?.trim().replace(/[\\/\x00-\x1f\x7f<>"]+/g, '_').slice(0, 128);
   return sanitizeNotificationLinkAction(
     cleanDownload
@@ -194,6 +195,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     if (!selected && fs.fullscreen) {
       void fs.exitFullscreen();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Effect only depends on fs.fullscreen and fs.exitFullscreen, not the wrapper object.
   }, [selected, fs.fullscreen, fs.exitFullscreen]);
 
   const syncOriginalFromVideo = (target: HTMLVideoElement | null) => {
@@ -495,7 +497,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   return (
     <div className="nvr-recordings-root" data-testid="nvr-recordings-view">
     <section ref={playerPanel} tabIndex={-1} aria-label="原片回放" className="hg-dm-panel hg-nvr-stage-card">
-      <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">原片回放</h3>
+      <div className="hg-nvr-stage-header"><h2 className="hg-dm-panel-title">原片回放</h2>
         {cameras.length > 1 ? (
           <AdaptivePicker label="摄像机" sheetTitle="选择摄像机" variant="dual-line"
             options={cameras.map(c => ({ value: c.id, label: c.name }))} value={selectedCameraId}
@@ -614,7 +616,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         <p className="hg-field-hint">{selected.audioKnown === false ? '原片音轨尚未识别。' : '部分浏览器无法播放原片的 G.711 音轨。'}如需兼容音频，可点击上方「下载当前原片」或在下方列表中选择 AAC 兼容版。</p>}
     </section>
     <section className="hg-dm-panel nvr-export-panel">
-      <h3 className="hg-dm-panel-title">按时间范围导出</h3>
+      <h2 className="hg-dm-panel-title">按时间范围导出</h2>
       <p className="hg-field-hint">NAS 当地时间，单次最长 10 分钟。日期与下方录像列表同步。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
       <div className="nvr-export-controls">
         <div role="group" aria-label="导出日期"><RecordingFilters dateOnly value={filter}
@@ -638,7 +640,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       {exportValidationError ? <div className="hg-nvr-banner is-error" role="alert">{exportValidationError}</div> : null}
     </section>
     <section className="hg-dm-panel">
-      <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
+      <div className="hg-nvr-stage-header"><h2 className="hg-dm-panel-title">当日原始录像</h2>
         <BulkDeleteRecordings key={selectedCameraId} cameraId={selectedCameraId} cameraName={cameras.find(c => c.id === selectedCameraId)?.name || selectedCameraId}
           filter={filter} missingCleanup={missingCleanup}
           ctx={runtimeCtx}
@@ -713,10 +715,11 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           </div>
         }
       >
-        <div className="hg-nvr-choice-list">
+        <div className="hg-nvr-choice-list" role="group" aria-label="选择录像下载格式">
           <button
             type="button"
             className={`hg-nvr-choice-card ${downloadMode === 'compat_aac' ? 'is-selected' : ''}`}
+            aria-pressed={downloadMode === 'compat_aac'}
             disabled={!capabilities.hasFfmpeg}
             onClick={() => setDownloadMode('compat_aac')}
           >
@@ -730,6 +733,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           <button
             type="button"
             className={`hg-nvr-choice-card ${downloadMode === 'original' ? 'is-selected' : ''}`}
+            aria-pressed={downloadMode === 'original'}
             onClick={() => setDownloadMode('original')}
           >
             <strong>原始录像 MP4（最快）</strong>

@@ -129,11 +129,16 @@ export default defineConfig({
           const assetsDir = path.join(uiOutDir, "assets");
           fs.mkdirSync(assetsDir, { recursive: true });
 
-          const bundlePath = path.join(assetsDir, `${pluginId}.js`);
+          const chunksDir = path.join(assetsDir, "chunks");
+          fs.rmSync(chunksDir, { recursive: true, force: true });
+
           const result = buildSync({
             entryPoints: [path.resolve(__dirname, "frontend/src",
               pluginId === "devicemanager" ? "devicemanager-main.tsx" : `entries/${pluginId}-main.tsx`)],
-            outfile: bundlePath,
+            outdir: assetsDir,
+            splitting: true,
+            entryNames: pluginId,
+            chunkNames: "chunks/[name]-[hash]",
             write: false,
             bundle: true,
             format: "esm",
@@ -149,13 +154,24 @@ export default defineConfig({
           });
           let workbenchCss = "";
           for (const file of result.outputFiles) {
-            if (file.path.endsWith(".css")) workbenchCss = file.text;
-            else fs.writeFileSync(file.path, file.contents);
+            if (file.path.endsWith(".css")) {
+              workbenchCss += (workbenchCss ? "\n" : "") + file.text;
+            } else {
+              fs.mkdirSync(path.dirname(file.path), { recursive: true });
+              fs.writeFileSync(file.path, file.contents);
+              if (file.path.endsWith(".js")) {
+                stripTrailingWhitespace(file.path);
+              }
+            }
           }
-          stripTrailingWhitespace(bundlePath);
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          const versionedAssets = [`assets/${pluginId}.js`, "styles.css", pluginId === "motrix" ? "icon.png" : "icon.svg"];
+          const versionedAssets = [
+            `assets/${pluginId}.js`,
+            "styles.css",
+            "theme-init.js",
+            pluginId === "motrix" ? "icon.png" : "icon.svg",
+          ];
           versionDirectAssets(uiOutDir, versionedAssets);
         }
 
@@ -165,7 +181,7 @@ export default defineConfig({
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
-        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
+        versionDirectAssets(hubOutDir, ["theme-init.js", "navigation.js", "app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
         if (fs.existsSync(path.join(hubOutDir, "webapp-shell.html"))) {
           versionDirectAssets(
             hubOutDir,

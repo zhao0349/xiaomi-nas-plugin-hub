@@ -16,7 +16,7 @@ from unittest import mock
 from hub.installer import HubInstaller
 from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from tests._helpers import REPO_ROOT, build_sample_catalog, start_test_server
+from tests._helpers import build_sample_catalog, start_test_server
 
 
 @contextlib.contextmanager
@@ -101,19 +101,27 @@ def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
     pcb_tok_file.parent.mkdir(parents=True, exist_ok=True)
     pcb_tok_file.write_text("pcbackup-plugin-proxy-token-2026\n", encoding="utf-8")
 
+    ui_dir = work / "pcb-ui"
+    ui_dir.mkdir(parents=True, exist_ok=True)
+    (ui_dir / "index.html").write_text(
+        '<meta name="csrf-token" content="__CSRF_TOKEN__">',
+        encoding="utf-8",
+    )
+
     backend = PcBackupBackend(state_dir=work / "pcb-state", pool_mount=pool_mount, owner_id="u10001")
     use_unix = os.name == "posix"
     address = work / "pcbackup.sock" if use_unix else ("127.0.0.1", 0)
     pcb_srv = PcBackupHTTPServer(
-        address, backend=backend, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001",
+        address, backend=backend, ui_dir=ui_dir, user_id="u10001",
         dev=False, trusted_proxy=True, cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
         require_account_header=True, lan_tls_cert_path=cert_path,
     )
     if use_unix:
-        bridge_patch = mock.patch.dict(
-            "hub.native_entry.MANAGED_APP_BRIDGES",
-            {"pcbackup": ("pcbackup", str(address), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")},
-        )
+        from hub import native_entry as _native_entry
+        _orig_socket_path = _native_entry.plugin_socket_path
+        def _patched_socket_path(app_id: str, manifest=None) -> str:
+            return str(address) if app_id == "pcbackup" else _orig_socket_path(app_id, manifest)
+        bridge_patch = mock.patch("hub.native_entry.plugin_socket_path", side_effect=_patched_socket_path)
     else:
         def tcp_bridge(host: str, timeout: float = 60, socket_path: str = "") -> http.client.HTTPConnection:
             return http.client.HTTPConnection("127.0.0.1", pcb_srv.server_port, timeout=timeout)

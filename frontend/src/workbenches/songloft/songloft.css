@@ -1,10 +1,12 @@
+@import "../../components/XiaomiAccountLoginModal.css";
+
 /* Both the standalone document and the desktop workbench scroll inside this plugin. */
 html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollport { scrollbar-gutter: stable; }
 .sl-workbench { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; min-width: 0; gap: 16px; }
 .sl-loading { min-height: 180px; align-content: center; }
-.sl-toolbar, .sl-heading, .sl-row, .sl-login { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sl-toolbar, .sl-heading, .sl-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .sl-toolbar, .sl-heading { justify-content: space-between; }
-.sl-card { --picker-trigger-surface: var(--surface-recessed); min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
+.sl-card { --picker-trigger-surface: var(--surface-recessed); --picker-control-border: var(--border-hairline); --picker-trigger-shadow: none; min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
 .sl-card h2, .sl-card h3, .sl-card p { margin: 0; }
 .sl-card h2 { font-size: 20px; }
 .sl-card p { color: var(--text-secondary); font-size: 14px; line-height: 1.6; }
@@ -16,14 +18,16 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-disc span { width: 19px; height: 19px; border-radius: 50%; background: radial-gradient(circle,#432d3f 0 2px,#ffc3a1 3px 100%); }
 .sl-tracks { margin: 0; padding: 0; list-style: none; }
 .sl-tracks li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border-hairline); }
+.sl-tracks li[aria-current="true"] { margin-inline: -10px; padding-inline: 10px; border-radius: 12px; border-top-color: transparent; background: var(--status-system-bg, rgba(22, 100, 255, 0.12)); }
+.sl-tracks li[aria-current="true"] + li { border-top-color: transparent; }
+.sl-tracks li[aria-current="true"] .sl-number,
+.sl-tracks li[aria-current="true"] .sl-song strong { color: var(--status-system-text, #0B4FD4); }
 .sl-number { text-align: center; min-width: 2ch; color: var(--text-muted); font-variant-numeric: tabular-nums; font-size: 13px; }
+.sl-playing-indicator { display: inline-flex; align-items: center; justify-content: center; }
 .sl-song { display: grid; gap: 3px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .sl-song small { color: var(--text-secondary); }
 .sl-tracks .hg-btn { flex-shrink: 0; }
 .sl-pages { justify-content: center; font-size: 14px; }
-.sl-login > div { flex: 1 1 145px; }
-.sl-login .hg-btn { margin-top: 8px; }
-.sl-qr { width: min(190px, 100%); height: auto; background: white; border-radius: 4px; }
 
 .sl-player { --sl-accent: var(--accent-primary, #1664ff); background: var(--surface-glass-2); gap: 20px; }
 .sl-output { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
@@ -55,7 +59,7 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-icon-button.sl-main-play { width: 52px; height: 52px; background: var(--text-primary); color: var(--bg-canvas); }
 .sl-icon-button.sl-main-play:hover:not(:disabled) { background: var(--sl-accent); color: white; }
 .sl-icon-button:disabled { opacity: .40; cursor: default; }
-.sl-mode-picker { min-width: 0; }
+.sl-mode-picker { --picker-trigger-shadow: none; min-width: 0; }
 .sl-mode-picker .hg-picker-trigger { min-height: 44px; padding: 0 8px; gap: 6px; border: 0; background: transparent; font-size: 13px; }
 .sl-mode-picker .hg-picker-trigger:hover:not(:disabled), .sl-mode-picker .hg-picker-trigger.is-open { background: var(--surface-recessed); }
 .sl-mode-picker .hg-picker-trigger:disabled { opacity: .40; cursor: default; }
@@ -66,6 +70,7 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-sources li, .sl-video-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sl-sources li { padding: 8px 0; border-bottom: 1px solid var(--border-hairline); }
 .sl-source-path { overflow-wrap: anywhere; }
+.sl-account-name { overflow-wrap: anywhere; font-weight: 500; color: var(--text-primary); }
 .sl-video-setting { padding: 12px 0; border-block: 1px solid var(--border-hairline); }
 .sl-video-setting span { display: grid; gap: 4px; }
 .sl-video-setting small { color: var(--text-secondary); }
@@ -94,8 +99,10 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 @keyframes sl-await-speaker { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .sl-icon-button[aria-busy="true"]::after { animation: none; } }
 .sl-workbench .sl-form[hidden] { display: none; }
-.sl-music-pages { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-.sl-music-pages[hidden] { display: none; }
+.sl-music-pages,
+.sl-settings-panel { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 16px; }
+.sl-music-pages[hidden],
+.sl-settings-panel[hidden] { display: none; }
 .sl-other-mode-hint { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--border-hairline); font-size: 13px; color: var(--text-secondary); }
 .sl-other-mode-hint span { min-width: 0; overflow-wrap: anywhere; flex: 1 1 180px; }
 .sl-other-mode-hint .hg-btn { flex-shrink: 0; }
