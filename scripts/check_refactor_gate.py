@@ -20,6 +20,16 @@ DEFAULT_TEST_MAX_LINES = 800
 DEFAULT_DOC_MAX_LINES = 500
 DEFAULT_MAX_BYTES = 65536  # 64 KiB
 
+GATE_TRIGGER_PATHS = frozenset({
+    "scripts/check_refactor_gate.py",
+    EXCEPTIONS_REL_PATH,
+    "tests/test_refactor_gate.py",
+    ".github/workflows/ci.yml",
+})
+GATE_ONLY_ALLOWED_PATHS = GATE_TRIGGER_PATHS | frozenset({
+    "docs/VALIDATION.md",
+})
+
 # Verified generated outputs declared in vite.config.mts, lockfiles, and vendored upstream sources.
 EXACT_EXCLUDED_PATHS = frozenset({
     "hub/web/assets/hub-store.js",
@@ -74,12 +84,19 @@ LICENSE_FILE_RE = re.compile(
 TEST_NAME_RE = re.compile(r"(?:^test_.*\.py$|\.(?:test|spec)\.[^.]+$)")
 WILDCARD_CHARS = ("*", "?", "[")
 
-# Narrow shared primitives in hub/ explicitly allowed for plugins.
+# Narrow shared primitives in hub/ explicitly allowed for plugins and their families.
 ALLOWED_PLUGIN_HUB_MODULES = frozenset({
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/notification_reporter.py",
 })
+
+# Registered plugin family members allowed to import shared/plugin_families/<family>/.
+PLUGIN_FAMILY_MEMBERS: dict[str, frozenset[str]] = {
+    "cloudsync": frozenset({"115sync", "aliyundrivesync"}),
+    "downloader": frozenset({"qbittorrent", "motrix"}),
+    "xiaomi_account": frozenset({"micloudbackup", "songloft"}),
+}
 
 
 @dataclass(frozen=True)
@@ -281,6 +298,23 @@ def _check_self_serving_exceptions(
     return errors
 
 
+def _check_gate_pr_isolation(all_changed_paths: set[str]) -> list[str]:
+    touched_gate = sorted(all_changed_paths & GATE_TRIGGER_PATHS)
+    if not touched_gate:
+        return []
+    non_gate = sorted(all_changed_paths - GATE_ONLY_ALLOWED_PATHS)
+    if not non_gate:
+        return []
+    sample = ", ".join(non_gate[:5])
+    if len(non_gate) > 5:
+        sample += ", ..."
+    return [
+        f"Gate-only PR isolation failed: gate files ({', '.join(touched_gate)}) cannot be modified "
+        f"in the same change as non-gate files ({sample}). "
+        "Submit gate policy, test, or CI updates in a dedicated gate-only PR."
+    ]
+
+
 def _check_file_sizes(
     base_tree: dict[str, TreeEntry],
     cand_tree: dict[str, TreeEntry],
@@ -378,7 +412,7 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
 
     targets: set[str] = set()
 
-    def resolve_module(name: str) -> str | None:
+    def resolve_module(name: str, from_module: str = "") -> str | None:
         if not name:
             return None
         parts = name.split(".")
@@ -386,6 +420,9 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
             cand = ".".join(parts[:i])
             if cand in mod_to_path:
                 return mod_to_path[cand]
+        # Outside the repo index, only stdlib imports are available to the runtime.
+        if path.startswith("shared/plugin_runtime/") and parts[0] not in sys.stdlib_module_names:
+            return from_module or name
         return None
 
     for node in ast.walk(tree):
@@ -409,7 +446,7 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
                 if alias.name == "*":
                     continue
                 full = f"{base_mod}.{alias.name}" if base_mod else alias.name
-                resolved = resolve_module(full)
+                resolved = resolve_module(full, from_module=base_mod)
                 if resolved and resolved != path:
                     targets.add(resolved)
                     matched_any_alias = True
@@ -421,27 +458,63 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
     return targets, None
 
 
-def _is_forbidden_edge(source: str, target: str) -> bool:
-    # Hub core or plugin_sdk must never depend on hub/services/ or adapters/.
-    if (source.startswith("hub/") and not source.startswith("hub/services/")) or source.startswith("plugin_sdk/"):
-        return target.startswith(("hub/services/", "adapters/"))
+def _component_for_path(path: str) -> str:
+    if path.startswith("hub/services/"):
+        return "hub/services"
+    if path.startswith("adapters/"):
+        return "/".join(path.split("/")[:2])
+    if path.startswith("shared/plugin_runtime/"):
+        return "shared/plugin_runtime"
+    if path.startswith("shared/plugin_families/"):
+        parts = path.split("/")
+        if len(parts) >= 4 and parts[2] in PLUGIN_FAMILY_MEMBERS:
+            return f"shared/plugin_families/{parts[2]}"
+    return path.split("/", 1)[0]
 
-    # Legacy hub/services/ must never depend on adapters/.
-    if source.startswith("hub/services/"):
-        return target.startswith("adapters/")
 
-    # Plugins (adapters/<plugin>/*) must not depend on other plugins, hub/services/,
-    # or private hub/ modules outside the explicit shared allowlist.
-    if source.startswith("adapters/"):
-        plugin = source.split("/")[1]
-        if target.startswith("adapters/"):
-            return target.split("/")[1] != plugin
-        if target.startswith("hub/services/"):
-            return True
-        if target.startswith("hub/"):
-            return target not in ALLOWED_PLUGIN_HUB_MODULES
+def _is_forbidden_edge(component: str, target: str) -> bool:
+    dest = _component_for_path(target)
+    if component == "shared" or dest == "shared":
+        # Namespace initializers and unregistered shared paths cannot bridge layers.
+        return True
+    if component == dest or dest == "shared/plugin_runtime":
+        return False
+    if component in {"hub", "hub/services", "plugin_sdk"}:
+        return dest == "hub/services" or dest.startswith(("adapters/", "shared/plugin_families/"))
+    if component.startswith("adapters/"):
+        if dest.startswith("shared/plugin_families/"):
+            return component.split("/")[1] not in PLUGIN_FAMILY_MEMBERS[dest.split("/")[2]]
+        return dest != "plugin_sdk" and target not in ALLOWED_PLUGIN_HUB_MODULES
+    if component.startswith("shared/plugin_families/"):
+        return target not in ALLOWED_PLUGIN_HUB_MODULES
+    # Runtime primitives must stand alone, without any host or plugin dependency.
+    return component == "shared/plugin_runtime"
 
-    return False
+
+def _module_paths(py_files: list[str]) -> dict[str, str]:
+    """Map both repository and installed backend imports to the same source."""
+    paths: dict[str, str] = {}
+
+    def index(module: str, path: str) -> None:
+        paths[module] = path
+        path = path.removesuffix("/__init__.py")
+        # Namespace packages can be imported even without an __init__.py.
+        while "." in module:
+            module = module.rsplit(".", 1)[0]
+            path = path.rsplit("/", 1)[0]
+            paths.setdefault(module, path + "/")
+
+    for path in py_files:
+        mod = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        index(mod, path)
+        parts = path.split("/")
+        if len(parts) >= 5 and parts[0] == "adapters" and parts[2] == "runtime":
+            # Valid manifest IDs never contain underscores, so '-' maps one-to-one.
+            plugin = parts[1]
+            package = "xmhub_" + plugin.replace("-", "_")
+            if parts[3] == package and re.fullmatch(r"[a-z0-9][a-z0-9-]{2,39}", plugin):
+                index(mod.split(".", 3)[3], path)
+    return paths
 
 
 def _find_hub_cycle_edges(hub_nodes: set[str], adj: dict[str, set[str]]) -> set[tuple[str, str, str]]:
@@ -494,18 +567,21 @@ def _find_hub_cycle_edges(hub_nodes: set[str], adj: dict[str, set[str]]) -> set[
 def _collect_boundary_violations(
     tree: dict[str, TreeEntry],
     blobs: dict[str, bytes],
-) -> tuple[set[tuple[str, str, str]], list[str]]:
+) -> tuple[dict[tuple[str, str, str], str], list[str]]:
     py_files = sorted(p for p in tree if _is_boundary_py(p))
-    mod_to_path: dict[str, str] = {}
-    for p in py_files:
-        mod = p[:-3].replace("/", ".")
-        if mod.endswith(".__init__"):
-            mod = mod[:-9]
-        mod_to_path[mod] = p
-
+    mod_to_path = _module_paths(py_files)
     adj: dict[str, set[str]] = {}
-    violations: set[tuple[str, str, str]] = set()
+    violations: dict[tuple[str, str, str], str] = {}
     parse_errors: list[str] = []
+
+    def record(source: str, target: str, origin: str) -> None:
+        component = _component_for_path(source)
+        if _is_forbidden_edge(component, target):
+            # Keep a concrete example for diagnostics, independent of edge identity.
+            violations.setdefault(
+                ("boundary", component, target),
+                f"Forbidden new {origin} edge: {source} -> {target} (component: {component})",
+            )
 
     for p in py_files:
         targets, err = _extract_python_imports(p, blobs[tree[p].oid], mod_to_path)
@@ -514,11 +590,13 @@ def _collect_boundary_violations(
             continue
         adj[p] = targets
         for target in targets:
-            if _is_forbidden_edge(p, target):
-                violations.add(("ast", p, target))
+            record(p, target, "Python import")
 
+    # A new cycle still matters even when both files belong to one component.
     hub_nodes = {p for p in py_files if p.startswith("hub/")}
-    violations |= _find_hub_cycle_edges(hub_nodes, adj)
+    for edge in _find_hub_cycle_edges(hub_nodes, adj):
+        _, src, dst = edge
+        violations[edge] = f"New circular import edge inside hub/: {src} -> {dst}"
 
     for p in sorted(tree):
         if not _is_adapter_spec(p):
@@ -536,8 +614,7 @@ def _collect_boundary_violations(
             if not isinstance(entry, str):
                 continue
             target = entry.replace("\\", "/").lstrip("./")
-            if _is_forbidden_edge(p, target):
-                violations.add(("vendorModules", p, target))
+            record(p, target, "vendorModules")
 
     return violations, parse_errors
 
@@ -594,7 +671,11 @@ def evaluate_refs(
         policy_base_exceptions if policy_base_exceptions is not None else base_exceptions
     )
 
+    deleted_paths = set(base_tree) - set(cand_tree)
+    all_changed_paths = changed_paths | deleted_paths
+
     errors: list[str] = []
+    errors.extend(_check_gate_pr_isolation(all_changed_paths))
     errors.extend(base_exc_errors)
     errors.extend(cand_exc_errors)
     errors.extend(_check_self_serving_exceptions(base_exceptions, cand_exceptions, changed_paths))
@@ -616,7 +697,7 @@ def evaluate_refs(
     for new_service in sorted(cand_services - base_services):
         errors.append(
             f"Forbidden new file under hub/services/: {new_service}. "
-            "Place plugin backend modules under adapters/<plugin>/runtime/backend/ instead."
+            "Place plugin backend modules under adapters/<plugin>/runtime/xmhub_<id>/ instead."
         )
 
     base_violations, base_parse_errors = _collect_boundary_violations(base_tree, all_blobs)
@@ -625,14 +706,8 @@ def evaluate_refs(
     errors.extend(cand_parse_errors)
     _ = base_parse_errors
 
-    new_violations = sorted(cand_violations - base_violations)
-    for kind, src, dst in new_violations:
-        if kind == "hub_cycle":
-            errors.append(f"New circular import edge inside hub/: {src} -> {dst}")
-        elif kind == "vendorModules":
-            errors.append(f"Forbidden new vendorModules edge: {src} -> {dst}")
-        else:
-            errors.append(f"Forbidden new Python import edge: {src} -> {dst}")
+    for edge in sorted(cand_violations.keys() - base_violations.keys()):
+        errors.append(cand_violations[edge])
 
     return errors
 

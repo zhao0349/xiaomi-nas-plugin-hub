@@ -19,6 +19,8 @@ import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { resolveTaskProgressPresentation } from '../lib/taskProgressState';
+import { EMPTY_NAS_DIRECTORIES } from '../lib/folderBrowserState';
 import {
   CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
@@ -29,17 +31,11 @@ import {
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
   type CloudSyncTaskHistoryResponse,
-  formatCloudSyncBytes,
-  formatCloudSyncHistoryTimestamp,
-  formatCloudSyncTaskRuleSummary,
-  normalizeCloudSyncTaskHistoryPayload,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
   type CloudSyncTask,
   type CloudSyncViewPhase,
-  HISTORY_DIRECTION_LABEL,
-  HISTORY_STATUS_META,
   closeCloudLogoutModal,
   createInitialCloudSyncState,
   executeCloudLogoutRecoveryAction,
@@ -53,20 +49,25 @@ import {
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
-} from './cloudsync/model';
-import {
-  EMPTY_NAS_DIRECTORIES,
-  formatBackendUnavailableMessage,
-  resolveTaskProgressPresentation,
+  WEBDAV_SCHEDULE_OPTIONS,
+  type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
-import { WEBDAV_SCHEDULE_OPTIONS, type WebdavSchedule } from './webdav/model';
-import { encodeQrMatrix } from '../lib/qrSvg';
+import {
+  CLOUD_SYNC_HISTORY_DIRECTION_LABEL,
+  CLOUD_SYNC_HISTORY_STATUS_META,
+  formatCloudSyncBytes,
+  formatCloudSyncHistoryTimestamp,
+  formatCloudSyncTaskRuleSummary,
+  normalizeCloudSyncTaskHistoryPayload,
+} from './cloudsync/presentationModel';
+import { buildQrSvgPath, encodeQrMatrix } from '../lib/qrSvg';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   type WorkbenchRuntimeContext,
   workbenchApiGet,
@@ -119,19 +120,6 @@ interface LiveCloudTaskActionPayload {
   task?: CloudSyncTask;
   sessionEpoch?: number;
   error?: string;
-}
-
-function buildQrSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = [];
-  for (let row = 0; row < matrix.length; row += 1) {
-    const line = matrix[row];
-    for (let col = 0; col < line.length; col += 1) {
-      if (line[col]) {
-        parts.push(`M${col} ${row}h1v1h-1z`);
-      }
-    }
-  }
-  return parts.join('');
 }
 
 function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
@@ -2360,11 +2348,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               data-testid="cloudsync-history-list"
             >
               {historyEntries.map((entry) => {
-                const statusMeta = HISTORY_STATUS_META[entry.status] ?? {
+                const statusMeta = CLOUD_SYNC_HISTORY_STATUS_META[entry.status] ?? {
                   label: entry.status,
                   pillClass: 'hg-pill-system',
                 };
-                const dirLabel = HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
+                const dirLabel = CLOUD_SYNC_HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
                 return (
                   <div
                     key={entry.id}

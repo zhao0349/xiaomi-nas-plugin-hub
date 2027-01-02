@@ -1,4 +1,4 @@
-import type { AdaptivePickerOption } from '../../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../../lib/pickerState';
 import {
   filterDownloadTasks,
   type DownloadTaskFilter,

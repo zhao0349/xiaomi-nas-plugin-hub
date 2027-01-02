@@ -147,6 +147,7 @@ class CiClassifyScopeTest(unittest.TestCase):
 
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
+            "tests/test_adapter_frontend_tooling.py",
             "tests/test_frontend_build_gate.py",
             "scripts/check_picker_interactions.py",
             "eslint.config.mjs",
@@ -170,6 +171,186 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_frontend("docs/eslint.config.md"))
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
+
+    def test_adapter_frontend_paths_trigger_frontend_and_ui_smoke_without_new_skips(self) -> None:
+        both_paths = (
+            "adapters/dockerctl/frontend/DockerWorkbench.tsx",
+            "adapters/dockerctl/frontend/styles/docker.css",
+            "adapters/dockerctl/frontend/dockerState.test.ts",
+            "adapters/nvr/frontend/NvrWorkbench.test.tsx",
+            "adapters/115sync/frontend/index.ts",
+            "adapters/pcbackup/frontend/PcBackupWorkbench.tsx",
+        )
+        for path in both_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+
+        # Existing UI_SMOKE_EXCLUDED_DIRS rules stay intact for songloft and micloudbackup.
+        for path in (
+            "adapters/songloft/frontend/SongloftWorkbench.tsx",
+            "adapters/micloudbackup/frontend/MiCloudBackupWorkbench.tsx",
+        ):
+            with self.subTest(excluded_ui_smoke=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        # Windows scope keeps existing pcbackup coverage with no new skip logic.
+        self.assertTrue(needs_windows("adapters/pcbackup/frontend/PcBackupWorkbench.tsx"))
+        self.assertFalse(needs_windows("adapters/dockerctl/frontend/DockerWorkbench.tsx"))
+
+        # Non-adapter-frontend paths must not match.
+        for path in (
+            "adapters/nvr/runtime/frontend/helper.py",
+            "adapters/frontend/App.tsx",
+        ):
+            with self.subTest(non_matching=path):
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/457/merge",
+            docs_only=False,
+            paths=("adapters/dockerctl/frontend/DockerWorkbench.tsx",),
+        )
+        self.assertEqual(
+            scope,
+            {
+                "windows_needed": False,
+                "ui_smoke_needed": True,
+                "frontend_needed": True,
+                "force_full": False,
+            },
+        )
+
+    def test_shared_plugin_runtime_and_registered_families_trigger_ci_scopes(self) -> None:
+        from scripts.check_refactor_gate import PLUGIN_FAMILY_MEMBERS
+
+        runtime_paths = (
+            "shared/plugin_runtime/__init__.py",
+            "shared/plugin_runtime/atomic_io.py",
+            "shared/plugin_runtime/transport/http.py",
+        )
+        for path in runtime_paths:
+            with self.subTest(runtime_path=path):
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                self.assertTrue(needs_windows(path), f"Expected {path} to trigger Windows CI")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+        runtime_scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/453/merge",
+            docs_only=False,
+            paths=("shared/plugin_runtime/atomic_io.py",),
+        )
+        self.assertEqual(
+            runtime_scope,
+            {
+                "windows_needed": True,
+                "ui_smoke_needed": True,
+                "frontend_needed": False,
+                "force_full": False,
+            },
+        )
+
+        self.assertEqual(
+            set(PLUGIN_FAMILY_MEMBERS),
+            {"cloudsync", "downloader", "xiaomi_account"},
+        )
+        for family in sorted(PLUGIN_FAMILY_MEMBERS):
+            for path in (
+                f"shared/plugin_families/{family}/__init__.py",
+                f"shared/plugin_families/{family}/engine.py",
+                f"shared/plugin_families/{family}/sub/helper.py",
+            ):
+                with self.subTest(family_path=path):
+                    self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                    self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+                    self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+            family_scope = classify_validation_scope(
+                event_name="pull_request",
+                ref_name="refs/pull/453/merge",
+                docs_only=False,
+                paths=(f"shared/plugin_families/{family}/engine.py",),
+            )
+            self.assertEqual(
+                family_scope,
+                {
+                    "windows_needed": False,
+                    "ui_smoke_needed": True,
+                    "frontend_needed": False,
+                    "force_full": False,
+                },
+            )
+
+        # Unregistered or lookalike shared paths must not spuriously trigger.
+        for path in (
+            "shared/plugin_families/unknown/engine.py",
+            "shared/plugin_families/__init__.py",
+            "shared/plugin_runtime_extra/util.py",
+            "shared/README.md",
+        ):
+            with self.subTest(unregistered_shared=path):
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+                self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+        # Verify CLI subprocess outputs for both Linux and Windows classifiers.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            github_output = tmp_dir / "github_output.txt"
+            env = {
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "REF_NAME": "refs/pull/453/merge",
+                "DOCS_ONLY": "false",
+                "RUNNER_TEMP": str(tmp_dir),
+                "GITHUB_OUTPUT": str(github_output),
+            }
+
+            (tmp_dir / "non-doc-paths").write_bytes(b"shared/plugin_runtime/atomic_io.py\0")
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            win_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(win_outputs, {"windows_needed": "true", "force_full": "false"})
+
+            (tmp_dir / "non-doc-paths").write_bytes(b"shared/plugin_families/cloudsync/engine.py\0")
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            linux_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                linux_outputs,
+                {
+                    "windows_needed": "false",
+                    "ui_smoke_needed": "true",
+                    "frontend_needed": "false",
+                    "force_full": "false",
+                },
+            )
 
     def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
         should_trigger = (
@@ -394,19 +575,31 @@ class CiClassifyScopeTest(unittest.TestCase):
             )
 
     def test_skip_frontend_build_gate_env_gates_only_node_tests(self) -> None:
-        from tests.test_frontend_build_gate import _skip_frontend_build_gate
+        from tests.test_frontend_build_gate import _run_picker_interactions, _skip_frontend_build_gate
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SKIP_FRONTEND_BUILD_GATE", None)
+            os.environ.pop("RUN_PICKER_INTERACTIONS", None)
             self.assertFalse(_skip_frontend_build_gate())
+            self.assertFalse(_run_picker_interactions())
 
         for val in ("1", "true", "TRUE", "yes"):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertTrue(_skip_frontend_build_gate())
+                self.assertTrue(_run_picker_interactions())
 
         for val in ("0", "false", ""):
-            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"SKIP_FRONTEND_BUILD_GATE": val, "RUN_PICKER_INTERACTIONS": val},
+                clear=False,
+            ):
                 self.assertFalse(_skip_frontend_build_gate())
+                self.assertFalse(_run_picker_interactions())
 
     def test_ci_workflow_wires_shard1_static_frontend_checks_when_frontend_skipped(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -420,8 +613,25 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
-        # Picker checks run in verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
-        self.assertIn("python3 -X utf8 scripts/check_picker_interactions.py", ci_text)
+        # Picker checks run in verify-frontend (either directly or concurrently via RUN_PICKER_INTERACTIONS=1);
+        # verify-ui-smoke has no Node/npm setup and gates screenshots.
+        verify_frontend_match = re.search(
+            r"^  verify-frontend:\n(.*?)(?=^  \S|\Z)",
+            ci_text,
+            flags=re.M | re.S,
+        )
+        self.assertIsNotNone(verify_frontend_match, "Could not locate verify-frontend job in ci.yml")
+        assert verify_frontend_match is not None
+        verify_frontend_block = verify_frontend_match.group(1)
+        self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", verify_frontend_block)
+        runner_text = (REPO_ROOT / "tests" / "helpers" / "frontend_gate_runner.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/check_picker_interactions.py", runner_text)
+        has_direct_picker = "python3 -X utf8 scripts/check_picker_interactions.py" in verify_frontend_block
+        has_concurrent_picker = 'RUN_PICKER_INTERACTIONS: "1"' in verify_frontend_block
+        self.assertTrue(
+            has_direct_picker or has_concurrent_picker,
+            "verify-frontend must invoke scripts/check_picker_interactions.py directly or via RUN_PICKER_INTERACTIONS: \"1\"",
+        )
         self.assertIn("--capture-screenshots", ci_text)
         ui_smoke_match = re.search(
             r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",

@@ -21,6 +21,7 @@ import {
   SegmentedTabPanel,
 } from '../components/SegmentedControl';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -31,29 +32,22 @@ import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
-import {
-  type AdaptivePickerOption,
-  EMPTY_NAS_DIRECTORIES,
-  formatBackendUnavailableMessage,
-  mergeDirectoryOptions,
-} from '../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../lib/pickerState';
+import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import {
   canSaveWebdavTask,
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
-  PROVIDERS,
   resolveWebdavEditPasswordPolicy,
-  sameDirectoryEndpoint,
   setWebdavConnection,
   setWebdavDirection,
   setWebdavDirectoryPath,
-  usesDav,
   type WebdavConnection,
   type WebdavDirection,
   type WebdavProvider,
   type WebdavTaskFormState,
   WEBDAV_SCHEDULE_OPTIONS,
-} from './webdav/model';
+} from '../lib/pluginWorkbenches';
 
 interface SavedWebdavTask {
   id: string;
@@ -68,8 +62,16 @@ interface SavedWebdavTask {
   lastRunText?: string;
 }
 
+const PROVIDERS: Record<WebdavProvider, string> = {
+  webdav: 'WebDAV', openlist: 'OpenList', onedrive: 'OneDrive', drive: 'Google Drive',
+  pikpak: 'PikPak', huaweidrive: '华为云空间',
+};
 const PROVIDER_OPTIONS = (Object.keys(PROVIDERS) as WebdavProvider[])
   .map((value): AdaptivePickerOption<WebdavProvider> => ({ value, label: PROVIDERS[value] }));
+
+function usesDav(provider?: WebdavProvider) {
+  return !provider || provider === 'webdav' || provider === 'openlist';
+}
 
 interface RawBackendWebdavConnection {
   provider?: WebdavProvider;
@@ -90,6 +92,10 @@ function readConnection(connection: RawBackendWebdavConnection): WebdavConnectio
     hasPassword: Boolean(connection.hasPassword),
     directories: ['/'],
   };
+}
+
+function sameDirectoryEndpoint(left: WebdavConnection | null, right: WebdavConnection | null) {
+  return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
 }
 
 export function formatWebdavConnectionMeta(conn: Pick<WebdavConnection, 'url' | 'username'>): {

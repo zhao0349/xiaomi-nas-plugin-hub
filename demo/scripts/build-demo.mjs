@@ -4,13 +4,10 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import * as esbuild from 'esbuild';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const demoDir = path.resolve(__dirname, '..');
-const repoRoot = path.resolve(demoDir, '..');
-const distDir = path.join(demoDir, 'dist');
-const siteDir = path.join(distDir, 'site');
-const siteAssetsDir = path.join(siteDir, 'assets');
-const offlineDir = path.join(distDir, 'offline');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const demoDir = path.resolve(__dirname, '..');
+export const repoRoot = path.resolve(demoDir, '..');
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -100,50 +97,92 @@ function escapeInlineTagContent(text, tagName) {
   return text.replace(re, `<\\/${tagName}`);
 }
 
-const demoShimPlugin = {
-  name: 'xmhub-demo-shims',
-  setup(build) {
-    const shimsDir = path.join(demoDir, 'src', 'shims');
+function isSubpath(candidate, parentDir) {
+  const rel = path.relative(parentDir, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
 
-    const mapShim = (pattern, targetFile) => {
-      const targetPath = path.join(shimsDir, targetFile);
-      build.onResolve({ filter: pattern }, (args) => {
-        const importer = path.resolve(args.importer || '');
-        if (importer === targetPath) {
+export function isDemoShimSourceDir(resolveDir, targetRepoRoot = repoRoot, targetDemoDir = demoDir) {
+  if (!resolveDir) {
+    return false;
+  }
+  const resolved = path.resolve(resolveDir);
+  if (
+    isSubpath(resolved, path.resolve(targetRepoRoot, 'frontend', 'src')) ||
+    isSubpath(resolved, path.resolve(targetDemoDir))
+  ) {
+    return true;
+  }
+  const adaptersDir = path.resolve(targetRepoRoot, 'adapters');
+  const relToAdapters = path.relative(adaptersDir, resolved);
+  if (!relToAdapters || relToAdapters.startsWith('..') || path.isAbsolute(relToAdapters)) {
+    return false;
+  }
+  const parts = relToAdapters.split(path.sep);
+  return parts.length >= 2 && Boolean(parts[0]) && parts[1] === 'frontend';
+}
+
+export function createDemoShimPlugin({
+  repoRoot: targetRepoRoot = repoRoot,
+  demoDir: targetDemoDir = demoDir,
+} = {}) {
+  return {
+    name: 'xmhub-demo-shims',
+    setup(build) {
+      const shimsDir = path.join(targetDemoDir, 'src', 'shims');
+
+      const mapShim = (pattern, targetFile) => {
+        const targetPath = path.join(shimsDir, targetFile);
+        build.onResolve({ filter: pattern }, (args) => {
+          const importer = path.resolve(args.importer || '');
+          if (importer === targetPath) {
+            return undefined;
+          }
+          if (
+            isDemoShimSourceDir(args.resolveDir, targetRepoRoot, targetDemoDir) ||
+            isSubpath(importer, path.resolve(targetDemoDir))
+          ) {
+            return { path: targetPath };
+          }
           return undefined;
-        }
-        if (args.resolveDir.includes(`${path.sep}frontend${path.sep}src`) || importer.startsWith(demoDir)) {
-          return { path: targetPath };
-        }
-        return undefined;
+        });
+      };
+
+      mapShim(/(?:^\.\/|(?:^|\/)lib\/)navigation(?:\.ts)?$/, 'demoNavigation.ts');
+      mapShim(/(?:^|\/)lib\/webApps(?:\.ts)?$/, 'demoWebApps.ts');
+      mapShim(/(?:^|\/)lib\/nvrPlayer(?:\.ts)?$/, 'demoNvrPlayer.ts');
+      mapShim(/(?:^|\/)lib\/nvrAudioDecoder(?:\.ts)?$/, 'demoNvrAudioDecoder.ts');
+
+      build.onResolve({ filter: /\.svg\?inline$/ }, (args) => {
+        const cleanRel = args.path.replace(/\?inline$/, '');
+        const resolved = path.resolve(args.resolveDir, cleanRel);
+        return { path: resolved, namespace: 'demo-inline-svg' };
       });
-    };
 
-    mapShim(/(?:^\.\/|(?:^|\/)lib\/)navigation(?:\.ts)?$/, 'demoNavigation.ts');
-    mapShim(/(?:^|\/)lib\/webApps(?:\.ts)?$/, 'demoWebApps.ts');
-    mapShim(/(?:^|\/)lib\/nvrPlayer(?:\.ts)?$/, 'demoNvrPlayer.ts');
-    mapShim(/(?:^|\/)lib\/nvrAudioDecoder(?:\.ts)?$/, 'demoNvrAudioDecoder.ts');
+      build.onLoad({ filter: /.*/, namespace: 'demo-inline-svg' }, (args) => ({
+        contents: fs.readFileSync(args.path),
+        loader: 'dataurl',
+      }));
+    },
+  };
+}
 
-    build.onResolve({ filter: /\.svg\?inline$/ }, (args) => {
-      const cleanRel = args.path.replace(/\?inline$/, '');
-      const resolved = path.resolve(args.resolveDir, cleanRel);
-      return { path: resolved, namespace: 'demo-inline-svg' };
-    });
+export async function buildDemo({
+  repoRoot: targetRepoRoot = repoRoot,
+  demoDir: targetDemoDir = demoDir,
+  distDir: targetDistDir = path.join(targetDemoDir, 'dist'),
+  quiet = false,
+} = {}) {
+  const siteDir = path.join(targetDistDir, 'site');
+  const siteAssetsDir = path.join(siteDir, 'assets');
+  const offlineDir = path.join(targetDistDir, 'offline');
 
-    build.onLoad({ filter: /.*/, namespace: 'demo-inline-svg' }, (args) => ({
-      contents: fs.readFileSync(args.path),
-      loader: 'dataurl',
-    }));
-  },
-};
-
-async function main() {
-  fs.rmSync(distDir, { recursive: true, force: true });
+  fs.rmSync(targetDistDir, { recursive: true, force: true });
   fs.mkdirSync(siteAssetsDir, { recursive: true });
   fs.mkdirSync(offlineDir, { recursive: true });
 
   await esbuild.build({
-    entryPoints: [path.join(demoDir, 'src', 'main.tsx')],
+    entryPoints: [path.join(targetDemoDir, 'src', 'main.tsx')],
     bundle: true,
     format: 'iife',
     platform: 'browser',
@@ -151,7 +190,7 @@ async function main() {
     minify: true,
     jsx: 'automatic',
     outfile: path.join(siteAssetsDir, 'demo.js'),
-    plugins: [demoShimPlugin],
+    plugins: [createDemoShimPlugin({ repoRoot: targetRepoRoot, demoDir: targetDemoDir })],
     loader: {
       '.png': 'dataurl',
       '.svg': 'dataurl',
@@ -165,8 +204,8 @@ async function main() {
   const bundledJs = fs.readFileSync(path.join(siteAssetsDir, 'demo.js'), 'utf8');
   const bundledCssPath = path.join(siteAssetsDir, 'demo.css');
   const bundledCss = fs.existsSync(bundledCssPath) ? fs.readFileSync(bundledCssPath, 'utf8') : '';
-  const themeInitJs = fs.readFileSync(path.join(repoRoot, 'hub', 'web', 'theme-init.js'), 'utf8');
-  const hubIconDataUrl = `data:image/png;base64,${fs.readFileSync(path.join(repoRoot, 'hub', 'web', 'icon.png')).toString('base64')}`;
+  const themeInitJs = fs.readFileSync(path.join(targetRepoRoot, 'hub', 'web', 'theme-init.js'), 'utf8');
+  const hubIconDataUrl = `data:image/png;base64,${fs.readFileSync(path.join(targetRepoRoot, 'hub', 'web', 'icon.png')).toString('base64')}`;
 
   const commonHeadMeta = `  <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -226,22 +265,22 @@ ${commonHeadMeta}
   const zipPath = path.join(siteDir, 'xiaomi-nas-plugin-hub-demo-offline.zip');
   fs.writeFileSync(zipPath, zipBuffer);
 
-  console.log(
-    JSON.stringify(
-      {
-        siteJsBytes: Buffer.byteLength(bundledJs),
-        siteCssBytes: Buffer.byteLength(bundledCss),
-        offlineHtmlBytes: Buffer.byteLength(offlineHtml),
-        offlineZipBytes: zipBuffer.length,
-        zipPath: path.relative(repoRoot, zipPath),
-      },
-      null,
-      2,
-    ),
-  );
+  const summary = {
+    siteJsBytes: Buffer.byteLength(bundledJs),
+    siteCssBytes: Buffer.byteLength(bundledCss),
+    offlineHtmlBytes: Buffer.byteLength(offlineHtml),
+    offlineZipBytes: zipBuffer.length,
+    zipPath: path.relative(targetRepoRoot, zipPath).split(path.sep).join('/'),
+  };
+  if (!quiet) {
+    console.log(JSON.stringify(summary, null, 2));
+  }
+  return summary;
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  buildDemo().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}
