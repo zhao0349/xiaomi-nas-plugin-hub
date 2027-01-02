@@ -18,6 +18,7 @@ import {
   computeRotatedTrackFraction,
   type NvrFullscreenRotation,
 } from '../../lib/nvrFullscreenOrientation';
+import { formatClockDuration } from '../../lib/timeFormat';
 
 function isFocusVisibleTarget(target: EventTarget | null): boolean {
   const candidate = target as { matches?: (selector: string) => boolean } | null;
@@ -129,13 +130,7 @@ const SPEED_HOVER_CLICK_GUARD_MS = 350;
 export const NVR_PLAYBACK_RATES = [0.5, 1, 2, 4] as const;
 
 export function formatMediaClock(rawSeconds: number): string {
-  const total = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.floor(rawSeconds) : 0;
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = String(m).padStart(2, '0');
-  const ss = String(s).padStart(2, '0');
-  return h > 0 ? `${String(h).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+  return formatClockDuration(rawSeconds);
 }
 
 export function NvrPlayIcon({ size = 30 }: { size?: number } = {}) {

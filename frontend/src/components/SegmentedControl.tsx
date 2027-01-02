@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { prefersReducedMotion } from '../lib/pickerState';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
 import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassIcon } from './HyperGlassIcon';
@@ -63,17 +64,6 @@ function useNarrowMobileViewport(): boolean {
   }, []);
 
   return isNarrow;
-}
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
-  }
-  try {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  } catch {
-    return false;
-  }
 }
 
 export type SegmentedControlProps =

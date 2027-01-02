@@ -1,4 +1,5 @@
 import { formatByteSize } from './byteFormat';
+import { formatClockDuration } from './timeFormat';
 import type { FrontendHostChannel } from './navigation';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
@@ -888,12 +889,7 @@ export function resolveLiveSettingsHints(options: {
 }
 
 export function formatDurationHms(rawSec: number): string {
-  const sec = Math.max(0, Math.floor(Number.isFinite(rawSec) ? rawSec : 0));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  return formatClockDuration(rawSec);
 }
 
 export function formatStorageCapacity(bytes: number | null | undefined): string {
