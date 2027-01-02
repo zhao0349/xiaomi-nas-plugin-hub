@@ -35,14 +35,11 @@ import type { AdaptivePickerOption } from '../lib/pickerState';
 import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import {
   buildDefaultLanHttpsNasUrl,
-  buildPcBackupDeviceDisplayLabels,
   DEFAULT_PCBACKUP_RETENTION_POLICY,
-  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getSelectableDevices,
   getSelectableSourcesForDevice,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
-  PCBACKUP_RETENTION_MODE_OPTIONS,
   type PcBackupBrowseEntry,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
@@ -50,10 +47,16 @@ import {
   type PcBackupJobItem,
   type PcBackupRetentionMode,
   type PcBackupRetentionPolicy,
-  resolvePcBackupJobPresentation,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
+import {
+  buildPcBackupDeviceDisplayLabels,
+  formatPcBackupRetentionLabel,
+  formatVersionReason,
+  PCBACKUP_RETENTION_MODE_OPTIONS,
+  resolvePcBackupJobPresentation,
+} from './pcbackup/presentationModel';
 
 export const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
 
@@ -110,12 +113,6 @@ function formatUnixTime(ts: number): string {
 
 function formatBytesHuman(bytes: number): string {
   return formatByteSize(bytes, { units: ['B', 'KB', 'MB', 'GB', 'TB'], decimals: 2 });
-}
-
-function formatVersionReason(reason: string): string {
-  if (reason === 'deleted') return '删除前保留';
-  if (reason === 'pre_restore') return '恢复前保留';
-  return '修改前保留';
 }
 
 function OpenCompanionLink() {
