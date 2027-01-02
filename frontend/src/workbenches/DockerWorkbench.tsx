@@ -122,6 +122,11 @@ import {
   type DockerPendingContainerUpgradeItem,
   type DockerUnconfirmedComposeDeploymentItem,
 } from '../lib/pluginWorkbenches';
+import { formatDockerCpuLimit, formatDockerMemoryLimit } from '../lib/dockerStandalone';
+import { DockerComposeConfirmModals } from './docker/DockerComposeConfirmModals';
+import { DockerContainerWizardModal } from './docker/DockerContainerWizardModal';
+import { DockerResourceLimitsPopover } from './docker/DockerResourceLimitsPopover';
+import { useDockerStandaloneWizard } from './docker/useDockerStandaloneWizard';
 
 const RECOVERY_STATE_LABELS: Record<string, string> = {
   running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
@@ -752,6 +757,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     submittedDraft?: ComposeSubmittedDraftSnapshot;
     customUrl?: string;
     customSha256?: string;
+    onConfirmContainer?: () => Promise<void>;
   } | null>(null);
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeEnginePanelExpanded, setComposeEnginePanelExpanded] = useState(false);
@@ -3943,6 +3949,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       });
       return;
     }
+    if (
+      current.payload.actionKind === 'container_create' ||
+      current.payload.actionKind === 'container_recreate'
+    ) {
+      if (current.onConfirmContainer) {
+        await current.onConfirmContainer();
+      }
+      return;
+    }
     if (current.payload.actionKind === 'compose_pull') {
       const targetStack = current.stackName ?? current.payload.stackName ?? '';
       if (targetStack) {
@@ -3958,6 +3973,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       submittedDraftOverride: current.submittedDraft,
     });
   };
+
+  const standalone = useDockerStandaloneWizard({
+    setContainers,
+    setMutationBusy,
+    setStatusNotice,
+    setActiveTabToContainers: () => setActiveTab('containers'),
+    fetchLiveOverview,
+    onRequireHostPrivilegeConfirm: (payload, onConfirmContainer) => {
+      setHostPrivConfirm({ payload, onConfirmContainer });
+    },
+  });
 
   const handleUninstallComposeEngine = async (): Promise<string | null> => {
     const actionLabel = '卸载受管 Compose 引擎';
@@ -4556,6 +4582,19 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
             </button>
 
+            {activeTab === 'containers' ? (
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-btn-primary"
+                disabled={mutationBusy}
+                onClick={() => standalone.handleOpenCreateWizard()}
+                data-testid="docker-create-container-btn"
+              >
+                <HyperGlassIcon name="plus" size={14} />
+                <span>新建容器</span>
+              </button>
+            ) : null}
+
             {activeTab === 'containers' && visibleSelectedIds.length > 0 ? (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
@@ -4814,6 +4853,51 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         </button>
                       )}
                       <button
+                        id={`docker-edit-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn"
+                        disabled={!upgradeEligibility.supported || mutationBusy || Boolean(activePullOrComposeOp)}
+                        title={
+                          upgradeEligibility.reason ||
+                          '编辑独立容器的端口、挂载、环境变量或资源限制（安全重建并支持失败自动回滚）'
+                        }
+                        onClick={() => void standalone.handleOpenEditContainer(container)}
+                        data-testid={`docker-edit-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="settings-gear" size={15} />
+                        <span>编辑</span>
+                      </button>
+                      <button
+                        id={`docker-duplicate-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn"
+                        disabled={!upgradeEligibility.supported || mutationBusy}
+                        title={
+                          upgradeEligibility.reason ||
+                          '以当前容器配置预填创建向导，快速复制新实例'
+                        }
+                        onClick={() => void standalone.handleOpenDuplicateContainer(container)}
+                        data-testid={`docker-duplicate-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="docker-box" size={15} />
+                        <span>复制</span>
+                      </button>
+                      <button
+                        id={`docker-export-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn"
+                        disabled={!upgradeEligibility.supported || mutationBusy}
+                        title={
+                          upgradeEligibility.reason ||
+                          '导出脱敏后的独立容器 JSON 配置文件（可重新导入向导）'
+                        }
+                        onClick={() => void standalone.handleExportContainerJson(container)}
+                        data-testid={`docker-export-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="download-install" size={15} />
+                        <span>导出 JSON</span>
+                      </button>
+                      <button
                         id={`docker-remove-container-btn-${container.name}`}
                         type="button"
                         className="hg-btn hg-btn-danger-subtle"
@@ -4834,11 +4918,39 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       <strong>
                         {(Number.isFinite(container.cpuPercent) ? container.cpuPercent : 0).toFixed(1)}%
                       </strong>
+                      <span
+                        className="hg-docker-limit-badge"
+                        data-testid={`docker-cpu-limit-${container.name}`}
+                      >
+                        上限 {formatDockerCpuLimit(container.cpuLimitCores)}
+                      </span>
                     </div>
                     <div className="hg-dm-docker-stat-cell">
                       <span>内存占用</span>
                       <strong>{container.memoryText}</strong>
+                      <span
+                        className="hg-docker-limit-badge"
+                        data-testid={`docker-mem-limit-${container.name}`}
+                      >
+                        上限 {formatDockerMemoryLimit(container.memoryLimitBytes)}
+                      </span>
                     </div>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-docker-limits-trigger"
+                      disabled={isProtected || mutationBusy || standalone.limitEditorSaving}
+                      title={
+                        isProtected
+                          ? '系统核心容器 miot_central 禁止调整实时资源限制'
+                          : '在线调整 CPU 核数与内存上限（docker update 实时生效，无需重启容器）'
+                      }
+                      aria-expanded={standalone.limitEditorContainerId === container.id}
+                      onClick={() => standalone.handleOpenResourceLimitEditor(container)}
+                      data-testid={`docker-limits-btn-${container.name}`}
+                    >
+                      <HyperGlassIcon name="speed-gauge" size={13} />
+                      <span>资源限制</span>
+                    </button>
                   </div>
 
                   {/* Category III Dual-Line Restart Policy Picker */}
@@ -4854,6 +4966,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       testId={`docker-restart-picker-${container.name}`}
                     />
                   </div>
+
+                  {standalone.limitEditorContainerId === container.id ? (
+                    <DockerResourceLimitsPopover
+                      container={container}
+                      cpuInput={standalone.limitCpuInput}
+                      memMibInput={standalone.limitMemMibInput}
+                      error={standalone.limitEditorError}
+                      saving={standalone.limitEditorSaving}
+                      onCpuChange={standalone.setLimitCpuInput}
+                      onMemMibChange={standalone.setLimitMemMibInput}
+                      onCancel={standalone.closeLimitEditor}
+                      onSave={(item) => void standalone.handleSaveResourceLimits(item)}
+                    />
+                  ) : null}
                 </div>
               );
             })}
@@ -4952,32 +5078,48 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     <span>体积</span>
                     <strong>{img.sizeText}</strong>
                   </div>
-                  {!img.inUse ? (
+                  <div className="hg-wb-actions" style={{ flexWrap: 'wrap' }}>
                     <button
-                      id={`docker-image-remove-btn-${imageRowKey}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                      className="hg-btn hg-btn-sm hg-btn-primary"
                       disabled={mutationBusy}
                       onClick={() => {
                         const ref =
                           img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
-                        confirmAction.requestConfirm({
-                          modalId: 'docker-confirm-remove-image-modal',
-                          title: '删除 Docker 镜像',
-                          subtitle: `${ref} · ${img.sizeText}`,
-                          warning:
-                            '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
-                          confirmLabel: '确认删除镜像',
-                          busyLabel: '正在删除镜像…',
-                          triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
-                          onConfirm: () => handleRemoveImage(img),
-                        });
+                        standalone.handleOpenCreateWizard({ image: ref, mode: 'create' });
                       }}
-                      data-testid={`docker-image-remove-${img.repository}`}
+                      data-testid={`docker-image-run-${img.repository}`}
                     >
-                      删除镜像
+                      <HyperGlassIcon name="play" size={14} />
+                      <span>运行</span>
                     </button>
-                  ) : null}
+                    {!img.inUse ? (
+                      <button
+                        id={`docker-image-remove-btn-${imageRowKey}`}
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                        disabled={mutationBusy}
+                        onClick={() => {
+                          const ref =
+                            img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+                          confirmAction.requestConfirm({
+                            modalId: 'docker-confirm-remove-image-modal',
+                            title: '删除 Docker 镜像',
+                            subtitle: `${ref} · ${img.sizeText}`,
+                            warning:
+                              '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
+                            confirmLabel: '确认删除镜像',
+                            busyLabel: '正在删除镜像…',
+                            triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
+                            onConfirm: () => handleRemoveImage(img),
+                          });
+                        }}
+                        data-testid={`docker-image-remove-${img.repository}`}
+                      >
+                        删除镜像
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
                 );
               })}
@@ -7038,96 +7180,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         })() : null}
       </HyperGlassModal>
 
-      {/* 3-Zone Protected Container Restart Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={protectedRestartTarget !== null}
-        modalId="docker-protected-restart-modal"
-        title={protectedRestartTarget ? `高影响操作确认 · 重启 ${protectedRestartTarget.name}` : '高影响操作确认'}
-        subtitle="该容器为小米 NAS 原厂核心守护容器，重启期间原厂服务将短暂中断"
-        closeDisabled={mutationBusy}
-        triggerElementId={
-          protectedRestartTarget
-            ? `docker-protected-restart-btn-${protectedRestartTarget.name}`
-            : undefined
-        }
-        backdropTestId="docker-protected-restart-modal"
-        dialogTestId="docker-protected-restart-dialog"
-        closeAriaLabel="关闭核心容器重启确认弹窗"
-        onClose={handleCloseProtectedRestartModal}
-        footer={({ onRequestClose }) => (
-          <>
-            <button
-              type="button"
-              className="hg-btn"
-              disabled={mutationBusy}
-              onClick={onRequestClose}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              disabled={mutationBusy || !protectedRestartChecked}
-              onClick={() => void handleConfirmProtectedRestart()}
-              data-testid="docker-protected-restart-confirm-btn"
-            >
-              {mutationBusy ? '正在重启…' : '确认重启'}
-            </button>
-          </>
-        )}
-      >
-        {protectedRestartTarget ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-danger-box" role="alert">
-              重启 miot_central 属于高影响操作，可能导致小米 NAS 原厂应用与 MiOT 守护服务短暂中断，已连接的客户端可能短暂重连。该容器仍受保护，禁止停止或删除。
-            </div>
-
-            <div className="hg-modal-info-box hg-tabular-nums" style={{ overflowWrap: 'anywhere' }}>
-              <div>
-                <strong>目标容器：</strong>
-                <span>{protectedRestartTarget.name}</span>
-              </div>
-              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                <strong>容器 ID：</strong>
-                <span>{protectedRestartTarget.id}</span>
-              </div>
-              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                <strong>当前镜像：</strong>
-                <span>{protectedRestartTarget.image}</span>
-              </div>
-              <div style={{ marginTop: 4 }}>
-                <strong>当前状态：</strong>
-                <span>{protectedRestartTarget.statusText}</span>
-              </div>
-            </div>
-
-            <HyperGlassCheckbox
-              id="docker-protected-restart-confirm-checkbox"
-              checked={protectedRestartChecked}
-              disabled={mutationBusy}
-              onChange={(checked) => {
-                setProtectedRestartChecked(checked);
-                if (checked) {
-                  setProtectedRestartError(null);
-                }
-              }}
-              label="我已了解重启 miot_central 将导致小米 NAS 原厂服务短暂中断，确认继续重启"
-              testId="docker-protected-restart-confirm-checkbox"
-            />
-
-            {protectedRestartError ? (
-              <div
-                className="hg-modal-danger-box"
-                role="alert"
-                data-testid="docker-protected-restart-error"
-              >
-                {protectedRestartError}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
       {/* 3-Zone Standalone Container Safe Upgrade Modal */}
       <HyperGlassModal
         isOpen={upgradeTarget !== null}
@@ -7279,164 +7331,50 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
       <ConfirmActionModal {...confirmAction.modalProps} />
 
-      {/* 3-Zone Compose Stack Clean (down) Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={composeDownTarget !== null}
-        modalId="docker-compose-down-modal"
-        title={composeDownTarget ? `清理 Compose 编排栈 · ${composeDownTarget.name}` : '清理 Compose 编排栈'}
-        subtitle="将停止并移除该编排栈创建的容器与专属网络，默认保留所有命名数据卷与 NAS 目录数据"
-        size="default"
-        triggerElementId={
-          composeDownTarget ? `docker-compose-down-btn-${composeDownTarget.name}` : undefined
-        }
-        closeDisabled={mutationBusy}
-        backdropTestId="docker-compose-down-modal"
-        closeAriaLabel="关闭清理编排栈弹窗"
-        onClose={() => {
+      <DockerContainerWizardModal
+        wizard={standalone}
+        hostPrivilege={hostPrivilege}
+        networks={networks}
+        volumes={volumes}
+      />
+
+      <DockerComposeConfirmModals
+        composeDownTarget={composeDownTarget}
+        composeDownRemoveConfig={composeDownRemoveConfig}
+        mutationBusy={mutationBusy}
+        hasActivePullOrComposeOp={Boolean(activePullOrComposeOp)}
+        onCloseComposeDown={() => {
           if (!mutationBusy) {
             setComposeDownTarget(null);
             setComposeDownRemoveConfig(false);
           }
         }}
-        footer={({ onRequestClose }) => (
-          <>
-            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              disabled={mutationBusy || Boolean(activePullOrComposeOp)}
-              onClick={() => void handleConfirmComposeDown()}
-              data-testid="docker-compose-down-confirm-btn"
-            >
-              <span>{mutationBusy ? '正在提交清理…' : '确认清理编排栈'}</span>
-            </button>
-          </>
-        )}
-      >
-        {composeDownTarget ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-info-box">
-              <div>
-                <strong>数据安全保护：</strong>
-                执行 <code>docker compose down --remove-orphans</code> 仅移除该编排栈的容器与网络，绝不传递{' '}
-                <code>--volumes</code>，也不会删除 <code>/nas/pool0</code> 下的用户持久化数据。
-              </div>
-              <div style={{ marginTop: 6 }}>
-                当前状态：服务 {composeDownTarget.serviceCount ?? 0} 个 · 运行中容器{' '}
-                {composeDownTarget.runningCount ?? 0}/{composeDownTarget.totalCount ?? 0} 个
-              </div>
-            </div>
-            <HyperGlassCheckbox
-              id="docker-compose-down-remove-config-checkbox"
-              checked={composeDownRemoveConfig}
-              disabled={mutationBusy}
-              onChange={setComposeDownRemoveConfig}
-              label="清理完成后同时删除已保存的 Compose 配置文件与栈内 .env 文件（仅清理配置文件，不影响 NAS 数据卷）"
-              testId="docker-compose-down-remove-config-checkbox"
-            />
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
-      {/* Unsaved Compose Draft Switch Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={pendingComposeSwitch !== null}
-        modalId="docker-compose-switch-confirm-modal"
-        title="放弃未保存的 Compose 草稿？"
-        subtitle="当前编排栈存在尚未部署的 YAML 或环境变量修改，切换目标后将被清空"
-        size="default"
-        closeDisabled={composeStackLoading}
-        backdropTestId="docker-compose-switch-confirm-modal"
-        closeAriaLabel="关闭切换编排栈确认弹窗"
-        onClose={() => setPendingComposeSwitch(null)}
-        footer={({ onRequestClose }) => (
-          <>
-            <button
-              type="button"
-              className="hg-btn"
-              onClick={onRequestClose}
-              data-testid="docker-compose-switch-cancel-btn"
-            >
-              保留当前草稿
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-danger"
-              onClick={handleConfirmPendingComposeSwitch}
-              data-testid="docker-compose-switch-confirm-btn"
-            >
-              放弃草稿并切换
-            </button>
-          </>
-        )}
-      >
-        {pendingComposeSwitch ? (
-          <div className="hg-modal-info-box">
-            {pendingComposeSwitch.kind === 'new' ? (
-              <div>
-                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并新建空白编排栈吗？
-              </div>
-            ) : (
-              <div>
-                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并切换至编排栈「
-                <code>{pendingComposeSwitch.stackName}</code>」吗？
-              </div>
-            )}
-          </div>
-        ) : null}
-      </HyperGlassModal>
-
-      {/* Compose Stack Name Switch Confirmation Modal */}
-      <HyperGlassModal
-        isOpen={pendingStackNameFill !== null}
-        modalId="docker-compose-stack-name-switch-modal"
-        title="确认仅切换编排栈名称"
-        subtitle="该操作只会修改栈名输入框，不会读取已有栈的 YAML 配置"
-        backdropTestId="docker-compose-stack-name-switch-modal"
-        dialogTestId="docker-compose-stack-name-switch-dialog"
-        closeAriaLabel="关闭切换编排栈名称确认弹窗"
-        onClose={() => setPendingStackNameFill(null)}
-        footer={({ onRequestClose }) => (
-          <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-primary"
-              onClick={() => {
-                if (pendingStackNameFill) {
-                  applyComposeStackNameFill(pendingStackNameFill);
-                }
-                setPendingStackNameFill(null);
-              }}
-              data-testid="docker-compose-stack-name-switch-confirm-btn"
-            >
-              确认仅填入栈名
-            </button>
-          </>
-        )}
-      >
-        {pendingStackNameFill ? (
-          <div className="hg-workbench-stack" style={{ gap: 12 }}>
-            <div className="hg-modal-info-box">
-              <div>
-                编辑器中当前存在未提交的 YAML 草稿
-                {composeStackName.trim()
-                  ? `（原目标栈名：「${composeStackName.trim()}」）`
-                  : '（尚未指定目标栈名）'}
-                。
-              </div>
-              <div style={{ marginTop: 6 }}>
-                继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
-                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 与环境变量草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </HyperGlassModal>
+        onComposeDownRemoveConfigChange={setComposeDownRemoveConfig}
+        onConfirmComposeDown={() => void handleConfirmComposeDown()}
+        pendingComposeSwitch={pendingComposeSwitch}
+        composeStackLoading={composeStackLoading}
+        composeStackName={composeStackName}
+        selectedComposeStack={selectedComposeStack}
+        onClosePendingComposeSwitch={() => setPendingComposeSwitch(null)}
+        onConfirmPendingComposeSwitch={handleConfirmPendingComposeSwitch}
+        pendingStackNameFill={pendingStackNameFill}
+        onClosePendingStackNameFill={() => setPendingStackNameFill(null)}
+        onConfirmPendingStackNameFill={(stackName) => {
+          applyComposeStackNameFill(stackName);
+          setPendingStackNameFill(null);
+        }}
+        protectedRestartTarget={protectedRestartTarget}
+        protectedRestartChecked={protectedRestartChecked}
+        protectedRestartError={protectedRestartError}
+        onCloseProtectedRestart={handleCloseProtectedRestartModal}
+        onProtectedRestartCheckedChange={(checked) => {
+          setProtectedRestartChecked(checked);
+          if (checked) {
+            setProtectedRestartError(null);
+          }
+        }}
+        onConfirmProtectedRestart={() => void handleConfirmProtectedRestart()}
+      />
     </div>
   );
 };

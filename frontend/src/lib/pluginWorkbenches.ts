@@ -1,4 +1,5 @@
 import { formatByteSize, type FormatByteSizeOptions } from './byteFormat';
+import { resolveDockerContainerUpgradeEligibility } from './dockerStandalone';
 
 export type StandaloneWorkbenchPluginId =
   | 'songloft'
@@ -692,6 +693,8 @@ export interface DockerContainerItem {
   ports: string;
   cpuPercent: number;
   memoryText: string;
+  cpuLimitCores?: number;
+  memoryLimitBytes?: number;
   restartPolicy: DockerRestartPolicy;
   protectedSystem?: boolean;
   composeProject?: string;
@@ -849,11 +852,17 @@ export interface DockerHostPrivilegeFinding {
 }
 
 export interface DockerHostPrivilegeConfirmPayload {
-  actionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install';
+  actionKind:
+    | 'compose_up'
+    | 'compose_pull'
+    | 'compose_engine_install'
+    | 'container_create'
+    | 'container_recreate';
   message: string;
   warning: string;
   findings: DockerHostPrivilegeFinding[];
   stackName?: string;
+  containerName?: string;
   sourceMode?: 'official' | 'custom';
   url?: string;
   requestedSha256?: string;
@@ -1168,7 +1177,7 @@ function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeF
 
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
-  fallbackActionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install',
+  fallbackActionKind: DockerHostPrivilegeConfirmPayload['actionKind'],
 ): DockerHostPrivilegeConfirmPayload | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -1177,10 +1186,12 @@ export function parseHostPrivilegeConfirmPayload(
   if (obj.errorCode !== 'HOST_PRIVILEGE_CONFIRM_REQUIRED') {
     return null;
   }
-  const actionKind =
+  const actionKind: DockerHostPrivilegeConfirmPayload['actionKind'] =
     obj.actionKind === 'compose_engine_install' ||
     obj.actionKind === 'compose_up' ||
-    obj.actionKind === 'compose_pull'
+    obj.actionKind === 'compose_pull' ||
+    obj.actionKind === 'container_create' ||
+    obj.actionKind === 'container_recreate'
       ? obj.actionKind
       : fallbackActionKind;
   const findings = normalizeDockerFindingsList(obj.findings);
@@ -1197,6 +1208,7 @@ export function parseHostPrivilegeConfirmPayload(
         : '一旦授权宿主级能力（如特权容器、Docker Socket 或系统路径挂载），容器可能绕过管理边界并影响系统组件或数据目录。',
     findings,
     stackName: typeof obj.stackName === 'string' ? obj.stackName : undefined,
+    containerName: typeof obj.containerName === 'string' ? obj.containerName : undefined,
     sourceMode: obj.sourceMode === 'official' || obj.sourceMode === 'custom' ? obj.sourceMode : undefined,
     url: typeof obj.url === 'string' ? obj.url : undefined,
     requestedSha256: typeof obj.requestedSha256 === 'string' ? obj.requestedSha256 : undefined,
@@ -1276,40 +1288,7 @@ export function normalizeDockerPendingContainerUpgrades(
   return out;
 }
 
-export function resolveDockerContainerUpgradeEligibility(
-  container: Pick<
-    DockerContainerItem,
-    'name' | 'protectedSystem' | 'composeProject' | 'managedByHub' | 'upgradeSupported' | 'upgradeDisabledReason'
-  >,
-): { supported: boolean; reason: string } {
-  if (container.protectedSystem || isProtectedDockerContainer(container.name)) {
-    return {
-      supported: false,
-      reason: container.upgradeDisabledReason || '小米 NAS 系统核心容器 miot_central 禁止单容器重建升级',
-    };
-  }
-  if (container.managedByHub) {
-    return {
-      supported: false,
-      reason: container.upgradeDisabledReason || '插件托管容器请在对应插件工作台管理或升级',
-    };
-  }
-  if (container.composeProject) {
-    return {
-      supported: false,
-      reason:
-        container.upgradeDisabledReason ||
-        `属于 Compose 编排栈「${container.composeProject}」，请在「Compose 编排」页更新`,
-    };
-  }
-  if (container.upgradeSupported === false || container.name.includes('-upgrade-bak-')) {
-    return {
-      supported: false,
-      reason: container.upgradeDisabledReason || '当前容器不支持直接重建升级',
-    };
-  }
-  return { supported: true, reason: '' };
-}
+export { resolveDockerContainerUpgradeEligibility } from './dockerStandalone';
 
 export function normalizeDockerComposeEnginePayload(
   raw: unknown,
@@ -1464,6 +1443,8 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
         ? rawPolicy
         : 'no';
     const rawCpu = Number(raw.cpuPercent ?? raw.cpu_percent ?? 0);
+    const rawCpuLimit = Number(raw.cpuLimitCores ?? 0);
+    const rawMemLimit = Number(raw.memoryLimitBytes ?? 0);
     const protectedSystem = Boolean(raw.protectedSystem) || isProtectedDockerContainer(name);
     const composeProject = typeof raw.composeProject === 'string' ? raw.composeProject.trim() : '';
     const managedByHub = Boolean(raw.managedByHub);
@@ -1485,6 +1466,8 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
       ports: String(raw.ports ?? '-'),
       cpuPercent: Number.isFinite(rawCpu) ? rawCpu : 0,
       memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
+      cpuLimitCores: Number.isFinite(rawCpuLimit) && rawCpuLimit > 0 ? rawCpuLimit : 0,
+      memoryLimitBytes: Number.isFinite(rawMemLimit) && rawMemLimit > 0 ? Math.floor(rawMemLimit) : 0,
       restartPolicy,
       protectedSystem,
       composeProject,

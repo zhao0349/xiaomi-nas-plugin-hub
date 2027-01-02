@@ -11,10 +11,17 @@ import {
   type DockerNetworkItem,
   type DockerVolumeItem,
 } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { DockerContainerConfigSpec } from '../../../frontend/src/lib/dockerStandalone';
+import {
+  createInitialDockerContainerConfigs,
+  createInitialDockerContainers,
+  handleDockerStandaloneRequest,
+} from './dockerStandaloneMock';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 export class DockerMock implements DemoEndpointHandler {
   private containers: DockerContainerItem[] = [];
+  private containerConfigs = new Map<string, DockerContainerConfigSpec>();
   private images: DockerImageItem[] = [];
   private volumes: DockerVolumeItem[] = [];
   private networks: DockerNetworkItem[] = [];
@@ -55,54 +62,8 @@ export class DockerMock implements DemoEndpointHandler {
   }
 
   reset(): void {
-    this.containers = [
-      {
-        id: 'c-miot-central',
-        name: 'miot_central',
-        image: 'registry.mi.com/nas/miot-central:2.4.1',
-        state: 'running',
-        statusText: '运行中 · 已持续 18 天',
-        ports: '127.0.0.1:8123->8123/tcp',
-        cpuPercent: 1.8,
-        memoryText: '148 MB',
-        restartPolicy: 'always',
-        protectedSystem: true,
-      },
-      {
-        id: 'c-jellyfin',
-        name: 'jellyfin-hw',
-        image: 'jellyfin/jellyfin:10.9.11',
-        state: 'running',
-        statusText: '运行中 · 已持续 6 天',
-        ports: '0.0.0.0:8096->8096/tcp',
-        cpuPercent: 14.2,
-        memoryText: '920 MB',
-        restartPolicy: 'unless-stopped',
-      },
-      {
-        id: 'c-immich',
-        name: 'immich-server',
-        image: 'ghcr.io/immich-app/immich-server:release',
-        state: 'running',
-        statusText: '运行中 · 已持续 4 天',
-        ports: '0.0.0.0:2283->3001/tcp',
-        cpuPercent: 6.4,
-        memoryText: '1.24 GB',
-        restartPolicy: 'unless-stopped',
-        composeProject: 'media-stack',
-      },
-      {
-        id: 'c-watchtower',
-        name: 'watchtower-once',
-        image: 'containrrr/watchtower:latest',
-        state: 'exited',
-        statusText: '已停止 (Exit 0) · 9 小时前',
-        ports: '无端口映射',
-        cpuPercent: 0,
-        memoryText: '0 MB',
-        restartPolicy: 'no',
-      },
-    ];
+    this.containers = createInitialDockerContainers();
+    this.containerConfigs = createInitialDockerContainerConfigs();
     this.images = [
       {
         id: 'sha256:9f82a1',
@@ -685,6 +646,14 @@ export class DockerMock implements DemoEndpointHandler {
         pendingContainerUpgrades: [],
         containers: this.containers,
       });
+    }
+    const standaloneResponse = handleDockerStandaloneRequest(req, p, {
+      containers: this.containers,
+      containerConfigs: this.containerConfigs,
+      hostPrivilege: this.hostPrivilege,
+    });
+    if (standaloneResponse) {
+      return standaloneResponse;
     }
     if (p === '/api/images/pull' && req.method === 'POST') {
       const body = req.bodyJson<{ image?: string }>();

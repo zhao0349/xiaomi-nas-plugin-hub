@@ -18,12 +18,22 @@
 | GET `/api/containers/logs` | 查询 `id`，可选 `tail`、`timestamps`（`0/1/true/false`）、`since`（RFC3339 时间、Unix 时间戳或相对时长，禁止前导 `-`） | `containerId, logs, truncated, fetchedAt`。默认 200 行，整数收敛到 1–500；开启 `timestamps` 时传 `--timestamps`，提供 `since` 时传 `--since`；返回 stdout 和 stderr 合并后的末尾最多 65,536 个字符，`truncated` 标示是否发生截断，`fetchedAt` 为 UTC RFC3339 时间 |
 | POST `/api/containers/action` | `{id?, ids?, action, confirmProtectedRestart?}`。`action` 为 `start/stop/restart/remove`，合计 1–32 个容器标识 | `action, targets, containers` |
 | POST `/api/containers/restart-policy` | `{id, restartPolicy}`。策略为 `no/always/unless-stopped/on-failure` | `containerId, restartPolicy` |
+| POST `/api/containers/resources` | `{id, cpuLimitCores?, memoryLimitBytes?}`。`cpuLimitCores` 为 `0/null` 表示不限制，否则 `0.05–128`；`memoryLimitBytes` 为 `0/null` 表示不限制，否则 `16 MiB–1 TiB` | `containerId, containerName, cpuLimitCores, memoryLimitBytes, containers` |
+| POST `/api/containers/create` | `{name, image, restartPolicy?, network?, ports?, mounts?, env?, cpuLimitCores?, memoryLimitBytes?, privileged?, devices?, start?, confirmHostPrivilege?}` | `containerId, fullContainerId, name, image, started, containers` |
+| GET `/api/containers/config` | 查询 `id`（仅限独立单容器） | `containerId, containerName, config`（标准化可导出/可复用 JSON 配置，剔除临时运行时 ID 与守护进程元数据） |
+| POST `/api/containers/recreate` | `{id, image, restartPolicy?, network?, ports?, mounts?, env?, cpuLimitCores?, memoryLimitBytes?, privileged?, devices?, confirmHostPrivilege?}` | `containerName, oldContainerId, newContainerId, recreated, healthVerificationMode, healthVerificationSummary, containers` |
 | POST `/api/containers/upgrade` | `{id, targetImage?, confirmHighRiskUpgrade?, forceRecreate?, waitTimeoutSec?}` | 同步完成返回 `containerName, oldContainerId, newContainerId, upToDate, recreated, oldImageRetained, healthVerificationMode, healthVerificationSummary, containers, operationId, operationStatus`；后台执行时返回 202 |
 | POST `/api/containers/upgrade/recover` | `{transactionId, action, confirmedState?}`。`action` 为 `rollback` 或 `finalize` | `transactionId, action, containerName`；附 `pendingContainerUpgrades, containers`，已恢复但刷新失败时省略未能读取的列表 |
 
-`containers[]` 包含 `id, name, image, state, statusText, ports, cpuPercent, memoryText, restartPolicy, protectedSystem, composeProject, managedByHub, upgradeSupported, upgradeDisabledReason`。`images[]` 包含 `id, repository, tag, sizeText, pulledAtMs, createdAtMs, pulledAtLabel, createdAtLabel, inUse`。带 `Ms` 后缀的时间戳单位为毫秒。`image` 传给 NAS 上的 Docker CLI，由守护进程按 registry、仓库和标签或摘要解析。拉取可受 NAS 到相应仓库的网络连通性影响。
+`containers[]` 包含 `id, name, image, state, statusText, ports, cpuPercent, memoryText, cpuLimitCores, memoryLimitBytes, restartPolicy, protectedSystem, composeProject, managedByHub, upgradeSupported, upgradeDisabledReason`。`images[]` 包含 `id, repository, tag, sizeText, pulledAtMs, createdAtMs, pulledAtLabel, createdAtLabel, inUse`。带 `Ms` 后缀的时间戳单位为毫秒。`image` 传给 NAS 上的 Docker CLI，由守护进程按 registry、仓库和标签或摘要解析。拉取可受 NAS 到相应仓库的网络连通性影响。
 
-原厂 `miot_central` 的保护同样适用于容器 ID。停止和删除受保护容器会返回 403；重启需机主明确确认并提交 `confirmProtectedRestart:true`，重启策略只允许设置为 `always`。
+原厂 `miot_central` 的保护同样适用于容器 ID。停止、删除、修改资源限制、导出配置、重建及创建同名容器均返回 `403 PROTECTED_CONTAINER`；重启需机主明确确认并提交 `confirmProtectedRestart:true`，重启策略只允许设置为 `always`。
+
+### 单容器创建、动态资源限制、配置导出与事务性编辑重建
+
+- **创建与宿主级隔离边界**：`POST /api/containers/create` 与 `POST /api/containers/recreate` 均强制通过本机 Docker Engine API 创建并校验所有参数。任何模式下均禁止挂载 `/data/docker` 与 `/nas/pool0/*/bak`（`403 PROTECTED_HOST_PATH_DENIED`）。普通隔离模式下默认拒绝 `privileged`、`networkMode: "host"`、`devices` 直通及 `/nas/pool0/<owner>/data` 之外的宿主机路径挂载；仅在 `root SSH` 宿主级模式为 `ENABLED` 时放行，且首次提交返回 `409 HOST_PRIVILEGE_CONFIRM_REQUIRED`（`actionKind` 为 `container_create` 或 `container_recreate`），待前端确认并传回 `confirmHostPrivilege: true` 后执行。
+- **动态资源限制**：`POST /api/containers/resources` 通过定参 `shell=False` 调用 `docker update --cpus --memory --memory-swap` 原地更新独立容器 CPU 与内存上限（传 `0` 清除上限），无需重启容器；参数超界返回 `400 INVALID_RESOURCE_LIMIT`。
+- **配置导出与事务性重建**：`GET /api/containers/config` 与 `POST /api/containers/recreate` 均拦截原厂 `miot_central`（`403 PROTECTED_CONTAINER`）、Hub 托管插件容器（`403 MANAGED_PLUGIN_CONTAINER`）及 Compose 编排容器（`409 COMPOSE_CONTAINER_UNSUPPORTED`）。重建时先停止并备份重命名旧容器，按新配置创建并执行健康/稳定性核验；失败时自动删除失败新容器（固定 `v=0` 保留匿名卷）、恢复备份旧容器并返回 `502 CONTAINER_RECREATE_ROLLED_BACK`。
 
 ### 单容器原地升级与中断恢复边界
 
@@ -92,12 +102,12 @@
 
 | 响应 | 含义与处理 |
 | --- | --- |
-| 400 `INVALID_IMAGE_REF / INVALID_SORT_ORDER / INVALID_STACK_NAME / INVALID_OPERATION_ID` | 修正镜像引用、排序、栈名或任务 ID。标识优先沿用服务端返回值 |
-| 403 `PROTECTED_CONTAINER / MANAGED_PLUGIN_CONTAINER / PROTECTED_VOLUME / PROTECTED_NETWORK / PROTECTED_HOST_PATH_DENIED` | 目标受保护或由插件托管。读取占用和保护原因后前往对应工作台或更换目标 |
+| 400 `INVALID_IMAGE_REF / INVALID_CONTAINER_NAME / INVALID_RESOURCE_LIMIT / INVALID_SORT_ORDER / INVALID_STACK_NAME / INVALID_OPERATION_ID` | 修正镜像引用、容器名、资源限制、排序、栈名或任务 ID。标识优先沿用服务端返回值 |
+| 403 `PROTECTED_CONTAINER / MANAGED_PLUGIN_CONTAINER / PROTECTED_VOLUME / PROTECTED_NETWORK / PROTECTED_HOST_PATH_DENIED / PRIVILEGED_CONTAINER_DENIED / HOST_NETWORK_DENIED / DEVICE_PASSTHROUGH_DENIED` | 目标受保护、由插件托管，或普通隔离模式下禁止宿主级能力。读取原因后前往对应工作台、更换目标或先申请宿主级权限 |
 | 404 `IMAGE_NOT_FOUND / CONTAINER_NOT_FOUND / OPERATION_NOT_FOUND / UPGRADE_TRANSACTION_NOT_FOUND` | 分别对应缺少镜像、容器、后台任务记录或升级恢复事务不可查 |
-| 409 `PORT_CONFLICT / VOLUME_IN_USE / NETWORK_IN_USE / PROTECTED_CONTAINER_CONFIRM_REQUIRED / COMPOSE_CONTAINER_UNSUPPORTED / UPGRADE_HIGH_RISK_CONFIRM_REQUIRED / UPGRADE_PENDING_RECOVERY` | 根据冲突处理端口、占用、重启或高风险确认、Compose 栈归属，或先处理待恢复升级事务 |
+| 409 `PORT_CONFLICT / CONTAINER_NAME_CONFLICT / VOLUME_IN_USE / NETWORK_IN_USE / PROTECTED_CONTAINER_CONFIRM_REQUIRED / HOST_PRIVILEGE_CONFIRM_REQUIRED / COMPOSE_CONTAINER_UNSUPPORTED / UPGRADE_HIGH_RISK_CONFIRM_REQUIRED / UPGRADE_PENDING_RECOVERY` | 根据冲突处理端口、重名、占用、重启或高风险/宿主权限确认、Compose 栈归属，或先处理待恢复升级事务 |
 | 429 `PULL_IN_PROGRESS / COMPOSE_ENGINE_BUSY` | 镜像拉取、容器升级与 Compose 部署共享并发限制，引擎安装与卸载另有互斥。按响应恢复进度卡 |
-| `DAEMON_UNAVAILABLE / PULL_TIMEOUT / CONTAINER_UPGRADE_ROLLED_BACK / COMPOSE_DOWNLOAD_FAILED / COMPOSE_SHA256_MISMATCH` | 检查 NAS Docker 服务、仓库连通性或升级失败自动回滚后的旧容器状态与卷数据边界 |
+| `DAEMON_UNAVAILABLE / PULL_TIMEOUT / CONTAINER_UPGRADE_ROLLED_BACK / CONTAINER_RECREATE_ROLLED_BACK / COMPOSE_DOWNLOAD_FAILED / COMPOSE_SHA256_MISMATCH` | 检查 NAS Docker 服务、仓库连通性或升级/重建失败自动回滚后的旧容器状态与卷数据边界 |
 
 `xiaomi-dockerctl.service` 通过 `/run/xiaomi-dockerctl/http.sock` 提供业务 API，回环端口 `9302` 用于探活。程序位于 `/data/plugin/dockerctl/current`，受管引擎位于 `/data/plugin/dockerctl/bin`，状态与栈配置分别位于 `/data/backup/plugins/dockerctl/state` 和 `/data/backup/plugins/dockerctl/compose`。
 

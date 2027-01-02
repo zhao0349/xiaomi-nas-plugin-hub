@@ -60,10 +60,17 @@ from .docker_container_upgrade import (
     ContainerUpgradeConfirmationRequired,
     DockerEngineApiError,
     DockerEngineClient,
+    _matches_upgrade_state,
+    _normalize_image_ref_key,
+    _parse_docker_names,
+    _strip_docker_io_prefix,
+    _upgrade_state_name,
     build_recreate_spec,
+    classify_docker_cli_error,
     classify_engine_api_error,
     collect_container_upgrade_risk_findings,
     compute_healthcheck_timeout_sec,
+    is_protected_container_name,
 )
 from ..operations import (
     ACTIVE_OP_STATUSES,
@@ -104,26 +111,6 @@ def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> 
         _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
-def _upgrade_state_name(state: Any) -> str:
-    if isinstance(state, dict):
-        status = state.get("Status")
-        # Docker marks a container dead before its removal finishes.
-        if status == "removing":
-            return status
-        for flag in ("Dead", "Restarting", "Paused"):
-            if state.get(flag):
-                return flag.lower()
-        if status in ("paused", "restarting", "dead"):
-            return status
-        if status in ("running", "created", "exited") and state.get("Running") is (status == "running"):
-            return status
-    return "unknown"
-
-
-def _matches_upgrade_state(state: Any, *, running: bool) -> bool:
-    return _upgrade_state_name(state) in (("running",) if running else ("created", "exited"))
-
-
 VALID_RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
 VALID_IMAGE_SORTS = ("pulled_desc", "pulled_asc", "created_desc")
 CONTAINER_ID_OR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -138,6 +125,8 @@ COMPOSE_PROBE_CACHE_TTL_SEC = 30.0
 _CONTAINER_INSPECT_FORMAT = (
     '{"id":{{json .Id}},'
     '"restartPolicy":{{json .HostConfig.RestartPolicy.Name}},'
+    '"nanoCpus":{{json .HostConfig.NanoCpus}},'
+    '"memory":{{json .HostConfig.Memory}},'
     '"labels":{{if and .Config .Config.Labels}}'
     '{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},'
     '"com.xiaomi-nas-plugin-hub.managed":{{json (index .Config.Labels "com.xiaomi-nas-plugin-hub.managed")}},'
@@ -358,85 +347,6 @@ def _default_cmd_runner(
         rc,
         out_holder[0].decode("utf-8", errors="replace"),
         err_holder[0].decode("utf-8", errors="replace"),
-    )
-
-
-def _parse_docker_names(raw_names: Any) -> list[str]:
-    return [
-        part.strip().lstrip("/")
-        for part in str(raw_names or "").split(",")
-        if part.strip().lstrip("/")
-    ]
-
-
-def _strip_docker_io_prefix(repo: str) -> str:
-    head, sep, tail = repo.partition("/")
-    if not sep:
-        return repo
-    if head == "docker.io":
-        sub_head, sub_sep, sub_tail = tail.partition("/")
-        if sub_sep and sub_head == "library":
-            return sub_tail
-        return tail
-    if head == "library" and "/" not in tail:
-        return tail
-    return repo
-
-
-def _normalize_image_ref_key(cleaned_ref: str) -> str:
-    no_digest = cleaned_ref.split("@", 1)[0]
-    short_base = _strip_docker_io_prefix(no_digest)
-    if "@" in cleaned_ref and ":" not in short_base.split("/")[-1]:
-        return f"{short_base}:<none>"
-    return short_base if ":" in short_base.split("/")[-1] else f"{short_base}:latest"
-
-
-def is_protected_container_name(name: str) -> bool:
-    return any(n.lower() == "miot_central" for n in _parse_docker_names(name))
-
-
-def classify_docker_cli_error(stderr: str, default_code: str = "DOCKER_COMMAND_FAILED") -> SecurityBoundaryError:
-    low = (stderr or "").lower()
-    if "address already in use" in low or "port is already allocated" in low or "bind:" in low:
-        return SecurityBoundaryError(
-            "PORT_CONFLICT",
-            "容器端口已被宿主机其他服务占用，请更换宿主机映射端口",
-            int(HTTPStatus.CONFLICT),
-        )
-    if "timeout" in low or "deadline exceeded" in low or "tls handshake timeout" in low:
-        return SecurityBoundaryError(
-            "PULL_TIMEOUT",
-            "拉取镜像或连接仓库超时，请检查网络或镜像源设置",
-            int(HTTPStatus.GATEWAY_TIMEOUT),
-        )
-    if "manifest unknown" in low or "repository does not exist" in low or "not found" in low and "pull" in low:
-        return SecurityBoundaryError(
-            "IMAGE_NOT_FOUND",
-            "远端仓库中未找到指定镜像或标签",
-            int(HTTPStatus.NOT_FOUND),
-        )
-    if "permission denied" in low and ("mount" in low or "volume" in low or "mkdir" in low):
-        return SecurityBoundaryError(
-            "MOUNT_PERMISSION_DENIED",
-            "挂载目录权限受限，请确认目录位于机主数据池且具备读写权限",
-            int(HTTPStatus.FORBIDDEN),
-        )
-    if "is running" in low or "image is being used" in low or "volume is in use" in low:
-        return SecurityBoundaryError(
-            "CONTAINER_IN_USE",
-            "目标资源正在被运行中的容器占用，请先停止关联容器",
-            int(HTTPStatus.CONFLICT),
-        )
-    if "cannot connect to the docker daemon" in low or "is the docker daemon running" in low:
-        return SecurityBoundaryError(
-            "DAEMON_UNAVAILABLE",
-            "当前无法连接 Docker 守护进程，请稍后重试",
-            int(HTTPStatus.SERVICE_UNAVAILABLE),
-        )
-    return SecurityBoundaryError(
-        default_code,
-        "Docker 引擎拒绝了该操作，请检查配置参数后重试",
-        int(HTTPStatus.BAD_REQUEST),
     )
 
 
@@ -3709,6 +3619,7 @@ class DockerCtlBackend:
         notification_reporter: HubNotificationReporter | None = None,
         overview_cache_ttl_sec: float = OVERVIEW_CACHE_TTL_SEC,
         compose_probe_cache_ttl_sec: float = COMPOSE_PROBE_CACHE_TTL_SEC,
+        standalone_factory: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
@@ -3760,6 +3671,7 @@ class DockerCtlBackend:
             if native_compose_plugin_finder is not None
             else self._default_find_trusted_native_compose_plugin
         )
+        self.standalone: Any = standalone_factory(self, self._standalone_hooks()) if standalone_factory is not None else None
         self._lock = threading.RLock()
         self._pull_semaphore = threading.BoundedSemaphore(1)
         self._compose_engine_lock = threading.Lock()
@@ -4391,10 +4303,22 @@ class DockerCtlBackend:
                     entry["imageId"] = image_id
                     if pol_clean in VALID_RESTART_POLICIES:
                         entry["restartPolicy"] = pol_clean
+                    raw_nano_cpus = info.get("nanoCpus")
+                    if isinstance(raw_nano_cpus, (int, float)) and not isinstance(raw_nano_cpus, bool) and raw_nano_cpus > 0:
+                        entry["cpuLimitCores"] = round(float(raw_nano_cpus) / 1_000_000_000.0, 4)
+                    else:
+                        entry["cpuLimitCores"] = 0
+                    raw_mem_bytes = info.get("memory")
+                    if isinstance(raw_mem_bytes, (int, float)) and not isinstance(raw_mem_bytes, bool) and raw_mem_bytes > 0:
+                        entry["memoryLimitBytes"] = int(raw_mem_bytes)
+                    else:
+                        entry["memoryLimitBytes"] = 0
                     entry["composeProject"] = compose_proj
                     entry["managedByHub"] = managed
         for entry in raw_containers:
             entry.pop("fullId", None)
+            entry.setdefault("cpuLimitCores", 0)
+            entry.setdefault("memoryLimitBytes", 0)
             entry.setdefault("composeProject", "")
             entry.setdefault("managedByHub", False)
             cname = str(entry.get("name") or "")
@@ -5880,6 +5804,42 @@ class DockerCtlBackend:
             return {"ok": True, "containerId": target, "restartPolicy": policy}
         finally:
             self.invalidate_overview_cache()
+
+    def _standalone_hooks(self) -> dict[str, Any]:
+        return {
+            "security_error": SecurityBoundaryError,
+            "host_privilege_confirm_error": HostPrivilegeConfirmationRequired,
+            "docker_engine_api_error": DockerEngineApiError,
+            "classify_docker_cli_error": classify_docker_cli_error,
+            "classify_engine_api_error": classify_engine_api_error,
+            "is_protected_container_name": is_protected_container_name,
+            "new_findings_collector": _HostPrivilegeFindingsCollector,
+            "assert_not_protected_host_path": _assert_not_protected_host_path,
+            "is_high_risk_host_mount": _is_high_risk_host_mount,
+            "protected_parent_exposure_note": _protected_parent_exposure_note,
+            "matches_upgrade_state": _matches_upgrade_state,
+            "build_recreate_spec": build_recreate_spec,
+            "compute_healthcheck_timeout_sec": compute_healthcheck_timeout_sec,
+            "upgrade_volume_non_rollback_warning": UPGRADE_VOLUME_NON_ROLLBACK_WARNING,
+            "log": _dk_log,
+        }
+
+    def _require_standalone(self) -> Any:
+        if self.standalone is None:
+            raise SecurityBoundaryError("STANDALONE_UNAVAILABLE", "单容器管理模块未加载", int(HTTPStatus.SERVICE_UNAVAILABLE))
+        return self.standalone
+
+    def update_container_resources(self, **kwargs: Any) -> dict[str, Any]:
+        return self._require_standalone().update_container_resources(**kwargs)
+
+    def create_standalone_container(self, **kwargs: Any) -> dict[str, Any]:
+        return self._require_standalone().create_standalone_container(**kwargs)
+
+    def get_container_config(self, **kwargs: Any) -> dict[str, Any]:
+        return self._require_standalone().get_container_config(**kwargs)
+
+    def recreate_standalone_container(self, **kwargs: Any) -> dict[str, Any]:
+        return self._require_standalone().recreate_standalone_container(**kwargs)
 
     _LOG_SINCE_UNIX_RE = re.compile(r"^\d{1,12}(?:\.\d{1,9})?$")
     _LOG_SINCE_ISO_RE = re.compile(
@@ -8387,6 +8347,8 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 ),
             )
             return
+        if self.dk_server.backend.standalone is not None and self.dk_server.backend.standalone.handle_api_get(self, sub_path, params):
+            return
         super().handle_api_get(base_prefix, sub_path, query)
 
     @staticmethod
@@ -8485,6 +8447,9 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 policy=self._req_str(body, "restartPolicy", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
+            return
+
+        if self.dk_server.backend.standalone is not None and self.dk_server.backend.standalone.handle_api_post(self, sub_path):
             return
 
         if sub_path == "/api/containers/upgrade":
@@ -8836,6 +8801,7 @@ def run_dockerctl_cli(
     argv: list[str] | None = None,
     *,
     _euid_getter: Callable[[], int] | None = None,
+    standalone_factory: Callable[[Any, dict[str, Any]], Any] | None = None,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "host-privilege":
@@ -8912,6 +8878,7 @@ def run_dockerctl_cli(
         docker_bin=args.docker_bin,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
+        standalone_factory=standalone_factory,
     )
 
     try:

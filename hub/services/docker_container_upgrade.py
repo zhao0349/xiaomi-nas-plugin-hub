@@ -700,3 +700,102 @@ def compute_healthcheck_timeout_sec(container_inspect: dict[str, Any]) -> tuple[
     interval_sec = (interval_ns / 1_000_000_000.0) if interval_ns > 0 else 30.0
     budget = max(HEALTHCHECK_WAIT_MIN_SEC, min(HEALTHCHECK_WAIT_MAX_SEC, start_sec + interval_sec * retries))
     return True, budget
+
+
+def _upgrade_state_name(state: Any) -> str:
+    if isinstance(state, dict):
+        status = state.get("Status")
+        # Docker marks a container dead before its removal finishes.
+        if status == "removing":
+            return status
+        for flag in ("Dead", "Restarting", "Paused"):
+            if state.get(flag):
+                return flag.lower()
+        if status in ("paused", "restarting", "dead"):
+            return status
+        if status in ("running", "created", "exited") and state.get("Running") is (status == "running"):
+            return status
+    return "unknown"
+
+
+def _matches_upgrade_state(state: Any, *, running: bool) -> bool:
+    return _upgrade_state_name(state) in (("running",) if running else ("created", "exited"))
+
+
+def classify_docker_cli_error(stderr: str, default_code: str = "DOCKER_COMMAND_FAILED") -> SecurityBoundaryError:
+    low = (stderr or "").lower()
+    if "address already in use" in low or "port is already allocated" in low or "bind:" in low:
+        return SecurityBoundaryError(
+            "PORT_CONFLICT",
+            "容器端口已被宿主机其他服务占用，请更换宿主机映射端口",
+            int(HTTPStatus.CONFLICT),
+        )
+    if "timeout" in low or "deadline exceeded" in low or "tls handshake timeout" in low:
+        return SecurityBoundaryError(
+            "PULL_TIMEOUT",
+            "拉取镜像或连接仓库超时，请检查网络或镜像源设置",
+            int(HTTPStatus.GATEWAY_TIMEOUT),
+        )
+    if "manifest unknown" in low or "repository does not exist" in low or "not found" in low and "pull" in low:
+        return SecurityBoundaryError(
+            "IMAGE_NOT_FOUND",
+            "远端仓库中未找到指定镜像或标签",
+            int(HTTPStatus.NOT_FOUND),
+        )
+    if "permission denied" in low and ("mount" in low or "volume" in low or "mkdir" in low):
+        return SecurityBoundaryError(
+            "MOUNT_PERMISSION_DENIED",
+            "挂载目录权限受限，请确认目录位于机主数据池且具备读写权限",
+            int(HTTPStatus.FORBIDDEN),
+        )
+    if "is running" in low or "image is being used" in low or "volume is in use" in low:
+        return SecurityBoundaryError(
+            "CONTAINER_IN_USE",
+            "目标资源正在被运行中的容器占用，请先停止关联容器",
+            int(HTTPStatus.CONFLICT),
+        )
+    if "cannot connect to the docker daemon" in low or "is the docker daemon running" in low:
+        return SecurityBoundaryError(
+            "DAEMON_UNAVAILABLE",
+            "当前无法连接 Docker 守护进程，请稍后重试",
+            int(HTTPStatus.SERVICE_UNAVAILABLE),
+        )
+    return SecurityBoundaryError(
+        default_code,
+        "Docker 引擎拒绝了该操作，请检查配置参数后重试",
+        int(HTTPStatus.BAD_REQUEST),
+    )
+
+
+def _parse_docker_names(raw_names: Any) -> list[str]:
+    return [
+        part.strip().lstrip("/")
+        for part in str(raw_names or "").split(",")
+        if part.strip().lstrip("/")
+    ]
+
+
+def _strip_docker_io_prefix(repo: str) -> str:
+    head, sep, tail = repo.partition("/")
+    if not sep:
+        return repo
+    if head == "docker.io":
+        sub_head, sub_sep, sub_tail = tail.partition("/")
+        if sub_sep and sub_head == "library":
+            return sub_tail
+        return tail
+    if head == "library" and "/" not in tail:
+        return tail
+    return repo
+
+
+def _normalize_image_ref_key(cleaned_ref: str) -> str:
+    no_digest = cleaned_ref.split("@", 1)[0]
+    short_base = _strip_docker_io_prefix(no_digest)
+    if "@" in cleaned_ref and ":" not in short_base.split("/")[-1]:
+        return f"{short_base}:<none>"
+    return short_base if ":" in short_base.split("/")[-1] else f"{short_base}:latest"
+
+
+def is_protected_container_name(name: str) -> bool:
+    return any(n.lower() == "miot_central" for n in _parse_docker_names(name))
