@@ -7,579 +7,31 @@ import {
   type DeveloperModeStatus,
 } from '../../../frontend/src/lib/developerModeState';
 import type {
-  CatalogCategory,
   CatalogPackage,
   OfficialAppItem,
   PluginInfoDetail,
 } from '../../../frontend/src/lib/pluginCardState';
 import type {
-  DockerWebCandidate,
   WebAppCardItem,
   WebAppContainerRef,
   WebAppOpenMode,
-  WebAppPreset,
   WebAppScheme,
 } from '../../../frontend/src/lib/webApps';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 import {
-  isNotificationActive,
-  normalizeNotificationItem,
-  sortNotifications,
-  type NotificationItem,
-} from '../../../frontend/src/lib/notificationCenter';
-
-const NOTIF_ID_REGEX = /^[A-Za-z0-9:._-]{1,96}$/;
-const NOTIF_OWNER_REGEX = /^(?:hub|[a-z0-9][a-z0-9-]{0,63})$/;
-const NOTIF_TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000;
-
-type DemoStoredNotification = NotificationItem & {
-  dismissed: boolean;
-  lastHeartbeatAtMs: number;
-};
-
-interface DemoSourceItem {
-  id: string;
-  name: string;
-  url: string;
-  fingerprint: string;
-  enabled: boolean;
-  error?: string;
-}
-
-const CATEGORIES: CatalogCategory[] = [
-  { id: 'monitoring', label: '监控运维' },
-  { id: 'container', label: '容器服务' },
-  { id: 'media', label: '影音录像' },
-  { id: 'backup', label: '备份同步' },
-  { id: 'files', label: '文件共享' },
-  { id: 'download', label: '离线下载' },
-];
-
-const OFFICIAL_SIGNER = 'SHA256:9f2c8e1a44d7b0e2196f3a8d10c5e2b79f4a8d3c1e7b905a2d6c8e4b1a3f5d70';
-const FIRST_PARTY_BRIDGE_IDS = new Set([
-  'nvr',
-  'devicemanager',
-  'dockerctl',
-  'pcbackup',
-  'motrix',
-  'webdav',
-  'qbittorrent',
-  '115sync',
-  'aliyundrivesync',
-]);
-const DEMO_SAMPLE_FAVICON_PNG_B64 =
-  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGNQKvr2nxLMMGrAqAGjBgwXAwALu4kfBhqRzQAAAABJRU5ErkJggg==';
-
-function buildInitialPackages(nowMs: number): CatalogPackage[] {
-  const mkExt = (license = 'GPL-3.0-only') => ({
-    author: 'zhao0349',
-    source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
-    license,
-    minHubVersion: '1.3.4',
-    architecture: 'aarch64',
-  });
-  return [
-    {
-      id: 'devicemanager',
-      name: '设备管家',
-      version: '1.0.4',
-      installedVersion: '1.0.4',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'monitoring',
-      categoryLabel: '监控运维',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18080,
-      summary: '实时监测 CPU、内存、存储池、温度风扇与 24 小时历史趋势；支持 SMART 休眠保护与外接 UPS 联动关机。',
-      icon: 'icons/devicemanager.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/devicemanager/',
-      installedAt: nowMs - 86400_000 * 14,
-      nativeProjected: true,
-      nativeProjectionKey: 'xmhubdevicemanager',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'dockerctl',
-      name: 'Docker 控制台',
-      version: '1.0.4',
-      installedVersion: '1.0.3',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'container',
-      categoryLabel: '容器服务',
-      status: 'update_available',
-      statusLabel: '有新版本可用',
-      managed: true,
-      port: 9302,
-      summary: '容器启停、重启策略、镜像仓库管理、Docker Compose YAML 编排、受管卷网络与核心系统容器保护。',
-      icon: 'icons/dockerctl.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/dockerctl/',
-      installedAt: nowMs - 86400_000 * 12,
-      nativeProjected: true,
-      nativeProjectionKey: 'xmhubdockerctl',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'nvr',
-      name: '摄像头录像',
-      version: '0.1.6',
-      installedVersion: '0.1.6',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'media',
-      categoryLabel: '影音录像',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18124,
-      summary: '支持标准 RTSP/RTSPS 监控拉流、移动侦测与定时录像规则、时间轴连续回放及 MP4 片段导出。',
-      icon: 'icons/nvr.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/nvr/',
-      installedAt: nowMs - 86400_000 * 9,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubnvr',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'songloft',
-      name: '小爱点歌台',
-      version: '0.1.13',
-      installedVersion: '0.1.13',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'media',
-      categoryLabel: '影音录像',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18127,
-      summary: '将 NAS 无损音乐库直接推送到小米小爱音箱与局域网 DLNA 设备，支持歌单编排与实时进度同步。',
-      icon: 'icons/songloft.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/songloft/',
-      installedAt: nowMs - 86400_000 * 7,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubsongloft',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'pcbackup',
-      name: 'PC 备份',
-      version: '1.7.5',
-      installedVersion: '1.7.5',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'backup',
-      categoryLabel: '备份同步',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 9303,
-      summary: '搭配 Windows 伴侣客户端，基于局域网 HTTPS TLS 配对自动同步工作区与照片目录到 NAS。',
-      icon: 'icons/pcbackup.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/pcbackup/',
-      installedAt: nowMs - 86400_000 * 6,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubpcbackup',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'webdav',
-      name: 'WebDAV 文件桥',
-      version: '0.2.8',
-      installedVersion: '0.2.8',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'files',
-      categoryLabel: '文件共享',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18120,
-      summary: '支持 OpenList/WebDAV 双向定时同步、NAS 沙箱 HTTPS 共享发布以及 DDNS / frp 远程访问配置。',
-      icon: 'icons/webdav.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/webdav/',
-      installedAt: nowMs - 86400_000 * 5,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubwebdav',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'motrix',
-      name: 'Motrix 下载',
-      version: '0.3.34',
-      installedVersion: '0.3.34',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'download',
-      categoryLabel: '离线下载',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18123,
-      summary: '基于受管容器运行高性能 aria2/Motrix 下载引擎，隔离网络与目录权限并提供全局限速调度。',
-      icon: 'icons/motrix.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/motrix/',
-      installedAt: nowMs - 86400_000 * 4,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubmotrix',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'aliyundrivesync',
-      name: '阿里云盘备份',
-      version: '0.1.14',
-      installedVersion: null,
-      dataVersion: 2,
-      minDataVersion: 1,
-      storedDataVersion: null,
-      storedDataVersionExplicit: false,
-      residualData: null,
-      category: 'backup',
-      categoryLabel: '备份同步',
-      status: 'not_installed',
-      statusLabel: '未安装',
-      managed: false,
-      port: 18117,
-      summary: '通过阿里云盘开放平台扫码授权，实现 NAS 相册/文档与云端目录的增量同步及双级安全退出。',
-      icon: 'icons/aliyundrivesync.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: null,
-      installedAt: null,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubaliyundrivesync',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: '115sync',
-      name: '115 云备份',
-      version: '0.1.14',
-      installedVersion: '0.1.14',
-      dataVersion: 2,
-      minDataVersion: 1,
-      storedDataVersion: 2,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'backup',
-      categoryLabel: '备份同步',
-      status: 'entry_missing',
-      statusLabel: '部署文件缺失',
-      managed: true,
-      port: 18115,
-      summary: '支持 115 开放平台设备扫码授权、多账号任务数据隔离与断点续传，演示一键“修复部署”恢复缺失部署文件。',
-      icon: 'icons/115sync.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: null,
-      installedAt: nowMs - 86400_000 * 3,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhub115sync',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'micloudbackup',
-      name: '小米云备份',
-      version: '1.0.0',
-      installedVersion: '1.0.0',
-      dataVersion: 1,
-      minDataVersion: 1,
-      storedDataVersion: 1,
-      storedDataVersionExplicit: true,
-      residualData: null,
-      category: 'backup',
-      categoryLabel: '备份同步',
-      status: 'installed',
-      statusLabel: '已安装',
-      managed: true,
-      port: 18128,
-      summary: '将小米云相册、云录音、云盘、云笔记、通讯录、短信和通话记录备份到 NAS，支持多账号、端到端加密解锁与私密内容隔离。',
-      icon: 'icons/micloudbackup.png',
-      signatureStatus: 'official',
-      marketPackageAvailable: true,
-      sourceId: 'official',
-      sourceName: '内置第一方源',
-      entryUrl: '/demo/micloudbackup/',
-      installedAt: nowMs - 86400_000 * 2,
-      nativeProjected: false,
-      nativeProjectionKey: 'xmhubapp11007',
-      nativeProjectionAvailable: true,
-      extension: mkExt(),
-    },
-    {
-      id: 'qbittorrent',
-      name: 'qB 下载',
-      version: '0.1.4',
-      installedVersion: '0.1.4',
-      category: 'download',
-      categoryLabel: '离线下载',
-      status: 'external',
-      statusLabel: '外部安装',
-      managed: false,
-      port: 18122,
-      summary: '面向 PT/BT 场景的 qBittorrent 控制台，提供受管容器管理、出网 NAT 引导、做种统计与限速控制。',
-      icon: 'icons/qbittorrent.png',
-      signatureStatus: 'thirdParty',
-      marketPackageAvailable: true,
-      sourceId: 'community',
-      sourceName: '外部渠道',
-      entryUrl: '/demo/qbittorrent/',
-      installedAt: nowMs - 86400_000 * 8,
-      nativeProjected: false,
-      nativeProjectionKey: null,
-      nativeProjectionAvailable: false,
-      extension: mkExt(),
-    },
-  ];
-}
-
-const DEMO_WEB_APP_PRESETS: WebAppPreset[] = [
-  {
-    id: 'portainer',
-    label: 'Portainer',
-    scheme: 'https',
-    defaultPort: 9443,
-    entryPath: '/',
-    tlsInsecure: true,
-    recommendedMode: 'proxy_direct',
-    sendForwardedPrefix: false,
-    summary: 'Docker 容器与堆栈可视化管理面板',
-    note: 'Portainer 默认使用 9443 自签 HTTPS，建议开启「忽略回环自签证书校验」。',
-  },
-  {
-    id: 'emby',
-    label: 'Emby',
-    scheme: 'http',
-    defaultPort: 8096,
-    entryPath: '/web/index.html',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_direct',
-    sendForwardedPrefix: false,
-    summary: '家庭影音媒体库与硬件转码服务器',
-    note: 'Emby 原生适配相对 /web/ 路径，通常可直接反代。',
-  },
-  {
-    id: 'jellyfin',
-    label: 'Jellyfin',
-    scheme: 'http',
-    defaultPort: 8096,
-    entryPath: '/web/',
-    tlsInsecure: false,
-    recommendedMode: 'redirect',
-    sendForwardedPrefix: false,
-    summary: '开源家庭影音库服务器',
-    note: '未配置 Base URL 时建议选用局域网直连引导或按需启用反代。',
-  },
-  {
-    id: 'alist',
-    label: 'Alist / OpenList',
-    scheme: 'http',
-    defaultPort: 5244,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_direct',
-    sendForwardedPrefix: false,
-    summary: '多网盘挂载与 Web 文件列表服务',
-    note: '若在根路径反代遇到静态资源 404，可尝试开启「重写 HTML <base>」。',
-  },
-  {
-    id: 'homebridge',
-    label: 'Homebridge',
-    scheme: 'http',
-    defaultPort: 8581,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_rewrite_base',
-    sendForwardedPrefix: true,
-    summary: '智能家居 Apple HomeKit 桥接控制台',
-    note: 'Homebridge Config UI X 默认使用 <base href="/">，建议启用「重写 HTML <base>」。',
-  },
-  {
-    id: 'homeassistant',
-    label: 'Home Assistant',
-    scheme: 'http',
-    defaultPort: 8123,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'redirect',
-    sendForwardedPrefix: false,
-    summary: '开源全屋智能家居自动化中枢',
-    note: 'Home Assistant 前端与 WebSocket 强制假定根路径，建议使用「局域网引导」。',
-  },
-  {
-    id: 'navidrome',
-    label: 'Navidrome',
-    scheme: 'http',
-    defaultPort: 4533,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_direct',
-    sendForwardedPrefix: false,
-    summary: '自托管无损音乐服务器与 Subsonic 服务',
-    note: '如未设置 ND_BASEURL 且页面空白，可切换「重写 HTML <base>」或局域网引导。',
-  },
-  {
-    id: 'immich',
-    label: 'Immich',
-    scheme: 'http',
-    defaultPort: 2283,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'redirect',
-    sendForwardedPrefix: false,
-    summary: '自托管手机照片与视频自动备份相册',
-    note: 'Immich 使用根路径前端路由，建议使用「局域网引导」模式。',
-  },
-  {
-    id: 'memos',
-    label: 'Memos',
-    scheme: 'http',
-    defaultPort: 5230,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_rewrite_base',
-    sendForwardedPrefix: false,
-    summary: '轻量级开源卡片式笔记与知识碎片库',
-    note: 'Memos 前端为单页应用，支持尝试「重写 HTML <base>」或直接反代。',
-  },
-  {
-    id: 'vaultwarden',
-    label: 'Vaultwarden',
-    scheme: 'http',
-    defaultPort: 8080,
-    entryPath: '/',
-    tlsInsecure: false,
-    recommendedMode: 'proxy_direct',
-    sendForwardedPrefix: false,
-    summary: '自托管 Bitwarden 兼容密码管理器',
-    note: 'Vaultwarden 需要 HTTPS 安全上下文，经 NAS :443 反代访问即可获得安全上下文。',
-  },
-];
-
-function buildInitialWebApps(nowMs: number): WebAppCardItem[] {
-  const sec = Math.floor(nowMs / 1000);
-  return [
-    {
-      id: 12001,
-      key: 'xmhubweb12001',
-      name: 'Portainer',
-      summary: 'Docker 容器与堆栈可视化管理面板',
-      target: {
-        host: '127.0.0.1',
-        scheme: 'https',
-        port: 9443,
-        entryPath: '/',
-        tlsInsecure: true,
-      },
-      openMode: 'proxy_direct',
-      sendForwardedPrefix: false,
-      autoRedirectOnLan: true,
-      container: {
-        name: '/portainer',
-        image: 'portainer/portainer-ce:2.21.0',
-        composeProject: 'infra',
-      },
-      iconVersion: 1,
-      pinned: true,
-      iconUrl: 'catalog/webapp-icons/xmhubweb12001.png?v=1',
-      nativeProjectionUrl: '/plugin/10001/xmhubweb12001/index.html#/',
-      lanProxyPreviewUrl: 'web-apps/xmhubweb12001/app/',
-      createdAt: sec - 86400 * 3,
-      updatedAt: sec - 86400 * 3,
-    },
-    {
-      id: 12002,
-      key: 'xmhubweb12002',
-      name: 'Jellyfin',
-      summary: '开源家庭影音库服务器',
-      target: {
-        host: '127.0.0.1',
-        scheme: 'http',
-        port: 8096,
-        entryPath: '/web/',
-        tlsInsecure: false,
-      },
-      openMode: 'redirect',
-      sendForwardedPrefix: false,
-      autoRedirectOnLan: true,
-      container: {
-        name: '/jellyfin',
-        image: 'jellyfin/jellyfin:10.9.11',
-        composeProject: 'media',
-      },
-      iconVersion: 1,
-      pinned: true,
-      iconUrl: 'catalog/webapp-icons/xmhubweb12002.png?v=1',
-      nativeProjectionUrl: '/plugin/10001/xmhubweb12002/index.html#/',
-      lanProxyPreviewUrl: null,
-      createdAt: sec - 86400 * 2,
-      updatedAt: sec - 86400 * 2,
-    },
-  ];
-}
+  buildDockerWebCandidates,
+  buildInitialOfficialApps,
+  buildInitialPackages,
+  buildInitialSources,
+  buildInitialWebApps,
+  CATEGORIES,
+  DEMO_SAMPLE_FAVICON_PNG_B64,
+  DEMO_WEB_APP_PRESETS,
+  FIRST_PARTY_BRIDGE_IDS,
+  OFFICIAL_SIGNER,
+  type DemoSourceItem,
+} from './hubStore/fixtures';
+import { DemoNotificationStore } from './hubStore/notifications';
 
 export class HubStoreMock implements DemoEndpointHandler {
   private authenticated = true;
@@ -679,8 +131,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private webAppIcons = new Map<string, string>();
   private nextWebAppId = 12003;
   private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
-  private notifications = new Map<string, DemoStoredNotification>();
-  private notificationSeq = 0;
+  private readonly notificationStore = new DemoNotificationStore();
 
   constructor() {
     this.reset();
@@ -693,13 +144,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.authTokenSeq = 0;
     this.authConfigCorrupted = false;
     this.packages = buildInitialPackages(nowMs);
-    this.officialApps = [
-      { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1', system: true },
-      { id: 'mi-samba', name: '文件共享 (SMB)', status: 'running', healthy: true, installed: true, version: '2.8.0', system: true },
-      { id: 'mi-docker', name: '官方容器', status: 'running', healthy: true, installed: true, version: '24.0.9', system: true },
-      { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2', system: false },
-      { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
-    ];
+    this.officialApps = buildInitialOfficialApps();
     this.cacheClearedByPlugin.clear();
     this.serviceStatusByPlugin.clear();
     if (this.batchTimer !== null) {
@@ -718,116 +163,21 @@ export class HubStoreMock implements DemoEndpointHandler {
       includeThirdPartySources: false,
     };
     this.setDeveloperMode(this.createDisabledDeveloperMode(nowMs));
-    this.sources = [
-      {
-        id: 'official',
-        name: '内置第一方源 (GitHub Releases)',
-        url: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases',
-        fingerprint: OFFICIAL_SIGNER,
-        enabled: true,
-      },
-    ];
+    this.sources = buildInitialSources();
     this.pendingPreviewCandidate = null;
     this.manualUploadPreview = null;
     this.webApps = buildInitialWebApps(nowMs);
     this.webAppIcons.clear();
     this.nextWebAppId = 12003;
-    this.notifications.clear();
-    this.notificationSeq = 0;
-  }
-
-  private pruneExpiredNotifications(nowMs = Date.now()): void {
-    for (const [id, rec] of this.notifications.entries()) {
-      if (isNotificationActive(rec) || rec.status === 'interrupted' || rec.status === 'notice') {
-        continue;
-      }
-      if (rec.finishedAtMs !== null && nowMs - rec.finishedAtMs > NOTIF_TERMINAL_RETENTION_MS) {
-        this.notifications.delete(id);
-      }
-    }
-  }
-
-  private listVisibleNotifications(nowMs = Date.now()): NotificationItem[] {
-    this.pruneExpiredNotifications(nowMs);
-    const visible: NotificationItem[] = [];
-    for (const rec of this.notifications.values()) {
-      if (rec.dismissed) {
-        continue;
-      }
-      const { dismissed: _dismissed, lastHeartbeatAtMs: _hb, ...pub } = rec;
-      visible.push(pub);
-    }
-    return sortNotifications(visible);
-  }
-
-  private evictNotificationsByOwner(ownerPluginId: string): void {
-    for (const [id, rec] of this.notifications.entries()) {
-      if (rec.ownerPluginId === ownerPluginId) {
-        this.notifications.delete(id);
-      }
-    }
-  }
-
-  private upsertDemoNotification(
-    raw: Record<string, unknown>,
-    nowMs = Date.now(),
-  ): { ok: true; item: NotificationItem } | { ok: false; error: string; status: number } {
-    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-    if (!NOTIF_ID_REGEX.test(id)) {
-      return { ok: false, error: '通知 id 格式无效', status: 400 };
-    }
-    const ownerPluginId = typeof raw.ownerPluginId === 'string' ? raw.ownerPluginId.trim() : '';
-    if (!NOTIF_OWNER_REGEX.test(ownerPluginId)) {
-      return { ok: false, error: 'ownerPluginId 格式无效', status: 400 };
-    }
-    const existing = this.notifications.get(id);
-    if (existing && existing.ownerPluginId !== ownerPluginId) {
-      return { ok: false, error: '通知归属发布者不匹配', status: 400 };
-    }
-    const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
-    const isActive = rawStatus === 'queued' || rawStatus === 'running';
-    const isNotice = rawStatus === 'notice';
-    const createdAtMs = existing?.createdAtMs ?? nowMs;
-    const finishedAtMs =
-      isActive || isNotice
-        ? null
-        : existing && existing.finishedAtMs !== null && existing.status === rawStatus
-          ? existing.finishedAtMs
-          : nowMs;
-    const normalized = normalizeNotificationItem({
-      ...raw,
-      id,
-      ownerPluginId,
-      ownerLabel:
-        typeof raw.ownerLabel === 'string' && raw.ownerLabel.trim()
-          ? raw.ownerLabel.trim()
-          : ownerPluginId === 'hub'
-            ? '插件中心'
-            : ownerPluginId,
-      createdAtMs,
-      updatedAtMs: nowMs,
-      finishedAtMs,
-    });
-    if (!normalized) {
-      return { ok: false, error: '通知内容格式无效', status: 400 };
-    }
-    const dismissed = Boolean(existing?.dismissed && !isNotificationActive(normalized));
-    const stored: DemoStoredNotification = {
-      ...normalized,
-      dismissed,
-      lastHeartbeatAtMs: nowMs,
-    };
-    this.notifications.set(id, stored);
-    this.pruneExpiredNotifications(nowMs);
-    return { ok: true, item: normalized };
+    this.notificationStore.clear();
   }
 
   publishPluginNotification(payload: Record<string, unknown>): void {
-    this.upsertDemoNotification(payload, Date.now());
+    this.notificationStore.upsert(payload, Date.now());
   }
 
   removePluginNotification(id: string, owner: string): boolean {
-    return this.notifications.get(id)?.ownerPluginId === owner && this.notifications.delete(id);
+    return this.notificationStore.remove(id, owner);
   }
 
   setAuthConfigCorrupted(corrupted: boolean): void {
@@ -1149,7 +499,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     const active = batch.status === 'running' || batch.status === 'waiting_hub_restart';
     if (active) {
       const cur = batch.items.find((it) => it.status === 'running') ?? batch.items[0];
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1164,7 +514,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         testId: 'hub-batch-update-notification',
       });
     } else if (batch.status === 'cancelled') {
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1177,7 +527,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         testId: 'hub-batch-update-notification',
       });
     } else {
-      this.upsertDemoNotification({
+      this.notificationStore.upsert({
         id: `hub:batch-update:${batch.batchId}`,
         ownerPluginId: 'hub',
         ownerLabel: '插件中心',
@@ -1678,107 +1028,8 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/operations' && req.method === 'GET') {
       return jsonResponse({ ok: true, operations: [] });
     }
-    if (p === '/api/notifications' && req.method === 'GET') {
-      const nowMs = Date.now();
-      return jsonResponse({
-        ok: true,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-        csrfToken: 'demo-hub-csrf',
-      });
-    }
-    if (p === '/api/notifications/upsert' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<Record<string, unknown>>();
-      const result = this.upsertDemoNotification(body, nowMs);
-      if (!result.ok) {
-        return errorResponse(result.error, result.status);
-      }
-      return jsonResponse({
-        ok: true,
-        notification: result.item,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
-    if (p === '/api/notifications/heartbeat' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
-      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : null;
-      const existing = this.notifications.get(id);
-      if (
-        !existing ||
-        !isNotificationActive(existing) ||
-        existing.dismissed ||
-        (ownerFilter && existing.ownerPluginId !== ownerFilter)
-      ) {
-        return jsonResponse({ ok: true, alive: false });
-      }
-      existing.lastHeartbeatAtMs = nowMs;
-      return jsonResponse({ ok: true, alive: true });
-    }
-    if (p === '/api/notifications/remove' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = typeof body.id === 'string' ? body.id.trim() : '';
-      if (!NOTIF_ID_REGEX.test(id)) {
-        return errorResponse('id 格式无效', 400);
-      }
-      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : '';
-      if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
-        return errorResponse('ownerPluginId 格式无效', 400);
-      }
-      const removed = this.removePluginNotification(id, ownerFilter);
-      return jsonResponse({
-        ok: true,
-        removed,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
-    if (p === '/api/notifications/dismiss' && req.method === 'POST') {
-      const nowMs = Date.now();
-      const body = req.bodyJson<{ id?: string; clearFinished?: boolean }>();
-      let dismissedCount = 0;
-      if (body.clearFinished === true) {
-        for (const rec of this.notifications.values()) {
-          if (!rec.dismissed && !isNotificationActive(rec)) {
-            rec.dismissed = true;
-            dismissedCount += 1;
-          }
-        }
-      } else {
-        const id = typeof body.id === 'string' ? body.id.trim() : '';
-        if (!id) {
-          return errorResponse('必须指定 id 或 clearFinished=true', 400);
-        }
-        if (!NOTIF_ID_REGEX.test(id)) {
-          return errorResponse('id 格式无效', 400);
-        }
-        const rec = this.notifications.get(id);
-        if (rec) {
-          if (isNotificationActive(rec)) {
-            return errorResponse('进行中的通知暂不可清除', 409, {
-              errorCode: 'NOTIFICATION_ACTIVE',
-            });
-          }
-          if (!rec.dismissed) {
-            rec.dismissed = true;
-            dismissedCount = 1;
-          }
-        }
-      }
-      return jsonResponse({
-        ok: true,
-        dismissedCount,
-        notifications: this.listVisibleNotifications(nowMs),
-        serverNowMs: nowMs,
-      });
-    }
+    const notificationResponse = this.notificationStore.handle(req);
+    if (notificationResponse) return notificationResponse;
     if (p === '/api/install' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; pluginId?: string }>();
       const id = String(body.id ?? body.pluginId ?? '');
@@ -1802,17 +1053,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (rule && rule.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) >= 0) {
         this.updateIgnores.delete(`plugin:${pkg.id}`);
       }
-      this.upsertDemoNotification({
-        id: `hub:op:install-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `安装插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} (${pkg.version}) 部署`,
-      });
+      this.notificationStore.recordHubOperation(
+        'install',
+        `安装插件：${pkg.name}`,
+        `已完成 ${pkg.name} (${pkg.version}) 部署`,
+      );
       return jsonResponse({ ok: true, package: pkg });
     }
     if (p === '/api/uninstall' && req.method === 'POST') {
@@ -1882,19 +1127,13 @@ export class HubStoreMock implements DemoEndpointHandler {
       } else {
         this.finalizeClearedPackage(pkg);
       }
-      this.evictNotificationsByOwner(pkg.id);
+      this.notificationStore.evictByOwner(pkg.id);
       this.updateIgnores.delete(`plugin:${pkg.id}`);
-      this.upsertDemoNotification({
-        id: `hub:op:uninstall-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `卸载插件：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已完成 ${pkg.name} 卸载`,
-      });
+      this.notificationStore.recordHubOperation(
+        'uninstall',
+        `卸载插件：${pkg.name}`,
+        `已完成 ${pkg.name} 卸载`,
+      );
       return jsonResponse({ ok: true });
     }
     if (p === '/api/plugin/clean-data' && req.method === 'POST') {
@@ -1932,17 +1171,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       } else {
         this.finalizeClearedPackage(pkg);
       }
-      this.upsertDemoNotification({
-        id: `hub:op:clean-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理残留数据：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已清理 ${pkg.name} 残留数据`,
-      });
+      this.notificationStore.recordHubOperation(
+        'clean',
+        `清理残留数据：${pkg.name}`,
+        `已清理 ${pkg.name} 残留数据`,
+      );
       return jsonResponse({
         ok: true,
         id: pkg.id,
@@ -1995,17 +1228,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法清理缓存`, 400);
       }
       this.cacheClearedByPlugin.add(pkg.id);
-      this.upsertDemoNotification({
-        id: `hub:op:cache-${++this.notificationSeq}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `清理插件缓存：${pkg.name}`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'determinate',
-        percent: 100,
-        detail: `已释放 ${pkg.name} 缓存空间`,
-      });
+      this.notificationStore.recordHubOperation(
+        'cache',
+        `清理插件缓存：${pkg.name}`,
+        `已释放 ${pkg.name} 缓存空间`,
+      );
       return jsonResponse({
         ok: true,
         freedBytes: 38_400_000,
@@ -2561,17 +1788,11 @@ export class HubStoreMock implements DemoEndpointHandler {
         pkg.retainedOnly = false;
         pkg.residualData = null;
         this.cacheClearedByPlugin.delete(pkg.id);
-        this.upsertDemoNotification({
-          id: `hub:op:manual-${++this.notificationSeq}`,
-          ownerPluginId: 'hub',
-          ownerLabel: '插件中心',
-          title: `手动安装插件：${pkg.name}`,
-          status: 'succeeded',
-          stage: '已完成',
-          progressMode: 'determinate',
-          percent: 100,
-          detail: `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
-        });
+        this.notificationStore.recordHubOperation(
+          'manual',
+          `手动安装插件：${pkg.name}`,
+          `已完成 ${pkg.name} (${pkg.version}) 手动安装`,
+        );
       }
       this.manualUploadPreview = null;
       return jsonResponse({ ok: true });
@@ -2588,59 +1809,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       });
     }
     if (p === '/api/web-apps/docker-candidates' && req.method === 'GET') {
-      const byPort = new Map<number, string>();
-      for (const app of this.webApps) {
-        byPort.set(app.target.port, app.key);
-      }
-      const candidates: DockerWebCandidate[] = [
-        {
-          containerId: 'demo-portainer-1',
-          name: '/portainer',
-          image: 'portainer/portainer-ce:2.21.0',
-          state: 'running',
-          status: 'Up 5 days',
-          networkMode: 'bridge',
-          composeProject: 'infra',
-          composeService: 'portainer',
-          ports: [9443, 9000],
-          suggestedPort: 9443,
-          suggestedScheme: 'https',
-          suggestedEntryPath: '/',
-          suggestedOpenMode: 'proxy_direct',
-          suggestedTlsInsecure: true,
-          suggestedSendForwardedPrefix: false,
-          presetId: 'portainer',
-          presetLabel: 'Portainer',
-          presetNote: DEMO_WEB_APP_PRESETS.find((preset) => preset.id === 'portainer')?.note ?? '',
-          alreadyLinkedKey: byPort.get(9443) ?? null,
-        },
-        {
-          containerId: 'demo-homebridge-1',
-          name: '/homebridge',
-          image: 'homebridge/homebridge:latest',
-          state: 'running',
-          status: 'Up 3 days',
-          networkMode: 'host',
-          composeProject: 'smarthome',
-          composeService: 'homebridge',
-          ports: [8581],
-          suggestedPort: 8581,
-          suggestedScheme: 'http',
-          suggestedEntryPath: '/',
-          suggestedOpenMode: 'proxy_rewrite_base',
-          suggestedTlsInsecure: false,
-          suggestedSendForwardedPrefix: true,
-          presetId: 'homebridge',
-          presetLabel: 'Homebridge',
-          presetNote: DEMO_WEB_APP_PRESETS.find((preset) => preset.id === 'homebridge')?.note ?? '',
-          alreadyLinkedKey: byPort.get(8581) ?? null,
-        },
-      ];
       return jsonResponse({
         ok: true,
         available: true,
         reason: null,
-        candidates,
+        candidates: buildDockerWebCandidates(this.webApps),
         presets: DEMO_WEB_APP_PRESETS,
         reservedPorts: this.webAppReservedPorts,
       });

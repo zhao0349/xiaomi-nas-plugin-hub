@@ -4,6 +4,7 @@ import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { ProgressBar } from '../../components/ProgressBar';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
+import './VerifyModal.css';
 import { mcbGet, mcbPost } from './client';
 import {
   formatBytes,

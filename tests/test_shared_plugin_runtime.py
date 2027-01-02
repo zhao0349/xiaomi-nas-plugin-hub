@@ -40,14 +40,14 @@ class SharedPluginRuntimeContractTest(unittest.TestCase):
         for plugin_id in build_catalog.ALL_PLUGIN_IDS:
             pkg = plugin_runtime.adapter_package_name(plugin_id)
             self.assertTrue(pkg.isidentifier(), f"{plugin_id} -> {pkg!r} is not a valid Python identifier")
-            self.assertEqual(pkg, check_refactor_gate.adapter_package_name(plugin_id))
+            self.assertEqual(pkg, f"xmhub_{plugin_id.replace('-', '_')}")
             self.assertNotIn(pkg, seen)
             seen.add(pkg)
         with self.assertRaises(ValueError):
             plugin_runtime.adapter_package_name("../evil")
 
     def test_registered_plugin_families_stay_in_sync(self) -> None:
-        self.assertEqual(plugin_families.REGISTERED_PLUGIN_FAMILIES, check_refactor_gate.REGISTERED_PLUGIN_FAMILIES)
+        self.assertEqual(plugin_families.REGISTERED_PLUGIN_FAMILIES, check_refactor_gate.PLUGIN_FAMILY_MEMBERS)
         self.assertEqual(plugin_families.REGISTERED_PLUGIN_FAMILIES, build_catalog.REGISTERED_PLUGIN_FAMILIES)
         self.assertEqual(set(plugin_families.REGISTERED_PLUGIN_FAMILIES), {"cloudsync", "downloader", "xiaomi_account"})
 

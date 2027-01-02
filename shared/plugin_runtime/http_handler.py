@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import os
@@ -15,17 +16,16 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+
 def _get_log_utils() -> Any:
     try:
-        from hub import log_utils
-        return log_utils
+        return importlib.import_module("hub.log_utils")
     except ImportError:  # pragma: no cover - optional when isolated
         return None
 
 
 def _get_http_delivery() -> Any:
-    from hub import http_delivery
-    return http_delivery
+    return importlib.import_module("hub.http_delivery")
 
 from .http_server import ZeroTrustPluginHTTPServer, is_authorized_admin_dn
 from .security_io import (

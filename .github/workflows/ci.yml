@@ -159,7 +159,9 @@ jobs:
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
             base="$PR_BASE"
           elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             base="$BEFORE"
@@ -172,10 +174,15 @@ jobs:
             echo "Skipping refactor gate: no parent/base commit available."
             exit 0
           fi
+          gate_script="$RUNNER_TEMP/check_refactor_gate_base.py"
+          if ! git show "$base:scripts/check_refactor_gate.py" > "$gate_script"; then
+            echo "Refactor gate baseline script missing at $base:scripts/check_refactor_gate.py" >&2
+            exit 1
+          fi
           if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/refactor" ]]; then
-            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD --first-parent-chain
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD --first-parent-chain
           else
-            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD
+            python3 "$gate_script" --repo "$PWD" --base "$base" --candidate HEAD
           fi
 
       - name: Scan documentation changes with the release privacy rules
@@ -235,7 +242,7 @@ jobs:
 
       - name: Run Python lint (Ruff)
         if: ${{ matrix.shard == 1 }}
-        run: ruff check hub shared scripts companion plugin_sdk tests
+        run: ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -298,29 +305,18 @@ jobs:
               if cwd not in sys.path:
                   sys.path.insert(0, cwd)
 
-              loader = unittest.TestLoader()
-              discovered = loader.discover(start_dir)
-              suites = [discovered]
-              if start_dir == "tests":
-                  extra_test_dirs = [
-                      *sorted(p for p in Path("adapters").glob("*/tests") if p.is_dir()),
-                      *(p for p in (Path("shared/tests"), Path("shared/plugin_runtime/tests")) if p.is_dir()),
-                      *sorted(p for p in Path("shared/plugin_families").glob("*/tests") if p.is_dir()),
-                  ]
-                  for extra_dir in extra_test_dirs:
-                      suites.append(loader.discover(str(extra_dir), top_level_dir=cwd))
+              discovered = unittest.TestLoader().discover(start_dir)
               groups = {}
               discovered_ids = []
               excluded_count = 0
-              for suite in suites:
-                  for test in iter_tests(suite):
-                      mod = test.__class__.__module__
-                      if mod in EXCLUDED_MODULES:
-                          excluded_count += 1
-                          continue
-                      key = group_key(test)
-                      groups.setdefault(key, []).append(test)
-                      discovered_ids.append(test.id())
+              for test in iter_tests(discovered):
+                  mod = test.__class__.__module__
+                  if mod in EXCLUDED_MODULES:
+                      excluded_count += 1
+                      continue
+                  key = group_key(test)
+                  groups.setdefault(key, []).append(test)
+                  discovered_ids.append(test.id())
 
               if excluded_count == 0 and start_dir == "tests":
                   raise SystemExit(

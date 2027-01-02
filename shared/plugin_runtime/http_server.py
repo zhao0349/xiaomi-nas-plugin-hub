@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import importlib
 import logging
 import os
 import re
@@ -29,17 +30,16 @@ try:
 except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
+
 def _get_log_utils() -> Any:
     try:
-        from hub import log_utils
-        return log_utils
+        return importlib.import_module("hub.log_utils")
     except ImportError:  # pragma: no cover - optional when isolated
         return None
 
 
 def _get_http_delivery() -> Any:
-    from hub import http_delivery
-    return http_delivery
+    return importlib.import_module("hub.http_delivery")
 
 from .security_io import (
     NON_ADMIN_ROLES,

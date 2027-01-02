@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { prefersReducedMotion } from './pickerState';
 import {
   SLIDER_POSITION_SPRING,
   SLIDER_WIDTH_SPRING,
@@ -20,17 +21,6 @@ export interface UseSlidingThumbResult {
   thumbRef: React.RefObject<HTMLSpanElement | null>;
   setItemRef: (index: number) => (el: HTMLButtonElement | null) => void;
   thumbReady: boolean;
-}
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
-  }
-  try {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  } catch {
-    return false;
-  }
 }
 
 /**
