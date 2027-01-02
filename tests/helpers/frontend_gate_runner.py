@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -36,17 +36,26 @@ def run_buffered_command(
     env: dict[str, str],
 ) -> CheckResult:
     started = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except Exception as exc:
+        duration_s = time.monotonic() - started
+        return CheckResult(
+            label=label,
+            returncode=1,
+            duration_s=duration_s,
+            output=f"Command execution failed ({type(exc).__name__}: {exc})",
+        )
     duration_s = time.monotonic() - started
     return CheckResult(
         label=label,
@@ -61,6 +70,24 @@ def format_check_report(result: CheckResult) -> str:
     header = f"=== [{status}] {result.label} (exit={result.returncode}, {result.duration_s:.2f}s) ==="
     body = result.output.rstrip()
     return f"{header}\n{body}" if body else header
+
+
+def _collect_future_results(
+    label: str,
+    future: Future[CheckResult] | Future[list[CheckResult]],
+) -> list[CheckResult]:
+    try:
+        value = future.result()
+    except Exception as exc:
+        return [
+            CheckResult(
+                label=label,
+                returncode=1,
+                duration_s=0.0,
+                output=f"Unexpected error while running {label} ({type(exc).__name__}: {exc})",
+            )
+        ]
+    return value if isinstance(value, list) else [value]
 
 
 def run_concurrent_frontend_checks(
@@ -91,17 +118,39 @@ def run_concurrent_frontend_checks(
 
         freshness_started = time.monotonic()
         freshness_errors: list[str] = []
-        nvr_chunks_after = collect_nvr_chunks()
-        after_rel = [p.relative_to(repo_root).as_posix() for p in nvr_chunks_after]
-        before_rel = [p.relative_to(repo_root).as_posix() for p in nvr_chunks_before]
-        if after_rel != before_rel:
+        nvr_chunks_after: list[Path] = []
+        try:
+            nvr_chunks_after = collect_nvr_chunks()
+            after_rel = [p.relative_to(repo_root).as_posix() for p in nvr_chunks_after]
+            before_rel = [p.relative_to(repo_root).as_posix() for p in nvr_chunks_before]
+            if after_rel != before_rel:
+                freshness_errors.append(
+                    "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; "
+                    f"run 'npm run build' (before={before_rel}, after={after_rel})"
+                )
+        except Exception as exc:
             freshness_errors.append(
-                "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; "
-                f"run 'npm run build' (before={before_rel}, after={after_rel})"
+                "Failed to inspect adapters/nvr/ui/assets/chunks/*.js after build "
+                f"({type(exc).__name__}: {exc}); run 'npm run build'"
             )
+
         for path, digest_before in hashes_before.items():
-            rel = path.relative_to(repo_root).as_posix()
-            digest_after = sha256_fn(path)
+            try:
+                rel = path.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel = str(path)
+            try:
+                digest_after = sha256_fn(path)
+            except FileNotFoundError as exc:
+                freshness_errors.append(
+                    f"{rel} is missing after build ({type(exc).__name__}: {exc}); run 'npm run build'"
+                )
+                continue
+            except Exception as exc:
+                freshness_errors.append(
+                    f"Failed to read {rel} after build ({type(exc).__name__}: {exc}); run 'npm run build'"
+                )
+                continue
             if digest_after != digest_before:
                 freshness_errors.append(
                     f"{rel} is out of sync with frontend/src; run 'npm run build'"
@@ -154,10 +203,10 @@ def run_concurrent_frontend_checks(
         build_chain_future = executor.submit(_run_build_and_post_checks)
 
         results: list[CheckResult] = [
-            lint_future.result(),
-            typecheck_future.result(),
-            unit_future.result(),
-            *build_chain_future.result(),
+            *_collect_future_results("npm run lint", lint_future),
+            *_collect_future_results("npm run typecheck", typecheck_future),
+            *_collect_future_results("npm run test:unit", unit_future),
+            *_collect_future_results("build chain", build_chain_future),
         ]
 
     for result in results:
