@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from typing import Any
 from unittest import mock
 
 from hub import native_entry
+from hub.installer import HubInstaller
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_service
 from hub.services.pcbackup_service import (
@@ -32,7 +34,7 @@ from hub.services.pcbackup_service import (
     _resolve_companion_release_manifest_path,
     validate_backup_rel_path,
 )
-from tests._helpers import start_test_server
+from tests._helpers import build_sample_catalog, start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -57,6 +59,22 @@ def _list_regular_files_excluding_staging(root_dir: Path) -> list[str]:
             if stat.S_ISREG(os.lstat(candidate).st_mode):
                 found.append(candidate.relative_to(root_dir).as_posix())
     return found
+
+
+def _make_pool_mount(root: Path) -> Path:
+    pool_mount = root / "nas" / "pool0"
+    (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+    return pool_mount
+
+
+def _write_test_ui_dir(root: Path) -> Path:
+    ui_dir = root / "ui"
+    ui_dir.mkdir(parents=True, exist_ok=True)
+    (ui_dir / "index.html").write_text(
+        '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+        encoding="utf-8",
+    )
+    return ui_dir
 
 
 def _bootstrap_http_tokens(port: int) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -90,11 +108,8 @@ class PcBackupBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             flash_state = root / "data-emmc" / "pcbackup-state"
-            pool_mount = root / "nas" / "pool0"
-            pool_mount.mkdir(parents=True, exist_ok=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
 
             backend = PcBackupBackend(state_dir=flash_state, pool_mount=pool_mount, owner_id="u10001")
             self.assertTrue(str(backend.staging_root.resolve()).startswith(str((pool_mount / ".xiaomi-plugin-hub-staging" / "u10001").resolve())))
@@ -212,8 +227,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_streaming_4mib_heap_bound_and_checksum_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            pool_mount.mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             b_str = PcBackupBackend(state_dir=root / "str-st", pool_mount=pool_mount, owner_id="u10001")
             j_str = b_str.create_job(pc_name="Render", source_path=r"E:\Big", nas_target_path="/nas/pool0/u10001/data/BigVideo")["id"]
             chunk_64k, n_chunks = b"x" * 65536, 64
@@ -301,8 +315,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_over_1mib_split_manifest_and_restart_resume(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             empty_sha = hashlib.sha256(b"").hexdigest()
             lg_st = root / "lg-st"
             b_lg1 = PcBackupBackend(state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001")
@@ -335,8 +348,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_target_path_conflicts_job_pause_stale_session_and_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             b = PcBackupBackend(state_dir=root / "conf-st", pool_mount=pool_mount, owner_id="u10001")
             j_a = b.create_job(pc_name="FinA", source_path=r"C:\A", nas_target_path="/nas/pool0/u10001/data/Vault/FinA")["id"]
             t_dir = pool_mount / "u10001" / "data" / "Vault" / "FinA"
@@ -388,8 +400,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_tombstone_file_dir_file_transitions_and_symlink_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             b = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001")
             jid = b.create_job(pc_name="Desk", source_path=r"D:\D", nas_target_path="/nas/pool0/u10001/data/TombDom")["id"]
             t_dir = pool_mount / "u10001" / "data" / "TombDom"
@@ -425,8 +436,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_offline_pool_delete_reclaims_staging_and_commit_in_progress_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.security.resolve_data_owner_ids", return_value=(10001, 10001)):
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             mounted = [True]
             b = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: mounted[0])
 
@@ -459,8 +469,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_enospc_mid_commit_preserves_published_files_and_retries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             st_a = root / "enospc-st"
             b1 = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             ja = b1.create_job(pc_name="E", source_path=r"C:\E", nas_target_path="/nas/pool0/u10001/data/E1")["id"]
@@ -500,8 +509,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_equal_length_128kib_update_retries_past_eio(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             st_a = root / "eq-st"
             b = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             ja = b.create_job(pc_name="Eq", source_path=r"C:\Eq", nas_target_path="/nas/pool0/u10001/data/Eq1")["id"]
@@ -524,8 +532,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_split_commit_journal_cap_and_ghost_session_sweep(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             st_j = root / "split-j-st"
             bj = PcBackupBackend(state_dir=st_j, pool_mount=pool_mount, owner_id="u10001")
             jj = bj.create_job(pc_name="SJ", source_path=r"C:\SJ", nas_target_path="/nas/pool0/u10001/data/SplitJ")["id"]
@@ -575,8 +582,7 @@ class PcBackupBackendTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            pool_mount = _make_pool_mount(root)
             b = PcBackupBackend(state_dir=root / "pcbackup-state", pool_mount=pool_mount, owner_id="u10001")
             jid = b.create_job(pc_name="ThinkPad", source_path=r"D:\Docs", nas_target_path="/nas/pool0/u10001/data/WorkDocs", schedule="manual")["id"]
             t_root = pool_mount / "u10001" / "data" / "WorkDocs"
@@ -619,11 +625,8 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_companion_pairing_scoped_routes_revocation_and_rate_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir()
-            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
             now_box = [1_700_000_000.0]
             backend = PcBackupBackend(
                 state_dir=root / "st",
@@ -863,14 +866,8 @@ class PcBackupBackendTest(unittest.TestCase):
             default_manifest.write_bytes(bundled.read_bytes())
             self.assertEqual(_resolve_companion_release_manifest_path(None, None, state_dir, bundled), default_manifest)
 
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir()
-            (ui_dir / "index.html").write_text(
-                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
-                encoding="utf-8",
-            )
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
             backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
             manifest_path = root / "companion-release.json"
             srv = PcBackupHTTPServer(
@@ -1024,14 +1021,8 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_batch_partial_commit_exclude_rel_paths_and_full_mode_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir()
-            (ui_dir / "index.html").write_text(
-                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
-                encoding="utf-8",
-            )
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
             b = PcBackupBackend(state_dir=root / "pc-st", pool_mount=pool_mount, owner_id="u10001")
             srv = PcBackupHTTPServer(
                 ("127.0.0.1", 0),
@@ -1162,17 +1153,37 @@ class PcBackupBackendTest(unittest.TestCase):
             pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
         )
 
+    def test_hub_cgi_page_request_rejects_companion_bearer_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _ = build_sample_catalog(
+                work, "pcbackup", "1.7.0-hub.1", 11004, 9303, first_party_socket_bridge=True,
+            )
+            nas_root = work / "nas"
+            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("pcbackup")
+            access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
+            status, _, body = native_entry.page_request(
+                {
+                    "USER": "u10001",
+                    "REQUEST_METHOD": "GET",
+                    "HTTP_AUTHORIZATION": "Bearer test-companion-token",
+                    "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs",
+                },
+                io.BytesIO(),
+                access,
+                inst.state_dir,
+                nas_root=inst.root,
+                companion_auth_mode=True,
+            )
+            self.assertEqual(status, 403)
+            self.assertIn(b"COMPANION_ROUTE_FORBIDDEN", body)
+
     def test_version_archiving_retention_pruning_and_web_restore_http(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            pool_mount.mkdir(parents=True, exist_ok=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text(
-                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
-                encoding="utf-8",
-            )
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
             clock_now = [1_700_000_000.0]
             backend = PcBackupBackend(
                 state_dir=root / "state",
@@ -3240,8 +3251,7 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_delta_journal_capacity_retry_same_session_and_restart_preserves_unconfirmed_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            pool_mount = _make_pool_mount(root)
             state_dir = root / "state-cap-retry"
             b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
             dev_id = self._pair_test_device(b, label="CapRetry-PC", source_id="src-cap-retry", source_path="D:\\CapRetry")
@@ -4743,12 +4753,7 @@ class PcBackupBackendTest(unittest.TestCase):
     ) -> tuple[PcBackupHTTPServer, PcBackupBackend, str, dict[str, str], dict[str, str], str, Path]:
         pool = root / "pool0"
         (pool / "u10001" / "data").mkdir(parents=True, exist_ok=True)
-        ui_dir = root / "ui"
-        ui_dir.mkdir(parents=True, exist_ok=True)
-        (ui_dir / "index.html").write_text(
-            '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
-            encoding="utf-8",
-        )
+        ui_dir = _write_test_ui_dir(root)
         backend = PcBackupBackend(
             state_dir=root / "state",
             pool_mount=pool,
@@ -5060,14 +5065,8 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_plan_full_verify_validation_and_corrupted_large_file_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
-            ui_dir = root / "ui"
-            ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text(
-                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
-                encoding="utf-8",
-            )
+            pool_mount = _make_pool_mount(root)
+            ui_dir = _write_test_ui_dir(root)
             backend = PcBackupBackend(state_dir=root / "state", pool_mount=pool_mount, owner_id="u10001")
             dev_id = self._pair_test_device(backend, label="VerifyPC", source_id="src-v", source_path=r"D:\Verify")
             jid = backend.create_job(

@@ -42,8 +42,7 @@ from companion.pcbackup.tls_client import (
     RedirectDisallowedError,
     TlsPinMismatchError,
 )
-from hub.native_entry import page_request
-from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.lan_tls import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import CompanionVerificationError, _scan_companion_zip, verify_companion_release
 from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
@@ -714,13 +713,6 @@ class PcBackupCompanionTest(unittest.TestCase):
                         ), timeout=5)
                     self.assertEqual(denied.exception.code, 403)
                     denied.exception.close()
-                    inst = nas["installer"]
-                    status, _, _ = page_request(
-                        {"USER": "u10001", "REQUEST_METHOD": "GET", "HTTP_AUTHORIZATION": f"Bearer {raw_dev_token}",
-                         "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs"},
-                        io.BytesIO(), nas["access"], inst.state_dir, nas_root=inst.root, companion_auth_mode=True,
-                    )
-                    self.assertEqual(status, 403)
 
                     res1 = ctrl.run_sync_cycle(target_job_id=jid, force=True)
                     self.assertEqual(len(res1), 1)

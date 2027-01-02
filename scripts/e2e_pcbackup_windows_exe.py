@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from companion.pcbackup.single_instance import ACTIVATION_EVENT_NAME, SingleInstanceGuard
-from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.lan_tls import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.verify_pcbackup_companion import verify_companion_release
 from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
 

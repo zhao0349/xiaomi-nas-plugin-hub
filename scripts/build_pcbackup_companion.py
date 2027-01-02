@@ -21,13 +21,17 @@ if str(REPO_ROOT) not in sys.path:
 
 from companion.pcbackup import PROTOCOL_VERSION, __version__ as DEFAULT_COMPANION_VERSION
 from companion.pcbackup.paths import atomic_write_bytes
-from hub.registry import atomic_write_json
 from hub.signing import (
     ensure_signing_key,
     pack_deterministic_zip,
     sha256_digest,
     sign_detached,
 )
+
+
+def _atomic_write_json(target: Path, payload: Any, mode: int = 0o644) -> None:
+    content = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(target, content, mode=mode)
 
 
 def _generate_windows_ico(ico_path: Path) -> Path:
@@ -209,7 +213,7 @@ def sign_companion_zip(
     }
     manifest_path = output_dir / "companion-release.json"
     manifest_sig_path = output_dir / "companion-release.json.sig"
-    atomic_write_json(manifest_path, release_doc)
+    _atomic_write_json(manifest_path, release_doc)
     sign_detached(manifest_path, signing_key, manifest_sig_path)
 
     sum_files = [
