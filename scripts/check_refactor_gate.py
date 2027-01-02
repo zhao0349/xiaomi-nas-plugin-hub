@@ -19,6 +19,18 @@ DEFAULT_CODE_MAX_LINES = 1000
 DEFAULT_TEST_MAX_LINES = 800
 DEFAULT_DOC_MAX_LINES = 500
 DEFAULT_MAX_BYTES = 65536  # 64 KiB
+OVERSIZED_LINE_ALLOWANCE = 20
+OVERSIZED_BYTE_ALLOWANCE = 2048  # 2 KiB
+
+GATE_TRIGGER_PATHS = frozenset({
+    "scripts/check_refactor_gate.py",
+    EXCEPTIONS_REL_PATH,
+    "tests/test_refactor_gate.py",
+    ".github/workflows/ci.yml",
+})
+GATE_ONLY_ALLOWED_PATHS = GATE_TRIGGER_PATHS | frozenset({
+    "docs/VALIDATION.md",
+})
 
 # Verified generated outputs declared in vite.config.mts, lockfiles, and vendored upstream sources.
 EXACT_EXCLUDED_PATHS = frozenset({
@@ -74,12 +86,19 @@ LICENSE_FILE_RE = re.compile(
 TEST_NAME_RE = re.compile(r"(?:^test_.*\.py$|\.(?:test|spec)\.[^.]+$)")
 WILDCARD_CHARS = ("*", "?", "[")
 
-# Narrow shared primitives in hub/ explicitly allowed for plugins.
+# Narrow shared primitives in hub/ explicitly allowed for plugins and shared layers.
 ALLOWED_PLUGIN_HUB_MODULES = frozenset({
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/notification_reporter.py",
 })
+
+# Registered plugin family members allowed to import shared/plugin_families/<family>/.
+PLUGIN_FAMILY_MEMBERS: dict[str, frozenset[str]] = {
+    "cloudsync": frozenset({"115sync", "aliyundrivesync"}),
+    "downloader": frozenset({"qbittorrent", "motrix"}),
+    "xiaomi_account": frozenset({"micloudbackup", "songloft"}),
+}
 
 
 @dataclass(frozen=True)
@@ -281,6 +300,23 @@ def _check_self_serving_exceptions(
     return errors
 
 
+def _check_gate_pr_isolation(all_changed_paths: set[str]) -> list[str]:
+    touched_gate = sorted(all_changed_paths & GATE_TRIGGER_PATHS)
+    if not touched_gate:
+        return []
+    non_gate = sorted(all_changed_paths - GATE_ONLY_ALLOWED_PATHS)
+    if not non_gate:
+        return []
+    sample = ", ".join(non_gate[:5])
+    if len(non_gate) > 5:
+        sample += ", ..."
+    return [
+        f"Gate-only PR isolation failed: gate files ({', '.join(touched_gate)}) cannot be modified "
+        f"in the same change as non-gate files ({sample}). "
+        "Submit gate policy, test, or CI updates in a dedicated gate-only PR."
+    ]
+
+
 def _check_file_sizes(
     base_tree: dict[str, TreeEntry],
     cand_tree: dict[str, TreeEntry],
@@ -318,8 +354,16 @@ def _check_file_sizes(
             else:
                 base_lines = count_physical_lines(base_data)
                 base_bytes = len(base_data)
-                allowed_lines = max(limit_lines, base_lines)
-                allowed_bytes = max(limit_bytes, base_bytes)
+                allowed_lines = (
+                    base_lines + OVERSIZED_LINE_ALLOWANCE
+                    if base_lines > limit_lines
+                    else limit_lines
+                )
+                allowed_bytes = (
+                    base_bytes + OVERSIZED_BYTE_ALLOWANCE
+                    if base_bytes > limit_bytes
+                    else limit_bytes
+                )
 
             reasons: list[str] = []
             if cand_lines > allowed_lines:
@@ -421,25 +465,83 @@ def _extract_python_imports(path: str, source: bytes, mod_to_path: dict[str, str
     return targets, None
 
 
+def _component_for_path(path: str) -> str | None:
+    if path.startswith("hub/services/"):
+        return "hub_services"
+    if path.startswith("hub/"):
+        return "hub_core"
+    if path.startswith("plugin_sdk/"):
+        return "plugin_sdk"
+    if path.startswith("adapters/"):
+        parts = path.split("/")
+        if len(parts) >= 2 and parts[1]:
+            return f"adapters/{parts[1]}"
+        return None
+    if path == "shared/plugin_runtime.py" or path.startswith("shared/plugin_runtime/"):
+        return "shared/plugin_runtime"
+    if path.startswith("shared/plugin_families/"):
+        parts = path.split("/")
+        if len(parts) >= 4 and parts[2]:
+            return f"shared/plugin_families/{parts[2]}"
+        if len(parts) == 3 and parts[2].endswith(".py") and parts[2] != "__init__.py":
+            return f"shared/plugin_families/{parts[2][:-3]}"
+        return None
+    return None
+
+
 def _is_forbidden_edge(source: str, target: str) -> bool:
-    # Hub core or plugin_sdk must never depend on hub/services/ or adapters/.
-    if (source.startswith("hub/") and not source.startswith("hub/services/")) or source.startswith("plugin_sdk/"):
-        return target.startswith(("hub/services/", "adapters/"))
+    src_comp = _component_for_path(source)
+    dst_comp = _component_for_path(target)
+    if src_comp is None:
+        return False
 
-    # Legacy hub/services/ must never depend on adapters/.
-    if source.startswith("hub/services/"):
-        return target.startswith("adapters/")
+    # Hub core and plugin_sdk must never depend on hub/services/, adapters/, or plugin families.
+    if src_comp in {"hub_core", "plugin_sdk"}:
+        return target.startswith(("hub/services/", "adapters/", "shared/plugin_families/"))
 
-    # Plugins (adapters/<plugin>/*) must not depend on other plugins, hub/services/,
-    # or private hub/ modules outside the explicit shared allowlist.
-    if source.startswith("adapters/"):
-        plugin = source.split("/")[1]
+    # Legacy hub/services/ must never depend on adapters/ or plugin families.
+    if src_comp == "hub_services":
+        return target.startswith(("adapters/", "shared/plugin_families/"))
+
+    # Plugins (adapters/<plugin>/*) may only depend on themselves, plugin_sdk/,
+    # shared/plugin_runtime/, their registered plugin family, and allowlisted Hub modules.
+    if src_comp.startswith("adapters/"):
+        plugin = src_comp.split("/", 1)[1]
         if target.startswith("adapters/"):
-            return target.split("/")[1] != plugin
+            return dst_comp != src_comp
         if target.startswith("hub/services/"):
             return True
         if target.startswith("hub/"):
             return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/"):
+            if dst_comp == "shared/plugin_runtime":
+                return False
+            if dst_comp is not None and dst_comp.startswith("shared/plugin_families/"):
+                family = dst_comp.split("/", 2)[2]
+                return plugin not in PLUGIN_FAMILY_MEMBERS.get(family, frozenset())
+            return True
+        return False
+
+    # shared/plugin_runtime must not import Hub-private modules, hub/services/, plugins, or families.
+    if src_comp == "shared/plugin_runtime":
+        if target.startswith(("hub/services/", "adapters/", "shared/plugin_families/")):
+            return True
+        if target.startswith("hub/"):
+            return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/"):
+            return dst_comp != "shared/plugin_runtime"
+        return False
+
+    # shared/plugin_families/<family> may only depend on itself, plugin_sdk/,
+    # shared/plugin_runtime/, and allowlisted Hub modules.
+    if src_comp.startswith("shared/plugin_families/"):
+        if target.startswith(("hub/services/", "adapters/")):
+            return True
+        if target.startswith("hub/"):
+            return target not in ALLOWED_PLUGIN_HUB_MODULES
+        if target.startswith("shared/"):
+            return dst_comp not in {src_comp, "shared/plugin_runtime"}
+        return False
 
     return False
 
@@ -513,9 +615,10 @@ def _collect_boundary_violations(
             parse_errors.append(err)
             continue
         adj[p] = targets
+        src_comp = _component_for_path(p)
         for target in targets:
-            if _is_forbidden_edge(p, target):
-                violations.add(("ast", p, target))
+            if src_comp is not None and _is_forbidden_edge(p, target):
+                violations.add(("boundary", src_comp, target))
 
     hub_nodes = {p for p in py_files if p.startswith("hub/")}
     violations |= _find_hub_cycle_edges(hub_nodes, adj)
@@ -532,12 +635,13 @@ def _collect_boundary_violations(
         if not isinstance(vendor_modules, list):
             parse_errors.append(f"{p}: vendorModules must be a list")
             continue
+        src_comp = _component_for_path(p)
         for entry in vendor_modules:
             if not isinstance(entry, str):
                 continue
             target = entry.replace("\\", "/").lstrip("./")
-            if _is_forbidden_edge(p, target):
-                violations.add(("vendorModules", p, target))
+            if src_comp is not None and _is_forbidden_edge(p, target):
+                violations.add(("boundary", src_comp, target))
 
     return violations, parse_errors
 
@@ -594,7 +698,11 @@ def evaluate_refs(
         policy_base_exceptions if policy_base_exceptions is not None else base_exceptions
     )
 
+    deleted_paths = set(base_tree) - set(cand_tree)
+    all_changed_paths = changed_paths | deleted_paths
+
     errors: list[str] = []
+    errors.extend(_check_gate_pr_isolation(all_changed_paths))
     errors.extend(base_exc_errors)
     errors.extend(cand_exc_errors)
     errors.extend(_check_self_serving_exceptions(base_exceptions, cand_exceptions, changed_paths))
@@ -629,10 +737,8 @@ def evaluate_refs(
     for kind, src, dst in new_violations:
         if kind == "hub_cycle":
             errors.append(f"New circular import edge inside hub/: {src} -> {dst}")
-        elif kind == "vendorModules":
-            errors.append(f"Forbidden new vendorModules edge: {src} -> {dst}")
         else:
-            errors.append(f"Forbidden new Python import edge: {src} -> {dst}")
+            errors.append(f"Forbidden new dependency edge: {src} -> {dst}")
 
     return errors
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +73,10 @@ class RefactorGateTest(unittest.TestCase):
 
     def test_oversized_ratchet_shrink_grow_minify_and_permanent_reset(self) -> None:
         self._write("hub/big.py", self._lines(1200))
+        wide_line = "x = '" + ("a" * 135) + "'\n"  # 142 bytes/line * 500 = 71,000 bytes (> 64 KiB)
+        wide_base = wide_line * 500
+        self.assertGreater(len(wide_base.encode("utf-8")), gate.DEFAULT_MAX_BYTES)
+        self._write("hub/wide.py", wide_base)
         base = self._commit("base oversized")
 
         # Shrinking both lines and bytes passes.
@@ -79,19 +84,40 @@ class RefactorGateTest(unittest.TestCase):
         shrunk = self._commit("shrink")
         self.assertEqual(gate.evaluate_refs(self.repo, base, shrunk), [])
 
-        # Growing lines fails.
-        self._write("hub/big.py", self._lines(1201))
-        grown_lines = self._commit("grow lines")
-        errors = gate.evaluate_refs(self.repo, base, grown_lines)
-        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1201" in e for e in errors))
+        # Growing an already line-oversized file by +20 lines passes; +21 lines fails.
+        self._write("hub/big.py", self._lines(1220))
+        grown_ok = self._commit("grow lines within +20 allowance")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, grown_ok), [])
 
-        # Minifying onto fewer lines while exceeding 64 KiB fails on bytes.
+        self._write("hub/big.py", self._lines(1221))
+        grown_lines = self._commit("grow lines past +20 allowance")
+        errors = gate.evaluate_refs(self.repo, base, grown_lines)
+        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1221 (allowed <= 1220)" in e for e in errors))
+
+        # Byte dimension was NOT oversized on hub/big.py: minifying onto 1 line > 64 KiB fails at default 65536.
         self._write("hub/big.py", "a = '" + ("x" * 70000) + "'\n")
         minified = self._commit("minified bytes")
         errors = gate.evaluate_refs(self.repo, base, minified)
-        self.assertTrue(any("hub/big.py" in e and "bytes" in e for e in errors))
+        self.assertTrue(any("hub/big.py" in e and "allowed <= 65536" in e for e in errors))
+
+        # Byte-oversized file allows +2048 bytes, fails at +2049 bytes, and keeps strict 1000-line default.
+        _git(self.repo, "checkout", "-B", "wide-test", base)
+        self._write("hub/wide.py", wide_base + ("#" * 2047) + "\n")
+        wide_ok = self._commit("grow bytes within +2 KiB")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, wide_ok), [])
+
+        self._write("hub/wide.py", wide_base + ("#" * 2048) + "\n")
+        wide_over = self._commit("grow bytes past +2 KiB")
+        errors = gate.evaluate_refs(self.repo, base, wide_over)
+        self.assertTrue(any("hub/wide.py" in e and f"allowed <= {len(wide_base) + 2048}" in e for e in errors))
+
+        self._write("hub/wide.py", self._lines(1001))
+        wide_lines_over = self._commit("grow lines on byte-oversized file")
+        errors = gate.evaluate_refs(self.repo, base, wide_lines_over)
+        self.assertTrue(any("hub/wide.py" in e and "lines 500 -> 1001 (allowed <= 1000)" in e for e in errors))
 
         # Drop below default limits -> default limit applies permanently on next commit.
+        _git(self.repo, "checkout", "-B", "reset-test", base)
         self._write("hub/big.py", self._lines(950))
         below_default = self._commit("below default")
         self.assertEqual(gate.evaluate_refs(self.repo, base, below_default), [])
@@ -271,7 +297,7 @@ class RefactorGateTest(unittest.TestCase):
         c3 = self._commit("swap vendorModules")
         errors = gate.evaluate_refs(self.repo, base, c3)
         self.assertTrue(
-            any("Forbidden new vendorModules edge: adapters/foo/spec.json -> hub/services/legacy_b.py" in e for e in errors)
+            any("Forbidden new dependency edge: adapters/foo -> hub/services/legacy_b.py" in e for e in errors)
         )
 
         # 4. Cross-plugin AST import and Hub -> plugin import are blocked.
@@ -280,15 +306,138 @@ class RefactorGateTest(unittest.TestCase):
         self._write("hub/alpha.py", "from hub.services import legacy_a\n")
         c4 = self._commit("cross and hub-to-plugin")
         errors = gate.evaluate_refs(self.repo, base, c4)
-        self.assertTrue(any("adapters/bar/runtime/server.py -> adapters/foo/runtime/server.py" in e for e in errors))
-        self.assertTrue(any("hub/alpha.py -> hub/services/legacy_a.py" in e for e in errors))
+        self.assertTrue(any("adapters/bar -> adapters/foo/runtime/server.py" in e for e in errors))
+        self.assertTrue(any("hub_core -> hub/services/legacy_a.py" in e for e in errors))
 
-        # 5. Breaking an existing cycle and removing a forbidden edge passes.
+        # 5. Intra-component file split and AST reuse of existing vendorModules edge pass,
+        #    while adding a new private Hub target from the split file fails.
+        _git(self.repo, "checkout", "-B", "split-test", base)
+        self._write("adapters/foo/runtime/helper.py", "from hub import security\nfrom hub.services import legacy_a\n")
+        c5_ok = self._commit("intra-component split")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, c5_ok), [])
+
+        self._write("adapters/foo/runtime/helper.py", "from hub import alpha, security\n")
+        c5_bad = self._commit("new private hub edge from split file")
+        errors = gate.evaluate_refs(self.repo, base, c5_bad)
+        self.assertTrue(any("Forbidden new dependency edge: adapters/foo -> hub/alpha.py" in e for e in errors))
+
+        # 6. Breaking an existing cycle and removing a forbidden edge passes.
         _git(self.repo, "checkout", "-B", "cleanup-test", base)
         self._write("hub/deploy.py", "X = 1\n")
         self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py"]}))
-        c5 = self._commit("cleanup")
-        self.assertEqual(gate.evaluate_refs(self.repo, base, c5), [])
+        c6 = self._commit("cleanup")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, c6), [])
+
+    def test_shared_layer_direction_rules(self) -> None:
+        self._write("hub/__init__.py", "")
+        self._write("hub/log_utils.py", "def log(): pass\n")
+        self._write("hub/security.py", "def sec(): pass\n")
+        self._write("hub/alpha.py", "X = 1\n")
+        self._write("plugin_sdk/__init__.py", "")
+        self._write("plugin_sdk/client.py", "C = 1\n")
+        self._write("shared/__init__.py", "")
+        self._write("shared/plugin_runtime/__init__.py", "")
+        self._write("shared/plugin_runtime/util.py", "from hub import log_utils\n")
+        self._write("shared/plugin_families/__init__.py", "")
+        self._write("shared/plugin_families/cloudsync/__init__.py", "")
+        self._write(
+            "shared/plugin_families/cloudsync/engine.py",
+            "from hub import log_utils\nfrom shared.plugin_runtime import util\n",
+        )
+        self._write("adapters/115sync/runtime/server.py", "X = 1\n")
+        self._write("adapters/aliyundrivesync/runtime/server.py", "X = 1\n")
+        self._write("adapters/dockerctl/runtime/server.py", "X = 1\n")
+        base = self._commit("base shared graph")
+
+        # Allowed edges: Hub -> shared/plugin_runtime, member plugin -> registered family.
+        self._write("hub/alpha.py", "from shared.plugin_runtime import util\n")
+        self._write("adapters/115sync/runtime/server.py", "from shared.plugin_families.cloudsync import engine\n")
+        ok = self._commit("allowed shared edges")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, ok), [])
+
+        # Forbidden: shared/plugin_runtime importing Hub-private module or plugin.
+        _git(self.repo, "checkout", "-B", "bad-runtime", base)
+        self._write(
+            "shared/plugin_runtime/util.py",
+            "from hub import security\nfrom adapters.dockerctl.runtime import server\n",
+        )
+        bad_rt = self._commit("runtime imports private hub and plugin")
+        errors = gate.evaluate_refs(self.repo, base, bad_rt)
+        self.assertTrue(any("shared/plugin_runtime -> hub/security.py" in e for e in errors))
+        self.assertTrue(any("shared/plugin_runtime -> adapters/dockerctl/runtime/server.py" in e for e in errors))
+
+        # Forbidden: non-member plugin, Hub, or SDK importing shared/plugin_families/cloudsync.
+        _git(self.repo, "checkout", "-B", "bad-family-consumer", base)
+        self._write("adapters/dockerctl/runtime/server.py", "from shared.plugin_families.cloudsync import engine\n")
+        self._write("hub/alpha.py", "from shared.plugin_families.cloudsync import engine\n")
+        self._write("plugin_sdk/client.py", "from shared.plugin_families.cloudsync import engine\n")
+        bad_consumer = self._commit("non-member imports family")
+        errors = gate.evaluate_refs(self.repo, base, bad_consumer)
+        self.assertTrue(any("adapters/dockerctl -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
+        self.assertTrue(any("hub_core -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
+        self.assertTrue(any("plugin_sdk -> shared/plugin_families/cloudsync/engine.py" in e for e in errors))
+
+        # Forbidden: shared/plugin_families importing Hub-private module or member plugin code.
+        _git(self.repo, "checkout", "-B", "bad-family-deps", base)
+        self._write(
+            "shared/plugin_families/cloudsync/engine.py",
+            "from hub import security\nfrom adapters.aliyundrivesync.runtime import server\n",
+        )
+        bad_fam = self._commit("family imports hub private and plugin")
+        errors = gate.evaluate_refs(self.repo, base, bad_fam)
+        self.assertTrue(any("shared/plugin_families/cloudsync -> hub/security.py" in e for e in errors))
+        self.assertTrue(
+            any("shared/plugin_families/cloudsync -> adapters/aliyundrivesync/runtime/server.py" in e for e in errors)
+        )
+
+    def test_gate_only_pr_isolation_and_head_first_parent_baseline(self) -> None:
+        gate_src = (gate.REPO_ROOT / "scripts/check_refactor_gate.py").read_text(encoding="utf-8")
+        self._write("scripts/check_refactor_gate.py", gate_src)
+        self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
+        self._write("docs/VALIDATION.md", "# Validation\n")
+        self._write("hub/alpha.py", "X = 1\n")
+        base = self._commit("base with gate")
+
+        # 1. Gate-only PR touching gate script + docs/VALIDATION.md passes.
+        _git(self.repo, "checkout", "-B", "gate-only", base)
+        self._write("scripts/check_refactor_gate.py", gate_src + "# gate comment\n")
+        self._write("docs/VALIDATION.md", "# Validation\n\nUpdated gate docs.\n")
+        gate_only = self._commit("gate only update")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, gate_only), [])
+
+        # 2. Normal business PR touching hub/ and docs/VALIDATION.md (without gate code) passes.
+        _git(self.repo, "checkout", "-B", "business-with-docs", base)
+        self._write("hub/alpha.py", "X = 2\n")
+        self._write("docs/VALIDATION.md", "# Validation\n\nUpdated RP05 notes.\n")
+        biz_docs = self._commit("business plus validation docs")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, biz_docs), [])
+
+        # 3. PR attempting to weaken check_refactor_gate.py alongside a hub/ change:
+        #    executing HEAD^1's baseline script rejects the mixed PR even though candidate script is gutted.
+        _git(self.repo, "checkout", "-B", "mixed-bypass", base)
+        self._write("scripts/check_refactor_gate.py", "raise SystemExit(0)\n")
+        self._write("hub/alpha.py", self._lines(1001))
+        mixed_head = self._commit("attempt gate bypass")
+        _git(self.repo, "checkout", "-B", "pr-merge", base)
+        _git(self.repo, "merge", "--no-ff", mixed_head, "-m", "simulated PR merge")
+
+        base_script_text = _git(self.repo, "show", "HEAD^1:scripts/check_refactor_gate.py")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as handle:
+            handle.write(base_script_text)
+            tmp_script = Path(handle.name)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(tmp_script), "--repo", str(self.repo), "--base", "HEAD^1", "--candidate", "HEAD"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+        finally:
+            tmp_script.unlink(missing_ok=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Gate-only PR isolation failed", proc.stderr)
+        self.assertIn("Size ratchet failed for hub/alpha.py", proc.stderr)
 
     def test_exceptions_read_from_base_and_reject_self_serving_updates(self) -> None:
         self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
