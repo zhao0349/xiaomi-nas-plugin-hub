@@ -169,13 +169,6 @@ export function shouldReportChannelError(
   );
 }
 
-export function clampPercent(value: number | null | undefined): number {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return 0;
-  }
-  return Math.max(0, Math.min(100, Number(value)));
-}
-
 export function formatBytes(bytes: number | null | undefined): string {
   return formatByteSize(bytes, {
     units: ['B', 'KB', 'MB', 'GB', 'TB', 'PB'],
@@ -207,16 +200,6 @@ export function formatUptimeZh(uptimeSec: number | null | undefined): string {
     return `${hours} 小时 ${mins} 分`;
   }
   return `${mins} 分钟`;
-}
-
-export function formatDurationMmSs(sec: number | null | undefined): string {
-  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) {
-    return '00 分 00 秒';
-  }
-  const clean = Math.max(0, Math.floor(Number(sec)));
-  const mm = String(Math.floor(clean / 60)).padStart(2, '0');
-  const ss = String(clean % 60).padStart(2, '0');
-  return `${mm} 分 ${ss} 秒`;
 }
 
 export function formatWallClockTime(
