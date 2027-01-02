@@ -33,7 +33,6 @@ from hub import deploy as deploy_mod
 from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from tests.helpers.fakes import FakeBackend, FakeHTTPConnection, FakeHTTPResponse, FakeReporter, FakeServer
 from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
 from hub.notification_reporter import HubNotificationReporter
 from hub.security import (
@@ -955,14 +954,47 @@ class HubServerTest(unittest.TestCase):
         return server
 
     def test_managed_plugin_server_cleanup_on_startup_and_close_failures(self) -> None:
+        class _FakeReporter:
+            def __init__(self, label: str, events: list[str]) -> None:
+                self.label = label
+                self.events = events
+
+            def close(self, timeout: float = 2.0) -> None:
+                self.events.append(f"{self.label}.reporter_close")
+
+        class _FakeBackend:
+            def __init__(self, label: str, events: list[str], *, fail_close: bool = False) -> None:
+                self.label = label
+                self.events = events
+                self.fail_close = fail_close
+
+            def close(self) -> None:
+                self.events.append(f"{self.label}.backend_close")
+                if self.fail_close:
+                    raise RuntimeError(f"{self.label} backend close failure")
+
+        class _FakeServer:
+            def __init__(self, label: str, events: list[str], *, fail_shutdown: bool = False) -> None:
+                self.label = label
+                self.events = events
+                self.fail_shutdown = fail_shutdown
+
+            def shutdown(self) -> None:
+                self.events.append(f"{self.label}.shutdown")
+                if self.fail_shutdown:
+                    raise RuntimeError(f"{self.label} shutdown failure")
+
+            def server_close(self) -> None:
+                self.events.append(f"{self.label}.server_close")
+
         events_partial: list[str] = []
         with self.assertRaisesRegex(RuntimeError, "b start failure"):
             with ExitStack() as stack:
                 self._start_managed_plugin_server(
                     stack,
-                    make_reporter=lambda: FakeReporter("a", events_partial),
-                    make_backend=lambda _rep: FakeBackend("a", events_partial),
-                    make_server=lambda _be: FakeServer("a", events_partial),
+                    make_reporter=lambda: _FakeReporter("a", events_partial),
+                    make_backend=lambda _rep: _FakeBackend("a", events_partial),
+                    make_server=lambda _be: _FakeServer("a", events_partial),
                     starter=lambda _srv: None,
                 )
 
@@ -971,9 +1003,9 @@ class HubServerTest(unittest.TestCase):
 
                 self._start_managed_plugin_server(
                     stack,
-                    make_reporter=lambda: FakeReporter("b", events_partial),
-                    make_backend=lambda _rep: FakeBackend("b", events_partial),
-                    make_server=lambda _be: FakeServer("b", events_partial),
+                    make_reporter=lambda: _FakeReporter("b", events_partial),
+                    make_backend=lambda _rep: _FakeBackend("b", events_partial),
+                    make_server=lambda _be: _FakeServer("b", events_partial),
                     starter=_fail_start,
                 )
         self.assertEqual(
@@ -994,16 +1026,16 @@ class HubServerTest(unittest.TestCase):
             with ExitStack() as stack:
                 self._start_managed_plugin_server(
                     stack,
-                    make_reporter=lambda: FakeReporter("a", events_close),
-                    make_backend=lambda _rep: FakeBackend("a", events_close),
-                    make_server=lambda _be: FakeServer("a", events_close),
+                    make_reporter=lambda: _FakeReporter("a", events_close),
+                    make_backend=lambda _rep: _FakeBackend("a", events_close),
+                    make_server=lambda _be: _FakeServer("a", events_close),
                     starter=lambda _srv: None,
                 )
                 self._start_managed_plugin_server(
                     stack,
-                    make_reporter=lambda: FakeReporter("b", events_close),
-                    make_backend=lambda _rep: FakeBackend("b", events_close, fail_close=True),
-                    make_server=lambda _be: FakeServer("b", events_close, fail_shutdown=True),
+                    make_reporter=lambda: _FakeReporter("b", events_close),
+                    make_backend=lambda _rep: _FakeBackend("b", events_close, fail_close=True),
+                    make_server=lambda _be: _FakeServer("b", events_close, fail_shutdown=True),
                     starter=lambda _srv: None,
                 )
         self.assertEqual(
@@ -1513,6 +1545,26 @@ class HubServerTest(unittest.TestCase):
             self.assertIsNone(hub_h._resolve_static(base_dir, "%2e%2e/outside.txt"))
 
         relayed_headers: list[tuple[str, str]] = []
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def getheaders(self):
+                return [("Content-Type", "video/mp4"), ("Content-Length", "2\r\nX-Evil: 1"), ("X-Stream-Quality", "hd")]
+            def read1(self, _n):
+                if not hasattr(self, "_done"):
+                    self._done = True
+                    return b"ok"
+                return b""
+
+        class _FakeConn:
+            sock = object()
+            requests: list[tuple[Any, ...]] = []
+            def request(self, *a, **k): self.requests.append(a)
+            def getresponse(self): return _FakeResp()
+            def close(self): pass
+
         fake_handler = HubRequestHandler.__new__(HubRequestHandler)
         fake_handler.command = "GET"
         fake_handler.headers = http.client.HTTPMessage()
@@ -1522,23 +1574,15 @@ class HubServerTest(unittest.TestCase):
         fake_handler.send_error = lambda code, *_a: errors_sent.append(code)  # type: ignore[method-assign]
         fake_handler.end_headers = lambda: None  # type: ignore[method-assign]
         fake_handler.wfile = io.BytesIO()
-        conn = FakeHTTPConnection(
-            use_mock_sock=False,
-            response_factory=lambda: FakeHTTPResponse(
-                b"ok",
-                status=200,
-                headers=[("Content-Type", "video/mp4"), ("Content-Length", "2\r\nX-Evil: 1"), ("X-Stream-Quality", "hd")],
-                one_shot_read=True,
-            ),
-        )
+        conn = _FakeConn()
         relay_nvr_media(fake_handler, conn, "/apps/nvr/media/seg.ts", {})
         self.assertIn(("Content-Type", "video/mp4"), relayed_headers)
         self.assertIn(("X-Stream-Quality", "hd"), relayed_headers)
         self.assertFalse(any("X-Evil" in v or "\r" in v or "\n" in v for _, v in relayed_headers))
         for bad_target in ("//evil.example/x", "http://evil.example/x", "/apps/nvr/media/a\r\nb", "/apps\\nvr"):
-            before_count = conn.requests
+            before_count = len(conn.requests)
             relay_nvr_media(fake_handler, conn, bad_target, {})
-            self.assertEqual(conn.requests, before_count)
+            self.assertEqual(len(conn.requests), before_count)
         self.assertEqual(errors_sent, [400, 400, 400, 400])
 
     def test_pcbackup_lan_plan_upstream_timeout_budget(self) -> None:

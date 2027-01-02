@@ -32,8 +32,6 @@ import importlib.util
 from hub.services import xiaomi_auth
 from hub.services import xiaomi_crypto as crypto_openssl
 from hub.services import xiaomi_e2ee as e2ee
-from tests.helpers.fakes import FakeHTTPConnection, FakeHTTPResponse, FakeNotifier
-from tests.helpers.micloud import FakeDriveClient, FakeMiCloudClient, micloud_service_env, micloud_workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
@@ -114,14 +112,6 @@ def _setup_fast_sqlite_ledgers(
         test_case.addCleanup(ctx.__exit__, None, None, None)
 
 
-def _open_micloud_ws(**kwargs: Any):
-    return micloud_workspace(DataPoolSandbox, **kwargs)
-
-
-def _open_micloud_env(**kwargs: Any):
-    return micloud_service_env(service.MiCloudBackupService, DataPoolSandbox, **kwargs)
-
-
 @contextlib.contextmanager
 def _isolated_micloud_fixture(
     client_factory, *, aid="fixture", user_id="100", fast_sqlite: bool = True, **service_options
@@ -131,23 +121,36 @@ def _isolated_micloud_fixture(
     with contextlib.ExitStack() as stack:
         if fast_sqlite:
             stack.enter_context(_fast_sqlite_ledgers())
-        env = stack.enter_context(
-            _open_micloud_env(
-                user_id="u100",
-                require_ready=True,
-                require_mount=False,
-                client_factory=client_factory,
-                start_scheduler=False,
-                start_realtime=False,
-                seed_account=(aid, user_id),
-                **service_options,
-            )
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        root = Path(tmp)
+        pool = root / "pool0"
+        data = pool / "u100" / "data"
+        data.mkdir(parents=True)
+        svc = service.MiCloudBackupService(
+            root / "state", DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
+            client_factory=client_factory, start_scheduler=False, start_realtime=False, **service_options,
         )
-        yield env.service, env.root, env.data_dir, aid
+        try:
+            svc._accounts_meta[aid] = {"userId": user_id, "nickname": "fixture", "status": "ok"}
+            svc._sessions[aid] = {"userId": user_id, "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+            yield svc, root, data, aid
+        finally:
+            svc.close()
 
 
 def _make_fake_response(data: bytes, status: int = 200):
-    return FakeHTTPResponse(data, status=status)
+    class _Resp:
+        def __init__(self, payload: bytes, code: int) -> None:
+            self._buf = io.BytesIO(payload)
+            self.status = code
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def close(self) -> None:
+            self._buf.close()
+
+    return _Resp(data, status)
 
 
 def _encrypt_record_key_be(record_key: bytes, record_iv: bytes, app_key_b64: str) -> str:
@@ -490,19 +493,50 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
             ]
         }
 
-        def _next_resp() -> FakeHTTPResponse:
-            kind, *rest = plan["actions"].pop(0)
-            if kind == "raise":
-                raise rest[0]
-            status, body, will_close = rest
-            return FakeHTTPResponse(body, status=status, will_close=will_close, one_shot_read=True)
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, will_close: bool) -> None:
+                self.status = status
+                self._body = body
+                self.will_close = will_close
+                self.headers = email.message.Message()
+                self.headers["Connection"] = "close" if will_close else "keep-alive"
 
-        conn_cls = FakeHTTPConnection.with_response_factory(_next_resp, created_sink=created)
+            def getheader(self, name: str, default: Any = None) -> Any:
+                return self.headers.get(name, default)
+
+            def read(self) -> bytes:
+                return self._body
+
+            def close(self) -> None:
+                pass
+
+        class _FakeConn:
+            def __init__(self, host: str, port: int, timeout: float = 30.0, context: Any = None) -> None:
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+                self.sock = mock.Mock()
+                self.closed = False
+                self.requests = 0
+                created.append(self)
+
+            def request(self, method: str, path: str, body: Any = None, headers: Any = None) -> None:
+                self.requests += 1
+
+            def getresponse(self) -> _FakeResp:
+                kind, *rest = plan["actions"].pop(0)
+                if kind == "raise":
+                    raise rest[0]
+                return _FakeResp(*rest)
+
+            def close(self) -> None:
+                self.closed = True
+                self.sock = None
 
         pool = auth._KeepAliveHttpsPool(max_per_host=2, idle_ttl=30.0)
         try:
             with mock.patch.object(auth.urllib.request, "getproxies", return_value={}), \
-                 mock.patch.object(auth.http.client, "HTTPSConnection", conn_cls):
+                 mock.patch.object(auth.http.client, "HTTPSConnection", _FakeConn):
                 # Two GETs reuse a single connection.
                 self.assertEqual(pool.request("https://i.mi.com/a")[2], b'{"ok":1}')
                 self.assertEqual(pool.request("https://i.mi.com/b")[2], b'{"ok":2}')
@@ -522,17 +556,17 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
 
                 # IncompleteRead on reused socket must NOT retry.
                 plan["actions"] = [("ok", 200, b"partial", False)]
-                orig_getresp = conn_cls.getresponse
+                orig_getresp = _FakeConn.getresponse
 
-                def _incomplete_resp(self_c: Any) -> Any:
+                def _incomplete_resp(self_c: _FakeConn) -> Any:
                     plan["actions"].pop(0)
                     raise http.client.IncompleteRead(b"partial")
 
-                with mock.patch.object(conn_cls, "getresponse", _incomplete_resp):
+                with mock.patch.object(_FakeConn, "getresponse", _incomplete_resp):
                     with self.assertRaises(http.client.IncompleteRead):
                         pool.request("https://i.mi.com/e")
                 self.assertEqual(len(created), 3)
-                conn_cls.getresponse = orig_getresp  # type: ignore[method-assign]
+                _FakeConn.getresponse = orig_getresp
 
                 # After concurrent reads, more than one idle socket may have expired at the peer.
                 for _ in range(2):
@@ -551,7 +585,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                     self.assertTrue(prior.closed)
 
                 plan["actions"] = [("ok", 200, b"explicit close", False)]
-                with mock.patch.object(conn_cls, "request", autospec=True) as request:
+                with mock.patch.object(_FakeConn, "request", autospec=True) as request:
                     prior = created[-1]
                     self.assertEqual(pool.request("https://i.mi.com/h", headers={"connection": "close"})[2], b"explicit close")
                     self.assertEqual([(k.lower(), v) for k, v in request.call_args.kwargs["headers"].items() if k.lower() == "connection"], [("connection", "close")])
@@ -563,7 +597,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 def retire_during_request(conn, *args, **kwargs):
                     pool.close()
                     self.assertFalse(conn.closed)
-                with mock.patch.object(conn_cls, "request", autospec=True, side_effect=retire_during_request):
+                with mock.patch.object(_FakeConn, "request", autospec=True, side_effect=retire_during_request):
                     self.assertEqual(pool.request("https://i.mi.com/i")[2], b"borrowed")
                 self.assertTrue(created[-1].closed)
                 with mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"retired")) as fallback:
@@ -995,8 +1029,12 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             },
         }
 
-        with _open_micloud_ws() as ws:
-            state_dir, pool_mount, sandbox = ws.state_dir, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
 
             fake_client_holder: dict[str, _FakeMiCloudClient] = {}
 
@@ -1006,7 +1044,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 fake_client_holder["c"] = c
                 return c
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory) as svc:
+            svc = service.MiCloudBackupService(
+                state_dir,
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 # Import credentials and inject E2EE key
                 imp = svc.import_credentials({"userId": "123456789", "passToken": "secret_pt_never_echo"})
                 aid = imp["account"]["accountId"]
@@ -1117,6 +1162,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 )
                 self.assertTrue(captured["status"].startswith("200"))
                 self.assertTrue(json.loads(body_200)["ok"])
+            finally:
+                svc.close()
 
     def test_app_module_bootstrap_under_runtime_env(self) -> None:
         from hub.signing import extract_verified_bundle
@@ -1185,8 +1232,12 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertIn("BOOTSTRAP_OK", res.stdout)
 
     def test_lazy_ensure_host_dir_invoked_for_normal_and_private(self) -> None:
-        with _open_micloud_ws() as ws:
-            state_dir, pool_mount, sandbox = ws.state_dir, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             ensured_calls: list[tuple[str, bool]] = []
             orig_ensure = sandbox.ensure_host_dir
 
@@ -1209,7 +1260,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(plain).hexdigest(), "urls": ["mock://p1/0"], "size": len(plain)}]}},
                 },
             }
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                state_dir,
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 saved = svc.save_task({
                     "name": "lazy",
@@ -1237,6 +1295,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn(("/nas/pool0/u10001/data/Nested/PrivParent/.MySecret", False), ensured_calls)
                 self.assertEqual((pool_mount / "u10001" / "data" / "Nested" / "Target" / "相机" / "n1.jpg").read_bytes(), plain)
                 self.assertEqual((pool_mount / "u10001" / "data" / "Nested" / "PrivParent" / ".MySecret" / "p1.jpg").read_bytes(), plain)
+            finally:
+                svc.close()
 
     def test_download_redirect_ssrf_and_valid_https_follow(self) -> None:
         client = auth.MiCloudClient(
@@ -1383,10 +1443,20 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertCountEqual(retired, [(item, False) for item in clients])
 
     def test_relogin_mismatch_and_task_account_immutable(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {})) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {}),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid1 = svc.import_credentials({"userId": "111111111", "passToken": "pt1"})["account"]["accountId"]
                 aid2 = svc.import_credentials({"userId": "222222222", "passToken": "pt2"})["account"]["accountId"]
 
@@ -1419,10 +1489,15 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     })
                 self.assertEqual(ctx2.exception.code, "TASK_ACCOUNT_IMMUTABLE")
                 self.assertEqual(ctx2.exception.status, 400)
+            finally:
+                svc.close()
 
     def test_retry_failed_status_empty_page_and_progress_bytes(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
             big_payload = os.urandom(3 * 64 * 1024 + 500)
             media_store = {
@@ -1446,7 +1521,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 client_holder["c"] = c
                 return c
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "t_prog",
@@ -1503,10 +1585,16 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(len(batches), 2)
                 self.assertEqual(batches[0][0], [])
                 self.assertEqual(batches[1][0], [{"id": "x1"}])
+            finally:
+                svc.close()
 
     def test_gallery_temp_id_sanitization_and_multiblock_abort(self) -> None:
-        with _open_micloud_ws(extra_data_dirs=("album",)) as ws:
-            dest, sandbox = ws.data_dir / "album", ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            dest = pool_mount / "u10001" / "data" / "album"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
 
             bad_payload = b"hello"
             item = {
@@ -1575,8 +1663,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertFalse((dest.parent / "escape").exists())
 
     def test_delete_account_while_running_keeps_worker_alive(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
             plain = b"media-bytes-123"
             slow_entered = threading.Event()
@@ -1685,8 +1776,9 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertFalse(svc._secrets_path.exists())
 
     def test_shutdown_stale_realtime_renew_cannot_reopen_pool(self) -> None:
-        with _open_micloud_ws(user_id="u100") as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sandbox = DataPoolSandbox(root / "pool0", "u100", require_mount=False)
             factory = mock.Mock()
             svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=factory, start_scheduler=False, retry_backoff_sec=0.0)
             svc._accounts_meta["acct"] = {"userId": "123", "status": "ok"}
@@ -1886,10 +1978,20 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         self.assertIn(expected_dt.strftime("%Y:%m:%d %H:%M:%S").encode("ascii"), patched)
 
     def test_orphan_task_prevents_zombie_db_and_allows_rebind(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {})) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {}),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid1 = svc.import_credentials({"userId": "111111111", "passToken": "pt1"})["account"]["accountId"]
                 aid2 = svc.import_credentials({"userId": "222222222", "passToken": "pt2"})["account"]["accountId"]
                 tid1 = svc.save_task({
@@ -1935,6 +2037,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 })["task"]
                 self.assertEqual(rebound["accountId"], aid2)
                 self.assertTrue(svc.enqueue_task(tid1)["queued"])
+            finally:
+                svc.close()
 
     def test_id_segment_sanitization_and_non_public_ip_blocking(self) -> None:
         raw_bad = "../escape/x"
@@ -1998,8 +2102,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         )
 
     def test_overlapping_tasks_local_dedup_collision_suffix_and_exif_disk_sha1(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             minimal_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x02\xff\xd9"
@@ -2058,7 +2165,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 client_holder["c"] = c
                 return c
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 t1_id = svc.save_task({
                     "name": "单相册任务",
@@ -2133,10 +2247,15 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                         "schedule": "manual",
                     })
                 self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
+            finally:
+                svc.close()
 
     def test_progress_caps_below_100_when_cached_album_count_underestimates(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
             p1 = b"page-one-bytes"
             p2 = b"page-two-bytes"
@@ -2172,7 +2291,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"content": [media_store["pg2"]["item"]], "syncTag": "20", "lastPage": True}}
                     return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _TwoPageUnderestimatedClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _TwoPageUnderestimatedClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "underest",
@@ -2199,10 +2325,16 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(observed[-1], 100.0)
                 first_100 = observed.index(100.0)
                 self.assertTrue(all(p == 100.0 for p in observed[first_100:]), observed)
+            finally:
+                svc.close()
 
     def test_multiblock_resume_ttl_and_safe_cleanup(self) -> None:
-        with _open_micloud_ws(extra_data_dirs=("Mi",)) as ws:
-            dest, sandbox = ws.data_dir / "Mi", ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            dest = pool_mount / "u10001" / "data" / "Mi"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
             b0 = os.urandom(4 * 1024 * 1024)
             b1 = os.urandom(128 * 1024)
@@ -2344,8 +2476,12 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertTrue(other_part.exists())
 
     def test_verified_publication_conflict_copy_failure_and_merge_cancellation(self) -> None:
-        with _open_micloud_ws(extra_data_dirs=("Mi",)) as ws:
-            dest, sandbox = ws.data_dir / "Mi", ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            dest = pool / "u10001" / "data" / "Mi"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
             blocks = [b"first synthetic block", b"second synthetic block"]
             full = b"".join(blocks)
             item = {"id": "synthetic", "type": "image", "sha1": hashlib.sha1(full).hexdigest(), "size": len(full)}
@@ -2481,8 +2617,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), full)
 
     def test_cloud_probe_round_robin_survives_ledger_reopen(self) -> None:
-        with _open_micloud_ws(extra_data_dirs=("Mi",)) as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data" / "Mi").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, retry_backoff_sec=0.0)
             probes: list[str] = []
             fail_at = ""
@@ -2593,8 +2732,23 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         self.assertIn("旅行 & 风景", subject_texts)
 
         # 3. End-to-end service test: notifications, mediaFilter cursor reset, XMP sidecar
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        class _FakeNotifier:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str, dict[str, Any]]] = []
+
+            def upsert(self, nid: str, **kw: Any) -> int:
+                self.events.append(("upsert", nid, kw))
+                return len(self.events)
+
+            def remove(self, nid: str) -> int:
+                self.events.append(("remove", nid, {}))
+                return len(self.events)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
             img_bytes = b"image-payload-xmp"
             vid_bytes = b"video-payload-filter"
@@ -2629,8 +2783,16 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(vid_bytes).hexdigest(), "urls": ["mock://f_vid/0"], "size": len(vid_bytes)}]}},
                 },
             }
-            notifier = FakeNotifier()
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store), notification_reporter=notifier) as svc:
+            notifier = _FakeNotifier()
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                notification_reporter=notifier,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 saved = svc.save_task({
                     "name": "仅图片XMP",
@@ -2721,6 +2883,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertFalse(
                     any(ev == "upsert" and kw.get("status") == "interrupted" for ev, _, kw in notifier.events)
                 )
+            finally:
+                svc.close()
 
     def test_notification_labels_match_all_seven_task_types(self) -> None:
         expected_titles = {
@@ -2746,8 +2910,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         for ttype, exp_title in expected_titles.items():
             self.assertEqual(service.MiCloudBackupService._notif_title("演示任务", "sync", ttype), exp_title)
 
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
 
             class _RecordingNotifier:
                 def __init__(self) -> None:
@@ -2798,8 +2965,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.close()
 
     def test_verify_quick_deep_and_controlled_repair_actions(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             p_ok = b"ok-content-12345"
@@ -2843,7 +3013,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                             return 200, {"code": 50050, "result": "error"}
                     return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _RepairFakeClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _RepairFakeClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "校验测试",
@@ -2975,6 +3152,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIsNone(ledger.get_synced_item(tid, "v_ok"))
                 self.assertEqual(svc.get_verify_report(tid)["report"]["prunedDeletedCount"], 1)
                 self.assertEqual(svc.get_verify_report(tid)["report"]["missingCount"], 0)
+            finally:
+                svc.close()
 
     def test_nested_dir_delete_and_active_tmp_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3063,8 +3242,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.close()
 
     def test_repair_interrupted_writeback_and_truncated_counts(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             p1 = b"item-one-payload"
@@ -3096,7 +3278,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                         cancel_ev.set()
                     return super().open_download_stream(url, timeout=timeout)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _CancelOnSecondClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _CancelOnSecondClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "中断回写",
@@ -3189,6 +3378,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(trunc_after["missingCount"], 2999)
                 self.assertEqual(trunc_after["okCount"], 2001)
                 self.assertEqual([it["itemId"] for it in trunc_after["items"]], ["r_other"])
+            finally:
+                svc.close()
 
     def test_redownload_no_overwrite_and_xmp_resilience_and_preserve(self) -> None:
         # 1. NaN/Inf EXIF values and overflowing timestamp must not crash XMP rendering.
@@ -3208,8 +3399,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         self.assertNotIn(b"exif:DateTimeOriginal", rendered)
         self.assertNotIn(b"exif:GPSLatitude", rendered)
 
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             # 2. write_xmp_sidecar must refuse symlink targets.
@@ -3264,7 +3458,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 },
             }
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "XMP保护测试",
@@ -3325,6 +3526,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 rep2 = svc.get_verify_report(tid)["report"]
                 rep2_by_id = {it["itemId"]: it for it in rep2["items"]}
                 self.assertIn("HTTP 503", rep2_by_id["x2"].get("error", ""))
+            finally:
+                svc.close()
 
     def test_staging_dir_and_temp_file_symlink_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3425,8 +3628,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                         tmp_path.unlink()
 
     def test_repair_historical_private_album_after_config_change(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             p_norm = b"normal-album-photo"
@@ -3462,7 +3668,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 },
             }
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "私密变更补拉",
@@ -3506,8 +3719,30 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
                 self.assertEqual(norm_file.read_bytes(), p_norm)
 
-                # Scenario B: re-enable private album with a new folder name; historical p1 still restores to .OldSecret.
-                svc.save_task({
+                # Scenario B: re-enabling private album at the SAME path preserves historical p1 for repair,
+                # while switching to a NEW folder name resets private state and syncs into .NewSecret.
+                res_same = svc.save_task({
+                    "id": tid,
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "OldSecret",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertFalse(res_same["cursorReset"])
+                (old_priv_dir / "secret.jpg").unlink()
+                old_priv_dir.rmdir()
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+
+                res_new = svc.save_task({
                     "id": tid,
                     "name": "私密变更补拉",
                     "accountId": aid,
@@ -3521,12 +3756,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "dirPreset": "album_flat",
                     "schedule": "manual",
                 })
-                (old_priv_dir / "secret.jpg").unlink()
-                old_priv_dir.rmdir()
-                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(res_new["cursorReset"])
+                new_priv_dir = pool_mount / "u10001" / "data" / "Mi" / ".NewSecret"
+                svc.enqueue_task(tid)
                 self.assertTrue(svc.run_next_job_sync())
-                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
-                self.assertFalse((pool_mount / "u10001" / "data" / "Mi" / ".NewSecret").exists())
+                self.assertEqual((new_priv_dir / "secret.jpg").read_bytes(), p_priv)
 
                 # Scenario C: tampered historical private rel_path fails individually without aborting valid normal item.
                 ledger = svc._get_ledger(aid)
@@ -3548,6 +3782,475 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn("p1", rep_c_by_id)
                 self.assertNotIn("n1", rep_c_by_id)
                 self.assertTrue(rep_c_by_id["p1"].get("error"))
+            finally:
+                svc.close()
+
+    def test_gallery_private_path_change_resets_private_cursor_and_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            p_norm = b"normal-album-photo-v1"
+            p_priv = b"private-album-photo-v1"
+            media_store = {
+                "n1": {
+                    "item": {
+                        "id": "n1",
+                        "groupId": "1",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "norm.jpg",
+                        "size": len(p_norm),
+                        "sha1": hashlib.sha1(p_norm).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_norm],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_norm).hexdigest(), "urls": ["mock://n1/0"], "size": len(p_norm)}]}},
+                },
+                "p1": {
+                    "item": {
+                        "id": "p1",
+                        "groupId": "1000",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "secret.jpg",
+                        "size": len(p_priv),
+                        "sha1": hashlib.sha1(p_priv).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_priv],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_priv).hexdigest(), "urls": ["mock://p1/0"], "size": len(p_priv)}]}},
+                },
+            }
+
+            class _IncrementalFakeClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    if parsed.path == "/gallery/allitems":
+                        q = urllib.parse.parse_qs(parsed.query)
+                        group_id = q.get("groupId", [""])[0]
+                        tag = q.get("tag", ["0"])[0]
+                        self.allitems_calls.append((group_id, tag))
+                        next_tag = "99" if group_id == "1" else "7"
+                        if tag == next_tag:
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == group_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            clients: list[_IncrementalFakeClient] = []
+
+            def _factory(s: dict[str, Any], cb: Any) -> _IncrementalFakeClient:
+                c = _IncrementalFakeClient(s, cb, app_key_b64, media_store)
+                clients.append(c)
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                base_payload: dict[str, Any] = {
+                    "name": "私密路径切换",
+                    "accountId": aid,
+                    "taskType": "gallery",
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "VaultA",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "image",
+                    "schedule": "manual",
+                }
+                tid = svc.save_task(base_payload)["task"]["id"]
+                base_payload["id"] = tid
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "Mi" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # Seed one regular failed item and one private failed item to confirm only private rows clear.
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="n_fail",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="n_fail.jpg",
+                    error_code="ERR",
+                    error_message="regular fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="p_fail",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="p_fail.jpg",
+                    error_code="ERR",
+                    error_message="private fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+
+                # 1. Change privateParentPath -> resets private cursor & ledger, preserves regular album, populates new dir.
+                res_parent = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                })
+                self.assertTrue(res_parent["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                failed_ids = {it["itemId"] for it in svc.list_failed_items(tid)["items"]}
+                self.assertEqual(failed_ids, {"n_fail"})
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn(("1", "99"), clients[-1].allitems_calls)
+                self.assertIn(("1000", "0"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, ["p1"])
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+
+                # 2. Change privateFolderName -> resets private cursor & ledger, populates new folder.
+                res_folder = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                })
+                self.assertTrue(res_folder["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 3. Change privateHideDot (True -> False) -> resets private cursor & ledger, populates non-dot folder.
+                res_dot = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertTrue(res_dot["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 4. Toggle includePrivateAlbum off and back on at the SAME path -> preserves private state.
+                res_off = svc.save_task({
+                    **base_payload,
+                    "includePrivateAlbum": False,
+                })
+                self.assertFalse(res_off["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                res_same_on = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertFalse(res_same_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                # 5. Atomic rollback if config save fails during reset_private.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultRollback",
+                            "privateHideDot": False,
+                        })
+                self.assertEqual(ctx_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    svc._public_task_view(tid)["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+
+                # 6a. Atomic rollback if config save fails during simultaneous filter_expands ("image" -> "all") and priv_changed.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_both_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultCRollback",
+                            "privateHideDot": False,
+                            "mediaFilter": "all",
+                        })
+                self.assertEqual(ctx_both_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                view_after_fail = svc._public_task_view(tid)
+                self.assertEqual(
+                    view_after_fail["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+                self.assertEqual(view_after_fail["mediaFilter"], "image")
+
+                # 6b. Simultaneous filter_expands ("image" -> "all") and priv_changed resets both cursors & private ledger.
+                res_both = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultC",
+                    "privateHideDot": False,
+                    "mediaFilter": "all",
+                })
+                self.assertTrue(res_both["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "0")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultC" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+            finally:
+                svc.close()
+
+    def test_gallery_same_path_private_and_regular_album_reenable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "Mi").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "PrivateRoot").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            def _make_entry(iid: str, group_id: str, fname: str, payload: bytes) -> dict[str, Any]:
+                sha = hashlib.sha1(payload).hexdigest()
+                return {
+                    "item": {
+                        "id": iid,
+                        "groupId": group_id,
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": fname,
+                        "size": len(payload),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [payload],
+                    "storage": {
+                        "kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(payload)}]},
+                    },
+                }
+
+            p_norm1 = b"normal-album-1"
+            p_norm2 = b"normal-album-2"
+            p_priv = b"private-synced-item"
+            p_priv_fail = b"private-failed-item"
+            media_store = {
+                "n1": _make_entry("n1", "1", "cam.jpg", p_norm1),
+                "n2": _make_entry("n2", "2", "shot.jpg", p_norm2),
+                "p1": _make_entry("p1", gallery.PRIVATE_ALBUM_ID, "secret.jpg", p_priv),
+            }
+            album_tags = {"1": "99", "2": "55", gallery.PRIVATE_ALBUM_ID: "7"}
+
+            class _IncrementalFakeClient(_FakeMiCloudClient):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    self.allitems_calls: list[tuple[str, str]] = []
+
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list":
+                        if q.get("isShared", ["false"])[0] == "true":
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [
+                                    {"albumId": "1", "name": "相机", "mediaCount": 1},
+                                    {"albumId": "2", "name": "截图", "mediaCount": 1},
+                                    {"albumId": gallery.PRIVATE_ALBUM_ID, "name": "私密相册", "mediaCount": 2},
+                                ],
+                                "isLastPage": True,
+                            },
+                        }
+                    if parsed.path == "/gallery/allitems":
+                        group_id = q.get("groupId", ["1"])[0]
+                        tag = q.get("tag", ["0"])[0]
+                        self.allitems_calls.append((group_id, tag))
+                        next_tag = album_tags.get(group_id, "1")
+                        if tag == next_tag:
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == group_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            clients: list[_IncrementalFakeClient] = []
+
+            def _factory(s: dict[str, Any], cb: Any) -> _IncrementalFakeClient:
+                c = _IncrementalFakeClient(s, cb, app_key_b64, media_store)
+                clients.append(c)
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                base_payload: dict[str, Any] = {
+                    "name": "同路径与普通相册同时重启用",
+                    "accountId": aid,
+                    "taskType": "gallery",
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultSame",
+                    "privateHideDot": False,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "schedule": "manual",
+                }
+                tid = svc.save_task(base_payload)["task"]["id"]
+                base_payload["id"] = tid
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "55")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                # Disable regular album "2" and private album (no failed items -> cursors stay 99/55/7).
+                res_off = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                })
+                self.assertFalse(res_off["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "55")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+
+                # Re-enable regular album "2" AND private album at the SAME path together:
+                # regular album "2" resets per #346 (cursorReset=True), while same-path historical
+                # private album preserves its cursor ("7") and synced_items.
+                res_both_on = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                })
+                self.assertTrue(res_both_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, "2"), "0")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn(("1", "99"), clients[-1].allitems_calls)
+                self.assertIn(("2", "0"), clients[-1].allitems_calls)
+                self.assertIn((gallery.PRIVATE_ALBUM_ID, "7"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, [])
+
+                # Scope-pruned private failure invalidates private cursor to "0"; re-enabling at
+                # the SAME path with historical p1 must NOT restore the old cursor and must recover p_fail.
+                media_store["p_fail"] = _make_entry("p_fail", gallery.PRIVATE_ALBUM_ID, "retry_secret.jpg", p_priv_fail)
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="p_fail",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="retry_secret.jpg",
+                    error_code="ERR",
+                    error_message="private transient fail",
+                    attempts=1,
+                    item_json=json.dumps(media_store["p_fail"]["item"]),
+                )
+                svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": False,
+                })
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+
+                res_same_after_prune = svc.save_task({
+                    **base_payload,
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                })
+                self.assertFalse(res_same_after_prune["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn((gallery.PRIVATE_ALBUM_ID, "0"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, ["p_fail"])
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultSame" / "retry_secret.jpg").read_bytes(),
+                    p_priv_fail,
+                )
+            finally:
+                svc.close()
 
     def test_mipush_protocol_framing_xml_and_gslb_guard(self) -> None:
         # Protobuf round-trip & XIAOMI-PASS deterministic signature
@@ -3961,6 +4664,19 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.stopped = True
                 self.kwargs["on_auth_expired"](self.account_id)
 
+        class _FakeNotifier:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str, dict[str, Any]]] = []
+
+            def upsert(self, nid: str, **kwargs: Any) -> None:
+                self.events.append(("upsert", nid, kwargs))
+
+            def remove(self, nid: str) -> None:
+                self.events.append(("remove", nid, {}))
+
+            def close(self, timeout: float = 1.5) -> None:
+                pass
+
         def _wait_until(pred: Any, timeout: float = 2.0) -> bool:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -3980,38 +4696,73 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             created_listeners.append(inst)
             return inst
 
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
 
             img_bytes = b"realtime-image-payload"
             img_sha = hashlib.sha1(img_bytes).hexdigest()
             cloud_items: list[dict[str, Any]] = []
 
-            def _rt_get_json(path_and_query: str) -> tuple[int, dict[str, Any]]:
-                if path_and_query.startswith("/status/lite/profile"):
-                    return 200, {"code": 0, "data": {"nickname": "测试账号"}}
-                if path_and_query.startswith("/status/lite/alldetail"):
-                    return 200, {"code": 0, "data": {"used": 100, "totalQuota": 1000}}
-                if path_and_query.startswith("/mic/keybag/v1/getEncInfo"):
-                    return 200, {"code": 0, "data": {"e2eeStatus": "close"}}
-                if path_and_query.startswith("/gallery/user/album/list"):
-                    if "isShared=true" in path_and_query:
-                        return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
-                    return 200, {"code": 0, "data": {"albums": [{"albumId": "1", "name": "相机", "mediaCount": len(cloud_items)}], "isLastPage": True}}
-                if path_and_query.startswith("/gallery/allitems"):
-                    if hold_scan:
-                        scan_gate_entered.set()
-                        scan_gate_release.wait(2.0)
-                    return 200, {"code": 0, "data": {"content": list(cloud_items), "lastPage": True, "syncTag": "10"}}
-                if path_and_query.startswith("/gallery/image/storage"):
-                    return 200, {
-                        "code": 0,
-                        "data": {"kss": {"blocks": [{"sha1": img_sha, "urls": ["mock://rt/0"], "size": len(img_bytes)}]}},
-                    }
-                raise AssertionError(f"unexpected GET: {path_and_query}")
+            class _FakeClient:
+                def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                    self.session = session
+                    self.on_change = _cb
+                    captured_callbacks.append(_cb)
 
-            notifier = FakeNotifier()
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: FakeMiCloudClient(s, cb, get_json_handler=_rt_get_json, stream_handler=lambda _url: _make_fake_response(img_bytes), callback_sink=captured_callbacks), start_realtime=True, realtime_debounce_sec=0.05, realtime_listener_factory=_make_listener, notification_reporter=notifier) as svc:
+                def common_check(self) -> dict[str, Any]:
+                    return {"http": 200, "code": 0, "result": "ok"}
+
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(
+                    self,
+                    path_and_query: str,
+                    *,
+                    timeout: float = 30.0,
+                    retry_auth: bool = True,
+                ) -> tuple[int, dict[str, Any]]:
+                    if path_and_query.startswith("/status/lite/profile"):
+                        return 200, {"code": 0, "data": {"nickname": "测试账号"}}
+                    if path_and_query.startswith("/status/lite/alldetail"):
+                        return 200, {"code": 0, "data": {"used": 100, "totalQuota": 1000}}
+                    if path_and_query.startswith("/mic/keybag/v1/getEncInfo"):
+                        return 200, {"code": 0, "data": {"e2eeStatus": "close"}}
+                    if path_and_query.startswith("/gallery/user/album/list"):
+                        if "isShared=true" in path_and_query:
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {"code": 0, "data": {"albums": [{"albumId": "1", "name": "相机", "mediaCount": len(cloud_items)}], "isLastPage": True}}
+                    if path_and_query.startswith("/gallery/allitems"):
+                        if hold_scan:
+                            scan_gate_entered.set()
+                            scan_gate_release.wait(2.0)
+                        return 200, {"code": 0, "data": {"content": list(cloud_items), "lastPage": True, "syncTag": "10"}}
+                    if path_and_query.startswith("/gallery/image/storage"):
+                        return 200, {
+                            "code": 0,
+                            "data": {"kss": {"blocks": [{"sha1": img_sha, "urls": ["mock://rt/0"], "size": len(img_bytes)}]}},
+                        }
+                    raise AssertionError(f"unexpected GET: {path_and_query}")
+
+                def open_download_stream(self, _url: str, timeout: float = 90.0) -> Any:
+                    return _make_fake_response(img_bytes)
+
+            notifier = _FakeNotifier()
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeClient(s, cb),
+                start_scheduler=False,
+                start_realtime=True,
+                realtime_debounce_sec=0.05,
+                realtime_listener_factory=_make_listener,
+                notification_reporter=notifier,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 acct = svc.import_credentials({"userId": "100001234", "passToken": "pt", "serviceToken": "st"})["account"]
                 aid = acct["accountId"]
                 # Default: zero listeners when no task enables realtimeEnabled.
@@ -4175,6 +4926,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     self.assertNotIn(aid, svc._sessions)
                 sec_data = json.loads((root / "state" / "secrets.json").read_text(encoding="utf-8"))
                 self.assertNotIn(aid, sec_data.get("sessions") or {})
+            finally:
+                svc.close()
 
     def test_forget_zombie_report_batch_status_order_verify_401_and_cloud_probe_fallback(self) -> None:
         # 1. gallery.check_item_exists_on_cloud fallback matrix
@@ -4240,8 +4993,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         )
 
         # 2. Service regressions: P1 zombie forget, P2-1 batch order, P2-2 verify probe 401
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             p_a = b"alpha-bytes-123"
@@ -4280,7 +5036,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                         return 401, {"code": 401, "result": "error"}
                     return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _EdgeFakeClient(s, cb, app_key_b64, media_store)) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _EdgeFakeClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "边界回归",
@@ -4372,6 +5135,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 acct_state = svc.get_state()["accounts"][0]
                 self.assertEqual(acct_state["status"], "auth_expired")
                 self.assertGreaterEqual(reconcile_calls, 1)
+            finally:
+                svc.close()
 
 
 class MiCloudBackupRecorderTest(unittest.TestCase):
@@ -4515,48 +5280,87 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             },
         ]
 
-        def _rec_get_json(path: str) -> tuple[int, dict[str, Any]]:
-            if path.startswith("/status/lite/profile"):
-                return 200, {"code": 0, "data": {"nickname": "测试录音账号"}}
-            if path.startswith("/status/lite/alldetail"):
-                return 200, {"code": 0, "data": {"used": 0, "totalQuota": 1000}}
-            if path.startswith("/mic/keybag/v1/getEncInfo"):
-                return 200, {"code": 0, "data": {"e2eeStatus": "open", "maxAppkey": {"appKeyVersion": app_key_ver}}}
-            if path.startswith("/sfs/ns/recorder/dir/0/list"):
-                active = [it for it in raw_cloud_items if it["id"] not in deleted_ids]
-                return 200, {"code": 0, "data": {"list": active}}
-            if "/sfs/ns/recorder/file/rec_mp3_1/block/storage" in path:
-                if "rec_mp3_1" in deleted_ids:
-                    return 200, {"code": 50202, "result": "error", "reason": "file not found"}
-                return 200, {
-                    "code": 0,
-                    "data": {
-                        "kss": {"blocks": [{"sha1": mp3_sha, "size": len(mp3_plain), "urls": ["https://c.xmssdn.micloud.mi.com/mp3"]}]},
-                        "encryptInfo": {
-                            "appKeyVersion": app_key_ver,
-                            "encryptedRecordKey": enc_rk_b64,
-                            "recordIV": e2ee.b64u_encode(rec_iv),
-                        },
-                    },
-                }
-            if "/sfs/ns/recorder/file/rec_m4a_2/block/storage" in path:
-                if "rec_m4a_2" in deleted_ids:
-                    return 200, {"code": 50202, "result": "error", "reason": "file not found"}
-                return 200, {
-                    "code": 0,
-                    "data": {
-                        "kss": {
-                            "secure_key": rc4_key.hex(),
-                            "blocks": [{"sha1": m4a_sha, "size": len(m4a_plain), "urls": ["https://c.xmssdn.micloud.mi.com/m4a"]}],
-                        }
-                    },
-                }
-            raise AssertionError(f"unexpected path: {path}")
+        class _FakeNotifier:
+            def __init__(self) -> None:
+                self.titles: list[str] = []
 
-        notifier = FakeNotifier()
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: FakeMiCloudClient(s, cb, get_json_handler=_rec_get_json, stream_handler=lambda url: _make_fake_response(mp3_ct if url.endswith('/mp3') else m4a_ct)), notification_reporter=notifier, start_realtime=False) as svc:
+            def upsert(self, _nid: str, **kwargs: Any) -> None:
+                if "title" in kwargs:
+                    self.titles.append(str(kwargs["title"]))
+
+            def remove(self, _nid: str) -> None:
+                pass
+
+            def close(self, timeout: float = 1.5) -> None:
+                pass
+
+        class _FakeClient:
+            def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                self.session = session
+
+            def common_check(self) -> dict[str, Any]:
+                return {"http": 200, "code": 0}
+
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                if path.startswith("/status/lite/profile"):
+                    return 200, {"code": 0, "data": {"nickname": "测试录音账号"}}
+                if path.startswith("/status/lite/alldetail"):
+                    return 200, {"code": 0, "data": {"used": 0, "totalQuota": 1000}}
+                if path.startswith("/mic/keybag/v1/getEncInfo"):
+                    return 200, {"code": 0, "data": {"e2eeStatus": "open", "maxAppkey": {"appKeyVersion": app_key_ver}}}
+                if path.startswith("/sfs/ns/recorder/dir/0/list"):
+                    active = [it for it in raw_cloud_items if it["id"] not in deleted_ids]
+                    return 200, {"code": 0, "data": {"list": active}}
+                if "/sfs/ns/recorder/file/rec_mp3_1/block/storage" in path:
+                    if "rec_mp3_1" in deleted_ids:
+                        return 200, {"code": 50202, "result": "error", "reason": "file not found"}
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {"blocks": [{"sha1": mp3_sha, "size": len(mp3_plain), "urls": ["https://c.xmssdn.micloud.mi.com/mp3"]}]},
+                            "encryptInfo": {
+                                "appKeyVersion": app_key_ver,
+                                "encryptedRecordKey": enc_rk_b64,
+                                "recordIV": e2ee.b64u_encode(rec_iv),
+                            },
+                        },
+                    }
+                if "/sfs/ns/recorder/file/rec_m4a_2/block/storage" in path:
+                    if "rec_m4a_2" in deleted_ids:
+                        return 200, {"code": 50202, "result": "error", "reason": "file not found"}
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "secure_key": rc4_key.hex(),
+                                "blocks": [{"sha1": m4a_sha, "size": len(m4a_plain), "urls": ["https://c.xmssdn.micloud.mi.com/m4a"]}],
+                            }
+                        },
+                    }
+                raise AssertionError(f"unexpected path: {path}")
+
+            def open_download_stream(self, url: str, **_kwargs: Any) -> Any:
+                return _make_fake_response(mp3_ct if url.endswith("/mp3") else m4a_ct)
+
+        notifier = _FakeNotifier()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeClient(s, cb),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                notification_reporter=notifier,
+                start_realtime=False,
+            )
+            try:
                 acct = svc._finalize_login(
                     {"userId": "100010001", "deviceId": "wb_rec", "accountCookies": {"passToken": "p"}, "cloudCookies": {"serviceToken": "s"}},
                     None,
@@ -4681,6 +5485,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.enqueue_repair(tid, [{"itemId": "rec_m4a_2", "action": "redownload"}])
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(m4a_path.read_bytes(), m4a_plain)
+            finally:
+                svc.close()
 
     def test_recorder_list_dedup_truncation_and_repair_metadata_restore(self) -> None:
         # 1. list_recordings_ex deduplicates overlapping offset pages and flags max_pages truncation
@@ -4758,9 +5564,20 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             def open_download_stream(self, _url: str, **_kwargs: Any) -> Any:
                 return _make_fake_response(mp3_ct)
 
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda s, cb: _FakeRepairClient(s, cb), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeRepairClient(s, cb),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                start_realtime=False,
+            )
+            try:
                 acct = svc._finalize_login(
                     {"userId": "100010002", "deviceId": "wb_rec2", "accountCookies": {"passToken": "p"}, "cloudCookies": {"serviceToken": "s"}},
                     None,
@@ -4824,6 +5641,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 row_after = svc._get_ledger(aid).get_synced_item(tid, "rec_call_full")
                 self.assertIsNotNone(row_after)
                 self.assertFalse(bool(row_after.get("cloudDeleted")))
+            finally:
+                svc.close()
 
     def test_recorder_staging_cleanup_and_extreme_timestamp_fallback(self) -> None:
         # 1. cleanup_stale_staging and purge_staging_parts remove .json.tmp / .id3.tmp and empty staging dir
@@ -4902,11 +5721,10 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertEqual(drive.resolve_drive_tree_rel_path(bad_node, folder_map), (None, ""))
 
         # Root summary + zero-byte commit
-        root_client = FakeMiCloudClient(
-            get_json_handler=lambda path: (
-                (
-                    200,
-                    {
+        class _FakeClient:
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/folders/children" in path:
+                    return 200, {
                         "code": 0,
                         "data": {
                             "hasMore": False,
@@ -4916,23 +5734,23 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                                 {"id": "f_root", "parentId": "0", "type": "file", "name": "notes.txt", "status": "normal", "privacyStatus": "NORMAL"},
                             ],
                         },
-                    },
-                )
-                if "/folders/children" in path
-                else (404, {"code": 404})
-            )
-        )
+                    }
+                return 404, {"code": 404}
 
-        summary = drive.list_drive_root_summary(root_client)  # type: ignore[arg-type]
+        summary = drive.list_drive_root_summary(_FakeClient())  # type: ignore[arg-type]
         self.assertEqual(len(summary["folders"]), 1)
         self.assertEqual(summary["folders"][0]["folderId"], "d1")
         self.assertEqual(summary["rootFileCount"], 1)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            data_dir, sandbox = ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
             dest = data_dir / "drv"
             res = drive.download_drive_file(
-                root_client,  # type: ignore[arg-type]
+                _FakeClient(),  # type: ignore[arg-type]
                 file_id="empty_1",
                 expected_sha1=drive.EMPTY_SHA1,
                 expected_size=0,
@@ -4945,7 +5763,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertEqual(res["status"], "downloaded")
             self.assertEqual((dest / "empty.txt").read_bytes(), b"")
             res2 = drive.download_drive_file(
-                root_client,  # type: ignore[arg-type]
+                _FakeClient(),  # type: ignore[arg-type]
                 file_id="empty_1",
                 expected_sha1=drive.EMPTY_SHA1,
                 expected_size=0,
@@ -5008,9 +5826,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                                                      "list": state["nodes"]}}
                 raise AssertionError(path)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data, sandbox = ws.root, ws.data_dir, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: Client(), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data = pool / "u100" / "data"
+            data.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox,
+                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
+            try:
                 aid = "acct_namespace"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
@@ -5097,6 +5921,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 state.update(nodes=[file("fallback_later", "0", first["fallback1"])], token=8)
                 seventh = sync()
                 self.assertNotEqual(seventh["fallback_later"], first["fallback1"])
+            finally:
+                svc.close()
 
     def test_drive_legacy_shared_paths_upgrade_and_retry(self) -> None:
         import drive
@@ -5518,44 +6344,89 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 phase = {"step": 1, "fail_download": False}
                 file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
 
-                drive_client = FakeDriveClient(
-                    phase=phase,
-                    sync_steps={
-                        1: (
-                            "tok_1",
-                            [
-                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "d2", "parentId": "0", "type": "folder", "name": "归档", "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
-                            ],
-                        ),
-                        2: (
-                            "tok_2",
-                            [
-                                {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
-                            ],
-                        ),
-                        3: (
-                            "tok_3",
-                            [
-                                {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000020000},
-                            ],
-                        ),
-                        4: (
-                            "tok_4",
-                            [
-                                {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "deleted", "privacyStatus": "NORMAL", "modifyTime": 1700000030000},
-                            ],
-                        ),
-                    },
-                    sha_by_step=lambda step: v2_sha1 if step >= 3 else v1_sha1,
-                    file_blobs=file_blobs,
-                )
+                class _FakeDriveClient:
+                    def send_auto_renewal(self) -> bool:
+                        return True
+
+                    def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                        if "/drive/v2/user/records/sync" in path:
+                            if phase["step"] == 1:
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_1",
+                                        "list": [
+                                            {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "d2", "parentId": "0", "type": "folder", "name": "归档", "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                        ],
+                                    },
+                                }
+                            if phase["step"] == 2:
+                                # Rename/move f1 to 归档/doc_moved.txt with same SHA-1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if phase["step"] == 3:
+                                # Modify f1 content in place
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_3",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000020000},
+                                        ],
+                                    },
+                                }
+                            # Step 4: delete f1 on cloud
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "tok_4",
+                                    "list": [
+                                        {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "deleted", "privacyStatus": "NORMAL", "modifyTime": 1700000030000},
+                                    ],
+                                },
+                            }
+                        if "/drive/v2/user/files/download" in path:
+                            if phase["fail_download"]:
+                                return 500, {"code": 500, "description": "boom"}
+                            cur_sha = v2_sha1 if phase["step"] >= 3 else v1_sha1
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "downLoads": [
+                                        {
+                                            "kss": {
+                                                "secure_key": "",
+                                                "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                            }
+                                        }
+                                    ]
+                                },
+                            }
+                        return 404, {"code": 404}
+
+                    def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                        import io
+
+                        key = url.rsplit("/", 1)[-1]
+                        return io.BytesIO(file_blobs[key])
 
                 svc = service.MiCloudBackupService(
                     state_dir,
                     sandbox,
-                    client_factory=lambda _s, _cb: drive_client,  # type: ignore[arg-type,return-value]
+                    client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
                     start_scheduler=False,
                     start_realtime=False,
                     retry_backoff_sec=0.0,
@@ -5648,31 +6519,61 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     phase = {"step": 1}
                     file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
 
-                    drive_client = FakeDriveClient(
-                        phase=phase,
-                        sync_steps={
-                            1: (
-                                "tok_1",
-                                [
-                                    {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
-                                    {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
-                                ],
-                            ),
-                            2: (
-                                "tok_2",
-                                [
-                                    {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
-                                ],
-                            ),
-                        },
-                        sha_by_step=lambda step: v2_sha1 if step >= 2 else v1_sha1,
-                        file_blobs=file_blobs,
-                    )
+                    class _FakeDriveClient:
+                        def send_auto_renewal(self) -> bool:
+                            return True
+
+                        def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                            if "/drive/v2/user/records/sync" in path:
+                                if phase["step"] == 1:
+                                    return 200, {
+                                        "code": 0,
+                                        "data": {
+                                            "hasMore": False,
+                                            "syncToken": "tok_1",
+                                            "list": [
+                                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                            ],
+                                        },
+                                    }
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if "/drive/v2/user/files/download" in path:
+                                cur_sha = v2_sha1 if phase["step"] >= 2 else v1_sha1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "downLoads": [
+                                            {
+                                                "kss": {
+                                                    "secure_key": "",
+                                                    "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            return 404, {"code": 404}
+
+                        def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                            import io
+
+                            key = url.rsplit("/", 1)[-1]
+                            return io.BytesIO(file_blobs[key])
 
                     svc = service.MiCloudBackupService(
                         state_dir,
                         sandbox,
-                        client_factory=lambda _s, _cb: drive_client,  # type: ignore[arg-type,return-value]
+                        client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
                         start_scheduler=False,
                         start_realtime=False,
                     )
@@ -5809,31 +6710,61 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     phase = {"step": 1}
                     file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
 
-                    drive_client = FakeDriveClient(
-                        phase=phase,
-                        sync_steps={
-                            1: (
-                                "tok_1",
-                                [
-                                    {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
-                                    {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
-                                ],
-                            ),
-                            2: (
-                                "tok_2",
-                                [
-                                    {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
-                                ],
-                            ),
-                        },
-                        sha_by_step=lambda step: v2_sha1 if step >= 2 else v1_sha1,
-                        file_blobs=file_blobs,
-                    )
+                    class _FakeDriveClient:
+                        def send_auto_renewal(self) -> bool:
+                            return True
+
+                        def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                            if "/drive/v2/user/records/sync" in path:
+                                if phase["step"] == 1:
+                                    return 200, {
+                                        "code": 0,
+                                        "data": {
+                                            "hasMore": False,
+                                            "syncToken": "tok_1",
+                                            "list": [
+                                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                            ],
+                                        },
+                                    }
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if "/drive/v2/user/files/download" in path:
+                                cur_sha = v2_sha1 if phase["step"] >= 2 else v1_sha1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "downLoads": [
+                                            {
+                                                "kss": {
+                                                    "secure_key": "",
+                                                    "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            return 404, {"code": 404}
+
+                        def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                            import io
+
+                            key = url.rsplit("/", 1)[-1]
+                            return io.BytesIO(file_blobs[key])
 
                     svc = service.MiCloudBackupService(
                         state_dir,
                         sandbox,
-                        client_factory=lambda _s, _cb: drive_client,  # type: ignore[arg-type,return-value]
+                        client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
                         start_scheduler=False,
                         start_realtime=False,
                     )
@@ -5940,8 +6871,13 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         svc.close()
 
     def test_drive_service_scope_filter_verify_cloud_deleted_and_repair(self) -> None:
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, state_dir, data_dir, sandbox = ws.root, ws.state_dir, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            state_dir = root / "state"
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             payload_keep = b"folder-work-file-bytes"
             sha_keep = hashlib.sha1(payload_keep).hexdigest()
@@ -5949,36 +6885,48 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             sha_root = hashlib.sha1(payload_root).hexdigest()
             cloud_deleted = {"f_keep": False}
 
-            def _drv2_get_json(path: str) -> tuple[int, dict[str, Any]]:
-                if "/drive/v2/user/records/sync" in path:
-                    return 200, {
-                        "code": 0,
-                        "data": {
-                            "hasMore": False,
-                            "syncToken": "t1",
-                            "list": [
-                                {"id": "d_work", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "d_other", "parentId": "0", "type": "folder", "name": "其他", "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "f_keep", "parentId": "d_work", "type": "file", "name": "keep.txt", "size": len(payload_keep), "sha1": sha_keep, "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "f_skip", "parentId": "d_other", "type": "file", "name": "skip.txt", "size": 5, "sha1": hashlib.sha1(b"12345").hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
-                                {"id": "f_root", "parentId": "0", "type": "file", "name": "root.txt", "size": len(payload_root), "sha1": sha_root, "status": "normal", "privacyStatus": "NORMAL"},
-                            ],
-                        },
-                    }
-                if "/drive/v2/user/files/download" in path:
-                    if "f_keep" in path and cloud_deleted["f_keep"]:
-                        return 200, {"code": 20001, "data": {}}
-                    if "f_keep" in path:
-                        return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_keep, "urls": ["https://example.invalid/keep"]}]}}]}}
-                    return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_root, "urls": ["https://example.invalid/root"]}]}}]}}
-                return 404, {"code": 404}
+            class _FakeClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
 
-            drv2_client = FakeMiCloudClient(
-                get_json_handler=_drv2_get_json,
-                stream_handler=lambda url: io.BytesIO(payload_keep if url.endswith("/keep") else payload_root),
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if "/drive/v2/user/records/sync" in path:
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "hasMore": False,
+                                "syncToken": "t1",
+                                "list": [
+                                    {"id": "d_work", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "d_other", "parentId": "0", "type": "folder", "name": "其他", "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_keep", "parentId": "d_work", "type": "file", "name": "keep.txt", "size": len(payload_keep), "sha1": sha_keep, "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_skip", "parentId": "d_other", "type": "file", "name": "skip.txt", "size": 5, "sha1": hashlib.sha1(b"12345").hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_root", "parentId": "0", "type": "file", "name": "root.txt", "size": len(payload_root), "sha1": sha_root, "status": "normal", "privacyStatus": "NORMAL"},
+                                ],
+                            },
+                        }
+                    if "/drive/v2/user/files/download" in path:
+                        if "f_keep" in path and cloud_deleted["f_keep"]:
+                            return 200, {"code": 20001, "data": {}}
+                        if "f_keep" in path:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_keep, "urls": ["https://example.invalid/keep"]}]}}]}}
+                        return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_root, "urls": ["https://example.invalid/root"]}]}}]}}
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    import io
+
+                    return io.BytesIO(payload_keep if url.endswith("/keep") else payload_root)
+
+            svc = service.MiCloudBackupService(
+                state_dir,
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
             )
-
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: drv2_client, start_realtime=False) as svc:
+            try:
                 aid = "acct_drv2"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test2", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev2", "cloudCookies": {"serviceToken": "tok"}}
@@ -6033,6 +6981,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     }
                 )
                 self.assertTrue(upd["cursorReset"])
+            finally:
+                svc.close()
 
     def test_mipush_multi_watermark_dispatches_gallery_and_drive_independently(self) -> None:
         # 1. XML parser extracts multiple watermarks and preserves ACK stripping
@@ -6146,9 +7096,19 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         )
 
         # 3. Service dispatches drive watermark ONLY to drive realtime tasks, not gallery
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, sandbox = ws.root, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_rt"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "RT", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -6187,6 +7147,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._mark_account_auth_expired(aid, "expired")
                 acct_views = {a["accountId"]: a for a in svc.get_state()["accounts"]}
                 self.assertEqual(acct_views[aid]["realtimeStatus"], "auth_expired")
+            finally:
+                svc.close()
 
     def test_drive_content_update_collision_target_dir_switch_and_zero_byte_empty_sha1(self) -> None:
         import io
@@ -6334,8 +7296,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     svc.close()
 
         # Item 2 (targetDir switch + scope normalization), Item 4 (size=0, sha1=""), Item 5.1 & 5.2
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             doc_bytes = b"hello-target-switch"
             doc_sha = hashlib.sha1(doc_bytes).hexdigest()
@@ -6412,7 +7378,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 def open_download_stream(self, _url: str, **_kw: Any) -> Any:
                     return io.BytesIO(doc_bytes)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: _MiscClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _MiscClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_misc"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Misc", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -6580,6 +7554,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(removed, 1)
                 self.assertFalse(stale_tmp.exists())
                 self.assertFalse(staging.exists())
+            finally:
+                svc.close()
 
     def test_drive_delta_scoped_incremental_sync_and_conditional_ledger_updates(self) -> None:
         import drive
@@ -6872,9 +7848,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             def open_download_stream(self, url: str, **_kw: Any) -> Any:
                 return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, pool, sandbox = ws.root, ws.pool_mount, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _EdgeClient(), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _EdgeClient(),
+                start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_edge"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "edge", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -7018,6 +8003,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertFalse((target3 / "OldWS" / "child.txt").exists())
                 self.assertEqual((target3 / "NewWS" / "child.txt").read_bytes(), b"ws-child")
                 self.assertEqual(reopened.get_synced_item(tid3, "f_ws")["relPath"], "NewWS/child.txt")
+            finally:
+                svc.close()
 
     def test_drive_legacy_shared_path_migration_via_repair_retry_and_upgrade(self) -> None:
         """Legacy shared-path migration marks reconcile via repair, retry_failed, and pre-initialized DB upgrade."""
@@ -7130,9 +8117,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
             self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, pool, sandbox = ws.root, ws.pool_mount, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _MigrationClient(), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _MigrationClient(),
+                start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_mig"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "mig", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -7199,6 +8195,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(bool(reopened.get_drive_local_reconcile_token(tid_upg)))
 
                 assert_split_and_fast_path(svc, reopened, tid_upg, target_upg)
+            finally:
+                svc.close()
 
     def _make_text_e2ee_payload(self, plaintext: str, app_key_bytes: bytes, app_key_ver: int = 100) -> tuple[str, dict[str, Any]]:
         import zlib
@@ -7333,10 +8331,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             def open_download_stream(self, _url: str, **_kw: Any) -> Any:
                 return io.BytesIO(att_bytes)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             client = _NoteClient()
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: client, start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
+            try:
                 aid = "acct_note_shared"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -7411,12 +8414,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
                 self.assertEqual(p.read_bytes(), b"another fixture")
+            finally:
+                svc.close()
 
     def test_note_service_markdown_mindmap_attachment_todo_private_history_verify_and_repair(self) -> None:
         import io
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             app_key = os.urandom(32)
             app_key_b64 = e2ee.b64u_encode(app_key)
@@ -7558,7 +8567,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 def open_download_stream(self, _url: str, **_kw: Any) -> Any:
                     return io.BytesIO(png_bytes)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: _FakeNoteClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeNoteClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_note"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -7777,12 +8794,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 finally:
                     with svc._queue_cond:
                         svc._active_job = None
+            finally:
+                svc.close()
 
     def test_contact_service_initdata_vcard_avatar_fallback_snapshots_retention_verify_and_repair(self) -> None:
         import io
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             vcf_v1 = (
                 "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:张三\r\nTEL;TYPE=CELL:13800001111\r\nEND:VCARD\r\n"
@@ -7835,7 +8858,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
                     return self.open_download_stream(path_and_query)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: _FakeContactClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeContactClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_ct"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Ct", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -7947,12 +8978,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 ).encode("utf-8")
                 parsed_edge = _contacts_mod.parse_vcard_contacts(edge_vcf)
                 self.assertEqual([c["displayName"] for c in parsed_edge], ["Alice", "张三"])
+            finally:
+                svc.close()
 
     def test_sms_and_calllog_service_e2ee_contact_lookup_append_only_exports_verify_and_repair(self) -> None:
         import io
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             app_key = os.urandom(32)
             app_key_b64 = e2ee.b64u_encode(app_key)
@@ -8044,7 +9081,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
                     return self.open_download_stream(path_and_query)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: _FakeSmsCallClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeSmsCallClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_sc"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "SC", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
@@ -8278,6 +9323,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(svc.list_runs(task_id=t_call, limit=1)[0]["status"], "failed")
                 self.assertEqual(cl_archive_path.read_bytes(), b'{"broken":')
+            finally:
+                svc.close()
 
     def test_cross_type_dir_isolation_and_case_insensitive_overlap(self) -> None:
         import drive
@@ -8335,9 +9382,20 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     return io.BytesIO(vcf_bytes)
                 raise auth.MiCloudError("HTTP_NOT_FOUND", "not found", 404)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, pool, sandbox = ws.root, ws.pool_mount, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _Client(), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 for aid in ("acct_a", "acct_b"):
                     svc._accounts_meta[aid] = {"userId": "100", "nickname": aid, "status": "ok"}
                     svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -8442,6 +9500,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual((pool / "u100" / "data" / "ContactsOK" / "contacts_latest.vcf").read_bytes(), vcf_bytes)
                 self.assertEqual(drv_file.read_bytes(), drv_bytes)
+            finally:
+                svc.close()
 
     def test_contact_stream_renew_failure_only_expires_accounts_on_rejection(self) -> None:
         for raises_http_error in (False, True):
@@ -8478,6 +9538,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         import contacts as _contacts_mod
         import notes as _notes_mod
 
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
+                self._buf = io.BytesIO(body)
+                self.status = status
+                self.headers = headers or {}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def close(self) -> None:
+                pass
+
         seen_reqs: list[tuple[str, dict[str, str]]] = []
         state = {"renew_called": 0, "step": "ok"}
 
@@ -8491,15 +9563,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", hdrs=None, fp=None)  # type: ignore[arg-type]
                 if state["step"] == "404":
                     raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
-                return FakeHTTPResponse(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Real\r\nEND:VCARD\r\n")
+                return _FakeResp(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Real\r\nEND:VCARD\r\n")
             if "/file/full?" in req.full_url:
                 if "fileid=gone" in req.full_url:
                     raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
                 if "fileid=bad_redir" in req.full_url:
-                    return FakeHTTPResponse(b"", status=302, headers={"Location": "http://127.0.0.1/secret"})
-                return FakeHTTPResponse(b"", status=302, headers={"Location": "https://cdn.example.com/file.png"})
+                    return _FakeResp(b"", status=302, headers={"Location": "http://127.0.0.1/secret"})
+                return _FakeResp(b"", status=302, headers={"Location": "https://cdn.example.com/file.png"})
             if req.full_url == "https://cdn.example.com/file.png":
-                return FakeHTTPResponse(b"\x89PNG\r\n\x1a\nfallback")
+                return _FakeResp(b"\x89PNG\r\n\x1a\nfallback")
             raise AssertionError(req.full_url)
 
         def _fake_http(url: str, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
@@ -8534,8 +9606,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             _contacts_mod.fetch_contacts_vcard(real_client)
         self.assertEqual(ctx_401.exception.code, "AUTH_EXPIRED")
 
-        with _open_micloud_ws(user_id="u100", extra_data_dirs=("n",), require_ready=True) as ws:
-            dest, sandbox = ws.data_dir / "n", ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            dest = pool / "u100" / "data" / "n"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
 
             # 404 avatar -> ItemDeletedOnCloudError
             with self.assertRaises(gallery.ItemDeletedOnCloudError):
@@ -8578,8 +9654,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertEqual(ctx_ssrf.exception.code, "NOTE_ATTACHMENT_HTTP")
 
     def test_note_classification_isolation_collisions_history_moves_and_device_names(self) -> None:
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             png_bytes = b"\x89PNG\r\n\x1a\n" + b"move-att" * 4
             png_sha = hashlib.sha1(png_bytes).hexdigest()
 
@@ -8693,7 +9773,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 def open_download_stream(self, _url: str, **_kw: Any) -> Any:
                     return io.BytesIO(png_bytes)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _Client(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_n2"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "N2", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -8880,10 +9968,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertFalse(np_same_host.exists())
                 state["np_same_fid"] = "2"
                 state["n_reclass_fid"] = "10"
+            finally:
+                svc.close()
 
         # Item 5: Two same-title notes with same last-6-digits in SAME folder, both orders
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             order = {"rev": False}
 
             class _CollClient:
@@ -8905,7 +9998,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"entry": {"id": "200123456", "folderId": "0", "subject": "重复标题", "content": "two"}}}
                     return 404, {"code": 404}
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _CollClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _CollClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_c5"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "C5", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -8931,6 +10032,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(book.get_synced_item(tid, "note_md:100123456")["relPath"], p1)  # type: ignore[index]
                 self.assertEqual(book.get_synced_item(tid, "note_md:200123456")["relPath"], p2)  # type: ignore[index]
+            finally:
+                svc.close()
 
     def test_contacts_full_response_integrity_preserves_prior_backup(self) -> None:
         import http.client
@@ -9201,8 +10304,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
     def test_sms_calllog_missing_null_capacity_anon_ids_enospc_and_copy_report(self) -> None:
         import structured_io as _sio_mod
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             state = {"cloud_body": "live-msg", "include_anon": True}
 
             class _Client:
@@ -9231,7 +10338,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "1", "entries": es}}
                     return 404, {"code": 404}
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _Client(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_sc2"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "SC2", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -9325,11 +10440,20 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "succeeded")
                 finally:
                     _sio_mod.MAX_STRUCTURED_JSON_BYTES = orig_limit
+            finally:
+                svc.close()
 
     def test_realtime_directory_conflict_catches_up_once_after_resolution(self) -> None:
-        with _open_micloud_ws(user_id="u100") as ws:
-            root, sandbox = ws.root, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_demo"
                 svc._accounts_meta[aid] = {"userId": "100", "status": "ok"}
                 base = sandbox.default_logical_root
@@ -9370,6 +10494,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     svc._tasks[note_id]["enabled"] = False
                 svc.save_task({**drive_config, "id": drive_id})
                 self.assertEqual(svc.get_state()["queue"]["queuedTaskIds"], [])
+            finally:
+                svc.close()
 
     def test_round4_dir_exclusivity_empty_guard_running_snapshot_and_hist_private(self) -> None:
         class _DummyClient:
@@ -9418,8 +10544,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     return io.BytesIO(b"")
                 raise auth.MiCloudError("HTTP_NOT_FOUND", "not found", 404)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
 
             entered = threading.Event()
             release = threading.Event()
@@ -9433,7 +10563,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             def _factory(*_a: Any) -> Any:
                 return _DummyClient(_on_renew, notes_mode=state["notes_mode"])
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory, start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_r4"
                 aid2 = "acct_r4_b"
                 for a in (aid, aid2):
@@ -9589,6 +10727,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertIsNotNone(reg_row2)
                 self.assertFalse(str(reg_row2["relPath"]).startswith("A/"))
                 self.assertIn("priv-body", (data_dir / "d_note" / "A" / str(priv_row["fileName"])).read_text(encoding="utf-8"))
+            finally:
+                svc.close()
 
     def test_pagination_empty_envelopes_and_malformed_session_redirects(self) -> None:
         import calllog as _calllog_mod
@@ -9647,8 +10787,12 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         self.assertEqual(merged_anon[0]["threadId"], "th9")
         self.assertTrue(merged_anon[0]["locked"])
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             state = {"msgs": [{"id": "m1", "threadId": "th1", "address": "10086", "body": "first", "folder": 0, "localTime": 1700000001000}]}
 
             class _SmsClient:
@@ -9666,7 +10810,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": []}}
                     return 404, {"code": 404}
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _SmsClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
+            try:
                 aid = "acct_sr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "sr4", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -9780,6 +10925,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.enqueue_repair(t_csv_only, [{"itemId": "sms:json", "action": "redownload"}])
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertTrue((csv_only_dir / "sms_archive.json").is_file())
+            finally:
+                svc.close()
 
     def test_shared_legacy_repair_and_note_case_rename(self) -> None:
         # Reviewer A #13 & #15: shared legacy note path refuses overwrite/redownload; note_att copy keeps verify anomaly
@@ -9824,9 +10971,14 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     return io.BytesIO(av_b)
                 raise auth.MiCloudError("HTTP_NOT_FOUND", "404", 404)
 
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, data_dir, sandbox = ws.root, ws.data_dir, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda *_a: _NoteClient(), start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
+            try:
                 aid = "acct_nr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "nr4", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
@@ -9901,6 +11053,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(svc.list_runs(task_id=t_ct, limit=1)[0]["failedCount"], 1)
                 self.assertEqual(legacy_av.read_bytes(), av_b)
+            finally:
+                svc.close()
 
     def test_run_retention_preserves_running_and_same_second_display_order(self) -> None:
         with _isolated_micloud_fixture(lambda *_: self.fail("offline")) as (svc, _, _, aid):
@@ -9927,9 +11081,13 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertEqual([r["runId"] for r in svc.list_runs(limit=5)], [*keep, "old_running"])
 
     def test_run_history_limit_validation_pruning_and_persistence(self) -> None:
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, sandbox = ws.root, ws.sandbox
-            with ws.open_service(service.MiCloudBackupService, start_realtime=False) as svc:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
+            try:
                 self.assertEqual(svc.get_state()["runHistoryLimit"], 30)
                 for bad in (0, 20, 40, 200, "30", True, None):
                     with self.assertRaises(auth.MiCloudError) as ctx:
@@ -9997,6 +11155,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._prune_runs_to_limit(svc.get_run_history_limit())
                 self.assertEqual(len(svc.list_runs()), 30)
                 self.assertEqual(svc.list_runs()[0]["runId"], "r_060")
+            finally:
+                svc.close()
 
             # Persistence across service reload
             svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
@@ -10024,8 +11184,11 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc2.close()
 
     def test_gallery_save_prunes_and_retry_failed_filters_scope_and_private_album(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             def _make_entry(iid: str, group_id: str, fname: str, mtype: str = "image", mime: str = "image/jpeg") -> dict[str, Any]:
@@ -10088,7 +11251,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_holder["c"] = c
                 return c
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory, start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "g_scope",
@@ -10235,10 +11406,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(runs[0]["skippedCount"], 0)
                 self.assertEqual(runs[0]["failedCount"], 0)
                 self.assertEqual({r["itemId"] for r in svc.list_failed_items(tid)["items"]}, {"conflict_in_drop_album"})
+            finally:
+                svc.close()
 
     def test_recorder_save_prunes_and_retry_failed_filters_categories(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
 
             rec_bytes = b"recorder-audio-bytes"
             rec_sha = hashlib.sha1(rec_bytes).hexdigest()
@@ -10273,7 +11449,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                     return io.BytesIO(rec_bytes if url.endswith("/rec_keep") else call_bytes)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_FakeRecClient, start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_FakeRecClient,  # type: ignore[arg-type]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_rec_scope"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "RecTest", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
@@ -10369,10 +11553,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(runs[0]["skippedCount"], 0)
                 self.assertEqual(runs[0]["failedCount"], 0)
                 self.assertEqual({r["itemId"] for r in svc.list_failed_items(tid)["items"]}, {"rec_conflict"})
+            finally:
+                svc.close()
 
     def test_drive_save_prunes_and_retry_failed_filters_scope_and_preserves_orphans(self) -> None:
-        with _open_micloud_ws(user_id="u100", require_ready=True) as ws:
-            root, sandbox = ws.root, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
 
             keep_bytes = b"drive-keep-bytes"
             keep_sha = hashlib.sha1(keep_bytes).hexdigest()
@@ -10406,7 +11595,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return io.BytesIO(drop_bytes)
                     return io.BytesIO(root_bytes)
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=lambda _s, _cb: _FakeDriveScopeClient(), start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeDriveScopeClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = "acct_drv_scope"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "DrvTest", "status": "ok"}
                 svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
@@ -10494,10 +11691,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
                     {"unknown", "unknown_parent_file", "drv_conflict"},
                 )
+            finally:
+                svc.close()
 
     def test_gallery_recheck_album_and_private_recovers_pruned_failures_incrementally(self) -> None:
-        with _open_micloud_ws() as ws:
-            root, pool_mount, sandbox = ws.root, ws.pool_mount, ws.sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
             app_key_b64 = e2ee.b64u_encode(os.urandom(32))
 
             def _make_entry(iid: str, group_id: str, fname: str) -> dict[str, Any]:
@@ -10568,7 +11770,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_holder["c"] = c
                 return c
 
-            with ws.open_service(service.MiCloudBackupService, client_factory=_factory, start_realtime=False) as svc:
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
                 tid = svc.save_task({
                     "name": "g_recheck",
@@ -10698,6 +11908,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(re_added["cursorReset"])
                 self.assertEqual(book.get_cursor(tid, "1"), "5")
                 self.assertEqual(book.get_cursor(tid, "2"), "0")
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":

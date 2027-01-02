@@ -1,37 +1,21 @@
-"""Shared test doubles and service fixture helpers."""
+"""Shared test doubles for ordinary UI smoke and download UI error suites."""
+
+from __future__ import annotations
 
 from tests.helpers.fakes import (
     FakeBackend,
-    FakeCDP,
-    FakeHTTPConnection,
+    FakeCDPClient,
     FakeHTTPResponse,
-    FakeNotifier,
     FakeReporter,
     FakeServer,
     StubDownloadDriver,
 )
-from tests.helpers.micloud import (
-    FakeDriveClient,
-    FakeMiCloudClient,
-    MiCloudServiceEnv,
-    MiCloudWorkspace,
-    micloud_service_env,
-    micloud_workspace,
-)
 
 __all__ = [
     "FakeBackend",
-    "FakeCDP",
-    "FakeDriveClient",
-    "FakeHTTPConnection",
+    "FakeCDPClient",
     "FakeHTTPResponse",
-    "FakeMiCloudClient",
-    "FakeNotifier",
     "FakeReporter",
     "FakeServer",
-    "MiCloudServiceEnv",
-    "MiCloudWorkspace",
     "StubDownloadDriver",
-    "micloud_service_env",
-    "micloud_workspace",
 ]

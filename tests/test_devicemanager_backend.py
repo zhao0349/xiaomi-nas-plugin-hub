@@ -24,7 +24,6 @@ from urllib.error import HTTPError
 from urllib.request import Request, build_opener, urlopen
 
 from tests._helpers import FakeClock, REPO_ROOT, UnixHTTPHandler, start_test_server
-from tests.helpers.fakes import FakeNotifier
 
 SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
 
@@ -630,7 +629,13 @@ class DeviceManagerBackendTest(unittest.TestCase):
             dm._atomic_write_json(pairing.path, {"clientId":"a"*32,"secret":"b"*64,"origin":"https://EXAMPLE.test:443"})
             self.assertEqual(pairing.status()["origin"], "https://example.test")
 
-    def test_systemd_and_nginx_socket_contracts(self) -> None:
+    def test_static_ui_systemd_and_nginx_contracts(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('name="dm-ui-engine" content="react-hyperglass"', index_html)
+        self.assertIn("./assets/devicemanager.js", index_html)
+        self.assertNotIn("app.js", index_html)
+        self.assertNotIn("standalone.js", index_html)
         service_unit = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.service").read_text(encoding="utf-8")
         nginx_conf = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.conf").read_text(encoding="utf-8")
         self.assertNotIn("Group=www-data", service_unit)
@@ -938,6 +943,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             commands: list[list[str]] = []
             ata_poll_stage = [0]
 
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
             lsblk_json = json.dumps({
                 "blockdevices": [
                     {"name": "sda", "type": "disk", "model": "WDC WD40", "tran": "sata"},
@@ -999,7 +1008,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 smartctl_bin="/usr/sbin/smartctl",
                 cmd_runner=_runner,
                 wall_clock=lambda: now[0],
-                notifier=FakeNotifier(notifications=notifications),
+                notifier=_FakeNotifier(),
             )
 
             # Standby drive without confirmWake is blocked before invoking smartctl -t
@@ -1126,6 +1135,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             webhooks: list[tuple[str, dict[str, Any]]] = []
             webhook_event = threading.Event()
 
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
             def _fake_webhook(url: str, payload: dict[str, Any], timeout: float) -> bool:
                 webhooks.append((url, payload))
                 webhook_event.set()
@@ -1134,7 +1147,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             mgr = dm.HardwareAlertManager(
                 state_dir,
                 wall_clock=lambda: now[0],
-                notifier=FakeNotifier(notifications=notifications),
+                notifier=_FakeNotifier(),
                 webhook_sender=_fake_webhook,
             )
 
@@ -1261,42 +1274,147 @@ class DeviceManagerBackendTest(unittest.TestCase):
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            lsblk_json = json.dumps({"blockdevices": [
-                {"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"},
-                {"name": "sdb", "type": "disk", "model": "ST4000", "tran": "sata"},
-            ]})
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "ST4000", "tran": "sata"},
+                ]
+            })
 
             def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
                 if cmd[0] == "lsblk":
                     return (0, lsblk_json, "")
                 if "-n" in cmd and ("standby,0,2" in cmd or "standby,0" in cmd):
-                    return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "") if cmd[-1] == "/dev/sdb" else (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
-                return (0, "ok\n", "") if ("-t" in cmd or "-X" in cmd) else (1, "", "offline")
+                    if cmd[-1] == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd or "-X" in cmd:
+                    return (0, "ok\n", "")
+                return (1, "", "offline")
 
-            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=_runner)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+            )
             backend.sample_live_snapshot()
-            server = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, trusted_proxy=True)
+            server = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+                trusted_proxy=True,
+            )
+            port = server.server_address[1]
             start_test_server(server)
             try:
-                base = f"http://127.0.0.1:{server.server_address[1]}/plugin/u10001/devicemanager"
-                mtls = {"X-Real-IP": "192.168.31.88", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                mtls = {
+                    "X-Real-IP": "192.168.31.88",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                }
 
-                def _req_json(ep: str, payload: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
-                    data = None if payload is None else json.dumps(payload).encode("utf-8")
-                    req = Request(f"{base}{ep}", data=data, headers=headers or {}, method="GET" if payload is None else "POST")
-                    try:
-                        with urlopen(req, timeout=5) as r:
-                            return r.status, json.loads(r.read().decode("utf-8"))
-                    except HTTPError as err:
-                        body = err.read().decode("utf-8")
-                        err.close()
-                        return err.code, json.loads(body) if body.startswith("{") else {}
+                # Unauthenticated POST must return 401
+                for ep in ("/api/smart/test", "/api/smart/schedule", "/api/alerts/rules"):
+                    with self.assertRaises(HTTPError) as ctx_401:
+                        urlopen(Request(f"{base}{ep}", data=b"{}", method="POST"), timeout=5)
+                    self.assertEqual(ctx_401.exception.code, 401)
+                    ctx_401.exception.close()
 
                 with urlopen(Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
                     html = r.read().decode("utf-8")
                 csrf_tok = re.search(r'<meta name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
                 sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
-                auth_hdrs = {"Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": csrf_tok}
+                auth_hdrs = {
+                    "Content-Type": "application/json",
+                    "X-DeviceManager-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+
+                # Bad CSRF returns 403
+                with self.assertRaises(HTTPError) as ctx_csrf:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sda", "action": "short"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": "wrong"},
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_csrf.exception.code, 403)
+                ctx_csrf.exception.close()
+
+                # Invalid device names rejected with 400
+                for bad_dev in ("../sda", "sda1", "sdc"):
+                    with self.assertRaises(HTTPError) as ctx_bad:
+                        urlopen(Request(
+                            f"{base}/api/smart/test",
+                            data=json.dumps({"device": bad_dev, "action": "short"}).encode("utf-8"),
+                            headers=auth_hdrs,
+                            method="POST",
+                        ), timeout=5)
+                    self.assertEqual(ctx_bad.exception.code, 400)
+                    ctx_bad.exception.close()
+
+                # Standby drive without confirmWake returns 409 STANDBY_CONFIRM_REQUIRED
+                with self.assertRaises(HTTPError) as ctx_standby:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sdb", "action": "short"}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_standby.exception.code, 409)
+                standby_body = json.loads(ctx_standby.exception.read().decode("utf-8"))
+                self.assertEqual(standby_body.get("errorCode"), "STANDBY_CONFIRM_REQUIRED")
+                ctx_standby.exception.close()
+
+                # Confirm wake succeeds; concurrent test returns 409 SMART_TEST_CONFLICT; abort succeeds
+                with urlopen(Request(
+                    f"{base}/api/smart/test",
+                    data=json.dumps({"device": "sdb", "action": "short", "confirmWake": True}).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_ok:
+                    res = json.loads(r_ok.read().decode("utf-8"))
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["result"]["test"]["device"], "/dev/sdb")
+
+                with self.assertRaises(HTTPError) as ctx_conflict:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sdb", "action": "long", "confirmWake": True}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_conflict.exception.code, 409)
+                self.assertEqual(json.loads(ctx_conflict.exception.read().decode("utf-8")).get("errorCode"), "SMART_TEST_CONFLICT")
+                ctx_conflict.exception.close()
+
+                with urlopen(Request(
+                    f"{base}/api/smart/test",
+                    data=json.dumps({"device": "sdb", "action": "abort"}).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_abort:
+                    self.assertTrue(json.loads(r_abort.read().decode("utf-8"))["ok"])
+
+                # Schedule update persists and appears in /api/details and /api/live
+                with urlopen(Request(
+                    f"{base}/api/smart/schedule",
+                    data=json.dumps({
+                        "skipStandby": True,
+                        "devices": [],
+                        "quick": {"enabled": True, "frequency": "weekly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 3, "minute": 15},
+                        "extended": {"enabled": False, "frequency": "monthly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 4, "minute": 0},
+                    }).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_sched:
+                    sched_res = json.loads(r_sched.read().decode("utf-8"))
+                    self.assertTrue(sched_res["ok"])
+                    self.assertTrue(sched_res["schedule"]["quick"]["enabled"])
+
+                # Alert rules validation rejects bad webhook URL and accepts valid payload
                 valid_rules_body = {
                     "cooldownSec": 300,
                     "webhook": {"enabled": False, "url": ""},
@@ -1308,51 +1426,38 @@ class DeviceManagerBackendTest(unittest.TestCase):
                         "storageUsage": {"enabled": True, "warn": 85, "critical": 95},
                     },
                 }
+                with self.assertRaises(HTTPError) as ctx_rules_bad:
+                    urlopen(Request(
+                        f"{base}/api/alerts/rules",
+                        data=json.dumps({**valid_rules_body, "webhook": {"enabled": True, "url": "ftp://bad.local/hook"}}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_rules_bad.exception.code, 400)
+                ctx_rules_bad.exception.close()
 
-                # Rejection matrix: unauthenticated 401, bad CSRF 403, invalid devices 400, standby 409, bad webhook 400
-                reject_cases: list[tuple[str, str, dict[str, Any], dict[str, str], int, str | None]] = [
-                    ("unauth_test", "/api/smart/test", {}, {}, 401, None),
-                    ("unauth_sched", "/api/smart/schedule", {}, {}, 401, None),
-                    ("unauth_rules", "/api/alerts/rules", {}, {}, 401, None),
-                    ("bad_csrf", "/api/smart/test", {"device": "sda", "action": "short"}, {**auth_hdrs, "X-CSRF-Token": "wrong"}, 403, None),
-                    ("bad_dev_traversal", "/api/smart/test", {"device": "../sda", "action": "short"}, auth_hdrs, 400, None),
-                    ("bad_dev_part", "/api/smart/test", {"device": "sda1", "action": "short"}, auth_hdrs, 400, None),
-                    ("bad_dev_unknown", "/api/smart/test", {"device": "sdc", "action": "short"}, auth_hdrs, 400, None),
-                    ("standby_no_wake", "/api/smart/test", {"device": "sdb", "action": "short"}, auth_hdrs, 409, "STANDBY_CONFIRM_REQUIRED"),
-                    ("bad_webhook", "/api/alerts/rules", {**valid_rules_body, "webhook": {"enabled": True, "url": "ftp://bad.local/hook"}}, auth_hdrs, 400, None),
-                ]
-                for label, ep, payload, hdrs, exp_code, exp_err in reject_cases:
-                    with self.subTest(reject=label):
-                        code, body = _req_json(ep, payload, hdrs)
-                        self.assertEqual(code, exp_code)
-                        if exp_err is not None:
-                            self.assertEqual(body.get("errorCode"), exp_err)
+                with urlopen(Request(
+                    f"{base}/api/alerts/rules",
+                    data=json.dumps(valid_rules_body).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_rules:
+                    rules_res = json.loads(r_rules.read().decode("utf-8"))
+                    self.assertTrue(rules_res["ok"])
+                    self.assertEqual(rules_res["alerts"]["rules"]["rules"]["driveTemp"]["warn"], 52)
 
-                # Confirm wake succeeds; concurrent test returns 409 SMART_TEST_CONFLICT; abort succeeds
-                st_ok, res = _req_json("/api/smart/test", {"device": "sdb", "action": "short", "confirmWake": True}, auth_hdrs)
-                self.assertEqual((st_ok, res["ok"], res["result"]["test"]["device"]), (200, True, "/dev/sdb"))
-                st_conf, conf_body = _req_json("/api/smart/test", {"device": "sdb", "action": "long", "confirmWake": True}, auth_hdrs)
-                self.assertEqual((st_conf, conf_body.get("errorCode")), (409, "SMART_TEST_CONFLICT"))
-                st_ab, ab_body = _req_json("/api/smart/test", {"device": "sdb", "action": "abort"}, auth_hdrs)
-                self.assertEqual((st_ab, ab_body["ok"]), (200, True))
+                # Verify /api/live and /api/details expose the new summaries and payloads
+                with urlopen(Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r_live:
+                    live_payload = json.loads(r_live.read().decode("utf-8"))
+                    self.assertIn("alertSummary", live_payload)
+                    self.assertIn("smartTestSummary", live_payload)
+                    self.assertEqual(live_payload["smartTestSummary"]["activeCount"], 0)
 
-                # Schedule & alert rules updates persist and appear in /api/live and /api/details
-                st_sc, sched_res = _req_json("/api/smart/schedule", {
-                    "skipStandby": True, "devices": [],
-                    "quick": {"enabled": True, "frequency": "weekly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 3, "minute": 15},
-                    "extended": {"enabled": False, "frequency": "monthly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 4, "minute": 0},
-                }, auth_hdrs)
-                self.assertEqual((st_sc, sched_res["ok"], sched_res["schedule"]["quick"]["enabled"]), (200, True, True))
-                st_rl, rules_res = _req_json("/api/alerts/rules", valid_rules_body, auth_hdrs)
-                self.assertEqual((st_rl, rules_res["ok"], rules_res["alerts"]["rules"]["rules"]["driveTemp"]["warn"]), (200, True, 52))
-
-                sess_hdrs = {"X-DeviceManager-Session": sess_tok}
-                _, live_payload = _req_json("/api/live", headers=sess_hdrs)
-                self.assertIn("alertSummary", live_payload)
-                self.assertEqual(live_payload["smartTestSummary"]["activeCount"], 0)
-                _, det_payload = _req_json("/api/details", headers=sess_hdrs)
-                self.assertIn("smartTests", det_payload)
-                self.assertEqual(det_payload["alerts"]["rules"]["rules"]["driveTemp"]["warn"], 52)
+                with urlopen(Request(f"{base}/api/details", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r_det:
+                    det_payload = json.loads(r_det.read().decode("utf-8"))
+                    self.assertIn("smartTests", det_payload)
+                    self.assertIn("alerts", det_payload)
+                    self.assertEqual(det_payload["alerts"]["rules"]["rules"]["driveTemp"]["warn"], 52)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -1616,6 +1721,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             now = [1700000000.0]
             notifications: list[dict[str, Any]] = []
 
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
             lsblk_json = json.dumps({
                 "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
             })
@@ -1643,7 +1752,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 state_dir,
                 cmd_runner=_runner_empty,
                 wall_clock=lambda: now[0],
-                notifier=FakeNotifier(notifications=notifications),
+                notifier=_FakeNotifier(),
             )
             mgr.start_test("sda", "long")
             # First poll only 2.1s later: must keep waiting, never immediately passed
@@ -1738,6 +1847,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 now = [1700000000.0]
                 notifications: list[dict[str, Any]] = []
 
+                class _FakeNotifier:
+                    def upsert(self, task_id: str, **kwargs: Any) -> None:
+                        notifications.append({"task_id": task_id, **kwargs})
+
                 lsblk_json = json.dumps({
                     "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
                 })
@@ -1757,7 +1870,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     state_dir,
                     cmd_runner=_runner,
                     wall_clock=lambda: now[0],
-                    notifier=FakeNotifier(notifications=notifications),
+                    notifier=_FakeNotifier(),
                 )
                 mgr.start_test("sda", "short")
                 # Advance past estimated 120s duration
@@ -1777,6 +1890,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
             smart_calls: list[list[str]] = []
             notifications: list[dict[str, Any]] = []
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
 
             lsblk_json = json.dumps({
                 "blockdevices": [
@@ -1815,7 +1932,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 clock=clock,
                 wall_clock=clock.wall,
                 drive_ttl_sec=300,
-                notification_reporter=FakeNotifier(notifications=notifications),
+                notification_reporter=_FakeNotifier(),
             )
             try:
                 # Never call get_details(): background diagnostics tick probes with strict -n standby,0,2

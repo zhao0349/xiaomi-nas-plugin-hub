@@ -175,23 +175,10 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                     resolve_manifest_logging(legacy_manifest, plugin_id=pid),
                 )
 
-    def test_declarative_manifest_dispatch_supports_arbitrary_plugin_ids(self) -> None:
-        custom_manifest = {
-            "id": "custom-demo-plugin",
-            "name": "Custom Demo",
-            "version": "1.0.0",
-            "diagnostics": {"unit": "custom-demo.service", "persistentLog": True},
-            "logging": {"persistent": True, "filename": "custom-demo-plugin.log"},
-        }
-        lifecycle = resolve_manifest_lifecycle(custom_manifest, plugin_id="custom-demo-plugin")
-        diagnostics = resolve_manifest_diagnostics(custom_manifest, plugin_id="custom-demo-plugin")
-        logging_cfg = resolve_manifest_logging(custom_manifest, plugin_id="custom-demo-plugin")
-        self.assertEqual(
-            lifecycle["cleanTargets"]["config"],
-            ["/data/backup/plugins/custom-demo-plugin/state"],
-        )
-        self.assertEqual(diagnostics, {"unit": "custom-demo.service", "persistentLog": True})
-        self.assertEqual(logging_cfg, {"persistent": True, "filename": "custom-demo-plugin.log"})
+    def test_hub_server_has_no_hardcoded_plugin_routing_branches(self) -> None:
+        server_src = (REPO_ROOT / "hub/server.py").read_text(encoding="utf-8")
+        for forbidden in ('app_id == "nvr"', 'app_id == "devicemanager"', 'app_id == "pcbackup"'):
+            self.assertNotIn(forbidden, server_src)
 
     def test_log_utils_stays_stdlib_only_and_dynamic(self) -> None:
         self.assertEqual(

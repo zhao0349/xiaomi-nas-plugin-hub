@@ -2,29 +2,23 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import http.client
 import json
-import subprocess
 import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
-from scripts.chromium_cdp import CDPClient, find_chromium_binary
+from scripts.chromium_cdp import CDPClient, find_chromium_binary, launch_chromium
 from tests.helpers.fakes import StubDownloadDriver
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-
-
-def _StubDownloadDriver() -> StubDownloadDriver:
-    return StubDownloadDriver(gid_prefix="chan-test-gid")
 
 
 def _running_engine_payload(provider_id: str) -> dict[str, Any]:
@@ -169,69 +163,13 @@ class _ChannelProxyServer(ThreadingHTTPServer):
         self.engine_request_gate: threading.Event | None = None
 
 
-def _launch_cdp(root: Path) -> tuple[subprocess.Popen[bytes], CDPClient]:
-    chrome_bin = find_chromium_binary()
-    prof = root / "chrome-prof"
-    prof.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        [
-            chrome_bin,
-            "--headless=new",
-            "--remote-debugging-port=0",
-            "--remote-allow-origins=*",
-            f"--user-data-dir={prof}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--disable-dev-shm-usage",
-            "--password-store=basic",
-            "--use-mock-keychain",
-            "--disable-sync",
-            "--disable-extensions",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--hide-scrollbars",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    port_f = prof / "DevToolsActivePort"
-    deadline = time.time() + 30.0
-    cdp_port: int | None = None
-    ws_url = ""
-    while time.time() < deadline and proc.poll() is None:
-        if cdp_port is None and port_f.is_file():
-            lines = port_f.read_text(encoding="utf-8").splitlines()
-            if lines and lines[0].strip().isdigit():
-                cdp_port = int(lines[0].strip())
-        if cdp_port is not None:
-            try:
-                with _NO_PROXY_OPEN(f"http://127.0.0.1:{cdp_port}/json/list", timeout=2.0) as resp:
-                    targets = [
-                        t
-                        for t in json.loads(resp.read().decode("utf-8"))
-                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-                    ]
-                    if targets:
-                        ws_url = str(targets[0]["webSocketDebuggerUrl"])
-                        break
-            except Exception:
-                pass
-        time.sleep(0.15)
-    if not ws_url:
-        proc.terminate()
-        proc.wait(timeout=5)
-        raise RuntimeError("Timed out waiting for headless Chromium CDP target")
-    cdp = CDPClient(ws_url)
-    cdp.call("Page.enable")
-    cdp.call("Runtime.enable")
-    cdp.call("DOM.enable")
+def _launch_cdp(root: Path, stack: ExitStack) -> CDPClient:
+    cdp = launch_chromium(root, stack, startup_timeout=30.0)
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
         {"width": 1280, "height": 900, "deviceScaleFactor": 1.0, "mobile": False, "screenWidth": 1280, "screenHeight": 900},
     )
-    return proc, cdp
+    return cdp
 
 
 class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
@@ -260,7 +198,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                 state_dir=root / "qb_state",
                 pool_mount=pool_mount,
                 owner_id="u10001",
-                driver=_StubDownloadDriver(),
+                driver=StubDownloadDriver(gid_prefix="chan-test-gid"),
             )
             qb_backend.create_task(
                 source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso",
@@ -278,7 +216,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                 state_dir=root / "mx_state",
                 pool_mount=pool_mount,
                 owner_id="u10001",
-                driver=_StubDownloadDriver(),
+                driver=StubDownloadDriver(gid_prefix="chan-test-gid"),
             )
             mx_backend.create_task(
                 source_uri="https://example.org/releases/Debian-12.iso",
@@ -299,38 +237,29 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
             for srv in servers:
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-            proc: subprocess.Popen[bytes] | None = None
-            cdp: CDPClient | None = None
             try:
-                proc, cdp = _launch_cdp(root)
+                with ExitStack() as stack:
+                    cdp = _launch_cdp(root, stack)
 
-                def wait_until(expr: str, timeout: float = 10.0) -> None:
-                    dl = time.monotonic() + timeout
-                    while time.monotonic() < dl:
-                        if cdp.eval_js(expr):
-                            return
-                        time.sleep(0.1)
-                    raise AssertionError(f"Timed out waiting for: {expr}")
+                    def wait_until(expr: str, timeout: float = 10.0) -> None:
+                        dl = time.monotonic() + timeout
+                        while time.monotonic() < dl:
+                            if cdp.eval_js(expr):
+                                return
+                            time.sleep(0.1)
+                        raise AssertionError(f"Timed out waiting for: {expr}")
 
-                def navigate(url: str) -> None:
-                    cdp.call("Page.navigate", {"url": "about:blank"})
-                    wait_until("location.href === 'about:blank'", 5.0)
-                    cdp.call("Page.navigate", {"url": url})
-                    wait_until(
-                        f"location.href === {json.dumps(url)} && document.readyState === 'complete' "
-                        "&& Boolean(document.querySelector('[data-testid=\"download-managed-engine-panel\"]'))",
-                    )
+                    def navigate(url: str) -> None:
+                        cdp.call("Page.navigate", {"url": "about:blank"})
+                        wait_until("location.href === 'about:blank'", 5.0)
+                        cdp.call("Page.navigate", {"url": url})
+                        wait_until(
+                            f"location.href === {json.dumps(url)} && document.readyState === 'complete' "
+                            "&& Boolean(document.querySelector('[data-testid=\"download-managed-engine-panel\"]'))",
+                        )
 
-                callback(proxy, cdp, wait_until, navigate)
+                    callback(proxy, cdp, wait_until, navigate)
             finally:
-                if cdp is not None:
-                    cdp.close()
-                if proc is not None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
                 for srv in servers:
                     srv.shutdown()
                     srv.server_close()
