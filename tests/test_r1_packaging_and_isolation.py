@@ -136,11 +136,10 @@ def _collect_transitive_hub_imports(plugin_id: str, spec: dict[str, Any], py_fil
 
 def _unix_http_get(socket_path: Path, path: str, timeout: float = 2.0) -> tuple[int, str]:
     conn = http.client.HTTPConnection("localhost", timeout=timeout)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    sock.connect(str(socket_path))
-    conn.sock = sock
+    conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
+        conn.sock.settimeout(timeout)
+        conn.sock.connect(str(socket_path))
         conn.request("GET", path, headers={"Host": "localhost"})
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
@@ -524,185 +523,191 @@ class R1ElevenPluginsIsolationAndCompatibilityTest(unittest.TestCase):
                     execute_system=False,
                 )
                 installer.install(pid)
-                release_root = nas_root / spec["releaseRoot"].lstrip("/")
-                current = release_root / "current"
-                state_dir = work / f"st-{pid}"
-                state_dir.mkdir(parents=True, exist_ok=True)
-                (state_dir / "engine").mkdir(exist_ok=True)
-                pool_dir = work / f"pl-{pid}"
-                (pool_dir / "u10001" / "data").mkdir(parents=True, exist_ok=True)
-                log_dir = work / f"lg-{pid}"
-                log_dir.mkdir(parents=True, exist_ok=True)
-                env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k not in {"PYTHONPATH", "PYTHONHOME", "XMHUB_PLUGIN_ID"}
-                }
-                env.update(
-                    PYTHONNOUSERSITE="1",
-                    XMHUB_LOG_DIR=str(log_dir),
-                    XMHUB_LOG_SETTINGS_FILE=str(state_dir / "log-settings.json"),
-                )
-                repo_str = str(REPO_ROOT.resolve())
-
                 with self.subTest(plugin=pid):
-                    if pid in UNIX_HTTP_PLUGINS and os.name != "posix":
-                        # Windows lacks AF_UNIX UnixServer; verify isolated import from installed current/.
-                        smoke = (
-                            "import importlib.util, os, sys; "
-                            "rt, rr = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]); "
-                            "sys.path[:] = [os.path.join(rt, 'backend'), rt] + ["
-                            "p for p in sys.path if p and not os.path.realpath(p).startswith(rr)"
-                            "]; "
-                            "sp = importlib.util.spec_from_file_location('r1_app', os.path.join(rt, 'backend/app.py')); "
-                            "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
-                            "bad = [n for n, mod in sys.modules.items() if getattr(mod, '__file__', None) and os.path.realpath(str(mod.__file__)).startswith(rr)]; "
-                            "assert not bad, bad"
-                        )
-                        proc = subprocess.run(
-                            [sys.executable, "-I", "-B", "-c", smoke, str(current), repo_str],
-                            cwd=str(current),
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-                        continue
-
-                    if pid == "nvr" and os.name != "posix":
-                        # NVR main() always binds an AF_UNIX gateway socket; verify isolated import on Windows.
-                        smoke = (
-                            "import importlib.util, os, sys; "
-                            "rt, rr = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]); "
-                            "sys.path[:] = [rt] + ["
-                            "p for p in sys.path if p and not os.path.realpath(p).startswith(rr)"
-                            "]; "
-                            "sp = importlib.util.spec_from_file_location('r1_srv', os.path.join(rt, 'server.py')); "
-                            "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
-                            "bad = [n for n, mod in sys.modules.items() if getattr(mod, '__file__', None) and os.path.realpath(str(mod.__file__)).startswith(rr)]; "
-                            "assert not bad, bad"
-                        )
-                        proc = subprocess.run(
-                            [sys.executable, "-I", "-B", "-c", smoke, str(current), repo_str],
-                            cwd=str(current),
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-                        continue
-
-                    if pid in UNIX_HTTP_PLUGINS:
-                        sock_path = work / f"{pid}.sock"
-                        env.update(
-                            XMHUB_PLUGIN_ID=pid,
-                            XMHUB_PLUGIN_ROOT=str(release_root),
-                            XMHUB_STATE_DIR=str(state_dir),
-                            XMHUB_PLUGIN_SOCKET=str(sock_path),
-                            XMHUB_POOL_MOUNT=str(pool_dir),
-                            XMHUB_REQUIRE_POOL_MOUNT="0",
-                            NAS_USER_ID="u10001",
-                        )
-                        if pid == "songloft":
-                            # Songloft Engine hardcodes /data/backup/plugins/songloft/state (pending R6 cleanup).
-                            # Redirect only state_dir/child_dir inside the isolated test runner to avoid touching /data.
-                            boot = (
-                                "import os, pathlib, runpy, sys\n"
-                                "rt, st = sys.argv[1], pathlib.Path(sys.argv[2])\n"
-                                "sys.path.insert(0, os.path.join(rt, 'backend'))\n"
-                                "import engine\n"
-                                "orig = engine.Engine.__init__\n"
-                                "def patched(self, *a, **kw):\n"
-                                "    orig(self, *a, **kw)\n"
-                                "    self.state_dir = st\n"
-                                "    self.child_dir = st / 'engine'\n"
-                                "engine.Engine.__init__ = patched\n"
-                                "runpy.run_path(os.path.join(rt, 'sdk_http.py'), run_name='__main__')\n"
-                            )
-                            cmd = [sys.executable, "-I", "-B", "-c", boot, str(current), str(state_dir)]
-                        else:
-                            cmd = [sys.executable, "-I", "-B", str(current / "sdk_http.py")]
-                        probe = lambda: _unix_http_get(sock_path, "/healthz")
-                    elif pid == "nvr":
-                        port = _free_loopback_port()
-                        sock_path = work / "nvr.sock"
-                        install_state = nas_root / "data/plugin/plugin-hub/state/nvr.json"
-                        cmd = [
-                            sys.executable, "-I", "-B", str(current / "server.py"),
-                            "--host", "127.0.0.1", "--port", str(port),
-                            "--unix-socket", str(sock_path),
-                            "--socket-group", str(os.getgid()),
-                            "--state-dir", str(state_dir),
-                            "--ui-dir", str(current / "ui"),
-                            "--pool-mount", str(pool_dir),
-                            "--user-id", "u10001",
-                            "--native-access-file", str(release_root / "native-access.json"),
-                            "--proxy-token-file", str(release_root / "gateway-proxy-token"),
-                            "--install-state", str(install_state),
-                        ]
-                        probe = lambda p=port: _tcp_http_get(p, "/healthz")
-                    else:
-                        port = _free_loopback_port()
-                        cmd = [
-                            sys.executable, "-I", "-B", str(current / "server.py"),
-                            "--dev",
-                            "--host", "127.0.0.1", "--port", str(port),
-                            "--state-dir", str(state_dir),
-                            "--ui-dir", str(current / "ui"),
-                            "--pool-mount", str(pool_dir),
-                            "--user-id", "u10001",
-                        ]
-                        if pid == "dockerctl":
-                            cmd.extend(["--compose-dir", str(state_dir / "compose"), "--compose-bin-dir", str(state_dir / "bin")])
-                        elif pid in ("motrix", "qbittorrent"):
-                            cmd.extend([
-                                "--engine-config-dir", str(state_dir / "engine-config"),
-                                "--nat-state-file", str(state_dir / "nat.json"),
-                                "--data-partition-probe", str(state_dir),
-                            ])
-                        probe = lambda p=port: _tcp_http_get(p, "/healthz")
-
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(current),
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
+                    self._assert_installed_healthz(
+                        pid, nas_root, nas_root / spec["releaseRoot"].lstrip("/"),
+                        work / f"st-{pid}", work / f"pl-{pid}", work,
                     )
-                    try:
-                        deadline = time.monotonic() + 12.0
-                        last_err: Exception | None = None
-                        status = 0
-                        body = ""
-                        while time.monotonic() < deadline:
-                            if proc.poll() is not None:
-                                out, err = proc.communicate(timeout=2)
-                                self.fail(f"{pid} exited early ({proc.returncode}): {err or out}")
-                            try:
-                                status, body = probe()
-                                break
-                            except OSError as exc:
-                                last_err = exc
-                                time.sleep(0.15)
-                        else:
-                            self.fail(f"{pid} did not answer /healthz within 12s (last error: {last_err})")
-                        self.assertEqual(status, 200, f"{pid} /healthz returned {status}: {body}")
-                        payload = json.loads(body)
-                        self.assertIsInstance(payload, dict)
-                    finally:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=5)
-                        if proc.stdout is not None:
-                            proc.stdout.close()
-                        if proc.stderr is not None:
-                            proc.stderr.close()
+
+    def _assert_installed_healthz(
+        self, pid: str, nas_root: Path, release_root: Path, state_dir: Path, pool_dir: Path, work: Path,
+    ) -> None:
+        """Probe the active release without reinstalling it or replacing its persisted state."""
+        current = release_root / "current"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "engine").mkdir(exist_ok=True)
+        (pool_dir / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+        log_dir = work / f"lg-{pid}"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PYTHONPATH", "PYTHONHOME", "XMHUB_PLUGIN_ID"}
+        }
+        env.update(
+            PYTHONNOUSERSITE="1",
+            XMHUB_LOG_DIR=str(log_dir),
+            XMHUB_LOG_SETTINGS_FILE=str(state_dir / "log-settings.json"),
+        )
+        repo_str = str(REPO_ROOT.resolve())
+
+        if pid in UNIX_HTTP_PLUGINS and os.name != "posix":
+            # Windows lacks AF_UNIX UnixServer; verify isolated import from installed current/.
+            smoke = (
+                "import importlib.util, os, sys; "
+                "rt, rr = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]); "
+                "sys.path[:] = [os.path.join(rt, 'backend'), rt] + ["
+                "p for p in sys.path if p and not os.path.realpath(p).startswith(rr)"
+                "]; "
+                "sp = importlib.util.spec_from_file_location('r1_app', os.path.join(rt, 'backend/app.py')); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "bad = [n for n, mod in sys.modules.items() if getattr(mod, '__file__', None) and os.path.realpath(str(mod.__file__)).startswith(rr)]; "
+                "assert not bad, bad"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", smoke, str(current), repo_str],
+                cwd=str(current),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return
+
+        if pid == "nvr" and os.name != "posix":
+            # NVR main() always binds an AF_UNIX gateway socket; verify isolated import on Windows.
+            smoke = (
+                "import importlib.util, os, sys; "
+                "rt, rr = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]); "
+                "sys.path[:] = [rt] + ["
+                "p for p in sys.path if p and not os.path.realpath(p).startswith(rr)"
+                "]; "
+                "sp = importlib.util.spec_from_file_location('r1_srv', os.path.join(rt, 'server.py')); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "bad = [n for n, mod in sys.modules.items() if getattr(mod, '__file__', None) and os.path.realpath(str(mod.__file__)).startswith(rr)]; "
+                "assert not bad, bad"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", smoke, str(current), repo_str],
+                cwd=str(current),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return
+
+        if pid in UNIX_HTTP_PLUGINS:
+            sock_path = work / f"{pid}.sock"
+            env.update(
+                XMHUB_PLUGIN_ID=pid,
+                XMHUB_PLUGIN_ROOT=str(release_root),
+                XMHUB_STATE_DIR=str(state_dir),
+                XMHUB_PLUGIN_SOCKET=str(sock_path),
+                XMHUB_POOL_MOUNT=str(pool_dir),
+                XMHUB_REQUIRE_POOL_MOUNT="0",
+                NAS_USER_ID="u10001",
+            )
+            if pid == "songloft":
+                # Songloft Engine hardcodes /data/backup/plugins/songloft/state (pending R6 cleanup).
+                # Redirect only state_dir/child_dir inside the isolated test runner to avoid touching /data.
+                boot = (
+                    "import os, pathlib, runpy, sys\n"
+                    "rt, st = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+                    "sys.path.insert(0, os.path.join(rt, 'backend'))\n"
+                    "import engine\n"
+                    "orig = engine.Engine.__init__\n"
+                    "def patched(self, *a, **kw):\n"
+                    "    orig(self, *a, **kw)\n"
+                    "    self.state_dir = st\n"
+                    "    self.child_dir = st / 'engine'\n"
+                    "engine.Engine.__init__ = patched\n"
+                    "runpy.run_path(os.path.join(rt, 'sdk_http.py'), run_name='__main__')\n"
+                )
+                cmd = [sys.executable, "-I", "-B", "-c", boot, str(current), str(state_dir)]
+            else:
+                cmd = [sys.executable, "-I", "-B", str(current / "sdk_http.py")]
+            probe = lambda: _unix_http_get(sock_path, "/healthz")
+        elif pid == "nvr":
+            port = _free_loopback_port()
+            sock_path = work / "nvr.sock"
+            install_state = nas_root / "data/plugin/plugin-hub/state/nvr.json"
+            cmd = [
+                sys.executable, "-I", "-B", str(current / "server.py"),
+                "--host", "127.0.0.1", "--port", str(port),
+                "--unix-socket", str(sock_path),
+                "--socket-group", str(os.getgid()),
+                "--state-dir", str(state_dir),
+                "--ui-dir", str(current / "ui"),
+                "--pool-mount", str(pool_dir),
+                "--user-id", "u10001",
+                "--native-access-file", str(release_root / "native-access.json"),
+                "--proxy-token-file", str(release_root / "gateway-proxy-token"),
+                "--install-state", str(install_state),
+            ]
+            probe = lambda p=port: _tcp_http_get(p, "/healthz")
+        else:
+            port = _free_loopback_port()
+            cmd = [
+                sys.executable, "-I", "-B", str(current / "server.py"),
+                "--dev",
+                "--host", "127.0.0.1", "--port", str(port),
+                "--state-dir", str(state_dir),
+                "--ui-dir", str(current / "ui"),
+                "--pool-mount", str(pool_dir),
+                "--user-id", "u10001",
+            ]
+            if pid == "dockerctl":
+                cmd.extend(["--compose-dir", str(state_dir / "compose"), "--compose-bin-dir", str(state_dir / "bin")])
+            elif pid in ("motrix", "qbittorrent"):
+                cmd.extend([
+                    "--engine-config-dir", str(state_dir / "engine-config"),
+                    "--nat-state-file", str(state_dir / "nat.json"),
+                    "--data-partition-probe", str(state_dir),
+                ])
+            probe = lambda p=port: _tcp_http_get(p, "/healthz")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(current),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 12.0
+            last_err: Exception | None = None
+            status = 0
+            body = ""
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    self.fail(f"{pid} exited early ({proc.returncode}): {err or out}")
+                try:
+                    status, body = probe()
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    time.sleep(0.15)
+            else:
+                self.fail(f"{pid} did not answer /healthz within 12s (last error: {last_err})")
+            self.assertEqual(status, 200, f"{pid} /healthz returned {status}: {body}")
+            payload = json.loads(body)
+            self.assertIsInstance(payload, dict)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":
