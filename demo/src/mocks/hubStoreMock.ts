@@ -1,37 +1,24 @@
-import { diagnosticZip } from './diagnosticZip';
-import { buildScopedDiagnosticsEndpoint, DEFAULT_VIEW_FILTERS, type DiagnosticsScope, type DiagnosticsQuery, type LogSettings, buildDiagnosticsDownloadEndpoint } from '../../../frontend/src/lib/diagnosticsClient';
-import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
-import {
-  DEVELOPER_MODE_CLI_BASE,
-  type DeveloperModeState,
-  type DeveloperModeStatus,
-} from '../../../frontend/src/lib/developerModeState';
+import type { DeveloperModeState, DeveloperModeStatus } from '../../../frontend/src/lib/developerModeState';
 import type {
   CatalogPackage,
   OfficialAppItem,
   PluginInfoDetail,
 } from '../../../frontend/src/lib/pluginCardState';
-import type {
-  WebAppCardItem,
-  WebAppContainerRef,
-  WebAppOpenMode,
-  WebAppScheme,
-} from '../../../frontend/src/lib/webApps';
+import type { WebAppCardItem } from '../../../frontend/src/lib/webApps';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 import {
-  buildDockerWebCandidates,
   buildInitialOfficialApps,
   buildInitialPackages,
   buildInitialSources,
-  buildInitialWebApps,
   CATEGORIES,
-  DEMO_SAMPLE_FAVICON_PNG_B64,
-  DEMO_WEB_APP_PRESETS,
-  FIRST_PARTY_BRIDGE_IDS,
   OFFICIAL_SIGNER,
   type DemoSourceItem,
 } from './hubStore/fixtures';
+import { DemoDeveloperModeStore } from './hubStore/developerMode';
+import { DemoDiagnosticsStore } from './hubStore/diagnostics';
 import { DemoNotificationStore } from './hubStore/notifications';
+import { DemoUpdatesStore } from './hubStore/updates';
+import { DemoWebAppsStore } from './hubStore/webApps';
 
 export class HubStoreMock implements DemoEndpointHandler {
   private authenticated = true;
@@ -42,83 +29,6 @@ export class HubStoreMock implements DemoEndpointHandler {
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
   private serviceStatusByPlugin = new Map<string, string>();
-  private logSettings: LogSettings = { level: 'INFO', maxFileMiB: 1 };
-  private hubVersion = '1.6.1';
-  private hubLatestVersion = '1.6.2';
-  private lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
-  private updateIgnores = new Map<string, { mode: 'version' | 'all'; version?: string; ignoredAt: number }>();
-  private batchUpdate: {
-    batchId: string;
-    status: 'running' | 'waiting_hub_restart' | 'completed' | 'cancelled' | 'failed';
-    createdAt: number;
-    updatedAt: number;
-    finishedAt: number | null;
-    cancelRequested: boolean;
-    currentTarget: string | null;
-    hubFromVersion: string | null;
-    hubTargetVersion: string | null;
-    items: Array<{
-      targetKey: string;
-      targetType: 'hub' | 'plugin';
-      targetId: string;
-      name: string;
-      sourceId: string;
-      sourceName: string;
-      fromVersion: string;
-      toVersion: string;
-      status: 'queued' | 'running' | 'waiting_restart' | 'succeeded' | 'failed' | 'skipped' | 'cancelled' | 'interrupted';
-      stage: string;
-      detail: string;
-      percent: number | null;
-      progressMode: 'determinate' | 'indeterminate';
-      errorCode?: string | null;
-      error?: string | null;
-      operationId?: string | null;
-    }>;
-  } | null = null;
-  private batchTimer: ReturnType<typeof setTimeout> | null = null;
-  private autoUpdateConfig = {
-    autoUpdateHub: false,
-    autoUpdatePlugins: false,
-    includeThirdPartySources: false,
-  };
-  private autoUpdateHistory = [
-    {
-      timestamp: Math.floor(Date.now() / 1000) - 86400 * 2,
-      targetType: 'plugin' as const,
-      targetId: 'webdav',
-      targetName: 'WebDAV 文件桥',
-      fromVersion: '0.2.1',
-      toVersion: '0.2.2',
-      status: 'succeeded' as const,
-      reason: '空闲时段自动更新成功',
-    },
-    {
-      timestamp: Math.floor(Date.now() / 1000) - 86400,
-      targetType: 'plugin' as const,
-      targetId: 'songloft',
-      targetName: '小爱点歌台',
-      fromVersion: '0.1.7',
-      toVersion: '0.1.8',
-      status: 'deferred' as const,
-      reason: '小爱音箱正在播放音乐',
-    },
-  ];
-  private developerMode: DeveloperModeStatus = {
-    state: 'DISABLED',
-    enabled: false,
-    pendingCode: '',
-    pendingExpiresAtMs: null,
-    pendingRemainingSec: 0,
-    enabledAtMs: null,
-    expiresAtMs: null,
-    enabledVia: null,
-    updatedAtMs: 0,
-    sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-    sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-    sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-  };
-  private developerModeListeners = new Set<(state: DeveloperModeState) => void>();
   private sources: DemoSourceItem[] = [];
   private pendingPreviewCandidate: DemoSourceItem | null = null;
   private manualUploadPreview: {
@@ -127,11 +37,11 @@ export class HubStoreMock implements DemoEndpointHandler {
     name: string;
     version: string;
   } | null = null;
-  private webApps: WebAppCardItem[] = [];
-  private webAppIcons = new Map<string, string>();
-  private nextWebAppId = 12003;
-  private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
   private readonly notificationStore = new DemoNotificationStore();
+  private readonly diagnosticsStore = new DemoDiagnosticsStore();
+  private readonly updatesStore = new DemoUpdatesStore(this.notificationStore);
+  private readonly developerModeStore = new DemoDeveloperModeStore();
+  private readonly webAppsStore = new DemoWebAppsStore();
 
   constructor() {
     this.reset();
@@ -147,28 +57,13 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.officialApps = buildInitialOfficialApps();
     this.cacheClearedByPlugin.clear();
     this.serviceStatusByPlugin.clear();
-    if (this.batchTimer !== null) {
-      clearTimeout(this.batchTimer);
-      this.batchTimer = null;
-    }
-    this.logSettings = { level: 'INFO', maxFileMiB: 1 };
-    this.hubVersion = '1.6.1';
-    this.hubLatestVersion = '1.6.2';
-    this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
-    this.updateIgnores.clear();
-    this.batchUpdate = null;
-    this.autoUpdateConfig = {
-      autoUpdateHub: false,
-      autoUpdatePlugins: false,
-      includeThirdPartySources: false,
-    };
-    this.setDeveloperMode(this.createDisabledDeveloperMode(nowMs));
+    this.diagnosticsStore.reset();
+    this.updatesStore.reset();
+    this.developerModeStore.reset(nowMs);
     this.sources = buildInitialSources();
     this.pendingPreviewCandidate = null;
     this.manualUploadPreview = null;
-    this.webApps = buildInitialWebApps(nowMs);
-    this.webAppIcons.clear();
-    this.nextWebAppId = 12003;
+    this.webAppsStore.reset(nowMs);
     this.notificationStore.clear();
   }
 
@@ -189,12 +84,23 @@ export class HubStoreMock implements DemoEndpointHandler {
   }
 
   getWebApps(): readonly WebAppCardItem[] {
-    return this.webApps;
+    return this.webAppsStore.getWebApps();
   }
 
   getWebAppIconDataUrl(key: string): string | null {
-    const raw = this.webAppIcons.get(key);
-    return raw ? `data:image/png;base64,${raw}` : null;
+    return this.webAppsStore.getIconDataUrl(key);
+  }
+
+  getDeveloperModeState(): DeveloperModeState {
+    return this.developerModeStore.getState();
+  }
+
+  subscribeDeveloperMode(listener: (state: DeveloperModeState) => void): () => void {
+    return this.developerModeStore.subscribe(listener);
+  }
+
+  approveDeveloperModeForDemo(): DeveloperModeStatus {
+    return this.developerModeStore.approveForDemo();
   }
 
   private resolveCleanTargetPaths(pluginId: string): {
@@ -342,600 +248,6 @@ export class HubStoreMock implements DemoEndpointHandler {
     return this.serviceStatusByPlugin.get(pkgId) ?? 'active';
   }
 
-  private compareSemver(a: string, b: string): number {
-    const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
-    const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
-    const len = Math.max(pa.length, pb.length);
-    for (let i = 0; i < len; i += 1) {
-      const da = pa[i] ?? 0;
-      const db = pb[i] ?? 0;
-      if (da !== db) return da < db ? -1 : 1;
-    }
-    return 0;
-  }
-
-  private applyIgnoreToPackage(pkg: CatalogPackage): CatalogPackage {
-    if (!pkg.managed || !pkg.installedVersion) {
-      return pkg;
-    }
-    const rawHasUpdate = this.compareSemver(pkg.version, pkg.installedVersion) > 0;
-    const rule = this.updateIgnores.get(`plugin:${pkg.id}`) ?? null;
-    let effectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
-    let updateIgnored = false;
-    if (rule) {
-      if (rule.mode === 'all') {
-        effectiveRule = { ...rule };
-        updateIgnored = rawHasUpdate;
-      } else if (rule.mode === 'version' && rule.version) {
-        if (rawHasUpdate && this.compareSemver(pkg.version, rule.version) <= 0) {
-          effectiveRule = { ...rule };
-          updateIgnored = true;
-        } else if (!rawHasUpdate && this.compareSemver(pkg.installedVersion, rule.version) < 0) {
-          effectiveRule = { ...rule };
-        }
-      }
-    }
-    if (rawHasUpdate && updateIgnored) {
-      return {
-        ...pkg,
-        status: 'installed',
-        statusLabel: '已安装',
-        updateIgnored: true,
-        rawUpdateAvailable: true,
-        ignoreRule: effectiveRule,
-      };
-    }
-    if (effectiveRule) {
-      return { ...pkg, ignoreRule: effectiveRule };
-    }
-    return pkg;
-  }
-
-  private buildUpdatesSnapshot() {
-    const hubHasUpdate = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
-    const hubRule = this.updateIgnores.get('hub') ?? null;
-    let hubEffectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
-    let hubIgnored = false;
-    if (hubRule) {
-      if (hubRule.mode === 'all') {
-        hubEffectiveRule = { ...hubRule };
-        hubIgnored = true;
-      } else if (hubRule.mode === 'version' && hubRule.version) {
-        if (hubHasUpdate && this.compareSemver(this.hubLatestVersion, hubRule.version) <= 0) {
-          hubEffectiveRule = { ...hubRule };
-          hubIgnored = true;
-        } else if (!hubHasUpdate && this.compareSemver(this.hubVersion, hubRule.version) < 0) {
-          hubEffectiveRule = { ...hubRule };
-        }
-      }
-    }
-
-    const plugins = this.packages
-      .filter((pkg) => pkg.managed && Boolean(pkg.installedVersion))
-      .map((pkg) => {
-        const installedVersion = String(pkg.installedVersion);
-        const hasUpdate = this.compareSemver(pkg.version, installedVersion) > 0;
-        const rule = this.updateIgnores.get(`plugin:${pkg.id}`) ?? null;
-        let effectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
-        let ignored = false;
-        if (rule) {
-          if (rule.mode === 'all') {
-            effectiveRule = { ...rule };
-            ignored = hasUpdate ? true : true;
-          } else if (rule.mode === 'version' && rule.version) {
-            if (hasUpdate && this.compareSemver(pkg.version, rule.version) <= 0) {
-              effectiveRule = { ...rule };
-              ignored = true;
-            } else if (!hasUpdate && this.compareSemver(installedVersion, rule.version) < 0) {
-              effectiveRule = { ...rule };
-            }
-          }
-        }
-        return {
-          targetKey: `plugin:${pkg.id}`,
-          id: pkg.id,
-          name: pkg.name,
-          icon: pkg.icon,
-          categoryLabel: pkg.categoryLabel,
-          installedVersion,
-          latestVersion: pkg.version,
-          sourceId: pkg.sourceId || 'official',
-          sourceName: pkg.sourceName || '内置第一方源',
-          sourceIssue: pkg.sourceIssue ?? null,
-          signatureStatus: pkg.signatureStatus ?? 'official',
-          hasUpdate,
-          ignored: hasUpdate ? ignored : effectiveRule?.mode === 'all',
-          ignoreRule: effectiveRule,
-          suppressed: false,
-          eligible: hasUpdate,
-          ineligibleReason: '',
-          requiresHubUpgrade: false,
-          canCheck: true,
-        };
-      });
-
-    const badgeCount =
-      (hubHasUpdate && !hubIgnored ? 1 : 0) +
-      plugins.filter((p) => p.hasUpdate && !p.ignored && p.eligible).length;
-
-    return {
-      ok: true,
-      checking: false,
-      lastCheckedAt: this.lastUpdateCheckAt,
-      badgeCount,
-      sourceError: null,
-      hub: {
-        targetKey: 'hub' as const,
-        id: 'hub' as const,
-        name: 'Hub 本体',
-        currentVersion: this.hubVersion,
-        latestVersion: hubHasUpdate ? this.hubLatestVersion : this.hubVersion,
-        status: hubHasUpdate ? ('available' as const) : ('up_to_date' as const),
-        message: '',
-        error: null,
-        checkedAt: this.lastUpdateCheckAt,
-        refreshing: false,
-        hasUpdate: hubHasUpdate,
-        ignored: hubHasUpdate ? hubIgnored : hubEffectiveRule?.mode === 'all',
-        ignoreRule: hubEffectiveRule,
-        suppressed: false,
-        autoUpdateAllowed: true,
-        eligible: hubHasUpdate,
-        ineligibleReason: '',
-        canCheck: true,
-      },
-      plugins,
-      batch: this.batchUpdate ? structuredClone(this.batchUpdate) : null,
-      auto: this.autoUpdateStatus(),
-    };
-  }
-
-  private pushBatchAggregateNotification(): void {
-    const batch = this.batchUpdate;
-    if (!batch) return;
-    const total = batch.items.length;
-    const done = batch.items.filter((it) => it.status === 'succeeded').length;
-    const cancelled = batch.items.filter((it) => it.status === 'cancelled').length;
-    const active = batch.status === 'running' || batch.status === 'waiting_hub_restart';
-    if (active) {
-      const cur = batch.items.find((it) => it.status === 'running') ?? batch.items[0];
-      this.notificationStore.upsert({
-        id: `hub:batch-update:${batch.batchId}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `批量更新（${done + 1}/${total}）：${cur?.name || '更新中'}`,
-        status: 'running',
-        stage: cur?.stage || '正在更新',
-        progressMode: batch.status === 'waiting_hub_restart' ? 'indeterminate' : 'determinate',
-        percent: batch.status === 'waiting_hub_restart' ? null : Math.round(((done + 0.4) / Math.max(1, total)) * 100),
-        detail: batch.status === 'waiting_hub_restart' ? '升级期间面板会短暂重连，重启后自动续跑。' : cur?.detail || '',
-        actionKind: batch.cancelRequested ? null : 'hub_cancel_batch_update',
-        actionTarget: batch.cancelRequested ? null : batch.batchId,
-        testId: 'hub-batch-update-notification',
-      });
-    } else if (batch.status === 'cancelled') {
-      this.notificationStore.upsert({
-        id: `hub:batch-update:${batch.batchId}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `批量更新已取消（成功 ${done}，已取消 ${cancelled}）`,
-        status: 'succeeded',
-        stage: '已取消剩余更新',
-        progressMode: 'indeterminate',
-        percent: null,
-        detail: `已完成 ${done} 项，已取消 ${cancelled} 项。`,
-        testId: 'hub-batch-update-notification',
-      });
-    } else {
-      this.notificationStore.upsert({
-        id: `hub:batch-update:${batch.batchId}`,
-        ownerPluginId: 'hub',
-        ownerLabel: '插件中心',
-        title: `批量更新已完成（共 ${done} 项）`,
-        status: 'succeeded',
-        stage: '已完成',
-        progressMode: 'indeterminate',
-        percent: null,
-        detail: `全部 ${done} 项组件已更新至目标版本。`,
-        testId: 'hub-batch-update-notification',
-      });
-    }
-  }
-
-  private autoUpdateStatus() {
-    const enabled = this.autoUpdateConfig.autoUpdateHub || this.autoUpdateConfig.autoUpdatePlugins;
-    const nowSec = Math.floor(Date.now() / 1000);
-    return {
-      config: { ...this.autoUpdateConfig },
-      idleProfile: {
-        learning: false,
-        sampleHours: 72,
-        requiredSampleHours: 48,
-        windowHours: [3, 4, 5],
-        windowLabel: '03:00 - 06:00',
-        currentlyIdle: true,
-        idleReason: '',
-      },
-      lastCheckAt: nowSec - 3600 * 8,
-      nextCheckAt: enabled ? nowSec + 3600 * 10 : null,
-      summary: {
-        text: enabled ? '已识别偏好空闲时段 03:00 - 06:00' : '自动更新未开启',
-        lastOutcome: this.autoUpdateHistory[0] ?? null,
-      },
-      pausedTargets: [],
-      history: this.autoUpdateHistory,
-    };
-  }
-
-  private autoUpdatePayload() {
-    return {
-      ok: true,
-      ...this.autoUpdateStatus(),
-    };
-  }
-
-  private createDisabledDeveloperMode(nowMs = Date.now()): DeveloperModeStatus {
-    return {
-      state: 'DISABLED',
-      enabled: false,
-      pendingCode: '',
-      pendingExpiresAtMs: null,
-      pendingRemainingSec: 0,
-      enabledAtMs: null,
-      expiresAtMs: null,
-      enabledVia: null,
-      updatedAtMs: nowMs,
-      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-    };
-  }
-
-  private emitDeveloperModeState(): void {
-    const current = this.developerMode.state;
-    for (const listener of this.developerModeListeners) {
-      listener(current);
-    }
-  }
-
-  private setDeveloperMode(next: DeveloperModeStatus): void {
-    const prevState = this.developerMode.state;
-    this.developerMode = next;
-    if (prevState !== next.state) {
-      this.emitDeveloperModeState();
-    }
-  }
-
-  private liveDeveloperMode(): DeveloperModeStatus {
-    if (this.developerMode.state === 'PENDING') {
-      const expMs = this.developerMode.pendingExpiresAtMs;
-      const nowMs = Date.now();
-      if (expMs !== null && nowMs < expMs) {
-        return {
-          ...this.developerMode,
-          pendingRemainingSec: Math.max(1, Math.ceil((expMs - nowMs) / 1000)),
-        };
-      }
-      this.setDeveloperMode(this.createDisabledDeveloperMode(nowMs));
-    }
-    return { ...this.developerMode };
-  }
-
-  getDeveloperModeState(): DeveloperModeState {
-    return this.liveDeveloperMode().state;
-  }
-
-  subscribeDeveloperMode(listener: (state: DeveloperModeState) => void): () => void {
-    this.developerModeListeners.add(listener);
-    return () => {
-      this.developerModeListeners.delete(listener);
-    };
-  }
-
-  approveDeveloperModeForDemo(): DeveloperModeStatus {
-    const current = this.liveDeveloperMode();
-    if (current.state !== 'PENDING') {
-      return current;
-    }
-    const nowMs = Date.now();
-    this.setDeveloperMode({
-      state: 'ENABLED',
-      enabled: true,
-      pendingCode: '',
-      pendingExpiresAtMs: null,
-      pendingRemainingSec: 0,
-      enabledAtMs: nowMs,
-      expiresAtMs: null,
-      enabledVia: 'ssh_approve',
-      updatedAtMs: nowMs,
-      sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code <CODE>`,
-      sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-      sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-    });
-    return { ...this.developerMode };
-  }
-
-  private developerModePayload(): DeveloperModeStatus {
-    return this.liveDeveloperMode();
-  }
-
-  private developerModeConflictResponse(kind: 'request' | 'revoke'): Response | null {
-    const state = this.liveDeveloperMode().state;
-    if (kind === 'request' && state === 'ENABLED') {
-      return errorResponse('开发者模式已开启', 409, {
-        errorCode: 'DEVELOPER_MODE_ALREADY_ENABLED',
-      });
-    }
-    if (kind === 'request' && state === 'PENDING') {
-      return errorResponse('已有开发者模式申请等待批准', 409, {
-        errorCode: 'DEVELOPER_MODE_ALREADY_PENDING',
-      });
-    }
-    if (kind === 'revoke' && state !== 'ENABLED') {
-      return errorResponse('开发者模式尚未开启', 409, {
-        errorCode: 'DEVELOPER_MODE_NOT_ENABLED',
-      });
-    }
-    return null;
-  }
-
-  private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean, pluginId?: string) {
-    const mkSvc = (unit: string, activeState = 'active', subState = 'running') => ({
-      unit,
-      loadState: 'loaded',
-      activeState,
-      subState,
-      result: 'success',
-      execMainStatus: 0,
-      nRestarts: 0,
-      memoryCurrentBytes: 24 * 1024 * 1024,
-    });
-    if (pluginId !== undefined) {
-      const pkg = this.packages.find((x) => x.id === pluginId && x.managed && x.installedVersion);
-      if (!pkg) return null;
-      const unit = `xmhub-${pkg.id}.service`;
-      const generatedAt = new Date().toISOString();
-      return {
-        schemaVersion: 2, generatedAt, scope: { pluginId }, reviewNotice: '本插件的合成诊断示例。',
-        options: { includeLogs, windowMinutes, fullLogs, maxBytes: (fullLogs ? 16384 : 512) * 1024 },
-        truncated: false, truncationReasons: [], sectionStatus: { plugins: 'ok', logs: includeLogs ? 'ok' : 'skipped' },
-        hub: { version: this.hubVersion },
-        plugins: { packages: [{ id: pkg.id, installedVersion: pkg.installedVersion, managed: true, status: 'installed',
-          service: unit, serviceStatus: mkSvc(unit) }] },
-        logs: { enabled: includeLogs, windowMinutes, unitsQueried: includeLogs ? [unit] : [],
-          entries: includeLogs ? [{ timestamp: generatedAt, unit, priority: '6', message: 'event=service_started' }] : [],
-          persistentEntries: [], omittedUnits: [], droppedUnsafeCount: 0 },
-      };
-    }
-    const installedPkgs = this.packages.filter((x) => x.managed && x.status !== 'not_installed');
-    return {
-      schemaVersion: 2,
-      generatedAt: new Date().toISOString(),
-      reviewNotice: '浏览器离线/在线交互演示生成的脱敏诊断快照，不包含任何真实设备凭据或 /nas/pool0 用户文件路径。',
-      options: {
-        includeLogs,
-        windowMinutes,
-        fullLogs,
-        maxBytes: fullLogs ? 16 * 1024 * 1024 : 512 * 1024,
-      },
-      truncated: false,
-      truncationReasons: [],
-      sectionStatus: {
-        host: 'ok',
-        preflight: 'ok',
-        hub: 'ok',
-        plugins: 'ok',
-        logs: includeLogs ? 'ok' : 'skipped',
-      },
-      host: {
-        architecture: 'aarch64',
-        kernel: '6.6.35-yocto-standard',
-        pythonVersion: '3.12.4',
-        isolatedRoot: false,
-        uptimeSec: 186420,
-        loadAvg: { '1m': 0.34, '5m': 0.28, '15m': 0.25 },
-        memory: { totalBytes: 3911 * 1024 * 1024, availableBytes: 1820 * 1024 * 1024 },
-        dataDisk: { totalBytes: 4294967296, freeBytes: 2415919104 },
-        tmpDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1890 * 1024 * 1024 },
-        runDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1930 * 1024 * 1024 },
-        pool0Mounted: true,
-        pool0FsType: 'fuse.cfs',
-      },
-      preflight: {
-        ok: true,
-        summary: { pass: 9, warn: 0, fail: 0, info: 0 },
-        checks: [
-          { id: 'root_privilege', status: 'pass', summary: 'Running as root (uid=0)' },
-          { id: 'trust_anchor', status: 'pass', summary: 'Pinned trust anchor verified' },
-        ],
-      },
-      hub: {
-        version: this.hubVersion,
-        trustAnchor: {
-          present: true,
-          valid: true,
-          sha256: OFFICIAL_SIGNER.replace(/^SHA256:/, ''),
-          error: null,
-        },
-        nativeProjectionsStatus: 'ok',
-        nativeProjectionKeys: [
-          ...this.packages
-            .filter((x) => x.managed && Boolean(x.installedVersion) && Boolean(x.nativeProjected) && x.nativeProjectionKey)
-            .map((x) => String(x.nativeProjectionKey)),
-          ...this.webApps.filter((w) => w.pinned).map((w) => w.key),
-        ],
-        filesPresence: {
-          nativeEntryJson: true,
-          nativeProjectionsJson: true,
-          nativeAccessJson: true,
-          webAppsJson: true,
-        },
-        webApps: {
-          count: this.webApps.length,
-          pinnedCount: this.webApps.filter((w) => w.pinned).length,
-          proxyCount: this.webApps.filter((w) => w.openMode !== 'redirect').length,
-          redirectCount: this.webApps.filter((w) => w.openMode === 'redirect').length,
-          proxyRunning: true,
-        },
-        developerMode: (() => {
-          const liveDev = this.liveDeveloperMode();
-          return {
-            state: liveDev.state,
-            enabled: liveDev.enabled,
-            enabledAtMs: liveDev.enabledAtMs,
-            expiresAtMs: liveDev.expiresAtMs,
-          };
-        })(),
-        update: { status: 'idle', latestVersion: null, message: null },
-        autoUpdate: {
-          ...this.autoUpdatePayload().config,
-          learning: false,
-          sampleHours: 72,
-          lastCheckAt: Math.floor(Date.now() / 1000) - 3600,
-          nextCheckAt: Math.floor(Date.now() / 1000) + 39600,
-          pausedCount: 0,
-          pausedTargets: [],
-          historyCount: this.autoUpdateHistory.length,
-          recentHistory: this.autoUpdateHistory.slice(0, 5),
-        },
-        marketSources: this.sources.map((s) => ({
-          id: s.id,
-          name: s.name,
-          url: s.url,
-          fingerprint: s.fingerprint,
-          enabled: s.enabled,
-          cachePresent: true,
-          cacheVerified: true,
-          cachedGeneratedAt: Math.floor(Date.now() / 1000) - 1800,
-          cachedPackageCount: this.packages.length,
-        })),
-        recentOperations: [
-          {
-            operationId: 'demo-op-1',
-            kind: 'plugin_install',
-            target: 'songloft',
-            operationStatus: 'succeeded',
-            stage: 'completed',
-            errorCode: null,
-            error: null,
-            errorStatus: null,
-            startedAtMs: Date.now() - 86400_000,
-            updatedAtMs: Date.now() - 86390_000,
-            finishedAtMs: Date.now() - 86390_000,
-          },
-        ],
-        unixSocket: {
-          path: '/run/xiaomi-plugin-hub/http.sock',
-          present: true,
-          mode: '0660',
-          group: 'www-data',
-          proxyUser: 'www-data',
-          proxyAccessible: true,
-        },
-        healthz: {
-          status: 'ok',
-          reachable: true,
-          httpStatus: 200,
-          latencyMs: 2,
-          deferUpdate: false,
-          deferReason: null,
-          error: null,
-        },
-        services: {
-          hub: mkSvc('xiaomi-plugin-hub.service'),
-          restore: mkSvc('xiaomi-plugin-hub-restore.service', 'active', 'exited'),
-          update: mkSvc('xiaomi-plugin-hub-update.service', 'inactive', 'dead'),
-        },
-        dependencyServices: {
-          nginx: mkSvc('nginx.service'),
-          docker: mkSvc('docker.service'),
-          crond: mkSvc('crond.service'),
-        },
-      },
-      plugins: {
-        catalogAvailable: true,
-        officialAppCount: this.officialApps.length,
-        installedCount: installedPkgs.length,
-        unhealthyCount: 0,
-        packages: this.packages.map((pkg) => {
-          const isBridge = FIRST_PARTY_BRIDGE_IDS.has(pkg.id);
-          const isManagedInstalled = pkg.managed && Boolean(pkg.installedVersion);
-          return {
-            id: pkg.id,
-            name: pkg.name,
-            status: pkg.status === 'external' ? 'external' : isManagedInstalled ? 'installed' : 'not_installed',
-            managed: isManagedInstalled,
-            catalogVersion: pkg.version,
-            installedVersion: pkg.installedVersion,
-            sourceId: pkg.sourceId ?? 'official',
-            sourceName: pkg.sourceName ?? '内置第一方源',
-            signatureStatus: isManagedInstalled ? pkg.signatureStatus ?? 'official' : null,
-            signerFingerprint: null,
-            installedAt: pkg.installedAt ? Math.floor(pkg.installedAt / 1000) : null,
-            nativeProjected: Boolean(pkg.nativeProjected),
-            nativeProjectionKey: pkg.nativeProjectionKey ?? null,
-            service: isManagedInstalled ? `xmhub-${pkg.id}.service` : null,
-            serviceStatus: isManagedInstalled ? mkSvc(`xmhub-${pkg.id}.service`) : null,
-            unixSocket: isManagedInstalled
-              ? {
-                  path: `/run/xmhub-${pkg.id}/http.sock`,
-                  present: true,
-                  mode: isBridge ? '0660' : '0600',
-                  group: isBridge ? 'www-data' : 'root',
-                  proxyUser: isBridge ? 'www-data' : 'root',
-                  proxyAccessible: true,
-                }
-              : null,
-            healthz: isManagedInstalled
-              ? {
-                  status: 'ok',
-                  reachable: true,
-                  httpStatus: 200,
-                  latencyMs: 3,
-                  deferUpdate: false,
-                  deferReason: null,
-                  error: null,
-                }
-              : null,
-          };
-        }),
-      },
-      logs: {
-        enabled: includeLogs,
-        windowMinutes,
-        unitsQueried: includeLogs
-          ? ['xiaomi-plugin-hub.service', 'xiaomi-plugin-hub-restore.service', 'syslog:xiaomi-plugin-hub-restore']
-          : [],
-        entries: includeLogs
-          ? [
-              {
-                timestamp: new Date().toISOString(),
-                unit: 'xiaomi-plugin-hub.service',
-                priority: '6',
-                message: 'Hub catalog reconciled in demo runtime.',
-              },
-            ]
-          : [],
-        persistentFilesRead: includeLogs ? ['hub.log'] : [],
-        persistentEntries: includeLogs
-          ? [
-              {
-                timestamp: new Date().toISOString(),
-                service: 'hub',
-                level: 'INFO',
-                priority: '6',
-                file: 'hub.log',
-                message: 'event=service_started',
-              },
-            ]
-          : [],
-        persistentOmittedFiles: [],
-        droppedUnsafeCount: 0,
-        omittedUnits: [],
-      },
-    };
-  }
-
   handle(req: DemoRequestContext): Response {
     const p = req.path;
 
@@ -1011,7 +323,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         catalog: {
           categories: CATEGORIES,
           packages: this.packages.map((pkg) => {
-            const next = this.applyIgnoreToPackage(pkg);
+            const next = this.updatesStore.applyIgnoreToPackage(pkg);
             if (next.managed && next.installedVersion) {
               return {
                 ...next,
@@ -1049,10 +361,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       pkg.retainedOnly = false;
       pkg.residualData = null;
       this.cacheClearedByPlugin.delete(pkg.id);
-      const rule = this.updateIgnores.get(`plugin:${pkg.id}`);
-      if (rule && rule.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) >= 0) {
-        this.updateIgnores.delete(`plugin:${pkg.id}`);
-      }
+      this.updatesStore.clearVersionIgnoreOnInstall(pkg.id, pkg.version);
       this.notificationStore.recordHubOperation(
         'install',
         `安装插件：${pkg.name}`,
@@ -1128,7 +437,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         this.finalizeClearedPackage(pkg);
       }
       this.notificationStore.evictByOwner(pkg.id);
-      this.updateIgnores.delete(`plugin:${pkg.id}`);
+      this.updatesStore.deleteIgnore(`plugin:${pkg.id}`);
       this.notificationStore.recordHubOperation(
         'uninstall',
         `卸载插件：${pkg.name}`,
@@ -1239,368 +548,21 @@ export class HubStoreMock implements DemoEndpointHandler {
         plugin: this.buildPluginInfo(pkg),
       });
     }
-    if (p === '/api/log-settings' && ['GET', 'POST'].includes(req.method)) {
-      if (req.method === 'POST') {
-        const settings = req.bodyJson<LogSettings>();
-        if (!['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].includes(settings.level)
-          || !Number.isInteger(settings.maxFileMiB) || settings.maxFileMiB < 1 || settings.maxFileMiB > 8) {
-          return errorResponse('日志设置无效', 400, { errorCode: 'INVALID_REQUEST' });
-        }
-        this.logSettings = settings;
-      }
-      return jsonResponse({ ok: true, settings: this.logSettings,
-        defaults: { level: 'INFO', maxFileMiB: 1 }, limits: { minFileMiB: 1, maxFileMiB: 8 } });
-    }
-    const prepareDiag = p === '/api/diagnostics/prepare-download' && req.method === 'POST';
-    if (prepareDiag || (req.method === 'GET' && (p === '/api/diagnostics' || p === '/api/diagnostics/download'))) {
-      const body = prepareDiag ? req.bodyJson<{ pluginId?: string; includeLogs?: boolean; windowMinutes?: number }>() : undefined;
-      const scoped = prepareDiag ? req.bodyJson<Partial<DiagnosticsQuery>>() : null;
-      const scope = scoped?.scope ?? req.searchParams.get('scope');
-      if (scope !== null) {
-        if (!['overview', 'all', 'plugins'].includes(scope)) return errorResponse('范围无效', 400, { errorCode: 'INVALID_REQUEST' });
-        const pluginIds = scope === 'plugins' ? (scoped?.pluginIds ?? (req.searchParams.get('pluginIds') || '').split(',').filter(Boolean)) : [];
-        if (!Array.isArray(pluginIds) || (scope === 'plugins' && !pluginIds.length) || pluginIds.some(id => typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{2,39}$/.test(id))) {
-          return errorResponse('插件范围无效', 400, { errorCode: 'INVALID_REQUEST' });
-        }
-        const active = this.packages.filter(pkg => pkg.managed && pkg.installedVersion);
-        if (pluginIds.some(id => !active.some(pkg => pkg.id === id))) return errorResponse('找不到受管插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
-        const selected = scope === 'plugins' ? active.filter(pkg => pluginIds.includes(pkg.id)) : active;
-        const preview = p === '/api/diagnostics';
-        const windowMinutes = Number(scoped?.windowMinutes ?? req.searchParams.get('windowMinutes') ?? 60);
-        if (!Number.isInteger(windowMinutes) || (windowMinutes !== 0 && (windowMinutes < 5 || windowMinutes > 1440))) return errorResponse('时间窗无效', 400);
-        const includeLogs = scope !== 'overview';
-        const full = this.buildDiagnosticsReport(false, windowMinutes, !preview)!;
-        const generatedAt = full.generatedAt;
-        const sources = includeLogs ? [
-          ...(scope === 'all' ? [{ id: 'hub', label: 'Hub' }] : []),
-          ...selected.map(pkg => ({ id: pkg.id, label: pkg.name })),
-        ] : [];
-        const logs = sources.flatMap(source => Array.from({ length: 32 }, (_, i) => ({
-          source: source.id, timestamp: new Date(Date.parse(generatedAt) - i * 1000).toISOString(),
-          level: i % 5 === 0 ? 'warning' : 'info', priority: i % 5 === 0 ? '4' : '6',
-          message: i % 5 === 0 ? 'event=retry_scheduled' : 'event=service_started', truncated: false,
-        })));
-        logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.source.localeCompare(a.source));
-        const filters = req.searchParams;
-        const filtered = preview ? logs.filter(log =>
-          (!filters.has('source') || filters.get('source') === log.source) &&
-          (!filters.has('level') || filters.get('level') === 'all' || filters.get('level') === log.level.toLowerCase()) &&
-          (!filters.has('keyword') || log.message.toLowerCase().includes(filters.get('keyword')!.toLowerCase())) &&
-          (!filters.has('from') || Date.parse(log.timestamp) >= Date.parse(filters.get('from')!)) &&
-          (!filters.has('to') || Date.parse(log.timestamp) <= Date.parse(filters.get('to')!))) : [...logs].reverse();
-        const cursor = Number(filters.get('cursor') || '0');
-        if (!Number.isInteger(cursor) || cursor < 0) return errorResponse('分页范围无效', 400);
-        const page = Math.floor(cursor / 200) + 1;
-        const nextCursor = cursor + 200 < filtered.length ? String(cursor + 200) : null;
-        const report = {
-          ...(scope === 'plugins' ? { hub: { version: this.hubVersion }, plugins: { packages: selected.map(pkg => ({
-            id: pkg.id, name: pkg.name, installedVersion: pkg.installedVersion, managed: true, service: `xmhub-${pkg.id}.service`,
-            status: 'installed', serviceStatus: { activeState: 'active', allowed: true },
-          })) }, schemaVersion: 2, generatedAt, reviewNotice: '本插件范围的合成诊断示例。' } : full),
-          schemaVersion: 3, scope: { kind: scope, pluginIds },
-          options: { includeLogs, windowMinutes, maxBytes: 256 * 1024, maxRawBytes: 64 * 1024 * 1024 },
-          truncated: false, truncationReasons: [], sectionStatus: { plugins: 'ok', logs: includeLogs ? 'ok' : 'skipped' },
-          logs: { enabled: includeLogs, entries: preview ? filtered.slice(cursor, cursor + 200) : filtered,
-            sources, droppedUnsafeCount: 0, omittedUnits: [], persistentOmittedFiles: [], truncatedRecordCount: 0, unknownTimestampCount: 0 },
-          ...(preview ? { pagination: { page, pageSize: 200, totalEntries: filtered.length, hasMore: nextCursor !== null, nextCursor } } : {}),
-        };
-        const filename = `xiaomi-nas-plugin-hub-demo-diagnostics-${scope}.zip`;
-        if (preview) return jsonResponse({ ok: true, filename, diagnostics: report, downloadBridge: {
-          androidNormalDownload: false, windowsMicroApp: false, browserHttp: true,
-        } });
-        const zip = diagnosticZip({
-          'diagnostics.json': JSON.stringify(report, null, 2) + '\n',
-          'diagnostics.txt': `Generated: ${generatedAt} | Scope: ${scope} | ${pluginIds.join(',')}\n` +
-            filtered.map(log => `${log.timestamp} [${log.level}] [${log.source}] ${log.message}`).join('\n') + '\n',
-        });
-        if (prepareDiag) return jsonResponse({ ok: true, fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`,
-          filename, size: zip.byteLength, mtime: Math.floor(Date.now() / 1000), mimeType: 'application/zip',
-          browserDownloadUrl: buildScopedDiagnosticsEndpoint({ ...DEFAULT_VIEW_FILTERS, scope: scope as DiagnosticsScope, pluginIds, windowMinutes }, true),
-        });
-        return new Response(zip, { status: 200, headers: { 'Content-Type': 'application/zip',
-          'Content-Disposition': `attachment; filename="${filename}"` } });
-      }
-      const pluginId = body ? body.pluginId : req.searchParams.get('pluginId') ?? undefined;
-      if (pluginId !== undefined && (typeof pluginId !== 'string' || !/^[a-z0-9][a-z0-9-]{2,39}$/.test(pluginId))) {
-        return errorResponse('插件 ID 无效', 400, { errorCode: 'INVALID_REQUEST' });
-      }
-      const includeLogs = body ? body.includeLogs === true : req.searchParams.get('includeLogs') === '1';
-      const rawWin = Number(body?.windowMinutes ?? req.searchParams.get('windowMinutes') ?? 60);
-      const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, Math.round(rawWin))) : 60;
-      const report = this.buildDiagnosticsReport(includeLogs, windowMinutes, p !== '/api/diagnostics', pluginId);
-      if (!report) return errorResponse('找不到已安装的受管插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
-      const filename = `xiaomi-nas-plugin-hub-demo-diagnostics${pluginId ? '-' + pluginId : ''}.json`;
-      if (p === '/api/diagnostics') {
-        return jsonResponse({ ok: true, filename, diagnostics: report, downloadBridge: {
-          androidNormalDownload: false, windowsMicroApp: false, browserHttp: true,
-        } });
-      }
-      const text = `${JSON.stringify(report, null, 2)}\n`;
-      if (prepareDiag) {
-        return jsonResponse({
-          ok: true, fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`, filename,
-          size: new TextEncoder().encode(text).length, mtime: Math.floor(Date.now() / 1000),
-          mimeType: 'application/json', browserDownloadUrl: buildDiagnosticsDownloadEndpoint(includeLogs, windowMinutes, pluginId),
-        });
-      }
-      return new Response(text, { status: 200, headers: {
-        'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="${filename}"`,
-      } });
-    }
-    if (p === '/api/updates' && req.method === 'GET') {
-      return jsonResponse(this.buildUpdatesSnapshot());
-    }
-    if (p === '/api/updates/check' && req.method === 'POST') {
-      const body = req.bodyJson<{ scope?: string; target?: string; clearPermanentIgnore?: boolean }>();
-      this.lastUpdateCheckAt = Math.floor(Date.now() / 1000);
-      if (body.target) {
-        const key = String(body.target).trim();
-        let rule = this.updateIgnores.get(key) ?? null;
-        if (rule?.mode === 'all') {
-          if (!body.clearPermanentIgnore) {
-            return jsonResponse(
-              {
-                ok: false,
-                errorCode: 'PERMANENT_IGNORE_ACTIVE',
-                error: '当前已配置为永久忽略更新，需确认取消后再检查。',
-              },
-              409,
-            );
-          }
-          this.updateIgnores.delete(key);
-          rule = null;
-        }
-        if (key === 'hub') {
-          const hasUpd = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
-          let outcome;
-          if (hasUpd && rule?.mode === 'version' && rule.version && this.compareSemver(this.hubLatestVersion, rule.version) <= 0) {
-            outcome = {
-              kind: 'ignored_version',
-              targetKey: 'hub',
-              targetName: 'Hub 本体',
-              latestVersion: this.hubLatestVersion,
-              ignoredVersion: rule.version,
-              message: `最新版本为 ${this.hubLatestVersion}，已配置为忽略该版本`,
-            };
-          } else if (hasUpd) {
-            outcome = {
-              kind: 'update_available',
-              targetKey: 'hub',
-              targetName: 'Hub 本体',
-              latestVersion: this.hubLatestVersion,
-              ignoredVersion: null,
-              message: `Hub 发现新版本 ${this.hubLatestVersion}`,
-            };
-          } else {
-            outcome = {
-              kind: 'up_to_date',
-              targetKey: 'hub',
-              targetName: 'Hub 本体',
-              latestVersion: this.hubVersion,
-              ignoredVersion: null,
-              message: 'Hub 已是最新版本',
-            };
-          }
-          return jsonResponse({ ...this.buildUpdatesSnapshot(), checkOutcome: outcome });
-        }
-        const pid = key.replace(/^plugin:/, '');
-        const pkg = this.packages.find((x) => x.id === pid);
-        if (!pkg || !pkg.managed || !pkg.installedVersion) {
-          return errorResponse('未找到已安装的受管插件。', 404);
-        }
-        const hasUpd = this.compareSemver(pkg.version, pkg.installedVersion) > 0;
-        let outcome;
-        if (hasUpd && rule?.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) <= 0) {
-          outcome = {
-            kind: 'ignored_version',
-            targetKey: key,
-            targetName: pkg.name,
-            latestVersion: pkg.version,
-            ignoredVersion: rule.version,
-            message: `最新版本为 ${pkg.version}，已配置为忽略该版本`,
-          };
-        } else if (hasUpd) {
-          outcome = {
-            kind: 'update_available',
-            targetKey: key,
-            targetName: pkg.name,
-            latestVersion: pkg.version,
-            ignoredVersion: null,
-            message: `${pkg.name} 发现新版本 ${pkg.version}`,
-          };
-        } else {
-          outcome = {
-            kind: 'up_to_date',
-            targetKey: key,
-            targetName: pkg.name,
-            latestVersion: pkg.version,
-            ignoredVersion: null,
-            message: `${pkg.name} 已是最新版本`,
-          };
-        }
-        return jsonResponse({ ...this.buildUpdatesSnapshot(), checkOutcome: outcome });
-      }
-      return jsonResponse(this.buildUpdatesSnapshot());
-    }
-    if (p === '/api/updates/ignore' && req.method === 'POST') {
-      const body = req.bodyJson<{ target?: string; mode?: string; version?: string }>();
-      const key = String(body.target || '').trim();
-      const mode = String(body.mode || '');
-      if (!key || !['none', 'version', 'all'].includes(mode)) {
-        return errorResponse('忽略参数无效', 400);
-      }
-      if (mode === 'none') {
-        this.updateIgnores.delete(key);
-      } else if (mode === 'all') {
-        this.updateIgnores.set(key, { mode: 'all', ignoredAt: Math.floor(Date.now() / 1000) });
-      } else {
-        this.updateIgnores.set(key, {
-          mode: 'version',
-          version: String(body.version || '').trim(),
-          ignoredAt: Math.floor(Date.now() / 1000),
-        });
-      }
-      return jsonResponse(this.buildUpdatesSnapshot());
-    }
-    if (p === '/api/updates/batch/start' && req.method === 'POST') {
-      const body = req.bodyJson<{ targets?: string[] }>();
-      const rawTargets = Array.isArray(body.targets) ? body.targets : [];
-      if (rawTargets.length === 0) {
-        return errorResponse('请至少选择一项要更新的组件。', 400);
-      }
-      if (this.batchUpdate && (this.batchUpdate.status === 'running' || this.batchUpdate.status === 'waiting_hub_restart')) {
-        return errorResponse('已有批量更新任务正在进行中。', 409);
-      }
-      const unique = Array.from(new Set(rawTargets.map((t) => String(t).trim())));
-      const includesHub = unique.includes('hub');
-      const items: NonNullable<typeof this.batchUpdate>['items'] = [];
-      if (includesHub) {
-        items.push({
-          targetKey: 'hub',
-          targetType: 'hub',
-          targetId: 'hub',
-          name: 'Hub 本体',
-          sourceId: 'official',
-          sourceName: '内置第一方源',
-          fromVersion: this.hubVersion,
-          toVersion: this.hubLatestVersion,
-          status: 'running',
-          stage: '正在启动 Hub 更新服务',
-          detail: '',
-          percent: null,
-          progressMode: 'indeterminate',
-        });
-      }
-      for (const key of unique) {
-        if (key === 'hub') continue;
-        const pid = key.replace(/^plugin:/, '');
-        const pkg = this.packages.find((x) => x.id === pid);
-        if (!pkg || !pkg.installedVersion) continue;
-        items.push({
-          targetKey: key,
-          targetType: 'plugin',
-          targetId: pkg.id,
-          name: pkg.name,
-          sourceId: pkg.sourceId || 'official',
-          sourceName: pkg.sourceName || '内置第一方源',
-          fromVersion: pkg.installedVersion,
-          toVersion: pkg.version,
-          status: includesHub ? 'queued' : items.length === 0 ? 'running' : 'queued',
-          stage: includesHub ? '排队中' : items.length === 0 ? '正在下载' : '排队中',
-          detail: '',
-          percent: includesHub ? null : items.length === 0 ? 45 : null,
-          progressMode: includesHub ? 'indeterminate' : items.length === 0 ? 'determinate' : 'indeterminate',
-        });
-      }
-      const nowSec = Math.floor(Date.now() / 1000);
-      this.batchUpdate = {
-        batchId: `demo-batch-${Date.now()}`,
-        status: includesHub ? 'waiting_hub_restart' : 'running',
-        createdAt: nowSec,
-        updatedAt: nowSec,
-        finishedAt: null,
-        cancelRequested: false,
-        currentTarget: items[0]?.targetKey ?? null,
-        hubFromVersion: includesHub ? this.hubVersion : null,
-        hubTargetVersion: includesHub ? this.hubLatestVersion : null,
-        items,
-      };
-      this.pushBatchAggregateNotification();
-      const createdBatchId = this.batchUpdate.batchId;
-      const timer = setTimeout(() => {
-        if (!this.batchUpdate || this.batchUpdate.batchId !== createdBatchId) return;
-        if (this.batchUpdate.cancelRequested) return;
-        for (const it of this.batchUpdate.items) {
-          if (it.status === 'cancelled') continue;
-          it.status = 'succeeded';
-          it.stage = '已完成';
-          it.percent = 100;
-          it.progressMode = 'determinate';
-          if (it.targetType === 'hub') {
-            this.hubVersion = it.toVersion;
-          } else {
-            const targetPkg = this.packages.find((x) => x.id === it.targetId);
-            if (targetPkg) {
-              targetPkg.installedVersion = targetPkg.version;
-              targetPkg.status = 'installed';
-              targetPkg.statusLabel = '已安装';
-            }
-          }
-        }
-        this.batchUpdate.status = 'completed';
-        this.batchUpdate.currentTarget = null;
-        this.batchUpdate.finishedAt = Math.floor(Date.now() / 1000);
-        this.batchTimer = null;
-        this.pushBatchAggregateNotification();
-      }, 1000);
-      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-      this.batchTimer = timer;
-      return jsonResponse(this.buildUpdatesSnapshot(), 202);
-    }
-    if (p === '/api/updates/batch/cancel' && req.method === 'POST') {
-      if (this.batchTimer !== null) {
-        clearTimeout(this.batchTimer);
-        this.batchTimer = null;
-      }
-      if (this.batchUpdate && (this.batchUpdate.status === 'running' || this.batchUpdate.status === 'waiting_hub_restart')) {
-        this.batchUpdate.cancelRequested = true;
-        for (const it of this.batchUpdate.items) {
-          if (it.status === 'queued' || it.status === 'running') {
-            it.status = 'cancelled';
-            it.stage = '已取消';
-            it.percent = null;
-            it.progressMode = 'indeterminate';
-          }
-        }
-        this.batchUpdate.status = 'cancelled';
-        this.batchUpdate.currentTarget = null;
-        this.batchUpdate.finishedAt = Math.floor(Date.now() / 1000);
-        this.pushBatchAggregateNotification();
-      }
-      return jsonResponse(this.buildUpdatesSnapshot());
-    }
-    if (p === '/api/hub-update' && req.method === 'GET') {
-      return jsonResponse({ ok: true, currentVersion: this.hubVersion, status: 'idle' });
-    }
-    if (p === '/api/hub-update/auto' && req.method === 'POST') {
-      const body = req.bodyJson<{
-        autoUpdateHub?: boolean;
-        autoUpdatePlugins?: boolean;
-        includeThirdPartySources?: boolean;
-      }>();
-      if (typeof body.autoUpdateHub === 'boolean') {
-        this.autoUpdateConfig.autoUpdateHub = body.autoUpdateHub;
-      }
-      if (typeof body.autoUpdatePlugins === 'boolean') {
-        this.autoUpdateConfig.autoUpdatePlugins = body.autoUpdatePlugins;
-      }
-      if (typeof body.includeThirdPartySources === 'boolean') {
-        this.autoUpdateConfig.includeThirdPartySources = body.includeThirdPartySources;
-      }
-      return jsonResponse(this.autoUpdatePayload());
-    }
+    const diagnosticsResponse = this.diagnosticsStore.handle(req, {
+      packages: this.packages,
+      officialApps: this.officialApps,
+      hubVersion: this.updatesStore.getHubVersion(),
+      webApps: this.webAppsStore.getWebApps(),
+      liveDeveloperMode: () => this.developerModeStore.liveStatus(),
+      autoUpdateConfig: this.updatesStore.getAutoUpdateConfig(),
+      autoUpdateHistory: this.updatesStore.getAutoUpdateHistory(),
+      sources: this.sources,
+    });
+    if (diagnosticsResponse) return diagnosticsResponse;
+
+    const updatesResponse = this.updatesStore.handle(req, () => this.packages);
+    if (updatesResponse) return updatesResponse;
+
     if (p === '/api/sources' && req.method === 'GET') {
       return jsonResponse({ ok: true, sources: this.sources });
     }
@@ -1646,84 +608,9 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/sources/refresh' && req.method === 'POST') {
       return jsonResponse({ ok: true, sources: this.sources });
     }
-    if (p === '/api/developer-mode' && req.method === 'GET') {
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (
-      (p === '/api/developer-mode/request/init' || p === '/api/developer-mode/revoke/init') &&
-      req.method === 'POST'
-    ) {
-      const kind = p.includes('/request/') ? ('request' as const) : ('revoke' as const);
-      const conflict = this.developerModeConflictResponse(kind);
-      if (conflict) return conflict;
-      const triplet = buildHostPrivilegeChallengeTriplet({
-        challengeId: `dev-${Date.now()}`,
-        kind,
-        nonce: `dev-nonce-${Date.now()}`,
-        issuedAtMs: Date.now(),
-        expiresAtMs: Date.now() + 300_000,
-        ttlSec: 300,
-        minDelaySec: kind === 'request' ? 3 : 1,
-      });
-      return jsonResponse({
-        ok: true,
-        challenge: {
-          ...triplet,
-          kind,
-          expiresAtMs: Date.now() + 300_000,
-          ttlSec: 300,
-          minDelaySec: kind === 'request' ? 3 : 1,
-        },
-      });
-    }
-    if (p === '/api/developer-mode/request/confirm' && req.method === 'POST') {
-      return jsonResponse({ ok: true, confirmed: true });
-    }
-    if (p === '/api/developer-mode/request' && req.method === 'POST') {
-      const conflict = this.developerModeConflictResponse('request');
-      if (conflict) return conflict;
-      const nowMs = Date.now();
-      const pendingCode = 'XMHUBDEV9';
-      this.setDeveloperMode({
-        state: 'PENDING',
-        enabled: false,
-        pendingCode,
-        pendingExpiresAtMs: nowMs + 600_000,
-        pendingRemainingSec: 600,
-        enabledAtMs: null,
-        expiresAtMs: null,
-        enabledVia: null,
-        updatedAtMs: nowMs,
-        sshApproveCommand: `${DEVELOPER_MODE_CLI_BASE} approve --code ${pendingCode}`,
-        sshRequestCommand: `${DEVELOPER_MODE_CLI_BASE} request`,
-        sshRevokeCommand: `${DEVELOPER_MODE_CLI_BASE} revoke`,
-      });
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (p === '/api/developer-mode/revoke' && req.method === 'POST') {
-      const conflict = this.developerModeConflictResponse('revoke');
-      if (conflict) return conflict;
-      this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (p === '/api/developer-mode/pending/cancel' && req.method === 'POST') {
-      const current = this.liveDeveloperMode();
-      if (current.state === 'ENABLED') {
-        return errorResponse('开发者模式已开启，请使用关闭确认弹窗', 409, {
-          errorCode: 'DEVELOPER_MODE_ENABLED_REQUIRES_REVOKE',
-        });
-      }
-      if (current.state === 'PENDING') {
-        this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
-      }
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
-    if (
-      (p === '/api/developer-mode/request/cancel' || p === '/api/developer-mode/revoke/cancel') &&
-      req.method === 'POST'
-    ) {
-      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
-    }
+    const developerModeResponse = this.developerModeStore.handle(req);
+    if (developerModeResponse) return developerModeResponse;
+
     if (p === '/api/install/preview' && req.method === 'POST') {
       const token = `prev-${Date.now()}`;
       this.manualUploadPreview = {
@@ -1801,196 +688,9 @@ export class HubStoreMock implements DemoEndpointHandler {
       this.manualUploadPreview = null;
       return jsonResponse({ ok: true });
     }
-    if (p === '/api/web-apps' && req.method === 'GET') {
-      return jsonResponse({
-        ok: true,
-        apps: this.webApps,
-        reservedPorts: this.webAppReservedPorts,
-      });
-    }
-    if (p === '/api/web-apps/docker-candidates' && req.method === 'GET') {
-      return jsonResponse({
-        ok: true,
-        available: true,
-        reason: null,
-        candidates: buildDockerWebCandidates(this.webApps),
-        presets: DEMO_WEB_APP_PRESETS,
-        reservedPorts: this.webAppReservedPorts,
-      });
-    }
-    if (p === '/api/web-apps/probe' && req.method === 'POST') {
-      const body = req.bodyJson<{ scheme?: WebAppScheme; port?: number; entryPath?: string }>();
-      const port = Number(body.port || 0);
-      if (this.webAppReservedPorts.includes(port)) {
-        return errorResponse(`端口 ${port} 已被系统或托管插件保留占用`, 409);
-      }
-      const entryPath = String(body.entryPath || '/');
-      const recommendedMode: WebAppOpenMode =
-        port === 8581 ? 'proxy_rewrite_base' : port === 8123 ? 'redirect' : 'proxy_direct';
-      return jsonResponse({
-        ok: true,
-        probe: {
-          reachable: true,
-          statusCode: 200,
-          finalPath: entryPath,
-          latencyMs: 9,
-          contentType: 'text/html',
-          truncated: false,
-          redirectBlocked: false,
-          title: port === 8581 ? 'Homebridge UI' : '演示 Web 应用',
-          baseHref: port === 8581 ? '/' : null,
-          heuristicSignals: port === 8581 ? ['base_href:/'] : [],
-          recommendedMode,
-          reason:
-            recommendedMode === 'proxy_rewrite_base'
-              ? '检测到 <base href="/">，建议启用「重写 HTML <base>」。'
-              : '回环服务响应正常且未发现根路径强依赖，建议标准反代。',
-          favicon: {
-            mimeType: 'image/png',
-            dataBase64: DEMO_SAMPLE_FAVICON_PNG_B64,
-          },
-        },
-      });
-    }
-    if (p === '/api/web-apps/create' && req.method === 'POST') {
-      const body = req.bodyJson<{
-        name?: string;
-        summary?: string;
-        target?: { scheme?: WebAppScheme; port?: number; entryPath?: string; tlsInsecure?: boolean };
-        openMode?: WebAppOpenMode;
-        sendForwardedPrefix?: boolean;
-        autoRedirectOnLan?: boolean;
-        pinned?: boolean;
-        container?: WebAppContainerRef | null;
-        iconPngBase64?: string;
-      }>();
-      const port = Number(body.target?.port || 0);
-      const scheme: WebAppScheme = body.target?.scheme === 'https' ? 'https' : 'http';
-      const entryPath = String(body.target?.entryPath || '/');
-      if (this.webAppReservedPorts.includes(port)) {
-        return errorResponse(`端口 ${port} 已被保留占用`, 409);
-      }
-      if (
-        this.webApps.some(
-          (a) => a.target.scheme === scheme && a.target.port === port && a.target.entryPath === entryPath,
-        )
-      ) {
-        return errorResponse(`已存在指向 ${scheme}://127.0.0.1:${port}${entryPath} 的卡片`, 409);
-      }
-      const id = this.nextWebAppId++;
-      const key = `xmhubweb${id}`;
-      if (typeof body.iconPngBase64 === 'string' && body.iconPngBase64.trim()) {
-        this.webAppIcons.set(key, body.iconPngBase64.trim());
-      } else {
-        this.webAppIcons.delete(key);
-      }
-      const openMode: WebAppOpenMode =
-        body.openMode === 'proxy_rewrite_base' || body.openMode === 'redirect'
-          ? body.openMode
-          : 'proxy_direct';
-      const pinned = body.pinned !== false;
-      const nowSec = Math.floor(Date.now() / 1000);
-      const card: WebAppCardItem = {
-        id,
-        key,
-        name: String(body.name || 'Web 应用').trim(),
-        summary: String(body.summary || '').trim(),
-        target: {
-          host: '127.0.0.1',
-          scheme,
-          port,
-          entryPath,
-          tlsInsecure: scheme === 'https' ? Boolean(body.target?.tlsInsecure) : false,
-        },
-        openMode,
-        sendForwardedPrefix: Boolean(body.sendForwardedPrefix),
-        autoRedirectOnLan: body.autoRedirectOnLan !== false,
-        container: body.container ?? null,
-        iconVersion: 1,
-        pinned,
-        iconUrl: `catalog/webapp-icons/${key}.png?v=1`,
-        nativeProjectionUrl: pinned ? `/plugin/10001/${key}/index.html#/` : null,
-        lanProxyPreviewUrl: openMode !== 'redirect' ? `web-apps/${key}/app${entryPath}` : null,
-        createdAt: nowSec,
-        updatedAt: nowSec,
-      };
-      this.webApps = [...this.webApps, card];
-      return jsonResponse({ ok: true, app: card, apps: this.webApps });
-    }
-    if (p === '/api/web-apps/update' && req.method === 'POST') {
-      const body = req.bodyJson<{
-        key?: string;
-        name?: string;
-        summary?: string;
-        target?: { scheme?: WebAppScheme; port?: number; entryPath?: string; tlsInsecure?: boolean };
-        openMode?: WebAppOpenMode;
-        sendForwardedPrefix?: boolean;
-        autoRedirectOnLan?: boolean;
-        pinned?: boolean;
-        iconPngBase64?: string;
-        resetIcon?: boolean;
-      }>();
-      const idx = this.webApps.findIndex((a) => a.key === body.key);
-      if (idx < 0) return errorResponse('未找到目标 Web 应用卡片', 404);
-      const prev = this.webApps[idx];
-      const scheme: WebAppScheme = body.target?.scheme ?? prev.target.scheme;
-      const port = Number(body.target?.port ?? prev.target.port);
-      const entryPath = String(body.target?.entryPath ?? prev.target.entryPath);
-      const openMode: WebAppOpenMode = body.openMode ?? prev.openMode;
-      const pinned = body.pinned !== undefined ? Boolean(body.pinned) : prev.pinned;
-      const iconVer = prev.iconVersion + (body.iconPngBase64 || body.resetIcon ? 1 : 0);
-      if (typeof body.iconPngBase64 === 'string' && body.iconPngBase64.trim()) {
-        this.webAppIcons.set(prev.key, body.iconPngBase64.trim());
-      } else if (body.resetIcon) {
-        this.webAppIcons.delete(prev.key);
-      }
-      const next: WebAppCardItem = {
-        ...prev,
-        name: body.name !== undefined ? String(body.name).trim() : prev.name,
-        summary: body.summary !== undefined ? String(body.summary).trim() : prev.summary,
-        target: {
-          host: '127.0.0.1',
-          scheme,
-          port,
-          entryPath,
-          tlsInsecure: scheme === 'https' ? Boolean(body.target?.tlsInsecure ?? prev.target.tlsInsecure) : false,
-        },
-        openMode,
-        sendForwardedPrefix:
-          body.sendForwardedPrefix !== undefined ? Boolean(body.sendForwardedPrefix) : prev.sendForwardedPrefix,
-        autoRedirectOnLan:
-          body.autoRedirectOnLan !== undefined ? Boolean(body.autoRedirectOnLan) : prev.autoRedirectOnLan,
-        pinned,
-        iconVersion: iconVer,
-        iconUrl: `catalog/webapp-icons/${prev.key}.png?v=${iconVer}`,
-        nativeProjectionUrl: pinned ? `/plugin/10001/${prev.key}/index.html#/` : null,
-        lanProxyPreviewUrl: openMode !== 'redirect' ? `web-apps/${prev.key}/app${entryPath}` : null,
-        updatedAt: Math.floor(Date.now() / 1000),
-      };
-      this.webApps = this.webApps.map((a, i) => (i === idx ? next : a));
-      return jsonResponse({ ok: true, app: next, apps: this.webApps });
-    }
-    if (p === '/api/web-apps/pin' && req.method === 'POST') {
-      const body = req.bodyJson<{ key?: string; pinned?: boolean }>();
-      const target = this.webApps.find((a) => a.key === body.key);
-      if (!target) return errorResponse('未找到目标 Web 应用卡片', 404);
-      const pinned = Boolean(body.pinned);
-      const updated: WebAppCardItem = {
-        ...target,
-        pinned,
-        nativeProjectionUrl: pinned ? `/plugin/10001/${target.key}/index.html#/` : null,
-      };
-      this.webApps = this.webApps.map((a) => (a.key === target.key ? updated : a));
-      return jsonResponse({ ok: true, app: updated, apps: this.webApps });
-    }
-    if (p === '/api/web-apps/delete' && req.method === 'POST') {
-      const body = req.bodyJson<{ key?: string }>();
-      const exists = this.webApps.some((a) => a.key === body.key);
-      if (!exists) return errorResponse('未找到目标 Web 应用卡片', 404);
-      this.webAppIcons.delete(body.key!);
-      this.webApps = this.webApps.filter((a) => a.key !== body.key);
-      return jsonResponse({ ok: true, deletedKey: body.key, apps: this.webApps });
-    }
+    const webAppsResponse = this.webAppsStore.handle(req);
+    if (webAppsResponse) return webAppsResponse;
+
     return errorResponse(`Unsupported hub endpoint: ${req.method} ${p}`, 404);
   }
 }
