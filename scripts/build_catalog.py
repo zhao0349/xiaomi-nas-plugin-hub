@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import keyword
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -26,6 +28,7 @@ from hub.manifest import (
     MANIFEST_FORMAT_COMPAT,
     MANIFEST_FORMAT_DECLARATIVE,
     MANIFEST_FORMATS,
+    PLUGIN_ID_RE,
     catalog_document,
     load_verified_catalog,
     validate_legacy_v16_manifest_keys,
@@ -40,7 +43,6 @@ from hub.signing import (
     sign_detached,
     validate_rel_posix_path,
 )
-from scripts.check_refactor_gate import PLUGIN_FAMILY_MEMBERS
 from scripts.prepare_catalog_branch import package_entry
 from scripts.verify_release import verify_catalog_integrity, verify_release_catalog
 
@@ -136,14 +138,118 @@ def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -
     }, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _stage_mibee_sources(profile: dict[str, Any], stage: Path) -> None:
-    if sha256_digest(REPO_ROOT / profile["patch"]) != profile["patchSha256"]:
+# Registered plugin family members allowed to vendor shared/plugin_families/<family>/.
+# Kept in sync with scripts/check_refactor_gate.py.
+PLUGIN_FAMILY_MEMBERS: dict[str, frozenset[str]] = {
+    "cloudsync": frozenset({"115sync", "aliyundrivesync"}),
+    "downloader": frozenset({"qbittorrent", "motrix"}),
+    "xiaomi_account": frozenset({"micloudbackup", "songloft"}),
+}
+
+_RUNTIME_TEST_FILE_RE = re.compile(
+    r"(?:^test_.*\.py$|_test\.py$|\.(?:test|spec)\.[^.]+$)",
+    re.IGNORECASE,
+)
+
+
+def plugin_backend_package_name(plugin_id: str) -> str:
+    """Return the unique, valid Python package name for a plugin backend (`xmhub_<id>`)."""
+    if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+        raise RuntimeError(f"Invalid plugin ID for backend package mapping: {plugin_id!r}")
+    package_name = "xmhub_" + plugin_id.replace("-", "_")
+    if not package_name.isidentifier() or keyword.iskeyword(package_name):
+        raise RuntimeError(f"Derived backend package name is not a valid Python identifier: {package_name!r}")
+    return package_name
+
+
+def validate_vendor_module_path(
+    plugin_id: str,
+    mod_rel: str,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[Path, Path]:
+    """Validate a spec.json vendorModules entry and return `(rel_path, resolved_source_path)`."""
+    rel_p = validate_rel_posix_path(mod_rel)
+    if not mod_rel.endswith(".py"):
+        raise RuntimeError(f"Invalid vendorModules entry {mod_rel!r}: must be a .py file")
+
+    parts = rel_p.parts
+    if parts[0] == "hub":
+        allowed_root = (repo_root / "hub").resolve()
+    elif len(parts) >= 3 and parts[:2] == ("shared", "plugin_runtime"):
+        allowed_root = (repo_root / "shared" / "plugin_runtime").resolve()
+    elif len(parts) >= 4 and parts[:2] == ("shared", "plugin_families"):
+        family = parts[2]
+        members = PLUGIN_FAMILY_MEMBERS.get(family)
+        if members is None:
+            raise RuntimeError(
+                f"Invalid vendorModules entry {mod_rel!r}: unknown plugin family {family!r}"
+            )
+        if plugin_id not in members:
+            raise RuntimeError(
+                f"Forbidden vendorModules entry {mod_rel!r}: plugin {plugin_id!r} is not a member of family {family!r}"
+            )
+        allowed_root = (repo_root / "shared" / "plugin_families" / family).resolve()
+    else:
+        raise RuntimeError(
+            f"Invalid vendorModules entry {mod_rel!r}: must be under hub/, shared/plugin_runtime/, "
+            "or a registered shared/plugin_families/<family>/ directory"
+        )
+
+    raw_mod = repo_root / rel_p
+    if raw_mod.is_symlink() or not raw_mod.is_file():
+        raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")
+    if not raw_mod.resolve().is_relative_to(allowed_root):
+        raise RuntimeError(f"Vendor module {mod_rel!r} escapes {allowed_root.as_posix()} directory")
+    return rel_p, raw_mod
+
+
+def _validate_runtime_mapping(plugin_id: str, src_path: Path, dst_rel: str) -> None:
+    expected_pkg = plugin_backend_package_name(plugin_id)
+    dst_p = validate_rel_posix_path(dst_rel)
+
+    def _check_segments(parts: tuple[str, ...], label: str) -> None:
+        if any(seg.lower() == "tests" for seg in parts) or _RUNTIME_TEST_FILE_RE.search(parts[-1]):
+            raise RuntimeError(
+                f"Test file or directory is forbidden inside spec.runtime for {plugin_id!r}: {label}"
+            )
+
+    _check_segments(dst_p.parts, dst_rel)
+    if dst_p.parts[0].startswith("xmhub_"):
+        top_pkg = dst_p.parts[0].removesuffix(".py")
+        if top_pkg != expected_pkg:
+            raise RuntimeError(
+                f"Mismatched backend package {dst_p.parts[0]!r} in spec.runtime for {plugin_id!r}; "
+                f"expected {expected_pkg!r}"
+            )
+
+    if src_path.is_file():
+        _check_segments((src_path.name,), src_path.name)
+        if src_path.name.startswith("xmhub_") and src_path.name.removesuffix(".py") != expected_pkg:
+            raise RuntimeError(
+                f"Mismatched backend package {src_path.name!r} in spec.runtime for {plugin_id!r}; "
+                f"expected {expected_pkg!r}"
+            )
+    elif src_path.is_dir():
+        for child in sorted(src_path.rglob("*")):
+            rel_child = child.relative_to(src_path)
+            _check_segments(rel_child.parts, f"{dst_rel}/{rel_child.as_posix()}")
+            first = rel_child.parts[0]
+            if first.startswith("xmhub_") and first.removesuffix(".py") != expected_pkg:
+                raise RuntimeError(
+                    f"Mismatched backend package {first!r} in spec.runtime for {plugin_id!r}; "
+                    f"expected {expected_pkg!r}"
+                )
+
+
+def _stage_mibee_sources(profile: dict[str, Any], stage: Path, *, repo_root: Path = REPO_ROOT) -> None:
+    if sha256_digest(repo_root / profile["patch"]) != profile["patchSha256"]:
         raise RuntimeError("MiBee NVR source patch SHA-256 mismatch")
     licenses = stage / "runtime/licenses"
     source_root = licenses / "source"
     for relative in (profile["patch"], "adapters/nvr/patches/README.md",
                      "adapters/nvr/spec.json", "scripts/build_nvr_engine.py"):
-        _copy_entry(REPO_ROOT / relative, source_root / relative)
+        _copy_entry(repo_root / relative, source_root / relative)
     archive = stage / "ui/assets/mibee-source-and-licenses.zip"
     pack_deterministic_zip(licenses, archive)
     _copy_entry(archive, stage / "runtime/ui/assets" / archive.name)
@@ -161,10 +267,13 @@ def build_plugin_bundle(
     allow_missing_songloft: bool = False,
     songloft_assets: Path | None = None,
     manifest_format: str = MANIFEST_FORMAT_COMPAT,
+    *,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     if manifest_format not in MANIFEST_FORMATS:
         raise RuntimeError(f"Unsupported manifest_format: {manifest_format!r}")
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+    plugin_backend_package_name(spec["id"])
     if release_tag is None:
         release_tag = f"plugin-{spec['id']}-v{spec['version']}"
     icon = adapter_dir / spec["iconSource"]
@@ -172,61 +281,32 @@ def build_plugin_bundle(
     with tempfile.TemporaryDirectory(prefix=f"hub-bundle-{spec['id']}-") as tmp:
         stage = Path(tmp)
         for src_rel, dst_rel in spec["runtime"].items():
-            _copy_entry(adapter_dir / src_rel, stage / "runtime" / dst_rel)
+            src_path = adapter_dir / src_rel
+            _validate_runtime_mapping(spec["id"], src_path, dst_rel)
+            _copy_entry(src_path, stage / "runtime" / dst_rel)
         _copy_entry(adapter_dir / spec["ui"], stage / "ui")
         if spec.get("entry") == {"type": "unix-http"}:
-            _copy_entry(REPO_ROOT / "plugin_sdk/runtime.py", stage / "runtime/sdk_http.py")
+            _copy_entry(repo_root / "plugin_sdk/runtime.py", stage / "runtime/sdk_http.py")
         if spec["id"] == "songloft" and not allow_missing_songloft:
             from scripts.stage_songloft import stage_songloft
             stage_songloft(stage / "runtime", songloft_assets)
         for filename in ("LICENSE", "COPYING.md"):
-            _copy_entry(REPO_ROOT / filename, stage / "runtime" / "licenses" / "project" / filename)
+            _copy_entry(repo_root / filename, stage / "runtime" / "licenses" / "project" / filename)
         if "rcloneBinary" in spec and (rclone_bin is not None or not allow_missing_rclone):
             _stage_rclone(spec["rcloneBinary"], stage / "runtime", rclone_bin)
         if "frpcBinary" in spec and not allow_missing_rclone:
             _stage_frpc(spec["frpcBinary"], stage / "runtime")
         if "mibeeNvrBinary" in spec:
-            _stage_mibee_sources(spec["mibeeNvrBinary"]["sourceBuild"], stage)
+            _stage_mibee_sources(spec["mibeeNvrBinary"]["sourceBuild"], stage, repo_root=repo_root)
             if mibee_nvr_bin is not None or not allow_missing_mibee_nvr:
                 _stage_mibee_nvr(spec["mibeeNvrBinary"], stage / "runtime", mibee_nvr_bin)
         vendor_modules = spec.get("vendorModules")
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
                 raise RuntimeError(f"spec.json vendorModules for {spec['id']!r} must be a list of relative POSIX paths")
-            hub_pkg_root = (REPO_ROOT / "hub").resolve()
-            families_root = (REPO_ROOT / "shared" / "plugin_families").resolve()
             vendor_root = stage / "runtime" / "_vendor"
             for mod_rel in vendor_modules:
-                rel_p = validate_rel_posix_path(mod_rel)
-                if not mod_rel.endswith(".py"):
-                    raise RuntimeError(
-                        f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/ or shared/plugin_families/<family>/"
-                    )
-                if rel_p.parts[0] == "hub":
-                    allowed_root = hub_pkg_root
-                    root_label = "hub/"
-                elif (
-                    len(rel_p.parts) >= 4
-                    and rel_p.parts[0] == "shared"
-                    and rel_p.parts[1] == "plugin_families"
-                    and rel_p.parts[2] in PLUGIN_FAMILY_MEMBERS
-                ):
-                    family = rel_p.parts[2]
-                    if spec["id"] not in PLUGIN_FAMILY_MEMBERS[family]:
-                        raise RuntimeError(
-                            f"Adapter {spec['id']!r} is not a registered member of plugin family {family!r} for {mod_rel!r}"
-                        )
-                    allowed_root = (families_root / family).resolve()
-                    root_label = f"shared/plugin_families/{family}/"
-                else:
-                    raise RuntimeError(
-                        f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/ or registered shared/plugin_families/<family>/"
-                    )
-                raw_mod = REPO_ROOT / rel_p
-                if raw_mod.is_symlink() or not raw_mod.is_file():
-                    raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")
-                if not raw_mod.resolve().is_relative_to(allowed_root):
-                    raise RuntimeError(f"Vendor module {mod_rel!r} escapes {root_label} directory")
+                rel_p, raw_mod = validate_vendor_module_path(spec["id"], mod_rel, repo_root=repo_root)
                 dst_mod = vendor_root / rel_p
                 _copy_entry(raw_mod, dst_mod)
                 cur_pkg = vendor_root
@@ -388,6 +468,8 @@ def build_catalog(
     allow_missing_songloft: bool = False,
     songloft_assets: Path | None = None,
     manifest_format: str = MANIFEST_FORMAT_COMPAT,
+    *,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     if manifest_format not in MANIFEST_FORMATS:
         raise RuntimeError(f"Unsupported manifest_format: {manifest_format!r}")
@@ -398,11 +480,13 @@ def build_catalog(
     # Restore an interrupted swap even if the new build's inputs are invalid.
     _recover_interrupted_catalog_swap(output_dir, backup_dir)
     signing_key_resolved = signing_key.resolve()
+    resolved_repo_root = repo_root.resolve()
     for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
         if candidate_key.is_relative_to(output_dir):
             raise RuntimeError(f"Signing private key must reside outside output_dir: {output_dir}")
-        if candidate_key.is_relative_to(REPO_ROOT):
-            raise RuntimeError(f"Signing private key must reside outside the repository: {REPO_ROOT}")
+        for protected_root in {REPO_ROOT, resolved_repo_root}:
+            if candidate_key.is_relative_to(protected_root):
+                raise RuntimeError(f"Signing private key must reside outside the repository: {protected_root}")
     if output_dir.exists():
         if not output_dir.is_dir():
             raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
@@ -444,6 +528,7 @@ def build_catalog(
                     songloft_assets=songloft_assets,
                     release_tag=release_tag,
                     manifest_format=manifest_format,
+                    repo_root=resolved_repo_root,
                 )
             )
         catalog = catalog_document(

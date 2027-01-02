@@ -134,9 +134,8 @@ def _smoke_verify_vendored_runtime(
     entry: str = "server.py",
 ) -> None:
     runtime_dir = stage / "runtime"
-    vendor_dir = runtime_dir / "_vendor"
     entry_py = runtime_dir / entry
-    if not (vendor_dir.is_dir() and entry_py.is_file()):
+    if not entry_py.is_file():
         return
     repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
     smoke_script = (
