@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import Request as _UrlRequest, urlopen as _url_open
 
-from common import (
+from .common import (
     _as_dict,
     _atomic_write_json,
     _dm_log,

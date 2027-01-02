@@ -17,8 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from alerts import HardwareAlertManager
-from common import (
+from .alerts import HardwareAlertManager
+from .common import (
     _HubNotificationReporter,
     _atomic_write_json,
     _default_boottime,
@@ -30,7 +30,7 @@ from common import (
     _read_text,
     copy_snapshot as copy_snapshot,
 )
-from host_metrics import (
+from .host_metrics import (
     VIRTUAL_IFACE_PREFIXES as VIRTUAL_IFACE_PREFIXES,
     _extract_ata_attr as _extract_ata_attr,
     _read_fan_rpm as _read_fan_rpm,
@@ -44,9 +44,9 @@ from host_metrics import (
     parse_net_dev_counters,
     read_sensors,
 )
-from probes import probe_docker_containers, probe_docker_stats, probe_drives
-from smart_selftest import SmartSelfTestManager, _supports_strict_ata_nocheck
-from ups import UpsMonitor, UpsMonitorPairing
+from .probes import probe_docker_containers, probe_docker_stats, probe_drives
+from .smart_selftest import SmartSelfTestManager, _supports_strict_ata_nocheck
+from .ups import UpsMonitor, UpsMonitorPairing
 
 
 class DeviceMonitorBackend:

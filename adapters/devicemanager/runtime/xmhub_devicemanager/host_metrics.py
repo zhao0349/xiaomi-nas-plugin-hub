@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from common import PHYSICAL_DISK_RE, _as_dict, _read_text
+from .common import PHYSICAL_DISK_RE, _as_dict, _read_text
 
 VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
 

@@ -8,8 +8,8 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from common import PHYSICAL_DISK_RE, _as_dict, _dm_log, _parse_smart_power_state
-from host_metrics import _extract_ata_attr
+from .common import PHYSICAL_DISK_RE, _as_dict, _dm_log, _parse_smart_power_state
+from .host_metrics import _extract_ata_attr
 
 
 def probe_drives(

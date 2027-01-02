@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import http.client
-import importlib.util
 import json
 import os
 import re
@@ -39,21 +38,13 @@ from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from adapters.devicemanager.runtime import xmhub_devicemanager as dm_mod
 from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime import xmhub_nvr as nvr
 from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
 from adapters.webdav.runtime import xmhub_webdav as wd
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
-
-
-def _load_devicemanager_module() -> Any:
-    spec = importlib.util.spec_from_file_location("ui_smoke_dm_server", REPO_ROOT / "adapters/devicemanager/runtime/server.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["ui_smoke_dm_server"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def build_walkthrough_fixture(root: Path) -> HubInstaller:
@@ -1623,7 +1614,7 @@ def _run_env4_mobile_chromium(session: _WalkthroughSession, *, nvr_shadow_ok: bo
 
 def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
+    chrome_bin = find_chromium_binary()
     with tempfile.TemporaryDirectory(prefix="ui-smoke-") as tmp, ExitStack() as stack:
         root = Path(tmp)
         installer = build_walkthrough_fixture(root)

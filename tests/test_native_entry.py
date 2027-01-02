@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import hub.installer as installer_mod
-from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
+from adapters.devicemanager.runtime import xmhub_devicemanager as _dm
 from hub.installer import HubInstaller
 from hub.native_entry import (
     _is_valid_gateway_token,
@@ -943,7 +943,7 @@ esac""")
             self.assertEqual(st_ok, 200)
             self.assertEqual(conn.return_value.request.call_args.args[3]["X-Xiaomi-Proxy-Token"], dm_token)
 
-            dm_h = object.__new__(DeviceManagerRequestHandler)
+            dm_h = object.__new__(_dm.DeviceManagerRequestHandler)
             dm_h.path = "/plugin/u10001/devicemanager/api/live"
             dm_h.server = SimpleNamespace(user_id="u10001", uid_num="10001", admin_users={"u10001"}, dev=False, trusted_proxy=True, proxy_token=None, cgi_proxy_token=dm_token)
             dm_h.headers = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": hub_token}

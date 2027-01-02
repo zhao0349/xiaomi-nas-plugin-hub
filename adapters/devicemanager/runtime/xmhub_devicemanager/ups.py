@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from common import (
+from .common import (
     COMMAND_TIMEOUT_RC,
     _atomic_write_json,
     _default_boottime,

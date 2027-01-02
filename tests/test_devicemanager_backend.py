@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import http.client
-import importlib.util
 import json
+import logging
+import mimetypes
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -16,28 +18,17 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from email.message import Message
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, urlopen
 
+from adapters.devicemanager.runtime import xmhub_devicemanager as dm
 from tests._helpers import FakeClock, REPO_ROOT, UnixHTTPHandler, start_test_server
-
-SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
-
-
-def _load_dm_module():
-    spec = importlib.util.spec_from_file_location("devicemanager_server", SERVER_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["devicemanager_server"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-dm = _load_dm_module()
 
 
 def _mountinfo_entry(path: Path, mount_id: int = 36) -> str:
@@ -65,7 +56,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             root_entry = "1 0 0:1 / / rw - overlay overlay rw\n"
             expected_used = [None, 600 * 4096, None, 602 * 4096]
             stats = Mock(f_blocks=1000, f_bavail=400, f_frsize=4096)
-            with patch.object(dm.os, "statvfs", return_value=stats, create=True) as statvfs:
+            with patch.object(os, "statvfs", return_value=stats, create=True) as statvfs:
                 for index, entry in enumerate(("", _mountinfo_entry(pool), "", _mountinfo_entry(pool, 37))):
                     with self.subTest(sample=index):
                         mountinfo.write_text(root_entry + entry, encoding="utf-8")
@@ -103,8 +94,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
             root_entry = "1 0 0:39 / / rw - fuse.cfs cfs rw\n"
             mounted = _mountinfo_entry(pool)
             stats = Mock(f_blocks=1000, f_bavail=400, f_frsize=4096)
-            with patch.object(dm.os, "statvfs", return_value=stats, create=True) as statvfs, \
-                    patch.object(dm.shutil, "disk_usage") as disk_usage:
+            with patch.object(os, "statvfs", return_value=stats, create=True) as statvfs, \
+                    patch.object(shutil, "disk_usage") as disk_usage:
                 for content in (None, b"", b"\xff", b"36 1 0:39 /\n",
                                 mounted.split(" - ")[0].encode(), root_entry.encode(),
                                 _mountinfo_entry(Path(str(pool) + "1")).encode(),
@@ -457,7 +448,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             with patch.object(dm.ups, "_dm_log") as log:
                 self.assertFalse(ups2.tick()["timer"]["active"])
                 self.assertFalse(ups2.tick()["timer"]["active"])
-                log.assert_called_once_with(None, dm.logging.WARNING, "ups_countdown_cancelled",
+                log.assert_called_once_with(None, logging.WARNING, "ups_countdown_cancelled",
                                             reason="unknown_supply", persist=True)
             uci_values["system.ups.state"] = "UPS"
             self.assertTrue(ups2.tick()["timer"]["active"])
@@ -537,7 +528,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 clock.advance(15.0)
                 ups.tick()
             clock.advance(15.0)
-            with patch.object(dm.subprocess, "run", side_effect=subprocess.TimeoutExpired("poweroff", 10)):
+            with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("poweroff", 10)):
                 runner = threading.Thread(target=ups.tick)
                 runner.start()
                 try:
@@ -652,7 +643,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             state.chmod(0o755)
             backend = dm.DeviceMonitorBackend(state_dir=state, pool_mount=Path(tmp) / "pool")
             # Bind is unrelated to startup permissions; no listener is needed.
-            with patch.object(dm.ThreadingHTTPServer, "__init__", return_value=None):
+            with patch.object(ThreadingHTTPServer, "__init__", return_value=None):
                 dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=Path(tmp), dev=False)
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
             self.assertEqual(key.read_bytes(), b"local-test-key" * 3)
@@ -757,7 +748,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     self.assertTrue(json.loads(r_app.read().decode("utf-8"))["ok"])
 
                 # Static MIME fallback keeps JS/CSS explicit under nosniff
-                with patch.object(dm.mimetypes, "guess_type", return_value=(None, None)):
+                with patch.object(mimetypes, "guess_type", return_value=(None, None)):
                     with open_url(Request(f"{base}/styles.css"), timeout=5) as r_css:
                         self.assertEqual(r_css.headers.get("Content-Type"), "text/css; charset=utf-8")
                         self.assertEqual(r_css.headers.get("X-Content-Type-Options"), "nosniff")
@@ -835,7 +826,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 def serve_forever(self, poll_interval: float = 0.5) -> None:
                     captured.append(self)
                     raise KeyboardInterrupt
-            with patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(root / "missing-na.json")}, clear=False), patch.object(dm, "DeviceManagerHTTPServer", _CapturingDM):
+            with patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(root / "missing-na.json")}, clear=False), patch.object(dm.http_server, "DeviceManagerHTTPServer", _CapturingDM):
                 rc = dm.main(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "s2"), "--pool-mount", str(root / "pool0")])
             self.assertEqual(rc, 0)
             self.assertFalse(captured[0].require_account_header)
@@ -855,7 +846,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 chmod_targets.append(Path(target))
                 real_chmod(target, mode, *args, **kwargs)
 
-            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+            with patch.object(os, "chmod", side_effect=_record_chmod):
                 dm.prepare_unix_socket_path(shared_run / "new-dm-dir" / "http.sock")
             self.assertNotIn(shared_run, chmod_targets)
             if os.name != "nt":
@@ -1052,7 +1043,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             base_ts = 1700000000.0
-            now_dt = dm.datetime.fromtimestamp(base_ts)
+            now_dt = datetime.fromtimestamp(base_ts)
 
             launched: list[tuple[str, str]] = []
             lsblk_json = json.dumps({
@@ -1502,7 +1493,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             base_ts = 1700000000.0
-            now_dt = dm.datetime.fromtimestamp(base_ts)
+            now_dt = datetime.fromtimestamp(base_ts)
             launched: list[tuple[str, str]] = []
             precheck_cmds: list[list[str]] = []
             lsblk_json = json.dumps({
@@ -2065,7 +2056,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
         #   strict -n standby,0,2 precheck without entering baseline log read or -t launch.
         # - Active ATA/SATA drives must keep launching the scheduled self-test normally.
         base_ts = 1700000000.0
-        now_dt = dm.datetime.fromtimestamp(base_ts)
+        now_dt = datetime.fromtimestamp(base_ts)
 
         def _due_schedule() -> dict[str, Any]:
             return {
@@ -2611,7 +2602,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(len(calls), 6)
 
             # OSError from os.stat() or all stat paths missing falls back cleanly without raising.
-            with patch.object(dm.os, "stat", side_effect=PermissionError("denied")):
+            with patch.object(os, "stat", side_effect=PermissionError("denied")):
                 self.assertEqual(ups.read_uci_ups(), ("ADAPTER", "HEALTH", "wake"))
             self.assertEqual(len(calls), 7)
 
@@ -3244,9 +3235,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     super().serve_forever(poll_interval=poll_interval)
 
             with (
-                patch.object(dm, "DeviceMonitorBackend", _IsolatedBackend),
+                patch.object(dm.http_server, "DeviceMonitorBackend", _IsolatedBackend),
                 patch.object(dm.UpsMonitor, "tick", return_value={"mode": "ADAPTER"}),
-                patch.object(dm, "DeviceManagerHTTPServer", _SigtermTriggerServer),
+                patch.object(dm.http_server, "DeviceManagerHTTPServer", _SigtermTriggerServer),
             ):
                 rc = dm.main(
                     [

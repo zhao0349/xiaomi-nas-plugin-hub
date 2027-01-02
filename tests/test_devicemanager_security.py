@@ -6,10 +6,11 @@ import json
 import os
 import tempfile
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from adapters.devicemanager.runtime import server as dm
+from adapters.devicemanager.runtime import xmhub_devicemanager as dm
 from hub.security import (
     BoundedRevocationStore,
     ZeroTrustPluginHTTPServer,
@@ -47,7 +48,7 @@ class DeviceManagerSecurityContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             backend = dm.DeviceMonitorBackend(state_dir=root / "srv-state", pool_mount=root / "pool0")
-            with patch.object(dm.ThreadingHTTPServer, "__init__", return_value=None):
+            with patch.object(ThreadingHTTPServer, "__init__", return_value=None):
                 srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=root, dev=False)
             self.assertIsInstance(srv.revocations, BoundedRevocationStore)
             real_dir = root / "real_dir"

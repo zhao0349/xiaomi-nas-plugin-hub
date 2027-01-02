@@ -8,20 +8,9 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
-
-_dm_resolved = Path(__file__).resolve()
-_dm_candidates = [_dm_resolved.parent / "_vendor"]
-if len(_dm_resolved.parents) > 3:
-    _dm_candidates.append(_dm_resolved.parents[3])
-for _dm_cand in _dm_candidates:
-    if (_dm_cand / "hub" / "security.py").is_file() or (_dm_cand / "hub" / "log_utils.py").is_file():
-        if str(_dm_cand) not in sys.path:
-            sys.path.insert(0, str(_dm_cand))
-        break
 
 try:
     from hub import log_utils as _dm_log_utils
