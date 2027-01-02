@@ -11,7 +11,7 @@ test('labeled buttons use SrOnly context spans and count badges hide decorative 
   const { PluginCard } = await import('./PluginCard');
   const { WebAppSection } = await import('./WebAppSection');
   const { OfficialAppsMonitor } = await import('./OfficialAppsMonitor');
-  const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
+  const { NvrTimelineBar } = await import('../../../adapters/nvr/frontend/components/NvrTimelineBar');
 
   assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
   assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
