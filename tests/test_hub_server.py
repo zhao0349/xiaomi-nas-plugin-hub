@@ -59,12 +59,12 @@ from hub.server import (
     prepare_unix_socket_path,
     resolve_socket_gid,
 )
-from hub.services import cloudsync_service, dockerctl_service, download_service, webdav_service
+from hub.services import cloudsync_service, download_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
-from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from adapters.dockerctl.runtime.xmhub_dockerctl import DockerCtlBackend, DockerCtlHTTPServer, http_server as dk_http
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from adapters.pcbackup.runtime import xmhub_pcbackup as pcb
+from adapters.webdav.runtime import xmhub_webdav as wd
 from hub.version import HUB_VERSION
 from tests._helpers import (
     build_sample_catalog,
@@ -791,8 +791,8 @@ class HubServerTest(unittest.TestCase):
             self.assertEqual(load_native_access_and_proxy_token(native_access_file=na_file, proxy_token_file=pt_file, owner_uid="u10001"), ({"u10001"}, "gateway-secret-token-2026-abcdef"))
 
             for mod, cls_name, runner in (
-                (dockerctl_service, "DockerCtlHTTPServer", lambda: dockerctl_service.run_dockerctl_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dk"), "--compose-dir", str(root / "dkc"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
-                (webdav_service, "WebdavHTTPServer", lambda: webdav_service.run_webdav_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "wd"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
+                (dk_http, "DockerCtlHTTPServer", lambda: dk_http.run_dockerctl_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dk"), "--compose-dir", str(root / "dkc"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
+                (wd.http_server, "WebdavHTTPServer", lambda: wd.run_webdav_cli(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "wd"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (download_service, "DownloadHTTPServer", lambda: download_service.run_download_cli("qbittorrent", 19305, "/run/qb.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "qb"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (cloudsync_service, "CloudSyncHTTPServer", lambda: cloudsync_service.run_cloudsync_cli("115sync", 19306, "/run/115.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "115"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
             ):
@@ -1269,8 +1269,8 @@ class HubServerTest(unittest.TestCase):
             with self.subTest("in_process_session_token_plugins_ui_closures"), ExitStack() as stack:
                 servers = [
                     ("dockerctl", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False), make_backend=lambda rep: DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), notification_reporter=rep), make_server=lambda be: DockerCtlHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
-                    ("pcbackup", self._start_managed_plugin_server(stack, make_backend=lambda _rep: PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: PcBackupHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
-                    ("webdav", self._start_managed_plugin_server(stack, make_backend=lambda _rep: WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: WebdavHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Webdav-Session", "/api/status", "/api/tasks"),
+                    ("pcbackup", self._start_managed_plugin_server(stack, make_backend=lambda _rep: pcb.PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: pcb.PcBackupHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
+                    ("webdav", self._start_managed_plugin_server(stack, make_backend=lambda _rep: wd.WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: wd.WebdavHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Webdav-Session", "/api/status", "/api/tasks"),
                     ("qbittorrent", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
                     ("motrix", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("motrix", "Motrix", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
                     ("115sync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-115sync-Session", "/api/status", "/api/appid/verify"),

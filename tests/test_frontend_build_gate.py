@@ -16,6 +16,11 @@ import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
 
+from tests.helpers.frontend_gate_runner import (
+    run_concurrent_frontend_checks,
+    run_picker_interactions as _run_picker_interactions,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STANDALONE_WORKBENCH_PLUGIN_IDS = (
     "songloft",
@@ -48,6 +53,77 @@ def _comma_pseudo_lines(css: str) -> list[int]:
         elif value == "," and stack and stack[-1] is not None:
             lines.add(css.count("\n", 0, stack[-1]) + 1)
     return sorted(lines)
+
+
+def _iter_frontend_source_files(pattern: str, repo_root: Path = REPO_ROOT) -> list[Path]:
+    roots = [p for p in (repo_root / "frontend" / "src",) if p.is_dir()]
+    adapters_dir = repo_root / "adapters"
+    if adapters_dir.is_dir():
+        roots.extend(
+            sorted(p / "frontend" for p in adapters_dir.iterdir() if p.is_dir() and (p / "frontend").is_dir())
+        )
+    return sorted(path for root in roots for path in root.rglob(pattern))
+
+
+def _find_native_form_control_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+    def iter_jsx_input_tags(text: str) -> list[tuple[int, str]]:
+        tags: list[tuple[int, str]] = []
+        length = len(text)
+        for match in re.finditer(r"<input(?=\s|/|>)", text):
+            start, i, brace_depth, quote = match.start(), match.end(), 0, None
+            while i < length:
+                ch = text[i]
+                if quote is not None:
+                    if ch == "\\" and i + 1 < length:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in ("'", '"', "`"):
+                    quote = ch
+                elif ch == "{":
+                    brace_depth += 1
+                elif ch == "}" and brace_depth > 0:
+                    brace_depth -= 1
+                elif ch == ">" and brace_depth == 0:
+                    tags.append((text.count("\n", 0, start) + 1, text[start : i + 1]))
+                    break
+                i += 1
+        return tags
+
+    def type_attr(kind: str) -> re.Pattern[str]:
+        return re.compile(rf"""\btype\s*=\s*(?:\{{\s*["']{kind}["']\s*\}}|["']{kind}["'])""")
+
+    switch_role = re.compile(r"""\brole\s*=\s*(?:\{\s*["']switch["']\s*\}|["']switch["'])""")
+    violations: list[str] = []
+    for path in _iter_frontend_source_files("*.tsx", repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.search(r"<select\b", line):
+                violations.append(f"{rel}:{lineno} use AdaptivePicker: {line.strip()}")
+            if rel != "frontend/src/components/HyperGlassTextarea.tsx" and re.search(r"<textarea\b", line):
+                violations.append(f"{rel}:{lineno} use HyperGlassTextarea: {line.strip()}")
+        for lineno, tag in iter_jsx_input_tags(text):
+            snippet = " ".join(tag.split())
+            if rel != "frontend/src/components/HyperGlassNumberInput.tsx" and type_attr("number").search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassNumberInput: {snippet}")
+            elif rel != "frontend/src/components/HyperGlassRadio.tsx" and type_attr("radio").search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassRadio: {snippet}")
+            elif rel != "frontend/src/components/HyperGlassCheckbox.tsx" and type_attr("checkbox").search(tag) and not switch_role.search(tag):
+                violations.append(f"{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
+    return violations
+
+
+def _find_comma_pseudo_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+    violations: list[str] = []
+    for path in _iter_frontend_source_files("*.css", repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        css = path.read_text(encoding="utf-8")
+        lines = css.splitlines()
+        for lineno in _comma_pseudo_lines(css):
+            violations.append(f"{rel}:{lineno}: {lines[lineno - 1].strip()}")
+    return violations
 
 
 def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[dict[str, object]]:
@@ -153,24 +229,19 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
-        # Run ESLint, unit tests, and the production build (which runs tsc --noEmit before bundling).
-        for task in ("lint", "test:unit", "build"):
-            subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
-
-        nvr_chunks_after = _collect_nvr_chunks()
-        self.assertEqual(
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
-            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
-            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        # Run ESLint, TypeScript typecheck, unit tests, and Vite bundling (+ freshness / opt-in picker) concurrently.
+        _, failure_message = run_concurrent_frontend_checks(
+            repo_root=REPO_ROOT,
+            npm_bin=npm_bin,
+            build_env=build_env,
+            collect_nvr_chunks=_collect_nvr_chunks,
+            nvr_chunks_before=nvr_chunks_before,
+            hashes_before=hashes_before,
+            sha256_fn=_sha256,
+            include_picker=_run_picker_interactions(),
         )
-
-        for path, digest_before in hashes_before.items():
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            self.assertEqual(
-                _sha256(path),
-                digest_before,
-                f"{rel} is out of sync with frontend/src; run 'npm run build'",
-            )
+        if failure_message:
+            self.fail(failure_message)
 
     def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
         if _skip_frontend_build_gate():
@@ -208,74 +279,18 @@ class FrontendBuildGateTest(unittest.TestCase):
         discovered = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         expected = sorted(
             path.relative_to(REPO_ROOT).as_posix()
-            for path in (REPO_ROOT / "frontend" / "src").rglob("*.test.ts")
+            for path in _iter_frontend_source_files("*.test.ts", REPO_ROOT)
         )
-        self.assertTrue(expected, "Expected at least one frontend/src/**/*.test.ts file")
+        self.assertTrue(expected, "Expected at least one frontend/src or adapters/*/frontend *.test.ts file")
         self.assertEqual(
             discovered,
             expected,
-            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src/**/*.test.ts file",
+            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src and adapters/*/frontend *.test.ts file",
         )
 
     def test_form_controls_use_shared_primitives(self) -> None:
         """Native select/number/textarea/checkbox/radio break HyperGlass appearance (docs/UI_UX_DESIGN.md §2.3, §2.5)."""
-        src = REPO_ROOT / "frontend" / "src"
-
-        def iter_jsx_input_tags(text: str) -> list[tuple[int, str]]:
-            tags: list[tuple[int, str]] = []
-            length = len(text)
-            for match in re.finditer(r"<input(?=\s|/|>)", text):
-                start = match.start()
-                i = match.end()
-                brace_depth = 0
-                quote: str | None = None
-                while i < length:
-                    ch = text[i]
-                    if quote is not None:
-                        if ch == "\\" and i + 1 < length:
-                            i += 2
-                            continue
-                        if ch == quote:
-                            quote = None
-                    elif ch in ("'", '"', "`"):
-                        quote = ch
-                    elif ch == "{":
-                        brace_depth += 1
-                    elif ch == "}" and brace_depth > 0:
-                        brace_depth -= 1
-                    elif ch == ">" and brace_depth == 0:
-                        tags.append((text.count("\n", 0, start) + 1, text[start : i + 1]))
-                        break
-                    i += 1
-            return tags
-
-        def type_attr(kind: str) -> re.Pattern[str]:
-            return re.compile(rf"""\btype\s*=\s*(?:\{{\s*["']{kind}["']\s*\}}|["']{kind}["'])""")
-
-        switch_role = re.compile(r"""\brole\s*=\s*(?:\{\s*["']switch["']\s*\}|["']switch["'])""")
-
-        violations = []
-        for path in sorted(src.rglob("*.tsx")):
-            rel = path.relative_to(src).as_posix()
-            text = path.read_text(encoding="utf-8")
-            lines = text.splitlines()
-            for lineno, line in enumerate(lines, 1):
-                if re.search(r"<select\b", line):
-                    violations.append(f"frontend/src/{rel}:{lineno} use AdaptivePicker: {line.strip()}")
-                if rel != "components/HyperGlassTextarea.tsx" and re.search(r"<textarea\b", line):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassTextarea: {line.strip()}")
-            for lineno, tag in iter_jsx_input_tags(text):
-                snippet = " ".join(tag.split())
-                if rel != "components/HyperGlassNumberInput.tsx" and type_attr("number").search(tag):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassNumberInput: {snippet}")
-                elif rel != "components/HyperGlassRadio.tsx" and type_attr("radio").search(tag):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassRadio: {snippet}")
-                elif (
-                    rel != "components/HyperGlassCheckbox.tsx"
-                    and type_attr("checkbox").search(tag)
-                    and not switch_role.search(tag)
-                ):
-                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
+        violations = _find_native_form_control_violations(REPO_ROOT)
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
 
     def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
@@ -323,14 +338,7 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
         """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
-        src = REPO_ROOT / "frontend" / "src"
-        violations = []
-        for path in sorted(src.rglob("*.css")):
-            rel = path.relative_to(src).as_posix()
-            css = path.read_text(encoding="utf-8")
-            lines = css.splitlines()
-            for lineno in _comma_pseudo_lines(css):
-                violations.append(f"frontend/src/{rel}:{lineno}: {lines[lineno - 1].strip()}")
+        violations = _find_comma_pseudo_violations(REPO_ROOT)
         self.assertEqual(
             violations,
             [],
@@ -368,6 +376,11 @@ class FrontendBuildGateTest(unittest.TestCase):
             r"@media\s*\(\s*max-width:\s*768px\s*\)",
             "Expected adapters/devicemanager/ui/styles.css to retain the 768px responsive breakpoint",
         )
+        for marker in (".hg-progress-track-ups-countdown", ".hg-progress-tone-danger-countdown", ".hg-progress-text-danger-countdown"):
+            self.assertIn(marker, bundle_css["devicemanager"], f"Missing UPS countdown class {marker!r} in devicemanager styles.css")
+        for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
+            self.assertIn(".plugin-workbench-mount", bundle_css[pid], f"Missing .plugin-workbench-mount in {pid} styles.css")
+            self.assertIn(".m5c-workbench-mount", bundle_css[pid], f"Missing .m5c-workbench-mount in {pid} styles.css")
 
         # Shared error/empty state panel styles (.hg-state-panel) are rendered by shared
         # WorkbenchErrorState.tsx (variant="panel") and must exist in hub AND all 11 standalone plugins.
@@ -433,6 +446,8 @@ class FrontendBuildGateTest(unittest.TestCase):
                     ".hg-plugin-card",
                     ".hg-storage-accordion",
                     ".managed-plugin-host",
+                    ".hg-official-",
+                    ".hg-coexistence-",
                 ),
             ),
         )
@@ -634,33 +649,42 @@ class FrontendBuildGateTest(unittest.TestCase):
                 self.assertTrue(any(e.startswith(f"{screen}: {expected_error}") for e in errors), errors)
 
     def test_standalone_state_panel_css_dom_regression(self) -> None:
-        """Verify generated standalone styles.css styles .hg-state-panel in Document, ShadowRoot, and reduced-transparency."""
+        """Verify generated standalone styles.css styles .hg-state-panel and UPS countdown ProgressBar in Document/ShadowRoot."""
         if _skip_frontend_build_gate():
             self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Chromium standalone CSS DOM regression")
         from scripts.check_picker_interactions import _terminate_process
         from scripts.chromium_cdp import CDPClient, chrome_profile_dir, find_chromium_binary
 
         standalone_css = (REPO_ROOT / "adapters" / "micloudbackup" / "ui" / "styles.css").read_bytes()
+        dm_css = (REPO_ROOT / "adapters" / "devicemanager" / "ui" / "styles.css").read_bytes()
         self.assertNotIn(b".hg-plugin-card", standalone_css)
+        countdown_markup = (
+            "<div class='hg-progress-wrap'><div class='hg-progress-meta'>"
+            "<span class='hg-progress-value hg-progress-text-danger-countdown'>00:45</span></div>"
+            "<div class='hg-progress-track hg-progress-track-ups-countdown'>"
+            "<div class='hg-progress-fill hg-progress-tone-danger-countdown' style='width:50%'></div></div></div>"
+        )
         fixture_html = (
             "<!doctype html><html lang='zh-CN' data-theme='light'><head><meta charset='utf-8'>"
             "<link rel='stylesheet' href='/styles.css'></head><body>"
             "<section id='docPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>"
-            "<div id='shadowHost' data-theme='light'></div>"
+            f"<div id='docCountdown'>{countdown_markup}</div>"
+            "<div id='shadowHost' data-theme='light'></div><div id='dmShadowHost' data-theme='light'></div>"
             "<script>"
-            "const host=document.getElementById('shadowHost');"
-            "const sr=host.attachShadow({mode:'open'});"
-            "const link=document.createElement('link');link.rel='stylesheet';link.href='/styles.css';"
-            "window.__shadowReady=new Promise((res,rej)=>{link.onload=()=>res(true);link.onerror=()=>rej(new Error('css load failed'));});"
-            "const p=document.createElement('section');p.id='shadowPanel';p.className='hg-state-panel';"
-            "p.setAttribute('role','alert');p.innerHTML='<h2>无法读取小米云备份状态</h2><p>503</p>';"
-            "sr.append(link,p);"
+            "const mk=(id,href,html)=>{const h=document.getElementById(id),sr=h.attachShadow({mode:'open'});"
+            "const l=document.createElement('link');l.rel='stylesheet';l.href=href;"
+            "const ready=new Promise((res,rej)=>{l.onload=()=>res(true);l.onerror=()=>rej(new Error('css load failed'));});"
+            "const w=document.createElement('div');w.innerHTML=html;sr.append(l,...w.childNodes);return ready;};"
+            "window.__shadowReady=Promise.all(["
+            "mk('shadowHost','/styles.css',`<section id='shadowPanel' class='hg-state-panel' role='alert'><h2>无法读取小米云备份状态</h2><p>503</p></section>`),"
+            f"mk('dmShadowHost','/dm-styles.css',`<div id='shadowCountdown'>{countdown_markup}</div>`)]);"
             "</script></body></html>"
         ).encode("utf-8")
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                body, ctype = (standalone_css, "text/css; charset=utf-8") if self.path == "/styles.css" else (fixture_html, "text/html; charset=utf-8")
+                routes = {"/styles.css": (standalone_css, "text/css; charset=utf-8"), "/dm-styles.css": (dm_css, "text/css; charset=utf-8")}
+                body, ctype = routes.get(self.path, (fixture_html, "text/html; charset=utf-8"))
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
@@ -685,7 +709,6 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-
             stack.callback(_terminate_process, proc)
             port_file, deadline, ws_url = prof / "DevToolsActivePort", time.time() + 30.0, ""
             while time.time() < deadline and proc.poll() is None and not ws_url:
@@ -704,40 +727,19 @@ class FrontendBuildGateTest(unittest.TestCase):
             self.assertTrue(ws_url, "Timed out waiting for headless Chromium CDP target")
             cdp = CDPClient(ws_url)
             stack.callback(cdp.close)
-            cdp.call("Page.enable")
-            cdp.call("Runtime.enable")
-            cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})
+            for method, params in (("Page.enable", None), ("Runtime.enable", None), ("Page.navigate", {"url": f"http://127.0.0.1:{server.server_port}/"})):
+                cdp.call(method, params)
             deadline = time.time() + 15.0
-            while time.time() < deadline:
-                if cdp.eval_js("document.readyState === 'complete' && !!document.getElementById('shadowHost')?.shadowRoot?.getElementById('shadowPanel')"):
-                    break
+            while time.time() < deadline and not cdp.eval_js("document.readyState === 'complete' && !!document.getElementById('dmShadowHost')?.shadowRoot?.getElementById('shadowCountdown')"):
                 time.sleep(0.05)
             cdp.eval_js("window.__shadowReady")
 
             read_styles_js = """(() => {
-              const probe = (root, expr) => {
-                const el = document.createElement('div');
-                el.style.background = expr;
-                root.appendChild(el);
-                const bg = getComputedStyle(el).backgroundColor;
-                el.remove();
-                return bg;
-              };
-              const docEl = document.getElementById('docPanel');
-              const sr = document.getElementById('shadowHost').shadowRoot;
-              const shEl = sr.getElementById('shadowPanel');
-              const snap = (el, root) => {
-                const cs = getComputedStyle(el);
-                return {
-                  padding: cs.padding, borderRadius: cs.borderRadius, borderTopWidth: cs.borderTopWidth,
-                  textAlign: cs.textAlign, backgroundColor: cs.backgroundColor, color: cs.color,
-                  backdropFilter: cs.backdropFilter,
-                  glass1: probe(root, 'var(--surface-glass-1)'),
-                  glass1Fallback: probe(root, 'var(--surface-glass-1-fallback)'),
-                  textSecondary: probe(root, 'var(--text-secondary)'),
-                };
-              };
-              return { doc: snap(docEl, document.body), shadow: snap(shEl, sr) };
+              const probe = (root, expr) => { const el = document.createElement('div'); el.style.background = expr; root.appendChild(el); const bg = getComputedStyle(el).backgroundColor; el.remove(); return bg; };
+              const sr = document.getElementById('shadowHost').shadowRoot, dmSr = document.getElementById('dmShadowHost').shadowRoot;
+              const snap = (el, root) => { const cs = getComputedStyle(el); return { padding: cs.padding, borderRadius: cs.borderRadius, borderTopWidth: cs.borderTopWidth, textAlign: cs.textAlign, backgroundColor: cs.backgroundColor, color: cs.color, backdropFilter: cs.backdropFilter, glass1: probe(root, 'var(--surface-glass-1)'), glass1Fallback: probe(root, 'var(--surface-glass-1-fallback)'), textSecondary: probe(root, 'var(--text-secondary)') }; };
+              const snapCd = (wrap, root) => ({ trackHeight: getComputedStyle(wrap.querySelector('.hg-progress-track-ups-countdown')).height, fillBgImage: getComputedStyle(wrap.querySelector('.hg-progress-tone-danger-countdown')).backgroundImage, textColor: getComputedStyle(wrap.querySelector('.hg-progress-text-danger-countdown')).color, dangerText: probe(root, 'var(--status-danger-text)') });
+              return { doc: snap(document.getElementById('docPanel'), document.body), shadow: snap(sr.getElementById('shadowPanel'), sr), docCd: snapCd(document.getElementById('docCountdown'), document.body), dmShadowCd: snapCd(dmSr.getElementById('shadowCountdown'), dmSr) };
             })()"""
 
             for theme in ("light", "dark"):
@@ -745,44 +747,51 @@ class FrontendBuildGateTest(unittest.TestCase):
                 cdp.eval_js(
                     f"document.documentElement.dataset.theme={json.dumps(theme)};"
                     f"document.getElementById('shadowHost').dataset.theme={json.dumps(theme)};"
+                    f"document.getElementById('dmShadowHost').dataset.theme={json.dumps(theme)};"
                     "document.documentElement.classList.remove('no-backdrop-blur');"
                     "document.documentElement.removeAttribute('data-glass-capability');"
                 )
                 base = cdp.eval_js(read_styles_js)
                 for surface in ("doc", "shadow"):
                     s = base[surface]
-                    self.assertEqual(s["padding"], "36px 24px", (theme, surface, s))
-                    self.assertEqual(s["borderRadius"], "18px", (theme, surface, s))
-                    self.assertEqual(s["borderTopWidth"], "1px", (theme, surface, s))
-                    self.assertEqual(s["textAlign"], "center", (theme, surface, s))
-                    self.assertEqual(s["color"], s["textSecondary"], (theme, surface, s))
-                    self.assertEqual(s["backgroundColor"], s["glass1"], (theme, surface, s))
+                    self.assertEqual((s["padding"], s["borderRadius"], s["borderTopWidth"], s["textAlign"]), ("36px 24px", "18px", "1px", "center"), (theme, surface, s))
+                    self.assertEqual((s["color"], s["backgroundColor"]), (s["textSecondary"], s["glass1"]), (theme, surface, s))
                     self.assertNotEqual(s["glass1"], s["glass1Fallback"], (theme, surface, s))
+                for cd_surface in ("docCd", "dmShadowCd"):
+                    cd = base[cd_surface]
+                    self.assertEqual(cd["trackHeight"], "10px", (theme, cd_surface, cd))
+                    self.assertTrue(cd["fillBgImage"].startswith("linear-gradient("), (theme, cd_surface, cd))
+                    self.assertEqual(cd["textColor"], cd["dangerText"], (theme, cd_surface, cd))
 
-                # 1) .no-backdrop-blur fallback (Document + ShadowRoot :host-context)
-                cdp.eval_js("document.documentElement.classList.add('no-backdrop-blur');")
-                no_blur = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(no_blur[surface]["backgroundColor"], no_blur[surface]["glass1Fallback"], (theme, surface, no_blur[surface]))
-                    self.assertEqual(no_blur[surface]["backdropFilter"], "none", (theme, surface, no_blur[surface]))
+                # 1) .no-backdrop-blur fallback, 2) data-glass-capability="fallback", 3) prefers-reduced-transparency: reduce
+                for mode, setup_js, features in (
+                    ("no-backdrop-blur", "document.documentElement.classList.add('no-backdrop-blur');", []),
+                    ("glass-capability-fallback", "document.documentElement.classList.remove('no-backdrop-blur');document.documentElement.setAttribute('data-glass-capability','fallback');", []),
+                    ("reduced-transparency", "document.documentElement.removeAttribute('data-glass-capability');", [{"name": "prefers-reduced-transparency", "value": "reduce"}]),
+                ):
+                    cdp.eval_js(setup_js)
+                    cdp.call("Emulation.setEmulatedMedia", {"features": features})
+                    res = cdp.eval_js(read_styles_js)
+                    for surface in ("doc", "shadow"):
+                        self.assertEqual((res[surface]["backgroundColor"], res[surface]["backdropFilter"]), (res[surface]["glass1Fallback"], "none"), (theme, mode, surface, res[surface]))
 
-                # 2) data-glass-capability="fallback" (Document + ShadowRoot :host-context)
-                cdp.eval_js(
-                    "document.documentElement.classList.remove('no-backdrop-blur');"
-                    "document.documentElement.setAttribute('data-glass-capability','fallback');"
-                )
-                cap_fb = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(cap_fb[surface]["backgroundColor"], cap_fb[surface]["glass1Fallback"], (theme, surface, cap_fb[surface]))
-                    self.assertEqual(cap_fb[surface]["backdropFilter"], "none", (theme, surface, cap_fb[surface]))
-
-                # 3) prefers-reduced-transparency: reduce (Document + ShadowRoot)
-                cdp.eval_js("document.documentElement.removeAttribute('data-glass-capability');")
-                cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-transparency", "value": "reduce"}]})
-                reduced = cdp.eval_js(read_styles_js)
-                for surface in ("doc", "shadow"):
-                    self.assertEqual(reduced[surface]["backgroundColor"], reduced[surface]["glass1Fallback"], (theme, surface, reduced[surface]))
-                    self.assertEqual(reduced[surface]["backdropFilter"], "none", (theme, surface, reduced[surface]))
+    def test_ignore_css_loader_node22_minor_fallback(self) -> None:
+        loader_path = REPO_ROOT / "frontend" / "scripts" / "ignore-css-loader.mjs"
+        src = loader_path.read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"import\s*\{[^}]*\bregisterHooks\b[^}]*\}\s*from\s*['\"]node:module['\"]")
+        script = (
+            "import * as m from 'node:module'; import assert from 'node:assert/strict';"
+            "import { installIgnoreCssLoader } from './frontend/scripts/ignore-css-loader.mjs';"
+            "let regUrl = null; const req1 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req1, registerHooks: undefined, register: (u) => { regUrl = u; } }), 'register');"
+            "assert.equal(typeof req1.extensions['.css'], 'function'); assert.ok(regUrl?.startsWith('data:text/javascript;base64,'));"
+            "const req2 = { extensions: {} };"
+            "assert.equal(installIgnoreCssLoader({ createRequire: () => req2, registerHooks: undefined, register: undefined }), 'requireExtensions');"
+            "m.register(regUrl); const css = await import('./frontend/src/components/ToastBanner.css');"
+            "assert.deepEqual(css.default, {});"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

@@ -14,12 +14,12 @@
 | --- | --- | --- | --- | --- |
 | PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 | 跳过 |
 | PR，改动仅涉及非 UI 路径（如 `hub/cli.py`、`hub/services/xiaomi_*.py`、`adapters/songloft/`、`adapters/micloudbackup/`（不含 `styles.css`）、`adapters/*/spec.json`、`adapters/hub-restore/`、`companion/`、`plugin_sdk/`、非走查脚本或纯 Python 单测） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 跳过 | 按 Windows 路径规则判定 |
-| PR，改动涉及离线走查依赖的业务后端或适配器资产（`hub/` 除 `cli.py` / `xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、`adapters/*/assets/`、走查脚本等） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
+| PR，改动涉及离线走查依赖的业务后端、未来共享源码根或适配器资产（`hub/` 除 `cli.py` / `xiaomi_*.py` 外、`shared/plugin_runtime/`、已登记的 `shared/plugin_families/`、`adapters/devicemanager/runtime/server.py`、`adapters/*/assets/`、走查脚本等） | 完整运行（含分片 1 纯 Python 前端静态检查） | 跳过 | 完整运行 | 按 Windows 路径规则判定 |
 | PR，改动涉及前端源码/构建产物/配置或 Vite 图标源（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`adapters/motrix/assets/motrix.png`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行（全部 7 项） | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
 | 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
 | 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含 `adapters/pcbackup/ui/`）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/micloudbackup/ui/styles.css`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
+[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含 `adapters/pcbackup/ui/`）、共享 Hub 核心与 `shared/plugin_runtime/`、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、Vite 图标源（含 `assets/icons/`、`adapters/motrix/assets/motrix.png` 与 `adapters/qbittorrent/licenses/qbittorrent-tray.svg`）、构建/Lint 配置或前端门禁测试时才触发 `verify-frontend` 的 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与离线走查真实依赖的业务后端与共享源码根（`hub/` 除未接入走查的 `hub/cli.py` 与 `hub/services/xiaomi_*.py` 外、`shared/plugin_runtime/`、已登记的 `shared/plugin_families/`（`cloudsync`、`downloader`、`xiaomi_account`）、`adapters/devicemanager/runtime/server.py`、已接入走查的 `adapters/*/ui/` 与 `adapters/*/assets/`、`adapters/micloudbackup/ui/styles.css`、`adapters/qbittorrent/licenses/qbittorrent-tray.svg`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
 Linux 端在 `changes` 路径分类与文档检查通过后，并行启动四类验证作业并汇总到轻量门禁作业 `verify`：
 
@@ -41,6 +41,23 @@ Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到�
 有比较基线时，`changes` 作业对 SDK 归档源文件、决定归档内容的构建脚本和标签下的可复用发布工作流执行版本检查。PR 以当前目标分支和检出的合并结果为准，防止并行改动重复占用相同版本。变更须同时递增 `plugin_sdk/VERSION`，版本号使用严格的三段数字格式。仅改 `COPYING.md` 也会执行这项轻量检查，因为它和 `LICENSE` 都打入 SDK。普通文档仍可跳过重作业。
 
 完整 Linux 验证使用临时密钥构建并验签 SDK，签名前和验签后都扫描归档成员。Windows 作业额外运行 OpenSSL 查找路径兼容测试。正式发布后的标签、附件与示例插件切换顺序见[部署手册](DEPLOYMENT.md#sdk-与示例插件的发布顺序)。
+
+### 代码规模与依赖边界门禁
+
+`changes` 作业通过 `scripts/check_refactor_gate.py` 执行文件规模与静态依赖边界门禁；该步骤失败会阻断必需检查 `verify`。
+
+- **基线选择与基线脚本执行**：PR 检查将 GitHub 检出的合并结果 `HEAD` 与其第一父提交 `HEAD^1` 对比；分支推送对比推送前后提交（推送到 `refactor` 时附加 `--first-parent-chain` 沿第一父链逐提交检查）。CI 一律通过 `git show "$base:scripts/check_refactor_gate.py"` 从基线提交提取脚本到临时文件并传入 `--repo "$PWD"` 执行，例外清单 `scripts/refactor_gate_exceptions.json` 同样只从基线读取，候选对门禁规则或例外清单的修改在合入后才生效。
+- **门禁 PR 隔离与反自豁免**：凡修改 `scripts/check_refactor_gate.py`、`scripts/refactor_gate_exceptions.json`、`tests/test_refactor_gate.py` 或 `.github/workflows/ci.yml` 的变更，只允许同时包含上述门禁文件及 `docs/VALIDATION.md`，禁止与业务代码混提；同时拒绝在同一变更中为被修改文件新增或抬高例外限额。
+- **文件规模上限与存量只减不增**：手写文件统一受 `64 KiB`（65,536 字节）限制，物理行数默认上限分别为：手写源码/样式/配置/脚本 `1,000` 行、测试（`tests/`、`demo/tests/` 或 `test_*.py` / `*.test.*` / `*.spec.*`）`800` 行、Markdown 文档 `500` 行；已登记的 Vite 构建输出、依赖锁、上游原样源码及许可证文件不计入。
+  - 新增文件及默认上限内的存量文件改动后均须保持在默认上限内；存量超限文件降到默认上限以内后，永久按默认上限约束。
+  - 存量超限文件按行数和字节两个维度独立判断、互不抵消：已超限的维度只减不增（不启用单次增长额度），未超限维度仍严格执行默认上限。
+  - 超限文件改名或搬迁后，新路径一律按默认上限计算，不沿用旧路径预算。极少数合法例外须由维护者单独登记在 `scripts/refactor_gate_exceptions.json`（仅接受仓库相对精确路径与非空理由，禁止通配符）。
+- **静态依赖边界与只减不增**：生产 Python 的 AST 静态导入与 `adapters/*/spec.json` 的 `vendorModules` 按“来源组件 → 目标模块”合并。组件内拆分、换文件或改用另一种引用方式可沿用同一条边。候选的违规边集合必须是基线的子集，不能用删除旧边抵消新增边。报错保留具体来源路径。门禁不推断动态导入。
+  - Hub 核心（`hub/` 除 `hub/services/` 外）和 `plugin_sdk/` 分别计为组件，不能依赖遗留服务、具体插件或业务族。`hub/services/` 单独计为一个组件，禁止新增文件或引用插件、业务族。Hub 内仍按文件检查新增循环导入。
+  - 每个 `adapters/<id>/` 只能依赖自身、公开 SDK、公共运行时、所属业务族和精确登记的 Hub 共享模块（`log_utils.py`、`http_delivery.py`、`notification_reporter.py`）。对合法插件 ID，将连字符换成下划线并加上 `xmhub_` 前缀。门禁把这种包名的导入映射回对应的 `runtime/` 子包，例如 `xmhub_115sync`。
+  - `hub/download_labels.py` 定义受管下载容器的归属标签。下载器写入并核验标签，Hub 据此盘点容器，Docker 管理插件据此阻止重建升级受管容器。共享范围待维护者确认，当前仅按基线保留 `dockerctl`、`motrix` 和 `qbittorrent` 的存量边。其他插件或业务族（包括 `downloader`）新增引用仍会被拦截，已删除的边也不能重新引入。
+  - `shared/plugin_runtime/` 仅可依赖自身和 Python 标准库。对仓内索引未解析的静态导入，按运行门禁的 Python 标准库顶层模块名检查，不加载待验代码。每个 `shared/plugin_families/<family>/` 仅能依赖本族、公共运行时和已登记的 Hub 共享模块。共享目录的公共包入口不得转引其他组件。
+  - 族外仅登记成员可导入或随包引入该族模块。`cloudsync` 包含 `115sync` 和 `aliyundrivesync`，`downloader` 包含 `qbittorrent` 和 `motrix`，`xiaomi_account` 包含 `micloudbackup` 和 `songloft`。未登记的共享路径不开放。
 
 ### 正式发行前的验证边界
 

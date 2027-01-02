@@ -19,6 +19,8 @@ import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { resolveTaskProgressPresentation } from '../lib/taskProgressState';
+import { EMPTY_NAS_DIRECTORIES } from '../lib/folderBrowserState';
 import {
   CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
@@ -28,10 +30,7 @@ import {
   type CloudSyncDirection,
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
-  type CloudSyncHistoryStatus,
   type CloudSyncTaskHistoryResponse,
-  formatCloudSyncHistoryTimestamp,
-  normalizeCloudSyncTaskHistoryPayload,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
@@ -39,11 +38,7 @@ import {
   type CloudSyncViewPhase,
   closeCloudLogoutModal,
   createInitialCloudSyncState,
-  EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
-  formatBackendUnavailableMessage,
-  formatCloudSyncBytes,
-  formatCloudSyncTaskRuleSummary,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
@@ -51,20 +46,28 @@ import {
   openChangeAppIdFlow,
   openCloudLogoutModal,
   parseCloudSyncRuleList,
-  resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
-import { encodeQrMatrix } from '../lib/qrSvg';
+import {
+  CLOUD_SYNC_HISTORY_DIRECTION_LABEL,
+  CLOUD_SYNC_HISTORY_STATUS_META,
+  formatCloudSyncBytes,
+  formatCloudSyncHistoryTimestamp,
+  formatCloudSyncTaskRuleSummary,
+  normalizeCloudSyncTaskHistoryPayload,
+} from './cloudsync/presentationModel';
+import { buildQrSvgPath, encodeQrMatrix } from '../lib/qrSvg';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   type WorkbenchRuntimeContext,
   workbenchApiGet,
@@ -117,32 +120,6 @@ interface LiveCloudTaskActionPayload {
   task?: CloudSyncTask;
   sessionEpoch?: number;
   error?: string;
-}
-
-const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
-  transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
-  skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
-  conflicted: { label: '冲突副本', pillClass: 'hg-pill-warn' },
-  failed: { label: '失败', pillClass: 'hg-pill-danger' },
-};
-
-const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
-  upload: '上传',
-  download: '下载',
-  bidirectional: '双向',
-};
-
-function buildQrSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = [];
-  for (let row = 0; row < matrix.length; row += 1) {
-    const line = matrix[row];
-    for (let col = 0; col < line.length; col += 1) {
-      if (line[col]) {
-        parts.push(`M${col} ${row}h1v1h-1z`);
-      }
-    }
-  }
-  return parts.join('');
 }
 
 function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
@@ -2371,11 +2348,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               data-testid="cloudsync-history-list"
             >
               {historyEntries.map((entry) => {
-                const statusMeta = HISTORY_STATUS_META[entry.status] ?? {
+                const statusMeta = CLOUD_SYNC_HISTORY_STATUS_META[entry.status] ?? {
                   label: entry.status,
                   pillClass: 'hg-pill-system',
                 };
-                const dirLabel = HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
+                const dirLabel = CLOUD_SYNC_HISTORY_DIRECTION_LABEL[entry.direction] ?? entry.direction;
                 return (
                   <div
                     key={entry.id}

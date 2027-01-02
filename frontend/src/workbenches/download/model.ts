@@ -1,8 +1,5 @@
 import { formatByteSize, type FormatByteSizeOptions } from '../../lib/byteFormat';
-import {
-  resolveTaskProgressPresentation,
-  type TaskProgressStatus,
-} from "../../lib/pluginWorkbenches";
+import { resolveTaskProgressPresentation, type TaskProgressStatus } from "../../lib/taskProgressState";
 
 // ============================================================================
 // 6. Download Workbench Pure Logic (qbittorrent & motrix, UI_UX_DESIGN.md §7.3)
