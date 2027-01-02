@@ -247,6 +247,117 @@ class RunUnittestShardTest(unittest.TestCase):
                 shard_runner.discover_groups("tests")
         self.assertIn("test_frontend_build_gate", str(ctx.exception))
 
+    def test_timed_module_suite_attributes_teardown_to_owning_module_and_preserves_lifecycle(
+        self,
+    ) -> None:
+        import types
+
+        clock = [0.0]
+        events: list[str] = []
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        def make_module(mod_name: str, test_cost: float, teardown_cost: float) -> tuple[types.ModuleType, type[unittest.TestCase]]:
+            mod = types.ModuleType(mod_name)
+
+            def setUpModule() -> None:
+                events.append(f"{mod_name}.setUpModule")
+                unittest.addModuleCleanup(lambda: events.append(f"{mod_name}.moduleCleanup"))
+
+            def tearDownModule() -> None:
+                events.append(f"{mod_name}.tearDownModule")
+                advance(teardown_cost)
+
+            mod.setUpModule = setUpModule  # type: ignore[attr-defined]
+            mod.tearDownModule = tearDownModule  # type: ignore[attr-defined]
+
+            class SyntheticCase(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls) -> None:
+                    events.append(f"{mod_name}.setUpClass")
+
+                @classmethod
+                def tearDownClass(cls) -> None:
+                    events.append(f"{mod_name}.tearDownClass")
+
+                def test_work(self) -> None:
+                    events.append(f"{mod_name}.test_work")
+                    advance(test_cost)
+
+            SyntheticCase.__module__ = mod_name
+            mod.SyntheticCase = SyntheticCase  # type: ignore[attr-defined]
+            return mod, SyntheticCase
+
+        mod_a, case_a = make_module("_synthetic_timing_mod_a", test_cost=1.0, teardown_cost=10.0)
+        mod_b, case_b = make_module("_synthetic_timing_mod_b", test_cost=1.0, teardown_cost=20.0)
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"_synthetic_timing_mod_a": mod_a, "_synthetic_timing_mod_b": mod_b},
+            ),
+            mock.patch.object(shard_runner.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            timings: dict[str, float] = {}
+            outer = unittest.TestSuite(
+                [
+                    shard_runner._TimedModuleSuite(
+                        "_synthetic_timing_mod_a",
+                        [case_a("test_work")],
+                        timings,
+                    ),
+                    shard_runner._TimedModuleSuite(
+                        "_synthetic_timing_mod_b",
+                        [case_b("test_work")],
+                        timings,
+                    ),
+                ]
+            )
+            result = unittest.TestResult()
+            outer.run(result)
+
+            self.assertTrue(result.wasSuccessful())
+            self.assertEqual(result.testsRun, 2)
+            self.assertEqual(timings["_synthetic_timing_mod_a"], 11.0)
+            self.assertEqual(timings["_synthetic_timing_mod_b"], 21.0)
+            self.assertEqual(sum(timings.values()), 32.0)
+            self.assertEqual(
+                events,
+                [
+                    "_synthetic_timing_mod_a.setUpModule",
+                    "_synthetic_timing_mod_a.setUpClass",
+                    "_synthetic_timing_mod_a.test_work",
+                    "_synthetic_timing_mod_a.tearDownClass",
+                    "_synthetic_timing_mod_a.tearDownModule",
+                    "_synthetic_timing_mod_a.moduleCleanup",
+                    "_synthetic_timing_mod_b.setUpModule",
+                    "_synthetic_timing_mod_b.setUpClass",
+                    "_synthetic_timing_mod_b.test_work",
+                    "_synthetic_timing_mod_b.tearDownClass",
+                    "_synthetic_timing_mod_b.tearDownModule",
+                    "_synthetic_timing_mod_b.moduleCleanup",
+                ],
+            )
+
+            # Standalone _TimedModuleSuite run also runs teardown exactly once and attributes full time.
+            events.clear()
+            standalone_timings: dict[str, float] = {}
+            standalone = shard_runner._TimedModuleSuite(
+                "_synthetic_timing_mod_a",
+                [case_a("test_work")],
+                standalone_timings,
+            )
+            standalone_result = unittest.TestResult()
+            standalone.run(standalone_result)
+            self.assertTrue(standalone_result.wasSuccessful())
+            self.assertEqual(standalone_timings["_synthetic_timing_mod_a"], 11.0)
+            self.assertEqual(events.count("_synthetic_timing_mod_a.tearDownClass"), 1)
+            self.assertEqual(events.count("_synthetic_timing_mod_a.tearDownModule"), 1)
+
     def test_repo_manifest_contract(self) -> None:
         manifest_path = REPO_ROOT / "tests" / "shard_weights.json"
         raw_text = manifest_path.read_text(encoding="utf-8")

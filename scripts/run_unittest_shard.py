@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run a balanced unittest shard using measured per-module timing weights."""
+"""Run a balanced unittest shard using measured per-module timing weights.
+
+Note: ``--record-timings`` performs a read-modify-write on the weights JSON
+manifest and is intended for serial, single-writer maintenance only (do not
+invoke ``--record-timings`` concurrently against the same weights file).
+"""
 
 from __future__ import annotations
 
@@ -175,7 +180,13 @@ def partition_groups(
 
 
 class _TimedModuleSuite(unittest.TestSuite):
-    """Thin TestSuite wrapper that records wall-clock elapsed time per module."""
+    """Thin TestSuite wrapper that records wall-clock elapsed time per module.
+
+    Flushes the module's own class/module fixtures before stopping the timer
+    when nested inside an outer TestSuite so teardown durations are attributed
+    to the owning module (including the final module in a shard) while
+    preserving standard unittest execution and lifecycle semantics.
+    """
 
     def __init__(
         self,
@@ -188,9 +199,15 @@ class _TimedModuleSuite(unittest.TestSuite):
         self._timings = timings
 
     def run(self, result: unittest.TestResult, debug: bool = False) -> unittest.TestResult:
+        entered_outer = getattr(result, "_testRunEntered", False)
         started = time.monotonic()
         try:
-            return super().run(result, debug=debug)
+            res = super().run(result, debug=debug)
+            if entered_outer and not debug:
+                self._tearDownPreviousClass(None, result)
+                self._handleModuleTearDown(result)
+                result._previousTestClass = None
+            return res
         finally:
             self._timings[self._module_name] = time.monotonic() - started
 
@@ -244,7 +261,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--record-timings",
         action="store_true",
-        help="Record measured per-module durations into the weights JSON file after a passing run.",
+        help=(
+            "Record measured per-module durations into the weights JSON file after a passing run "
+            "(serial single-writer only; do not run concurrently against the same weights file)."
+        ),
     )
     return parser.parse_args(argv)
 

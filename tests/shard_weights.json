@@ -19,6 +19,7 @@
   "test_download_load_errors": 3.68,
   "test_e2e_installed_pcbackup_chrome_startup": 0.04,
   "test_frontend_build_gate_cleanup": 2.52,
+  "test_frontend_gate_runner": 0.02,
   "test_helpers": 0.02,
   "test_http_delivery": 4.0,
   "test_hub_deploy": 12.8,
