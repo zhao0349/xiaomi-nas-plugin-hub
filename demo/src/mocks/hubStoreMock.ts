@@ -1,6 +1,6 @@
 import { diagnosticZip } from './diagnosticZip';
 import { buildScopedDiagnosticsEndpoint, DEFAULT_VIEW_FILTERS, type DiagnosticsScope, type DiagnosticsQuery, type LogSettings, buildDiagnosticsDownloadEndpoint } from '../../../frontend/src/lib/diagnosticsClient';
-import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/hostPrivilege';
+import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   DEVELOPER_MODE_CLI_BASE,
   type DeveloperModeState,

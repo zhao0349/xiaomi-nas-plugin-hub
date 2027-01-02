@@ -1,5 +1,4 @@
-import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
-import { validateCreateSubfolderInput } from '../../../frontend/src/lib/folderValidation';
+import { deriveImmediateChildDirectories, validateCreateSubfolderInput } from '../../../frontend/src/lib/folderBrowserState';
 
 export interface DemoRequestContext {
   method: string;

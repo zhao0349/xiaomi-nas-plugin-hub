@@ -21,6 +21,7 @@ import {
   SegmentedTabPanel,
 } from '../components/SegmentedControl';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -32,11 +33,11 @@ import {
   useFormValidation,
 } from '../lib/useFormValidation';
 import type { AdaptivePickerOption } from '../lib/pickerState';
+import { EMPTY_NAS_DIRECTORIES, mergeDirectoryOptions } from '../lib/folderBrowserState';
 import {
   canSaveWebdavTask,
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
-  formatWebdavConnectionMeta,
   resolveWebdavEditPasswordPolicy,
   setWebdavConnection,
   setWebdavDirection,
@@ -46,9 +47,7 @@ import {
   type WebdavProvider,
   type WebdavTaskFormState,
   WEBDAV_SCHEDULE_OPTIONS,
-} from './webdav/model';
-import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
-import { mergeDirectoryOptions } from '../lib/folderValidation';
+} from '../lib/pluginWorkbenches';
 
 interface SavedWebdavTask {
   id: string;
@@ -97,6 +96,16 @@ function readConnection(connection: RawBackendWebdavConnection): WebdavConnectio
 
 function sameDirectoryEndpoint(left: WebdavConnection | null, right: WebdavConnection | null) {
   return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
+}
+
+export function formatWebdavConnectionMeta(conn: Pick<WebdavConnection, 'url' | 'username'>): {
+  url: string;
+  username: string;
+  showSeparator: boolean;
+} {
+  const url = conn.url.trim();
+  const username = conn.username.trim();
+  return { url, username, showSeparator: Boolean(url && username) };
 }
 
 export const WebdavWorkbench: React.FC = () => {

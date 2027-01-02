@@ -200,9 +200,7 @@ export function resolveModalFocusFallback(
   return controls[0];
 }
 
-// ============================================================================
-// 8. Transient Modal / Sheet Layer Stack Pure Helpers (Point 6 Escape & Focus)
-// ============================================================================
+// Transient Modal / Sheet Layer Stack Pure Helpers (Escape & Focus)
 
 export function pushTransientModalLayer(
   stack: readonly string[],

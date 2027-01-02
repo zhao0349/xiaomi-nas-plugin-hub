@@ -6,7 +6,7 @@ import type {
   CloudSyncTask,
   CloudSyncTaskFilters,
   CloudSyncViewPhase,
-} from '../../../frontend/src/workbenches/cloudsync/model';
+} from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   errorResponse,
   jsonResponse,

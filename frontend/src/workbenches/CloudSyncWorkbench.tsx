@@ -19,6 +19,8 @@ import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { resolveTaskProgressPresentation } from '../lib/taskProgressState';
+import { EMPTY_NAS_DIRECTORIES } from '../lib/folderBrowserState';
 import {
   CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
@@ -42,11 +44,9 @@ import {
   executeCloudLogoutRecoveryAction,
   formatCloudSyncBytes,
   formatCloudSyncTaskRuleSummary,
-  CLOUDSYNC_TASK_POLL_INTERVAL_MS,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
-  hasActiveCloudSyncTasks,
   normalizeCloudSyncExtensions,
   openChangeAppIdFlow,
   openCloudLogoutModal,
@@ -54,22 +54,35 @@ import {
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
-} from './cloudsync/model';
-import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
-import { resolveTaskProgressPresentation } from '../lib/taskProgressState';
-import { WEBDAV_SCHEDULE_OPTIONS, type WebdavSchedule } from './webdav/model';
-import { encodeQrMatrix } from '../lib/qrSvg';
+  WEBDAV_SCHEDULE_OPTIONS,
+  type WebdavSchedule,
+} from '../lib/pluginWorkbenches';
+import { buildQrSvgPath, encodeQrMatrix } from '../lib/qrSvg';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
 } from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
+  formatBackendUnavailableMessage,
   resolveWorkbenchRuntimeContext,
   type WorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
+
+export const CLOUDSYNC_TASK_POLL_INTERVAL_MS = 2500;
+
+export function hasActiveCloudSyncTasks(
+  tasks: ReadonlyArray<{ status?: string }>,
+): boolean {
+  return tasks.some(
+    (task) =>
+      task.status === 'queued' ||
+      task.status === 'transferring' ||
+      task.status === 'confirming',
+  );
+}
 
 interface LiveCloudSyncStatusPayload {
   ok?: boolean;
@@ -118,19 +131,6 @@ const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
   download: '下载',
   bidirectional: '双向',
 };
-
-function buildQrSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = [];
-  for (let row = 0; row < matrix.length; row += 1) {
-    const line = matrix[row];
-    for (let col = 0; col < line.length; col += 1) {
-      if (line[col]) {
-        parts.push(`M${col} ${row}h1v1h-1z`);
-      }
-    }
-  }
-  return parts.join('');
-}
 
 function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
   return (

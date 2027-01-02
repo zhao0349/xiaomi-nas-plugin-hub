@@ -7,10 +7,11 @@ import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
   inferStorageRootPath,
+  mergeDirectoryOptions,
   normalizeDirectoryPath,
   parseDirectoryBreadcrumbs,
+  validateCreateSubfolderInput,
 } from './folderBrowserState.ts';
-import { mergeDirectoryOptions, validateCreateSubfolderInput } from './folderValidation.ts';
 import { assertNoDemoComparisonCopy } from './testAssertions.ts';
 
 test('inferStorageRootPath detects NAS pool data root and POSIX / roots cleanly', () => {

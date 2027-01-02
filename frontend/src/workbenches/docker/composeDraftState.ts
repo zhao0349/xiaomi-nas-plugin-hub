@@ -1,4 +1,4 @@
-import type { DockerComposeEnvEntry, DockerComposeStackDetail } from '../workbenches/docker/model';
+import type { DockerComposeEnvEntry, DockerComposeStackDetail } from '../../lib/pluginWorkbenches';
 
 export interface ComposeEnvDraftRow {
   id: string;

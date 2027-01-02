@@ -10,7 +10,7 @@ import { ThemeProvider } from '../components/ThemeProvider';
 import { SkipLink } from '../components/SkipLink';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
-import type { StandaloneWorkbenchPluginId } from '../lib/workbenchRegistry';
+import type { StandaloneWorkbenchPluginId } from '../lib/pluginWorkbenches';
 import {
   PLUGIN_SESSION_HEADER_MAP,
   buildEndpointUrl,

@@ -6,9 +6,9 @@ import {
   inferStorageRootPath,
   normalizeDirectoryPath,
   parseDirectoryBreadcrumbs,
+  validateCreateSubfolderInput,
 } from '../lib/folderBrowserState';
-import { formatBackendUnavailableMessage } from '../lib/workbenchRegistry';
-import { validateCreateSubfolderInput } from '../lib/folderValidation';
+import { formatBackendUnavailableMessage } from '../lib/workbenchClient';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
 

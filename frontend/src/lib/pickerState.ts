@@ -1,6 +1,4 @@
-// ============================================================================
-// 1. AdaptivePicker Pure Logic (Category II Wheel & Category III Dual-Line)
-// ============================================================================
+// AdaptivePicker, WheelPicker, MobilePickerSheet, DesktopPopover, and number step pure logic.
 
 export interface AdaptivePickerOption<T extends string = string> {
   value: T;
@@ -311,4 +309,53 @@ export function stepNumberInputValue(value: string, direction: 1 | -1, bounds: N
   const decimals = Math.min(10, Math.max(fractionDigits(step), fractionDigits(current)));
   const next = Number((current + direction * step).toFixed(decimals));
   return String(clampNumber(next, bounds));
+}
+
+export function scrollElementToTop(
+  container: HTMLElement,
+  top: number,
+  behavior: ScrollBehavior,
+): void {
+  if (typeof container.scrollTo === 'function') {
+    try {
+      container.scrollTo({ top, behavior });
+      return;
+    } catch {
+      // Fall through to direct scrollTop assignment on legacy WebViews.
+    }
+  }
+  container.scrollTop = top;
+}
+
+export interface RadioGroupKeyEventLike {
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  key: string;
+  target: EventTarget | null;
+  currentTarget: Pick<HTMLElement, 'querySelectorAll'>;
+  preventDefault: () => void;
+}
+
+export function navigateRadioCards(event: RadioGroupKeyEventLike): void {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const cards = Array.from(
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'),
+  );
+  const current = cards.indexOf(event.target as HTMLButtonElement);
+  if (current < 0) return;
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? cards.length - 1
+        : event.key === 'ArrowRight' || event.key === 'ArrowDown'
+          ? (current + 1) % cards.length
+          : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+            ? (current - 1 + cards.length) % cards.length
+            : -1;
+  if (next < 0) return;
+  event.preventDefault();
+  cards[next].focus();
+  cards[next].click();
 }

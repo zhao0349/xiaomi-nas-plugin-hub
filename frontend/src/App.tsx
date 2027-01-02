@@ -768,7 +768,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return () => window.clearTimeout(timer);
   }, [catalog, marketVisible, loading, refreshing, fetchCatalog]);
 
-
   const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);

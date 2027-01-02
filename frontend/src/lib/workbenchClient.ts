@@ -1,4 +1,4 @@
-import type { StandaloneWorkbenchPluginId } from './workbenchRegistry';
+import type { StandaloneWorkbenchPluginId } from './pluginWorkbenches';
 
 // SDK unix-http plugins use the Hub session. Only the legacy bridges issue plugin-specific tokens.
 export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<StandaloneWorkbenchPluginId, 'songloft' | 'micloudbackup'>, string> = {
@@ -435,4 +435,8 @@ export function workbenchApiPostBinary<T = Record<string, unknown>>(
     rawBody: rawBody as BodyInit,
     contentType,
   });
+}
+
+export function formatBackendUnavailableMessage(actionLabel: string): string {
+  return `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`;
 }

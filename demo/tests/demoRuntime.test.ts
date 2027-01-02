@@ -19,7 +19,7 @@ import {
   reserveXiaomiAuthPopup,
 } from '../../frontend/src/components/XiaomiAccountLoginModal.tsx';
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
-import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/workbenchRegistry.ts';
+import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
 import { summarizeDiagnosticsReport, type DiagnosticsReport } from '../../frontend/src/lib/diagnosticsClient.ts';
 import {
   derivePluginCardModel,

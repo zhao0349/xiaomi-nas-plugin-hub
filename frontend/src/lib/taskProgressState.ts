@@ -1,6 +1,4 @@
-// ============================================================================
-// 2. Type B Task Completion ProgressBar Pure Logic (UI_UX_DESIGN.md §4.4)
-// ============================================================================
+// Type B Task Completion ProgressBar Pure Logic (UI_UX_DESIGN.md §4.4)
 
 export type TaskProgressStatus = 'transferring' | 'confirming' | 'completed' | 'paused' | 'error';
 
