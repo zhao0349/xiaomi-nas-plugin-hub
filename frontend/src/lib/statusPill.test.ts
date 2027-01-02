@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { InteractiveChart, type InteractiveChartProps } from '../components/InteractiveChart.tsx';
+import { InteractiveChart, type InteractiveChartProps } from '../../../adapters/devicemanager/frontend/components/InteractiveChart.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import { StatusPill, type AccessibleTooltipProps, type StatusPillProps } from '../components/StatusPill.tsx';
 import { DockerWorkbench } from '../../../adapters/dockerctl/frontend/DockerWorkbench.tsx';

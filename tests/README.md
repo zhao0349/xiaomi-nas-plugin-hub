@@ -40,7 +40,14 @@
 
 | 文件 | 插件 | 覆盖范围与测试重点 |
 | :--- | :--- | :--- |
-| `test_devicemanager_backend.py` | `devicemanager` | 存储与传感器遥测、RP05 风扇回退、SMART 休眠保护、UPS 掉电策略与 HTTP/Unix Socket 鉴权 |
+| `test_devicemanager_backend.py` | `devicemanager` | HTTP/Unix Socket 鉴权、CSRF、源校验与安全边界契约 |
+| `test_devicemanager_telemetry.py` | `devicemanager` | 存储挂载丢失与恢复、传感器/计数器基线、RP05 风扇回退与 Docker 统计缓存 |
+| `test_devicemanager_history.py` | `devicemanager` | 增量历史游标校验、锁外刷盘、15 分钟合并压缩与 SIGTERM 落盘 |
+| `test_devicemanager_ups_policy.py` | `devicemanager` | UPS 300s 掉电策略、`boot_id` 持久化、二次确认与来源归一化 |
+| `test_devicemanager_ups_polling.py` | `devicemanager` | UPS UCI 解析、stat 缓存、自适应轮询间隔、低进程基准与切换延迟矩阵 |
+| `test_devicemanager_smart_selftest.py` | `devicemanager` | SMART 自检生命周期、休眠保护、电源态解析与日志归因 |
+| `test_devicemanager_smart_scheduler.py` | `devicemanager` | SMART 定时自检持久化、去重与休眠前预检控制 |
+| `test_devicemanager_hardware_alerts.py` | `devicemanager` | 硬件告警迟滞/冷却/Webhook 升级与后台磁盘采样隔离 |
 | `test_dockerctl_backend.py` | `dockerctl` | 存储拓扑、`miot_central` 保护、Compose AST 沙箱、受管二进制下载验签、宿主授权挑战与环境变量清洗 |
 | `pcbackup/test_backend_*.py` | `pcbackup` | NAS 端分块增量同步、流式内存与校验、掉电与磁盘满恢复、幽灵会话清理及伴侣端作用域路由 |
 | `pcbackup/test_companion_*.py` | `pcbackup`（伴侣） | Windows 伴侣配对包校验、严格 TLS 钉扎、DPAPI 凭据存储、本地 CLI、P-256 验签与端到端 TLS 同步 |
@@ -74,4 +81,5 @@
 
 - **`tests/_helpers.py`**：完整离线签名目录缓存、样例 `.mihub` 构造、本地 HTTP 服务器启停与 JSON 请求辅助。
 - **`tests/_pcbackup_tls.py`**：带 LAN TLS 证书的 live Hub + PC 备份后端夹具，供伴侣端源码与 `.exe` 端到端测试复用。
-- **`frontend/src/**/*.test.ts`**：涵盖路由前缀与通道判定（`navigation.test.ts`）、工作台纯状态、公共表单原语与组件 SSR/HTML 契约（`pluginWorkbenches.test.ts`）、设备管家控制器与图表（`deviceManagerState.test.ts`）、NVR 状态与连续播放（`nvrState.test.ts`）、诊断接口/摘要与弹窗及主题菜单（`diagnosticsClient.test.ts`）、弹窗栈/滚动锁（`modalStack.test.ts`、`modalScrollLock.test.ts`）、目录浏览（`folderBrowserState.test.ts`）、插件卡片与任务操作（`pluginCardState.test.ts`、`operationState.test.ts`）、弹簧物理与点歌台时钟（`springPhysics.test.ts`、`playbackClock.test.ts`），由 `frontend/scripts/run-unit-tests.mjs` 自动递归发现并执行，无需在 `package.json` 中手工维护清单。
+- **`tests/helpers/devicemanager_backend_fixtures.py`**：设备管家后端测试共用的服务模块加载器与 `mountinfo` 构造辅助。
+- **`frontend/src/**/*.test.ts` 与 `adapters/*/frontend/**/*.test.ts`**：涵盖路由前缀与通道判定（`navigation.test.ts`）、工作台纯状态、公共表单原语与组件 SSR/HTML 契约（`pluginWorkbenches.test.ts`）、设备管家控制器与硬件状态（`adapters/devicemanager/frontend/deviceManagerController.test.ts`、`deviceManagerHardwareState.test.ts`）、NVR 状态与连续播放（`nvrState.test.ts`）、诊断接口/摘要与弹窗及主题菜单（`diagnosticsClient.test.ts`）、弹窗栈/滚动锁（`modalStack.test.ts`、`modalScrollLock.test.ts`）、目录浏览（`folderBrowserState.test.ts`）、插件卡片与任务操作（`pluginCardState.test.ts`、`operationState.test.ts`）、弹簧物理与点歌台时钟（`springPhysics.test.ts`、`playbackClock.test.ts`），由 `frontend/scripts/run-unit-tests.mjs` 自动递归发现并执行，无需在 `package.json` 中手工维护清单。

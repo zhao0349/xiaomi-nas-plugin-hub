@@ -2,28 +2,32 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { deriveProgressBarModel } from '../../../frontend/src/lib/progressBarState.ts';
+import { InteractiveChart } from './components/InteractiveChart.tsx';
+import {
+  computeChartPopoverLayout,
+  deriveChartGeometry,
+  findNearestPointByX,
+  mapClientXToChartX,
+  reconcileActiveInspectionPoint,
+  type HistoryPoint,
+} from './state/chartGeometry.ts';
+import {
+  deriveDockerContainerModel,
+  deriveDockerHeaderLabel,
+  deriveDrivesHeaderLabel,
+  deriveSmartDriveModel,
+  deriveUpsPanelModel,
+} from './state/hardwareModels.ts';
 import {
   acceptChannelResponse,
   canStartChannelPoll,
   completeChannelRequest,
-  computeChartPopoverLayout,
   createPollingSequenceTracker,
-  deriveChartGeometry,
-  deriveDockerContainerModel,
-  deriveDockerHeaderLabel,
-  deriveDrivesHeaderLabel,
-  deriveProgressBarModel,
-  deriveSmartDriveModel,
-  deriveUpsPanelModel,
-  findNearestPointByX,
   invalidateChannelInFlight,
   issueChannelRequest,
-  mapClientXToChartX,
-  reconcileActiveInspectionPoint,
   shouldReportChannelError,
-  type HistoryPoint,
-} from './deviceManagerState.ts';
-import { InteractiveChart } from '../components/InteractiveChart.tsx';
+} from './state/pollingAndFormat.ts';
 
 describe('PollingSequenceTracker (SECURITY_ARCHITECTURE.md §3.4)', () => {
   it('enforces monotonic per-channel sequence, slow-poll backpressure without starvation, and POST invalidation', () => {

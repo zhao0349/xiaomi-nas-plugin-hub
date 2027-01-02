@@ -1,14 +1,17 @@
-import type { DetailsSnapshotPayload, LiveSnapshotPayload } from '../../../frontend/src/DeviceManagerApp';
+import type {
+  DetailsSnapshotPayload,
+  LiveSnapshotPayload,
+} from '../../../adapters/devicemanager/frontend/runtime/types';
+import type { HistoryPoint } from '../../../adapters/devicemanager/frontend/state/chartGeometry';
 import {
   createDefaultAlertRules,
   createDefaultSmartSchedule,
   type AlertRulesConfig,
-  type HistoryPoint,
   type SmartActiveTest,
   type SmartScheduleConfig,
   type SmartTestHistoryItem,
   type UpsSnapshot,
-} from '../../../frontend/src/lib/deviceManagerState';
+} from '../../../adapters/devicemanager/frontend/state/hardwareModels';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 function makeHistoryPoints(nowMs: number): HistoryPoint[] {

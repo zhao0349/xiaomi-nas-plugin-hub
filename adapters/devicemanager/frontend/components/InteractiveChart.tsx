@@ -1,18 +1,18 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { formatChartSliderValueText } from '../../../../frontend/src/lib/statusPillState';
+import { SegmentedControl, type SegmentedOption } from '../../../../frontend/src/components/SegmentedControl';
+import { StatusPill } from '../../../../frontend/src/components/StatusPill';
 import {
   computeChartPopoverLayout,
   deriveChartGeometry,
   findNearestPointByX,
-  formatWallClockTime,
   HISTORY_METRICS,
   mapClientXToChartX,
   reconcileActiveInspectionPoint,
   type HistoryMetricKey,
   type HistoryPoint,
-} from '../lib/deviceManagerState';
-import { formatChartSliderValueText } from '../lib/statusPillState';
-import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
-import { StatusPill } from './StatusPill';
+} from '../state/chartGeometry';
+import { formatWallClockTime } from '../state/pollingAndFormat';
 
 export interface InteractiveChartProps {
   points: ReadonlyArray<HistoryPoint>;

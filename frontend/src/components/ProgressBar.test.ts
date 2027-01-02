@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ProgressBar } from './ProgressBar';
-import { deriveProgressBarModel } from '../lib/deviceManagerState';
+import { deriveProgressBarModel } from '../lib/progressBarState';
 
 describe('ProgressBar', () => {
   it('emits ups-countdown track, tone, and text classes for synthetic UPS countdown models', () => {

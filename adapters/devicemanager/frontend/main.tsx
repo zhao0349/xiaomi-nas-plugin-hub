@@ -2,8 +2,8 @@ import {
   mountHyperGlassDeviceManager,
   registerGlobalDeviceManagerMount,
 } from './DeviceManagerApp';
-import { detectFrontendHostChannel } from './lib/navigation';
-import { normalizeSafeAssetBase, readMicroAppPublicPath } from './lib/workbenchClient';
+import { detectFrontendHostChannel } from '../../../frontend/src/lib/navigation';
+import { normalizeSafeAssetBase, readMicroAppPublicPath } from '../../../frontend/src/lib/workbenchClient';
 import './DeviceManagerApp.css';
 import './components/UpsMonitorConnection.css';
 

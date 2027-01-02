@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import App from '../../frontend/src/App';
-import { DeviceManagerApp } from '../../frontend/src/DeviceManagerApp';
+import { DeviceManagerApp } from '../../adapters/devicemanager/frontend/DeviceManagerApp';
 import { ThemeProvider, ThemeSwitch } from '../../frontend/src/components/ThemeProvider';
 import { ToastBanner } from '../../frontend/src/components/ToastBanner';
 import { HyperGlassModal } from '../../frontend/src/components/HyperGlassModal';
