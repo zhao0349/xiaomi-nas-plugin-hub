@@ -666,4 +666,3 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   const waAfterReset = (await (await router.handleFetch('./api/web-apps')).json()) as typeof waList;
   assert.equal(waAfterReset.apps.length, 2);
 });
-

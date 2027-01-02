@@ -772,4 +772,3 @@ test('paginateEnabledNvrGridCameras slices 4-up pages and clamps after camera di
   assert.equal(paginateEnabledNvrGridCameras(sixEnabled, Number.NaN).page, 1);
   assert.equal(paginateEnabledNvrGridCameras(sixEnabled, 99).page, 2);
 });
-

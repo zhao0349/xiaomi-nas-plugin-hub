@@ -666,4 +666,3 @@ test('MiCloudBackup demo requires targetDir for every new and existing task', as
     }
   }
 });
-

@@ -551,4 +551,3 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
-
