@@ -9,7 +9,7 @@ import {
   type GlobalToastHost,
   type ToastOptions,
   type ToastTone,
-} from '../../frontend/src/lib/notificationCenter';
+} from '../../frontend/src/lib/toastController';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../adapters/dockerctl/frontend/DockerWorkbench';

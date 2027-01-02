@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
-import type { ToastTone } from '../lib/notificationCenter';
+import type { ToastTone } from '../lib/toastController';
 import './ToastBanner.css';
 
 export type { ToastTone };
