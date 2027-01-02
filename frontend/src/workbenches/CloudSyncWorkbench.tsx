@@ -22,10 +22,12 @@ import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_CONFLICT_POLICY_OPTIONS,
   CLOUD_SYNC_PROVIDERS,
+  CLOUDSYNC_CONFLICT_POLICY_OPTIONS,
   type CloudLogoutRecoveryActionType,
   type CloudSyncAccountProfile,
-  type CloudSyncConflictPolicy,
+  type CloudSyncBidirectionalConflictPolicy,
   type CloudSyncDirection,
+  type CloudSyncDownloadConflictPolicy,
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
   type CloudSyncHistoryStatus,
@@ -47,6 +49,7 @@ import {
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  getCloudSyncConflictPolicyOption,
   normalizeCloudSyncExtensions,
   openChangeAppIdFlow,
   openCloudLogoutModal,
@@ -177,14 +180,17 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
+  const [newTaskDownloadConflictPolicy, setNewTaskDownloadConflictPolicy] =
+    useState<CloudSyncDownloadConflictPolicy>('keep_both');
+  const [confirmOverwriteConflict, setConfirmOverwriteConflict] = useState<boolean>(false);
+  const [newTaskBidirConflictPolicy, setNewTaskBidirConflictPolicy] =
+    useState<CloudSyncBidirectionalConflictPolicy>('conflict_copy');
   const newTaskFormRef = useRef<HTMLDivElement | null>(null);
   const newTaskErrorId = useId();
   const newTaskValidation = useFormValidation<
     'name' | 'nasPath' | 'cloudPath' | 'maxFileSize' | 'uploadLimit' | 'downloadLimit'
   >();
   const { reset: resetNewTaskValidation } = newTaskValidation;
-  const [newTaskConflictPolicy, setNewTaskConflictPolicy] =
-    useState<CloudSyncConflictPolicy>('conflict_copy');
   const [newTaskExcludeGlobs, setNewTaskExcludeGlobs] = useState<string>('');
   const [newTaskExcludeExtensions, setNewTaskExcludeExtensions] = useState<string>('');
   const [newTaskMaxFileSizeMb, setNewTaskMaxFileSizeMb] = useState<string>('0');
@@ -476,8 +482,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath('');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
+    setNewTaskDownloadConflictPolicy('keep_both');
+    setConfirmOverwriteConflict(false);
+    setNewTaskBidirConflictPolicy('conflict_copy');
     resetNewTaskValidation();
-    setNewTaskConflictPolicy('conflict_copy');
     setNewTaskExcludeGlobs('');
     setNewTaskExcludeExtensions('');
     setNewTaskMaxFileSizeMb('0');
@@ -847,6 +855,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     newTaskValidation.reset();
+    setConfirmOverwriteConflict(false);
     setEditingTaskId(null);
     setNewTaskModalOpen(false);
   };
@@ -859,7 +868,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath((prev) => prev || nasDirectories[0] || '');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
-    setNewTaskConflictPolicy('conflict_copy');
+    setNewTaskDownloadConflictPolicy('keep_both');
+    setConfirmOverwriteConflict(false);
+    setNewTaskBidirConflictPolicy('conflict_copy');
     setNewTaskExcludeGlobs('');
     setNewTaskExcludeExtensions('');
     setNewTaskMaxFileSizeMb('0');
@@ -877,7 +888,19 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath(task.nasPath);
     setNewTaskCloudPath(task.cloudPath);
     setNewTaskSchedule(task.schedule);
-    setNewTaskConflictPolicy(task.conflictPolicy ?? 'conflict_copy');
+    const dlPolicy: CloudSyncDownloadConflictPolicy =
+      task.conflictPolicy === 'skip' || task.conflictPolicy === 'overwrite' || task.conflictPolicy === 'keep_both'
+        ? task.conflictPolicy
+        : 'keep_both';
+    const bidirPolicy: CloudSyncBidirectionalConflictPolicy =
+      task.conflictPolicy === 'prefer_local' ||
+      task.conflictPolicy === 'prefer_remote' ||
+      task.conflictPolicy === 'conflict_copy'
+        ? task.conflictPolicy
+        : 'conflict_copy';
+    setNewTaskDownloadConflictPolicy(dlPolicy);
+    setConfirmOverwriteConflict(task.direction === 'download' && dlPolicy === 'overwrite');
+    setNewTaskBidirConflictPolicy(bidirPolicy);
     setNewTaskExcludeGlobs((task.filters?.excludeGlobs ?? []).join('\n'));
     setNewTaskExcludeExtensions((task.filters?.excludeExtensions ?? []).join(', '));
     const maxBytes = task.filters?.maxFileSizeBytes ?? 0;
@@ -978,6 +1001,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
+    if (
+      newTaskDirection === 'download' &&
+      newTaskDownloadConflictPolicy === 'overwrite' &&
+      !confirmOverwriteConflict
+    ) {
+      newTaskValidation.setFormError('选择覆盖本地前，请先勾选确认将替换 NAS 本地已有同名文件。');
+      return;
+    }
     const maxFileSizeMbNum = Number(newTaskMaxFileSizeMb.trim() || '0');
     const uploadLimitNum = Number(newTaskUploadLimitKbps.trim() || '0');
     const downloadLimitNum = Number(newTaskDownloadLimitKbps.trim() || '0');
@@ -1018,7 +1049,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       nasPath: newTaskNasPath.trim(),
       cloudPath: newTaskCloudPath.trim(),
       schedule: newTaskSchedule,
-      conflictPolicy: newTaskConflictPolicy,
+      ...(newTaskDirection === 'download'
+        ? { conflictPolicy: newTaskDownloadConflictPolicy }
+        : newTaskDirection === 'bidirectional'
+          ? { conflictPolicy: newTaskBidirConflictPolicy }
+          : {}),
       filters: filtersPayload,
       uploadLimitKbps: Math.round(uploadLimitNum),
       downloadLimitKbps: Math.round(downloadLimitNum),
@@ -1040,6 +1075,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       const savedName = newTaskName.trim();
       const wasEditing = Boolean(editingTaskId);
       newTaskValidation.reset();
+      setNewTaskDownloadConflictPolicy('keep_both');
+      setConfirmOverwriteConflict(false);
+      setNewTaskBidirConflictPolicy('conflict_copy');
       setEditingTaskId(null);
       setNewTaskModalOpen(false);
       await fetchLiveTasks({ advanceStatusSeq: true });
@@ -1695,7 +1733,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                           ? `NAS (${task.nasPath}) ⇄ ${providerMeta.providerName} (${task.cloudPath})`
                           : task.direction === 'upload'
                             ? `NAS (${task.nasPath}) → ${providerMeta.providerName} (${task.cloudPath})`
-                            : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath})`}
+                            : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath}) · ${getCloudSyncConflictPolicyOption(task.conflictPolicy).shortLabel}`}
                       </span>
                       {ruleChips.length > 0 ? (
                         <div
@@ -2009,7 +2047,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   wrapOnCompact
                   value={newTaskDirection}
                   onChange={(nextId) => {
-                    setNewTaskDirection(nextId as CloudSyncDirection);
+                    const nextDir = nextId as CloudSyncDirection;
+                    setNewTaskDirection(nextDir);
+                    if (nextDir !== newTaskDirection) {
+                      setNewTaskDownloadConflictPolicy('keep_both');
+                      setNewTaskBidirConflictPolicy('conflict_copy');
+                      setConfirmOverwriteConflict(false);
+                    }
                     newTaskValidation.setFormError(null);
                   }}
                   options={[
@@ -2029,16 +2073,67 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 />
               </div>
 
+              {newTaskDirection === 'download' ? (
+                <div
+                  className="hg-workbench-stack"
+                  style={{ gap: 10 }}
+                  data-testid="cloudsync-conflict-policy-section"
+                >
+                  <div>
+                    <span className="hg-field-label">本地文件冲突策略</span>
+                    <SegmentedControl
+                      role="radiogroup"
+                      ariaLabel="下载文件冲突策略"
+                      value={newTaskDownloadConflictPolicy}
+                      onChange={(nextId) => {
+                        setNewTaskDownloadConflictPolicy(nextId as CloudSyncDownloadConflictPolicy);
+                        setConfirmOverwriteConflict(false);
+                        newTaskValidation.setFormError(null);
+                      }}
+                      options={CLOUDSYNC_CONFLICT_POLICY_OPTIONS.map((opt) => ({
+                        id: opt.id,
+                        label: opt.label,
+                      }))}
+                    />
+                  </div>
+                  <div
+                    className={
+                      newTaskDownloadConflictPolicy === 'overwrite'
+                        ? 'hg-modal-danger-box'
+                        : 'hg-modal-info-box'
+                    }
+                    data-testid="cloudsync-conflict-policy-desc"
+                  >
+                    <p style={{ margin: 0 }}>
+                      {getCloudSyncConflictPolicyOption(newTaskDownloadConflictPolicy).description}
+                    </p>
+                  </div>
+                  {newTaskDownloadConflictPolicy === 'overwrite' ? (
+                    <HyperGlassCheckbox
+                      id={`cloudsync-confirm-overwrite-${providerId}`}
+                      checked={confirmOverwriteConflict}
+                      disabled={mutationBusy}
+                      onChange={(checked) => {
+                        setConfirmOverwriteConflict(checked);
+                        newTaskValidation.setFormError(null);
+                      }}
+                      label="我已确认：覆盖策略会用云端文件替换 NAS 本地已有同名文件"
+                      testId="cloudsync-confirm-overwrite-checkbox"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+
               {newTaskDirection === 'bidirectional' ? (
                 <AdaptivePicker
                   label="双向冲突策略"
                   sheetTitle="选择双向同步冲突处理策略"
                   variant="dual-line"
                   options={CLOUD_SYNC_CONFLICT_POLICY_OPTIONS}
-                  value={newTaskConflictPolicy}
+                  value={newTaskBidirConflictPolicy}
                   disabled={mutationBusy}
                   onChange={(nextPolicy) => {
-                    setNewTaskConflictPolicy(nextPolicy);
+                    setNewTaskBidirConflictPolicy(nextPolicy);
                     newTaskValidation.setFormError(null);
                   }}
                   testId="cloudsync-conflict-policy-picker"

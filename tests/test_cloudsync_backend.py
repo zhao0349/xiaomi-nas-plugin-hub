@@ -1516,7 +1516,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                             gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=0, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")
                         (dd / "a.bin").write_bytes(b"CORRUPT!")
                         fail_dl2[0] = False
-                        self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")["completed"])
+                        self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j", conflict_policy="overwrite")["completed"])
                         self.assertEqual(((dd / "a.bin").read_bytes(), (dd / "b.bin").read_bytes()), (dl_f1, dl_f2))
             finally:
                 tail_rel.set(); srv.shutdown(); srv.server_close()
@@ -1924,7 +1924,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 )
                 self.assertEqual(task["uploadLimitKbps"], 0)
                 self.assertEqual(task["downloadLimitKbps"], 0)
-                self.assertEqual(task["conflictPolicy"], "conflict_copy")
+                self.assertEqual(task["conflictPolicy"], "keep_both")
 
                 # Seed a dummy checkpoint ledger & baseline to test preserve vs reset
                 p_dir = state_dir / "accounts" / backend._account_storage_slug("acct-mig") / "partials"
@@ -1981,7 +1981,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         },
                         "uploadLimitKbps": 512,
                         "downloadLimitKbps": 1024,
-                        "conflictPolicy": "prefer_local",
+                        "conflictPolicy": "skip",
                         "expectedAccountId": "acct-mig",
                         "expectedSessionEpoch": 3,
                     },
@@ -1992,11 +1992,11 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(resp["task"]["filters"]["excludeExtensions"], [".log", ".part"])
                 self.assertEqual(resp["task"]["uploadLimitKbps"], 512)
                 self.assertEqual(resp["task"]["downloadLimitKbps"], 1024)
-                self.assertEqual(resp["task"]["conflictPolicy"], "prefer_local")
+                self.assertEqual(resp["task"]["conflictPolicy"], "skip")
                 self.assertTrue(ledger_file.exists())
                 self.assertTrue(baseline_file.exists())
 
-                # 4. Structural update (direction -> bidirectional) resets checkpoints & ledgers
+                # 4. Structural update (direction -> bidirectional) resets checkpoints, ledgers, and conflictPolicy to bidirectional default
                 code, resp2 = post(
                     "/api/tasks/update",
                     {
@@ -2008,9 +2008,23 @@ class CloudSyncBackendTest(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(resp2["task"]["direction"], "bidirectional")
+                self.assertEqual(resp2["task"]["conflictPolicy"], "conflict_copy")
                 self.assertEqual(resp2["task"]["percent"], 0)
                 self.assertFalse(ledger_file.exists())
                 self.assertFalse(baseline_file.exists())
+
+                # Update bidirectional conflictPolicy explicitly before restart persistence check
+                code, resp3 = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "conflictPolicy": "prefer_local",
+                        "expectedAccountId": "acct-mig",
+                        "expectedSessionEpoch": 3,
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(resp3["task"]["conflictPolicy"], "prefer_local")
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -3158,6 +3172,230 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertIn(conflict_copies[0].name, remote_files)
             self.assertEqual(remote_files[conflict_copies[0].name]["content"], b"both-remote-v2")
             self.assertTrue(any(e["path"] == "both_edit.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_bidirectional_remote_only_duplicate_paths_require_verification_and_preserve_neighbors(self) -> None:
+        """Duplicate remote-only paths must be marked unverified regardless of enumeration order, never downloaded or added to baseline, while unambiguous neighbors and one-sided deletion semantics continue normally across repeated runs."""
+        dup_a = b"DUP-VARIANT-ALPHA"
+        dup_b = b"DUP-VARIANT-BETA-LONGER"
+        neighbor_remote_bytes = b"NEIGHBOR-REMOTE-OK"
+        neighbor_local_bytes = b"NEIGHBOR-LOCAL-OK"
+        local_del_remote_bytes = b"LOCAL-DELETED-KEEP-REMOTE"
+        remote_del_local_bytes = b"REMOTE-DELETED-KEEP-LOCAL"
+        now_ts = 1776000000
+
+        order_summaries: dict[str, dict[str, Any]] = {}
+        for order_name in ("a_then_b", "b_then_a"):
+            with self.subTest(order=order_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas_dir = root / "nas"
+                nas_dir.mkdir()
+                (nas_dir / "neighbor_local.txt").write_bytes(neighbor_local_bytes)
+                (nas_dir / "remote_del.txt").write_bytes(remote_del_local_bytes)
+                os.utime(nas_dir / "neighbor_local.txt", (now_ts, now_ts))
+                os.utime(nas_dir / "remote_del.txt", (now_ts, now_ts))
+
+                orig_dup_base = {
+                    "size": 8,
+                    "sha1": hashlib.sha1(b"OLD-BASE").hexdigest().upper(),
+                    "localMtimeNs": 1000,
+                    "remoteId": "rem-dup-base",
+                    "remoteUpdatedAt": now_ts - 100,
+                }
+                orig_local_del_base = {
+                    "size": len(local_del_remote_bytes),
+                    "sha1": hashlib.sha1(local_del_remote_bytes).hexdigest().upper(),
+                    "localMtimeNs": 1000,
+                    "remoteId": "rem-local-del",
+                    "remoteUpdatedAt": now_ts - 100,
+                }
+                orig_remote_del_base = {
+                    "size": len(remote_del_local_bytes),
+                    "sha1": hashlib.sha1(remote_del_local_bytes).hexdigest().upper(),
+                    "localMtimeNs": 1000,
+                    "remoteId": "rem-remote-del",
+                    "remoteUpdatedAt": now_ts - 100,
+                }
+                baseline_store: dict[str, dict[str, Any]] = {
+                    "dup_with_base.txt": copy.deepcopy(orig_dup_base),
+                    "local_del.txt": copy.deepcopy(orig_local_del_base),
+                    "remote_del.txt": copy.deepcopy(orig_remote_del_base),
+                }
+
+                def _make_remote_entry(rel: str, content: bytes, remote_id: str, mtime_sec: int) -> dict[str, Any]:
+                    return {
+                        "relPosix": rel,
+                        "content": content,
+                        "size": len(content),
+                        "sha1": hashlib.sha1(content).hexdigest().upper(),
+                        "remoteId": remote_id,
+                        "mtimeSec": mtime_sec,
+                    }
+
+                dup_new_pair = [
+                    _make_remote_entry("dup_new.txt", dup_a, "rem-dup-new-a", now_ts + 10),
+                    _make_remote_entry("dup_new.txt", dup_b, "rem-dup-new-b", now_ts + 20),
+                ]
+                dup_base_pair = [
+                    _make_remote_entry("dup_with_base.txt", dup_a, "rem-dup-base-a", now_ts + 10),
+                    _make_remote_entry("dup_with_base.txt", dup_b, "rem-dup-base-b", now_ts + 20),
+                ]
+                if order_name == "b_then_a":
+                    dup_new_pair.reverse()
+                    dup_base_pair.reverse()
+
+                remote_entries_list: list[dict[str, Any]] = [
+                    *dup_new_pair,
+                    *dup_base_pair,
+                    _make_remote_entry("neighbor_remote.txt", neighbor_remote_bytes, "rem-neighbor", now_ts + 5),
+                    _make_remote_entry("local_del.txt", local_del_remote_bytes, "rem-local-del", now_ts - 100),
+                ]
+
+                events: list[dict[str, Any]] = []
+                confirmed_calls: list[bool] = []
+                upload_calls: list[set[str]] = []
+                download_calls: list[set[str]] = []
+
+                class _MemGuard(TransferIoGuard):
+                    def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                        return copy.deepcopy(baseline_store)
+
+                    def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                        baseline_store.clear()
+                        baseline_store.update(copy.deepcopy(files_map))
+                        return True
+
+                    def record_transfer_event(self, **kwargs: Any) -> None:
+                        events.append(dict(kwargs))
+
+                class _SyntheticDuplicateRemoteAdapter:
+                    def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                        return (
+                            [
+                                {
+                                    "relPosix": item["relPosix"],
+                                    "size": item["size"],
+                                    "sha1": item["sha1"],
+                                    "remoteId": item["remoteId"],
+                                    "mtimeSec": item["mtimeSec"],
+                                }
+                                for item in remote_entries_list
+                            ],
+                            set(),
+                            "root",
+                        )
+
+                    def execute_upload(self, **kw: Any) -> dict[str, Any]:
+                        rels = set(kw.get("only_rel_paths") or set())
+                        upload_calls.append(rels)
+                        total = 0
+                        for rel in sorted(rels):
+                            data = (nas_dir / rel).read_bytes()
+                            remote_entries_list[:] = [it for it in remote_entries_list if it["relPosix"] != rel]
+                            remote_entries_list.append(
+                                _make_remote_entry(rel, data, f"rem-up-{rel}", now_ts + 30)
+                            )
+                            total += len(data)
+                        return {"completed": True, "transferredBytes": total}
+
+                    def execute_download(self, **kw: Any) -> dict[str, Any]:
+                        rels = set(kw.get("only_rel_paths") or set())
+                        overrides = dict(kw.get("dest_rel_overrides") or {})
+                        download_calls.append(rels)
+                        total = 0
+                        for rel in sorted(rels):
+                            matches = [it for it in remote_entries_list if it["relPosix"] == rel]
+                            item = matches[-1]
+                            dest_rel = overrides.get(rel, rel)
+                            dest_path = nas_dir / dest_rel
+                            dest_path.parent.mkdir(parents=True, exist_ok=True)
+                            dest_path.write_bytes(item["content"])
+                            total += len(item["content"])
+                        return {"completed": True, "transferredBytes": total}
+
+                guard = _MemGuard(conflict_policy="conflict_copy", wall_clock=lambda: float(now_ts + 50))
+                adapter = _SyntheticDuplicateRemoteAdapter()
+
+                def _run_round() -> dict[str, Any]:
+                    upload_calls.clear()
+                    download_calls.clear()
+                    return cs_mod._execute_bidirectional_sync(
+                        adapter=adapter,  # type: ignore[arg-type]
+                        access_token="tok",
+                        host_nas_dir=nas_dir,
+                        cloud_path="/Sync",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda name: root / name,
+                        progress_callback=lambda pct, off, conf: (confirmed_calls.append(conf) or True),
+                        io_guard=guard,
+                    )
+
+                # Round 1: duplicates marked unverified & skipped; unambiguous neighbors synced; one-sided deletions preserved
+                res1 = _run_round()
+                self.assertFalse(res1.get("completed"))
+                self.assertTrue(res1.get("verificationRequired"))
+                self.assertEqual(res1.get("unverifiedPaths"), ["dup_new.txt", "dup_with_base.txt"])
+                self.assertEqual(download_calls, [{"neighbor_remote.txt"}])
+                self.assertEqual(upload_calls, [{"neighbor_local.txt"}])
+                self.assertFalse((nas_dir / "dup_new.txt").exists())
+                self.assertFalse((nas_dir / "dup_with_base.txt").exists())
+                self.assertEqual((nas_dir / "neighbor_remote.txt").read_bytes(), neighbor_remote_bytes)
+                self.assertTrue(any(it["relPosix"] == "neighbor_local.txt" for it in remote_entries_list))
+                self.assertNotIn("dup_new.txt", baseline_store)
+                self.assertEqual(baseline_store["dup_with_base.txt"], orig_dup_base)
+                self.assertEqual(
+                    baseline_store["neighbor_remote.txt"]["sha1"],
+                    hashlib.sha1(neighbor_remote_bytes).hexdigest().upper(),
+                )
+                self.assertEqual(
+                    baseline_store["neighbor_local.txt"]["sha1"],
+                    hashlib.sha1(neighbor_local_bytes).hexdigest().upper(),
+                )
+                # One-sided deletion semantics remain intact in both directions
+                self.assertFalse((nas_dir / "local_del.txt").exists())
+                self.assertTrue(any(it["relPosix"] == "local_del.txt" for it in remote_entries_list))
+                self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), remote_del_local_bytes)
+                self.assertFalse(any(it["relPosix"] == "remote_del.txt" for it in remote_entries_list))
+                self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                self.assertFalse(any(confirmed_calls))
+
+                round1_dup_events = [
+                    (e["path"], e["status"], e["bytes_count"])
+                    for e in events
+                    if e["path"] in {"dup_new.txt", "dup_with_base.txt"}
+                ]
+                self.assertEqual(
+                    round1_dup_events,
+                    [("dup_new.txt", "conflicted", 0), ("dup_with_base.txt", "conflicted", 0)],
+                )
+
+                # Round 2: subsequent repeated run keeps duplicates unverified without re-transferring neighbors or restoring deletions
+                res2 = _run_round()
+                self.assertFalse(res2.get("completed"))
+                self.assertTrue(res2.get("verificationRequired"))
+                self.assertEqual(res2.get("unverifiedPaths"), ["dup_new.txt", "dup_with_base.txt"])
+                self.assertEqual(res2.get("transferredBytes"), 0)
+                self.assertEqual(download_calls, [])
+                self.assertEqual(upload_calls, [])
+                self.assertFalse((nas_dir / "dup_new.txt").exists())
+                self.assertFalse((nas_dir / "dup_with_base.txt").exists())
+                self.assertNotIn("dup_new.txt", baseline_store)
+                self.assertEqual(baseline_store["dup_with_base.txt"], orig_dup_base)
+                self.assertFalse((nas_dir / "local_del.txt").exists())
+                self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), remote_del_local_bytes)
+                self.assertFalse(any(it["relPosix"] == "remote_del.txt" for it in remote_entries_list))
+                self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                self.assertFalse(any(confirmed_calls))
+
+                order_summaries[order_name] = {
+                    "res1": res1,
+                    "res2": res2,
+                    "baselineKeys": sorted(baseline_store.keys()),
+                    "dupEvents": round1_dup_events,
+                }
+
+        self.assertEqual(order_summaries["a_then_b"], order_summaries["b_then_a"])
 
     def test_batched_history_writes_avoid_per_file_full_rewrite(self) -> None:
         """Appending 2000 excluded file history events must batch disk writes instead of rewriting JSON 2000 times."""

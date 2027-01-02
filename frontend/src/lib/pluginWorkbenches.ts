@@ -3333,8 +3333,52 @@ export interface CloudSyncCompletedPathItem {
 }
 
 export type CloudSyncDirection = 'upload' | 'download' | 'bidirectional';
-export type CloudSyncConflictPolicy = 'conflict_copy' | 'prefer_local' | 'prefer_remote';
+export type CloudSyncDownloadConflictPolicy = 'keep_both' | 'skip' | 'overwrite';
+export type CloudSyncBidirectionalConflictPolicy =
+  | 'conflict_copy'
+  | 'prefer_local'
+  | 'prefer_remote';
+export type CloudSyncConflictPolicy =
+  | CloudSyncDownloadConflictPolicy
+  | CloudSyncBidirectionalConflictPolicy;
 export type CloudSyncHistoryStatus = 'transferred' | 'skipped' | 'conflicted' | 'failed';
+
+export interface CloudSyncConflictPolicyOption {
+  id: CloudSyncDownloadConflictPolicy;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const CLOUDSYNC_CONFLICT_POLICY_OPTIONS: readonly CloudSyncConflictPolicyOption[] = [
+  {
+    id: 'keep_both',
+    label: '保留双方（推荐）',
+    shortLabel: '冲突保留双方',
+    description: '当 NAS 本地已有不同内容的文件时，保留本地原文件，并将云端版本另存为带 .conflict 后缀的副本。',
+  },
+  {
+    id: 'skip',
+    label: '跳过冲突',
+    shortLabel: '冲突跳过本地',
+    description: '当 NAS 本地已有同名文件且内容不同时，保持本地文件不变并跳过该文件下载。',
+  },
+  {
+    id: 'overwrite',
+    label: '覆盖本地',
+    shortLabel: '冲突覆盖本地',
+    description: '下载校验通过后直接用云端文件替换 NAS 本地同名文件，本地未备份的修改将被覆盖。',
+  },
+];
+
+export function getCloudSyncConflictPolicyOption(
+  policy: CloudSyncConflictPolicy | string | undefined,
+): CloudSyncConflictPolicyOption {
+  return (
+    CLOUDSYNC_CONFLICT_POLICY_OPTIONS.find((item) => item.id === policy) ??
+    CLOUDSYNC_CONFLICT_POLICY_OPTIONS[0]
+  );
+}
 
 export interface CloudSyncTaskFilters {
   excludeGlobs: string[];
@@ -3444,7 +3488,7 @@ export function normalizeCloudSyncTaskHistoryPayload(
   };
 }
 
-export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncConflictPolicy>[] = [
+export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncBidirectionalConflictPolicy>[] = [
   {
     value: 'conflict_copy',
     label: '保留双方版本（最新覆盖，旧版生成冲突副本）',

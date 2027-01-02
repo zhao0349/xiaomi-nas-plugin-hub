@@ -20,9 +20,45 @@ function normalizeDemoDirection(raw: unknown): CloudSyncDirection {
   return 'upload';
 }
 
-function normalizeDemoConflictPolicy(raw: unknown): CloudSyncConflictPolicy {
-  if (raw === 'prefer_local' || raw === 'prefer_remote') return raw;
-  return 'conflict_copy';
+const DEMO_DOWNLOAD_CONFLICT_POLICIES = ['keep_both', 'skip', 'overwrite'] as const;
+const DEMO_BIDIRECTIONAL_CONFLICT_POLICIES = ['conflict_copy', 'prefer_local', 'prefer_remote'] as const;
+
+function allowedDemoConflictPolicies(direction: CloudSyncDirection): readonly CloudSyncConflictPolicy[] {
+  return direction === 'download' ? DEMO_DOWNLOAD_CONFLICT_POLICIES : DEMO_BIDIRECTIONAL_CONFLICT_POLICIES;
+}
+
+function defaultDemoConflictPolicy(direction: CloudSyncDirection): CloudSyncConflictPolicy {
+  return direction === 'download' ? 'keep_both' : 'conflict_copy';
+}
+
+function isValidDemoConflictPolicyForDirection(
+  raw: unknown,
+  direction: CloudSyncDirection,
+): raw is CloudSyncConflictPolicy {
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw.trim();
+  return (allowedDemoConflictPolicies(direction) as readonly string[]).includes(cleaned);
+}
+
+function invalidDemoConflictPolicyMessage(direction: CloudSyncDirection): string {
+  const allowed = allowedDemoConflictPolicies(direction).join(', ');
+  if (direction === 'download') {
+    return `下载任务冲突策略仅支持 ${allowed}`;
+  }
+  if (direction === 'bidirectional') {
+    return `双向同步冲突策略仅支持 ${allowed}`;
+  }
+  return `上传任务冲突策略仅支持 ${allowed}`;
+}
+
+function resolveDemoConflictPolicyForDirection(
+  raw: unknown,
+  direction: CloudSyncDirection,
+): CloudSyncConflictPolicy {
+  if (isValidDemoConflictPolicyForDirection(raw, direction)) {
+    return raw.trim() as CloudSyncConflictPolicy;
+  }
+  return defaultDemoConflictPolicy(direction);
 }
 
 function normalizeDemoFilters(raw: unknown): CloudSyncTaskFilters {
@@ -121,6 +157,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             nasPath: '/nas/pool0/u10001/data/Media',
             cloudPath: '/115网盘/待看片库',
             schedule: '24h',
+            conflictPolicy: 'keep_both',
             percent: 74,
             serverConfirmedCompleted: false,
             status: 'transferring',
@@ -132,7 +169,6 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             uploadLimitKbps: 0,
             downloadLimitKbps: 4096,
-            conflictPolicy: 'conflict_copy',
           },
         ]
       : [
@@ -388,11 +424,21 @@ export class CloudSyncMock implements DemoEndpointHandler {
     }
     if (p === '/api/tasks' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
+      const direction = normalizeDemoDirection(body.direction);
+      let conflictPolicy: CloudSyncConflictPolicy = defaultDemoConflictPolicy(direction);
+      if (body.conflictPolicy !== undefined && body.conflictPolicy !== null) {
+        if (!isValidDemoConflictPolicyForDirection(body.conflictPolicy, direction)) {
+          return errorResponse(invalidDemoConflictPolicyMessage(direction), 400, {
+            errorCode: 'INVALID_CONFLICT_POLICY',
+          });
+        }
+        conflictPolicy = body.conflictPolicy.trim() as CloudSyncConflictPolicy;
+      }
       const task: CloudSyncTask = {
         id: `cs-${this.providerId}-${Date.now()}`,
         accountId: this.activeAccount?.accountId ?? 'demo-acct',
         name: String(body.name || '增量同步任务').trim(),
-        direction: normalizeDemoDirection(body.direction),
+        direction,
         nasPath: String(body.nasPath || '/nas/pool0/u10001/data/Photos'),
         cloudPath: String(body.cloudPath || '/Backup'),
         schedule: (body.schedule as CloudSyncTask['schedule']) ?? '6h',
@@ -403,7 +449,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
         filters: normalizeDemoFilters(body.filters),
         uploadLimitKbps: Math.max(0, Math.round(Number(body.uploadLimitKbps || 0) || 0)),
         downloadLimitKbps: Math.max(0, Math.round(Number(body.downloadLimitKbps || 0) || 0)),
-        conflictPolicy: normalizeDemoConflictPolicy(body.conflictPolicy),
+        conflictPolicy,
       };
       this.tasks.unshift(task);
       return jsonResponse({ ok: true, task, sessionEpoch: this.sessionEpoch });
@@ -426,6 +472,19 @@ export class CloudSyncMock implements DemoEndpointHandler {
         nextDirection !== existing.direction ||
         nextNasPath !== existing.nasPath ||
         nextCloudPath !== existing.cloudPath;
+      let nextConflictPolicy: CloudSyncConflictPolicy;
+      if (body.conflictPolicy !== undefined && body.conflictPolicy !== null) {
+        if (!isValidDemoConflictPolicyForDirection(body.conflictPolicy, nextDirection)) {
+          return errorResponse(invalidDemoConflictPolicyMessage(nextDirection), 400, {
+            errorCode: 'INVALID_CONFLICT_POLICY',
+          });
+        }
+        nextConflictPolicy = body.conflictPolicy.trim() as CloudSyncConflictPolicy;
+      } else if (nextDirection !== existing.direction) {
+        nextConflictPolicy = defaultDemoConflictPolicy(nextDirection);
+      } else {
+        nextConflictPolicy = resolveDemoConflictPolicyForDirection(existing.conflictPolicy, nextDirection);
+      }
       const updated: CloudSyncTask = {
         ...existing,
         name: body.name !== undefined ? String(body.name || '').trim() || existing.name : existing.name,
@@ -442,10 +501,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           body.downloadLimitKbps !== undefined
             ? Math.max(0, Math.round(Number(body.downloadLimitKbps || 0) || 0))
             : existing.downloadLimitKbps,
-        conflictPolicy:
-          body.conflictPolicy !== undefined
-            ? normalizeDemoConflictPolicy(body.conflictPolicy)
-            : existing.conflictPolicy,
+        conflictPolicy: nextConflictPolicy,
         ...(resetNeeded
           ? {
               percent: 0,

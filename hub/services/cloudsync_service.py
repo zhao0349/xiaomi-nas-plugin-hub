@@ -97,7 +97,11 @@ def _cs_log(
 
 VALID_PROVIDERS = ("115sync", "aliyundrivesync")
 VALID_DIRECTIONS = ("upload", "download", "bidirectional")
-VALID_CONFLICT_POLICIES = ("conflict_copy", "prefer_local", "prefer_remote")
+VALID_BIDIRECTIONAL_CONFLICT_POLICIES = ("conflict_copy", "prefer_local", "prefer_remote")
+DEFAULT_BIDIRECTIONAL_CONFLICT_POLICY = "conflict_copy"
+VALID_DOWNLOAD_CONFLICT_POLICIES = ("keep_both", "skip", "overwrite")
+DEFAULT_DOWNLOAD_CONFLICT_POLICY = "keep_both"
+VALID_CONFLICT_POLICIES = VALID_BIDIRECTIONAL_CONFLICT_POLICIES + VALID_DOWNLOAD_CONFLICT_POLICIES
 VALID_SCHEDULES = ("manual", "15m", "1h", "6h", "24h")
 SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
     "15m": 900,
@@ -278,16 +282,61 @@ def _normalize_rate_limit_kbps(raw_value: Any, *, field_name: str) -> int:
     return raw_value
 
 
-def _normalize_conflict_policy(raw_value: Any) -> str:
-    if raw_value is None or raw_value == "":
-        return "conflict_copy"
-    if not isinstance(raw_value, str) or raw_value not in VALID_CONFLICT_POLICIES:
+def _allowed_conflict_policies_for_direction(direction: Any) -> tuple[str, ...]:
+    if direction == "download":
+        return VALID_DOWNLOAD_CONFLICT_POLICIES
+    if direction in ("bidirectional", "upload"):
+        return VALID_BIDIRECTIONAL_CONFLICT_POLICIES
+    return VALID_CONFLICT_POLICIES
+
+
+def _default_conflict_policy_for_direction(direction: Any) -> str:
+    if direction == "download":
+        return DEFAULT_DOWNLOAD_CONFLICT_POLICY
+    return DEFAULT_BIDIRECTIONAL_CONFLICT_POLICY
+
+
+def _resolve_conflict_policy_for_direction(raw_value: Any, direction: Any) -> str:
+    cleaned = raw_value.strip() if isinstance(raw_value, str) else ""
+    if cleaned in _allowed_conflict_policies_for_direction(direction):
+        return cleaned
+    return _default_conflict_policy_for_direction(direction)
+
+
+def _normalize_conflict_policy(raw_value: Any, *, direction: str | None = None) -> str:
+    if raw_value is None:
+        return _default_conflict_policy_for_direction(direction)
+    if not isinstance(raw_value, str):
         raise SecurityBoundaryError(
             "INVALID_CONFLICT_POLICY",
-            f"冲突策略仅支持 {', '.join(VALID_CONFLICT_POLICIES)}",
+            "字段 conflictPolicy 必须为字符串",
             int(HTTPStatus.BAD_REQUEST),
         )
-    return raw_value
+    cleaned = raw_value.strip()
+    allowed = _allowed_conflict_policies_for_direction(direction)
+    if not cleaned or cleaned not in allowed:
+        if direction == "download":
+            msg = f"下载任务冲突策略仅支持 {', '.join(allowed)}"
+        elif direction == "bidirectional":
+            msg = f"双向同步冲突策略仅支持 {', '.join(allowed)}"
+        elif direction == "upload":
+            msg = f"上传任务冲突策略仅支持 {', '.join(allowed)}"
+        else:
+            msg = f"冲突策略仅支持 {', '.join(allowed)}"
+        raise SecurityBoundaryError(
+            "INVALID_CONFLICT_POLICY",
+            msg,
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return cleaned
+
+
+def _resolve_download_conflict_policy(raw_value: Any) -> str:
+    return _resolve_conflict_policy_for_direction(raw_value, "download")
+
+
+def _resolve_bidirectional_conflict_policy(raw_value: Any) -> str:
+    return _resolve_conflict_policy_for_direction(raw_value, "bidirectional")
 
 
 def _match_exclusion_reason(
@@ -466,16 +515,24 @@ def _append_bounded_private_bytes(
                 "云同步状态元数据序列化体积超出安全读写上限",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        written = 0
-        while written < len(to_write):
-            n = os.write(fd, to_write[written:])
-            if n <= 0:
-                raise OSError("short write while appending private journal file")
-            written += n
+        _write_all_fd(fd, to_write, context="appending private journal file")
         os.fsync(fd)
         return int(fst.st_size + len(to_write))
     finally:
         os.close(fd)
+
+
+def _write_all_fd(fd: int, data: bytes | bytearray | memoryview, *, context: str = "file descriptor") -> int:
+    """Write all bytes in `data` to `fd`, retrying on short writes and failing on zero-byte writes."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(f"short write while {context}")
+        written += n
+    return written
 
 
 def _apply_ledger_journal_op(
@@ -821,6 +878,22 @@ def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
         raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试")
 
 
+def _safe_unlink_regular_file(path: Path) -> None:
+    """Unlink a regular file without ever following symlinks; ignore already-missing files."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "拒绝删除或跟随符号链接文件")
+    if not stat.S_ISREG(st.st_mode):
+        raise SecurityBoundaryError("NON_REGULAR_FILE", "目标不是常规文件")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+
+
 def _require_same_file_path(file_path: Path, expected: os.stat_result) -> None:
     try:
         current_st = os.lstat(file_path)
@@ -829,9 +902,9 @@ def _require_same_file_path(file_path: Path, expected: os.stat_result) -> None:
     _require_same_file(current_st, expected)
 
 
-def _verify_part(
+def _verify_part_with_sha1(
     part: BinaryIO, expected_size: int, expected_sha1_lower: str, is_live: Callable[[], bool]
-) -> os.stat_result | None:
+) -> tuple[os.stat_result, str] | None:
     initial = os.fstat(part.fileno())
     hasher = hashlib.sha1()
     verified_len = 0
@@ -846,33 +919,193 @@ def _verify_part(
     _require_same_file(os.fstat(part.fileno()), initial)
     if verified_len != expected_size:
         raise CloudProviderError("network_error", f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试")
-    if expected_sha1_lower and hasher.hexdigest().lower() != expected_sha1_lower:
+    actual_sha1_lower = hasher.hexdigest().lower()
+    if expected_sha1_lower and actual_sha1_lower != expected_sha1_lower:
         raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
-    return initial
+    return initial, actual_sha1_lower
 
 
-def _publish_download(
-    part: BinaryIO, part_path: Path, dest_file: Path, verified: os.stat_result,
-    owner_ids: tuple[int, int] | None, *, provider_id: str = "",
-) -> None:
-    fd = part.fileno()
-    _require_same_file(os.fstat(fd), verified)
-    _require_same_file(os.lstat(part_path), verified)
-    if dest_file.is_symlink():
+def _verify_part(
+    part: BinaryIO, expected_size: int, expected_sha1_lower: str, is_live: Callable[[], bool]
+) -> os.stat_result | None:
+    verified = _verify_part_with_sha1(part, expected_size, expected_sha1_lower, is_live)
+    return verified[0] if verified is not None else None
+
+
+def _dest_file_matches_verified(
+    dest_file: Path,
+    *,
+    expected_size: int,
+    verified_sha1_lower: str,
+    is_live: Callable[[], bool] | None = None,
+) -> tuple[bool, bool]:
+    """Check without following symlinks whether `dest_file` exists as a regular file and matches content."""
+    try:
+        lst = os.lstat(dest_file)
+    except FileNotFoundError:
+        return False, False
+    if stat.S_ISLNK(lst.st_mode):
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-    # Verify and publish while the part is still private; only the complete file
-    # acquires the owner's public download mode. Own chmod/chown no longer alter
-    # ctime before the last integrity check.
-    os.fsync(fd)
-    _require_same_file(os.lstat(part_path), verified)
-    os.replace(part_path, dest_file)
+    if not stat.S_ISREG(lst.st_mode):
+        raise SecurityBoundaryError("NON_REGULAR_FILE", "目标路径不是常规文件")
+    if int(lst.st_size) != int(expected_size):
+        return True, False
+    if not verified_sha1_lower:
+        return True, False
+    try:
+        with _open_regular_file_rb(dest_file) as existing:
+            fst = os.fstat(existing.fileno())
+            if int(fst.st_ino) != int(lst.st_ino) or int(fst.st_size) != int(expected_size):
+                return True, False
+            hasher = hashlib.sha1()
+            while True:
+                if is_live is not None and not is_live():
+                    return True, False
+                buf = existing.read(TRANSFER_CHUNK_BYTES)
+                if not buf:
+                    break
+                hasher.update(buf)
+            return True, hasher.hexdigest().lower() == verified_sha1_lower
+    except FileNotFoundError:
+        return False, False
+
+
+def _build_conflict_candidate(dest_file: Path, attempt: int) -> Path:
+    stem = dest_file.stem
+    suffix = dest_file.suffix
+    if attempt == 1:
+        name = f"{stem}.conflict{suffix}"
+    elif attempt <= 999:
+        name = f"{stem}.conflict-{attempt}{suffix}"
+    else:
+        name = f"{stem}.conflict-{secrets.token_hex(4)}{suffix}"
+    return dest_file.parent / name
+
+
+def _candidate_matches_verified(
+    candidate: Path,
+    *,
+    expected_size: int,
+    verified_sha1_lower: str,
+    is_live: Callable[[], bool] | None = None,
+) -> bool:
+    """Check without following symlinks whether an existing conflict candidate matches size and SHA-1."""
+    if not verified_sha1_lower:
+        return False
+    try:
+        lst = os.lstat(candidate)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return False
+    if int(lst.st_size) != int(expected_size):
+        return False
+    try:
+        with _open_regular_file_rb(candidate) as existing:
+            fst = os.fstat(existing.fileno())
+            if int(fst.st_ino) != int(lst.st_ino) or int(fst.st_size) != int(expected_size):
+                return False
+            hasher = hashlib.sha1()
+            while True:
+                if is_live is not None and not is_live():
+                    return False
+                buf = existing.read(TRANSFER_CHUNK_BYTES)
+                if not buf:
+                    break
+                hasher.update(buf)
+            return hasher.hexdigest().lower() == verified_sha1_lower
+    except (OSError, SecurityBoundaryError):
+        return False
+
+
+def _conflict_candidate_sort_key(
+    name: str,
+    *,
+    stem: str,
+    suffix: str,
+) -> tuple[int, int, str] | None:
+    """Return a deterministic sort key if `name` is a conflict copy filename for `(stem, suffix)`."""
+    if name == f"{stem}.conflict{suffix}":
+        return (0, 1, name)
+    prefix = f"{stem}.conflict-"
+    if not name.startswith(prefix):
+        return None
+    if suffix and not name.endswith(suffix):
+        return None
+    end = len(name) - len(suffix)
+    if end <= len(prefix):
+        return None
+    token = name[len(prefix):end]
+    if 1 <= len(token) <= 3 and token.isascii() and token.isdigit() and not token.startswith("0"):
+        num = int(token)
+        if 2 <= num <= 999:
+            return (0, num, name)
+        return None
+    if len(token) == 8 and all(ch in "0123456789abcdef" for ch in token):
+        return (1, 0, name)
+    return None
+
+
+def _find_matching_conflict_copy(
+    dest_file: Path,
+    *,
+    expected_size: int,
+    verified_sha1_lower: str,
+    is_live: Callable[[], bool] | None = None,
+) -> Path | None:
+    """Return an existing regular conflict sibling matching size & SHA-1, never following symlinks."""
+    if not verified_sha1_lower:
+        return None
+    stem = dest_file.stem
+    suffix = dest_file.suffix
+    candidates: list[tuple[tuple[int, int, str], Path]] = []
+    try:
+        with os.scandir(dest_file.parent) as entries:
+            for entry in entries:
+                if is_live is not None and not is_live():
+                    return None
+                sort_key = _conflict_candidate_sort_key(entry.name, stem=stem, suffix=suffix)
+                if sort_key is None:
+                    continue
+                try:
+                    lst = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if int(lst.st_size) != int(expected_size):
+                    continue
+                candidates.append((sort_key, Path(entry.path)))
+    except OSError:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    for _, candidate in candidates:
+        if is_live is not None and not is_live():
+            return None
+        if _candidate_matches_verified(
+            candidate,
+            expected_size=expected_size,
+            verified_sha1_lower=verified_sha1_lower,
+            is_live=is_live,
+        ):
+            return candidate
+    return None
+
+
+def _apply_published_permissions_and_sync(
+    fd: int,
+    final_path: Path,
+    owner_ids: tuple[int, int] | None,
+    *,
+    provider_id: str = "",
+) -> None:
     try:
         if owner_ids is not None:
             os.fchown(fd, *owner_ids)
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o644)
         else:
-            os.chmod(dest_file, 0o644)
+            os.chmod(final_path, 0o644)
     except OSError as exc:
         # The complete bytes are in place, but the final access mode is not
         # established. Do not report completion; retain the transfer ledger so
@@ -883,10 +1116,10 @@ def _publish_download(
             int(HTTPStatus.CONFLICT),
         ) from exc
     if os.name == "posix":
-        # The rename has already committed. A filesystem that cannot sync
+        # The rename/link has already committed. A filesystem that cannot sync
         # directories must not make the caller treat it as an uncommitted part.
         try:
-            dfd = os.open(dest_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            dfd = os.open(final_path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(dfd)
             finally:
@@ -894,6 +1127,160 @@ def _publish_download(
         except OSError as exc:
             _cs_log(provider_id, logging.WARNING, "download_directory_sync_failed",
                     exc_type=type(exc).__name__, errno=exc.errno)
+
+
+def _publish_conflict_copy(
+    part: BinaryIO,
+    part_path: Path,
+    dest_file: Path,
+    verified: os.stat_result,
+    owner_ids: tuple[int, int] | None,
+    *,
+    provider_id: str = "",
+    verified_sha1_lower: str = "",
+    is_live: Callable[[], bool] | None = None,
+) -> tuple[Path, bool]:
+    fd = part.fileno()
+    os.fsync(fd)
+    _require_same_file(os.lstat(part_path), verified)
+    expected_size = int(verified.st_size)
+    no_hardlink_errnos = {
+        errno.EPERM,
+        errno.EXDEV,
+        getattr(errno, "EOPNOTSUPP", -1),
+        getattr(errno, "ENOSYS", -1),
+        getattr(errno, "ENOTSUP", -1),
+    }
+    excl_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    for attempt in range(1, 1011):
+        candidate = _build_conflict_candidate(dest_file, attempt)
+        try:
+            os.link(part_path, candidate)
+        except FileExistsError:
+            if _candidate_matches_verified(
+                candidate,
+                expected_size=expected_size,
+                verified_sha1_lower=verified_sha1_lower,
+                is_live=is_live,
+            ):
+                _safe_unlink_regular_file(part_path)
+                return candidate, True
+            continue
+        except OSError as exc:
+            if exc.errno not in no_hardlink_errnos:
+                raise
+            try:
+                cfd = os.open(candidate, excl_flags, 0o600)
+            except FileExistsError:
+                if _candidate_matches_verified(
+                    candidate,
+                    expected_size=expected_size,
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
+                ):
+                    _safe_unlink_regular_file(part_path)
+                    return candidate, True
+                continue
+            try:
+                part.seek(0)
+                copied_bytes = 0
+                while True:
+                    chunk = part.read(TRANSFER_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    copied_bytes += _write_all_fd(cfd, chunk, context="writing conflict copy")
+                _require_same_file(os.fstat(fd), verified)
+                if copied_bytes != expected_size:
+                    raise OSError(
+                        f"conflict copy byte count mismatch ({copied_bytes}/{expected_size} B)"
+                    )
+                os.fsync(cfd)
+                written_size = int(os.fstat(cfd).st_size)
+                if written_size != expected_size:
+                    raise OSError(
+                        f"conflict copy persisted size mismatch ({written_size}/{expected_size} B)"
+                    )
+                _apply_published_permissions_and_sync(cfd, candidate, owner_ids, provider_id=provider_id)
+            except Exception:
+                try:
+                    os.close(cfd)
+                finally:
+                    try:
+                        _safe_unlink_regular_file(candidate)
+                    except OSError:
+                        pass
+                raise
+            os.close(cfd)
+            _safe_unlink_regular_file(part_path)
+            return candidate, False
+        _apply_published_permissions_and_sync(fd, candidate, owner_ids, provider_id=provider_id)
+        _safe_unlink_regular_file(part_path)
+        return candidate, False
+    raise CloudProviderError("local_file_changed", "无法为冲突文件分配唯一副本名称")
+
+
+def _publish_download(
+    part: BinaryIO, part_path: Path, dest_file: Path, verified: os.stat_result,
+    owner_ids: tuple[int, int] | None, *, provider_id: str = "",
+    conflict_policy: str = "overwrite",
+    verified_sha1_lower: str = "",
+    is_live: Callable[[], bool] | None = None,
+) -> tuple[str, Path | None]:
+    fd = part.fileno()
+    _require_same_file(os.fstat(fd), verified)
+    _require_same_file(os.lstat(part_path), verified)
+    if dest_file.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+    if conflict_policy != "overwrite":
+        exists_reg, matches = _dest_file_matches_verified(
+            dest_file,
+            expected_size=int(verified.st_size),
+            verified_sha1_lower=verified_sha1_lower,
+            is_live=is_live,
+        )
+        if exists_reg:
+            if matches:
+                _safe_unlink_regular_file(part_path)
+                return ("unchanged", dest_file)
+            if conflict_policy == "skip":
+                _safe_unlink_regular_file(part_path)
+                return ("skipped", dest_file)
+            if conflict_policy == "keep_both":
+                reused_conflict = _find_matching_conflict_copy(
+                    dest_file,
+                    expected_size=int(verified.st_size),
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
+                )
+                if reused_conflict is not None:
+                    _safe_unlink_regular_file(part_path)
+                    return ("unchanged", reused_conflict)
+                conflict_path, reused = _publish_conflict_copy(
+                    part,
+                    part_path,
+                    dest_file,
+                    verified,
+                    owner_ids,
+                    provider_id=provider_id,
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
+                )
+                return ("unchanged" if reused else "conflict_kept_both", conflict_path)
+    # Verify and publish while the part is still private; only the complete file
+    # acquires the owner's public download mode. Own chmod/chown no longer alter
+    # ctime before the last integrity check.
+    os.fsync(fd)
+    _require_same_file(os.lstat(part_path), verified)
+    os.replace(part_path, dest_file)
+    _apply_published_permissions_and_sync(fd, dest_file, owner_ids, provider_id=provider_id)
+    return ("published", dest_file)
 
 class TransferIoGuard:
     """Coordinates local partial-artifact file descriptors and upload-session writes with session epochs.
@@ -912,18 +1299,20 @@ class TransferIoGuard:
         upload_limit_kbps: int = 0,
         download_limit_kbps: int = 0,
         conflict_policy: str = "conflict_copy",
+        direction: str | None = None,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.max_state_bytes = max(4096, int(max_state_bytes))
         self.filters: dict[str, Any] = _normalize_task_filters(filters) if filters is not None else _default_task_filters()
         self._upload_pacer = _BandwidthPacer(upload_limit_kbps)
         self._download_pacer = _BandwidthPacer(download_limit_kbps)
-        self.conflict_policy: str = _normalize_conflict_policy(conflict_policy)
+        self.conflict_policy: str = _normalize_conflict_policy(conflict_policy, direction=direction)
         self.wall_clock = wall_clock
         self._active_ledger: _ShardedTransferLedger | None = None
         self._ledger_ref_lock = threading.Lock()
         self._allow_pausing_flush_local = threading.local()
         self._last_ledger_flush_failed = False
+        self.last_commit_result: tuple[str, Path | None] = ("published", None)
 
     def match_exclusion(self, rel_posix: str, file_size: int) -> str | None:
         return _match_exclusion_reason(rel_posix, file_size, self.filters)
@@ -1093,6 +1482,12 @@ class TransferIoGuard:
         with pfh:
             yield pfh
 
+    def discard_partial_file(self, part_path: Path) -> bool:
+        if not self.is_live():
+            return False
+        _safe_unlink_regular_file(part_path)
+        return True
+
     def verify_and_commit_part(
         self,
         part_path: Path,
@@ -1100,14 +1495,25 @@ class TransferIoGuard:
         *,
         expected_size: int,
         expected_sha1_lower: str,
+        conflict_policy: str = "overwrite",
     ) -> bool:
         if not self.is_live():
             return False
         with _open_regular_file_rb(part_path) as part:
-            verified = _verify_part(part, expected_size, expected_sha1_lower, self.is_live)
-            if verified is None or not self.is_live():
+            verified_pair = _verify_part_with_sha1(part, expected_size, expected_sha1_lower, self.is_live)
+            if verified_pair is None or not self.is_live():
                 return False
-            _publish_download(part, part_path, dest_file, verified, None)
+            verified, actual_sha1 = verified_pair
+            self.last_commit_result = _publish_download(
+                part,
+                part_path,
+                dest_file,
+                verified,
+                None,
+                conflict_policy=conflict_policy,
+                verified_sha1_lower=actual_sha1,
+                is_live=self.is_live,
+            )
             return True
 
     def read_upload_state(
@@ -1882,6 +2288,7 @@ class CloudProviderGateway(Protocol):
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        conflict_policy: str = DEFAULT_DOWNLOAD_CONFLICT_POLICY,
         verify_content: bool = False,
     ) -> dict[str, Any]:
         """Execute a real resumable upload or download batch with 64 KiB streaming buffers.
@@ -2766,6 +3173,7 @@ def _stream_download_with_range_and_verify(
     io_guard: TransferIoGuard | None = None,
     allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
     transfer_opener: urllib.request.OpenerDirector | None = None,
+    conflict_policy: str = DEFAULT_DOWNLOAD_CONFLICT_POLICY,
 ) -> dict[str, Any] | None:
     guard = io_guard or TransferIoGuard()
     if not guard.is_live():
@@ -2925,6 +3333,7 @@ def _stream_download_with_range_and_verify(
         dest_file,
         expected_size=expected_size,
         expected_sha1_lower=expected_sha1_lower,
+        conflict_policy=conflict_policy,
     ):
         return {"aborted": True, "offsetBytes": global_cursor + local_start}
     return None
@@ -3934,7 +4343,9 @@ class Open115TransferAdapter:
         dest_rel_overrides: dict[str, str] | None = None,
         finalize_progress: bool = True,
         skip_exclusion_record: bool = False,
+        conflict_policy: str = DEFAULT_DOWNLOAD_CONFLICT_POLICY,
     ) -> dict[str, Any]:
+        effective_conflict_policy = _resolve_download_conflict_policy(conflict_policy)
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
@@ -3956,6 +4367,13 @@ class Open115TransferAdapter:
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
             if only_rel_paths is None:
+                empty_ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
+                empty_raw_partials = empty_ledger.get("partialFiles") if isinstance(empty_ledger.get("partialFiles"), dict) else {}
+                for stale_rel in empty_raw_partials:
+                    if isinstance(stale_rel, str):
+                        stale_part = partial_file_factory(stale_rel)
+                        if not guard.discard_partial_file(stale_part):
+                            return {"aborted": True, "offsetBytes": 0}
                 guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
             if finalize_progress:
                 progress_callback(100, 0, True)
@@ -3965,6 +4383,12 @@ class Open115TransferAdapter:
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), dict) else {}
         current_remote_paths = {str(e["relPosix"]) for e in remote_entries}
+        if only_rel_paths is None:
+            for stale_rel in raw_partials:
+                if isinstance(stale_rel, str) and stale_rel not in current_remote_paths:
+                    stale_part = partial_file_factory(stale_rel)
+                    if not guard.discard_partial_file(stale_part):
+                        return {"aborted": True, "offsetBytes": 0}
         completed_files: dict[str, dict[str, Any]] = {
             str(k): dict(v)
             for k, v in raw_completed.items()
@@ -3993,6 +4417,8 @@ class Open115TransferAdapter:
         save_root = host_nas_dir.resolve()
         global_cursor = 0
         last_skip_pct = -1
+        conflict_count = 0
+        skipped_count = 0
         with guard.bind_transfer_ledger(dl_ledger_state):
             for entry in remote_entries:
                 if not guard.is_live():
@@ -4028,6 +4454,8 @@ class Open115TransferAdapter:
                     )
                 ):
                     if rel_posix in partial_files:
+                        if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                            return {"aborted": True, "offsetBytes": global_cursor}
                         partial_files.pop(rel_posix, None)
                         if not dl_ledger_state.flush_header_if_changed():
                             return {"aborted": True, "offsetBytes": global_cursor}
@@ -4043,6 +4471,77 @@ class Open115TransferAdapter:
                 if rel_posix in completed_files:
                     if not dl_ledger_state.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
+
+                if effective_conflict_policy == "keep_both":
+                    dest_lstat_kb_115: os.stat_result | None = None
+                    try:
+                        dest_lstat_kb_115 = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_kb_115 = None
+                    if dest_lstat_kb_115 is not None:
+                        if stat.S_ISLNK(dest_lstat_kb_115.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_kb_115.st_mode):
+                            conflict_sha1_115 = (
+                                entry_sha1
+                                if re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                                else (
+                                    rec_sha1_115
+                                    if isinstance(done_rec, dict)
+                                    and str(done_rec.get("fileId") or "") == entry_fid
+                                    and int(done_rec.get("size", -1)) == f_size
+                                    and re.fullmatch(r"[0-9a-f]{40}", rec_sha1_115) is not None
+                                    else ""
+                                )
+                            )
+                            if conflict_sha1_115:
+                                matched_conflict_115 = _find_matching_conflict_copy(
+                                    dest_file,
+                                    expected_size=f_size,
+                                    verified_sha1_lower=conflict_sha1_115,
+                                    is_live=guard.is_live,
+                                )
+                                if not guard.is_live():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                                if matched_conflict_115 is not None:
+                                    if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                        return {"aborted": True, "offsetBytes": global_cursor}
+                                    if rel_posix in partial_files:
+                                        partial_files.pop(rel_posix, None)
+                                        if not dl_ledger_state.flush_header_if_changed():
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    global_cursor += f_size
+                                    pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                                    if pct_done != last_skip_pct:
+                                        last_skip_pct = pct_done
+                                        if not progress_callback(pct_done, global_cursor, False):
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    continue
+
+                if effective_conflict_policy == "skip":
+                    dest_lstat_115: os.stat_result | None = None
+                    try:
+                        dest_lstat_115 = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_115 = None
+                    if dest_lstat_115 is not None:
+                        if stat.S_ISLNK(dest_lstat_115.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_115.st_mode):
+                            if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                return {"aborted": True, "offsetBytes": global_cursor}
+                            if rel_posix in partial_files:
+                                partial_files.pop(rel_posix, None)
+                                if not dl_ledger_state.flush_header_if_changed():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                            skipped_count += 1
+                            global_cursor += f_size
+                            pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                            if pct_done != last_skip_pct:
+                                last_skip_pct = pct_done
+                                if not progress_callback(pct_done, global_cursor, False):
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                            continue
 
                 part_path = partial_file_factory(rel_posix)
                 if part_path.is_symlink():
@@ -4109,31 +4608,50 @@ class Open115TransferAdapter:
                     io_guard=guard,
                     allowed_origins=self._allowed_test_origins,
                     transfer_opener=self._transfer_opener,
+                    conflict_policy=effective_conflict_policy,
                 )
                 if aborted is not None:
                     return aborted
                 partial_files.pop(rel_posix, None)
-                dest_st_115 = os.lstat(dest_file)
-                if not dl_ledger_state.record_completed(
-                    rel_posix,
-                    {
-                        "fileId": entry_fid,
-                        "size": f_size,
-                        "sha1": resolved_sha1,
-                        "nasStat": [
-                            int(dest_st_115.st_size),
-                            int(dest_st_115.st_mtime_ns),
-                            int(dest_st_115.st_ino),
-                        ],
-                    },
-                ):
-                    return {"aborted": True, "offsetBytes": global_cursor}
-                guard.record_transfer_event(
-                    path=dest_rel,
-                    direction="download",
-                    status="transferred",
-                    bytes_count=f_size,
-                )
+                commit_outcome_115, published_path_115 = guard.last_commit_result
+                if commit_outcome_115 == "conflict_kept_both":
+                    conflict_count += 1
+                elif commit_outcome_115 == "skipped":
+                    skipped_count += 1
+                if commit_outcome_115 == "skipped":
+                    if not dl_ledger_state.flush_header_if_changed():
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                    guard.record_transfer_event(
+                        path=dest_rel,
+                        direction="download",
+                        status="skipped",
+                        bytes_count=f_size,
+                        reason="本地文件已存在（按跳过策略保留本地文件）",
+                    )
+                else:
+                    stat_path_115 = published_path_115 if published_path_115 is not None else dest_file
+                    dest_st_115 = os.lstat(stat_path_115)
+                    if not dl_ledger_state.record_completed(
+                        rel_posix,
+                        {
+                            "fileId": entry_fid,
+                            "size": f_size,
+                            "sha1": resolved_sha1,
+                            "nasStat": [
+                                int(dest_st_115.st_size),
+                                int(dest_st_115.st_mtime_ns),
+                                int(dest_st_115.st_ino),
+                            ],
+                        },
+                    ):
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                    guard.record_transfer_event(
+                        path=dest_rel,
+                        direction="download",
+                        status="conflicted" if commit_outcome_115 == "conflict_kept_both" else "transferred",
+                        bytes_count=f_size,
+                        reason="本地存在不同内容文件，已保留冲突副本" if commit_outcome_115 == "conflict_kept_both" else "",
+                    )
                 global_cursor += f_size
 
             if not dl_ledger_state.flush():
@@ -4145,7 +4663,12 @@ class Open115TransferAdapter:
             guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
         if finalize_progress:
             progress_callback(100, total_bytes, True)
-        return {"completed": True, "transferredBytes": total_bytes}
+        result_115: dict[str, Any] = {"completed": True, "transferredBytes": total_bytes}
+        if conflict_count > 0:
+            result_115["conflictCount"] = conflict_count
+        if skipped_count > 0:
+            result_115["skippedCount"] = skipped_count
+        return result_115
 
 
 class AliyunDriveOpenTransferAdapter:
@@ -4980,7 +5503,9 @@ class AliyunDriveOpenTransferAdapter:
         dest_rel_overrides: dict[str, str] | None = None,
         finalize_progress: bool = True,
         skip_exclusion_record: bool = False,
+        conflict_policy: str = DEFAULT_DOWNLOAD_CONFLICT_POLICY,
     ) -> dict[str, Any]:
+        effective_conflict_policy = _resolve_download_conflict_policy(conflict_policy)
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
@@ -5002,6 +5527,13 @@ class AliyunDriveOpenTransferAdapter:
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
             if only_rel_paths is None:
+                empty_ali_ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
+                empty_ali_partials = empty_ali_ledger.get("partialFiles") if isinstance(empty_ali_ledger.get("partialFiles"), dict) else {}
+                for stale_rel in empty_ali_partials:
+                    if isinstance(stale_rel, str):
+                        stale_part = partial_file_factory(stale_rel)
+                        if not guard.discard_partial_file(stale_part):
+                            return {"aborted": True, "offsetBytes": 0}
                 guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
             if finalize_progress:
                 progress_callback(100, 0, True)
@@ -5011,6 +5543,12 @@ class AliyunDriveOpenTransferAdapter:
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), dict) else {}
         current_remote_paths = {str(e["relPosix"]) for e in remote_entries}
+        if only_rel_paths is None:
+            for stale_rel in raw_partials:
+                if isinstance(stale_rel, str) and stale_rel not in current_remote_paths:
+                    stale_part = partial_file_factory(stale_rel)
+                    if not guard.discard_partial_file(stale_part):
+                        return {"aborted": True, "offsetBytes": 0}
         completed_files: dict[str, dict[str, Any]] = {
             str(k): dict(v)
             for k, v in raw_completed.items()
@@ -5039,6 +5577,8 @@ class AliyunDriveOpenTransferAdapter:
         save_root = host_nas_dir.resolve()
         global_cursor = 0
         last_skip_pct = -1
+        conflict_count = 0
+        skipped_count = 0
         with guard.bind_transfer_ledger(ali_dl_ledger):
             for entry in remote_entries:
                 if not guard.is_live():
@@ -5074,6 +5614,8 @@ class AliyunDriveOpenTransferAdapter:
                     )
                 ):
                     if rel_posix in partial_files:
+                        if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                            return {"aborted": True, "offsetBytes": global_cursor}
                         partial_files.pop(rel_posix, None)
                         if not ali_dl_ledger.flush_header_if_changed():
                             return {"aborted": True, "offsetBytes": global_cursor}
@@ -5089,6 +5631,77 @@ class AliyunDriveOpenTransferAdapter:
                 if rel_posix in completed_files:
                     if not ali_dl_ledger.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
+
+                if effective_conflict_policy == "keep_both":
+                    dest_lstat_kb_ali: os.stat_result | None = None
+                    try:
+                        dest_lstat_kb_ali = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_kb_ali = None
+                    if dest_lstat_kb_ali is not None:
+                        if stat.S_ISLNK(dest_lstat_kb_ali.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_kb_ali.st_mode):
+                            conflict_sha1_ali = (
+                                entry_sha1
+                                if re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                                else (
+                                    rec_sha1_ali
+                                    if isinstance(done_rec, dict)
+                                    and str(done_rec.get("fileId") or "") == entry_fid
+                                    and int(done_rec.get("size", -1)) == f_size
+                                    and re.fullmatch(r"[0-9a-f]{40}", rec_sha1_ali) is not None
+                                    else ""
+                                )
+                            )
+                            if conflict_sha1_ali:
+                                matched_conflict_ali = _find_matching_conflict_copy(
+                                    dest_file,
+                                    expected_size=f_size,
+                                    verified_sha1_lower=conflict_sha1_ali,
+                                    is_live=guard.is_live,
+                                )
+                                if not guard.is_live():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                                if matched_conflict_ali is not None:
+                                    if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                        return {"aborted": True, "offsetBytes": global_cursor}
+                                    if rel_posix in partial_files:
+                                        partial_files.pop(rel_posix, None)
+                                        if not ali_dl_ledger.flush_header_if_changed():
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    global_cursor += f_size
+                                    pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                                    if pct_done != last_skip_pct:
+                                        last_skip_pct = pct_done
+                                        if not progress_callback(pct_done, global_cursor, False):
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    continue
+
+                if effective_conflict_policy == "skip":
+                    dest_lstat_ali: os.stat_result | None = None
+                    try:
+                        dest_lstat_ali = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_ali = None
+                    if dest_lstat_ali is not None:
+                        if stat.S_ISLNK(dest_lstat_ali.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_ali.st_mode):
+                            if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                return {"aborted": True, "offsetBytes": global_cursor}
+                            if rel_posix in partial_files:
+                                partial_files.pop(rel_posix, None)
+                                if not ali_dl_ledger.flush_header_if_changed():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                            skipped_count += 1
+                            global_cursor += f_size
+                            pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                            if pct_done != last_skip_pct:
+                                last_skip_pct = pct_done
+                                if not progress_callback(pct_done, global_cursor, False):
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                            continue
 
                 part_path = partial_file_factory(rel_posix)
                 if part_path.is_symlink():
@@ -5148,31 +5761,50 @@ class AliyunDriveOpenTransferAdapter:
                     io_guard=guard,
                     allowed_origins=self._allowed_test_origins,
                     transfer_opener=self._transfer_opener,
+                    conflict_policy=effective_conflict_policy,
                 )
                 if aborted is not None:
                     return aborted
                 partial_files.pop(rel_posix, None)
-                dest_st_ali = os.lstat(dest_file)
-                if not ali_dl_ledger.record_completed(
-                    rel_posix,
-                    {
-                        "fileId": entry_fid,
-                        "size": f_size,
-                        "sha1": entry_sha1,
-                        "nasStat": [
-                            int(dest_st_ali.st_size),
-                            int(dest_st_ali.st_mtime_ns),
-                            int(dest_st_ali.st_ino),
-                        ],
-                    },
-                ):
-                    return {"aborted": True, "offsetBytes": global_cursor}
-                guard.record_transfer_event(
-                    path=dest_rel,
-                    direction="download",
-                    status="transferred",
-                    bytes_count=f_size,
-                )
+                commit_outcome_ali, published_path_ali = guard.last_commit_result
+                if commit_outcome_ali == "conflict_kept_both":
+                    conflict_count += 1
+                elif commit_outcome_ali == "skipped":
+                    skipped_count += 1
+                if commit_outcome_ali == "skipped":
+                    if not ali_dl_ledger.flush_header_if_changed():
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                    guard.record_transfer_event(
+                        path=dest_rel,
+                        direction="download",
+                        status="skipped",
+                        bytes_count=f_size,
+                        reason="本地文件已存在（按跳过策略保留本地文件）",
+                    )
+                else:
+                    stat_path_ali = published_path_ali if published_path_ali is not None else dest_file
+                    dest_st_ali = os.lstat(stat_path_ali)
+                    if not ali_dl_ledger.record_completed(
+                        rel_posix,
+                        {
+                            "fileId": entry_fid,
+                            "size": f_size,
+                            "sha1": entry_sha1,
+                            "nasStat": [
+                                int(dest_st_ali.st_size),
+                                int(dest_st_ali.st_mtime_ns),
+                                int(dest_st_ali.st_ino),
+                            ],
+                        },
+                    ):
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                    guard.record_transfer_event(
+                        path=dest_rel,
+                        direction="download",
+                        status="conflicted" if commit_outcome_ali == "conflict_kept_both" else "transferred",
+                        bytes_count=f_size,
+                        reason="本地存在不同内容文件，已保留冲突副本" if commit_outcome_ali == "conflict_kept_both" else "",
+                    )
                 global_cursor += f_size
 
             if not ali_dl_ledger.flush():
@@ -5184,7 +5816,12 @@ class AliyunDriveOpenTransferAdapter:
             guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
         if finalize_progress:
             progress_callback(100, total_bytes, True)
-        return {"completed": True, "transferredBytes": total_bytes}
+        result_ali: dict[str, Any] = {"completed": True, "transferredBytes": total_bytes}
+        if conflict_count > 0:
+            result_ali["conflictCount"] = conflict_count
+        if skipped_count > 0:
+            result_ali["skippedCount"] = skipped_count
+        return result_ali
 
 
 class RealHttpCloudProviderGateway:
@@ -5827,6 +6464,7 @@ class RealHttpCloudProviderGateway:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        conflict_policy: str = DEFAULT_DOWNLOAD_CONFLICT_POLICY,
         verify_content: bool = False,
     ) -> dict[str, Any]:
         if not app_id or not access_token:
@@ -5874,6 +6512,7 @@ class RealHttpCloudProviderGateway:
                 progress_callback=progress_callback,
                 upload_state_factory=upload_state_factory,
                 io_guard=io_guard,
+                conflict_policy=conflict_policy,
             )
 
         if provider_id == "aliyundrivesync":
@@ -5916,6 +6555,7 @@ class RealHttpCloudProviderGateway:
                 progress_callback=progress_callback,
                 upload_state_factory=upload_state_factory,
                 io_guard=io_guard,
+                conflict_policy=conflict_policy,
             )
 
         raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
@@ -6015,7 +6655,7 @@ def _execute_bidirectional_sync(
     unverified_paths: list[str] = []
     excluded_any_side: set[str] = local_excluded_paths | remote_excluded_paths
     existing_paths: set[str] = set(local_map.keys()) | set(remote_map.keys()) | excluded_any_side
-    conflict_policy = guard.conflict_policy
+    conflict_policy = _resolve_bidirectional_conflict_policy(guard.conflict_policy)
     now_ts = int(guard.wall_clock())
     ts_str = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_ts))
     save_root = host_nas_dir.resolve()
@@ -6032,6 +6672,19 @@ def _execute_bidirectional_sync(
             # and never upload/download to overwrite it; preserve any prior baseline.
             if base is not None:
                 next_baseline[rel] = dict(base)
+            continue
+
+        if rel in remote_duplicates:
+            if base is not None:
+                next_baseline[rel] = dict(base)
+            unverified_paths.append(rel)
+            guard.record_transfer_event(
+                path=rel,
+                direction="bidirectional",
+                status="conflicted",
+                bytes_count=loc["size"] if loc is not None else 0,
+                reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
+            )
             continue
 
         if loc is not None and rem is None:
@@ -6053,19 +6706,6 @@ def _execute_bidirectional_sync(
             else:
                 next_baseline[rel] = dict(base)
         elif loc is not None and rem is not None:
-            if rel in remote_duplicates:
-                if base is not None:
-                    next_baseline[rel] = dict(base)
-                unverified_paths.append(rel)
-                guard.record_transfer_event(
-                    path=rel,
-                    direction="bidirectional",
-                    status="conflicted",
-                    bytes_count=loc["size"],
-                    reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
-                )
-                continue
-
             has_remote_digest = bool(rem["sha1"])
             same_content = (
                 has_remote_digest
@@ -6163,6 +6803,7 @@ def _execute_bidirectional_sync(
             dest_rel_overrides=remote_conflict_downloads,
             finalize_progress=False,
             skip_exclusion_record=True,
+            conflict_policy="overwrite",
         )
         if res_rc.get("aborted"):
             return res_rc
@@ -6182,6 +6823,7 @@ def _execute_bidirectional_sync(
             only_rel_paths=to_download,
             finalize_progress=False,
             skip_exclusion_record=True,
+            conflict_policy="overwrite",
         )
         if res_dl.get("aborted"):
             return res_dl
@@ -6649,8 +7291,10 @@ class CloudSyncBackend:
                             t["uploadLimitKbps"] = 0
                         if type(t.get("downloadLimitKbps")) is not int or t["downloadLimitKbps"] < 0:
                             t["downloadLimitKbps"] = 0
-                        if t.get("conflictPolicy") not in VALID_CONFLICT_POLICIES:
-                            t["conflictPolicy"] = "conflict_copy"
+                        t["conflictPolicy"] = _resolve_conflict_policy_for_direction(
+                            t.get("conflictPolicy"),
+                            t.get("direction"),
+                        )
                         if t.get("status") in ("transferring", "confirming") and not t.get("serverConfirmedCompleted"):
                             t["status"] = "paused"
                             t["interruptedByRestart"] = True
@@ -6730,9 +7374,10 @@ class CloudSyncBackend:
             }
         else:
             pub_filters = _default_task_filters()
-        conflict_policy = str(task.get("conflictPolicy") or "conflict_copy")
-        if conflict_policy not in VALID_CONFLICT_POLICIES:
-            conflict_policy = "conflict_copy"
+        conflict_policy = _resolve_conflict_policy_for_direction(
+            task.get("conflictPolicy"),
+            task.get("direction"),
+        )
         return {
             "id": task["id"],
             "accountId": task["accountId"],
@@ -7603,7 +8248,7 @@ class CloudSyncBackend:
         filters: dict[str, Any] | None = None,
         upload_limit_kbps: int = 0,
         download_limit_kbps: int = 0,
-        conflict_policy: str = "conflict_copy",
+        conflict_policy: str | None = None,
         expected_account_id: str | None = None,
         expected_session_epoch: int | None = None,
         require_expected_identity: bool = False,
@@ -7641,7 +8286,7 @@ class CloudSyncBackend:
         norm_filters = _normalize_task_filters(filters)
         norm_upload_kbps = _normalize_rate_limit_kbps(upload_limit_kbps, field_name="uploadLimitKbps")
         norm_download_kbps = _normalize_rate_limit_kbps(download_limit_kbps, field_name="downloadLimitKbps")
-        norm_conflict_policy = _normalize_conflict_policy(conflict_policy)
+        norm_conflict_policy = _normalize_conflict_policy(conflict_policy, direction=direction)
         self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
         self.sandbox.ensure_pool_ready()
@@ -7986,11 +8631,12 @@ class CloudSyncBackend:
             if download_limit_kbps is not None
             else None
         )
-        norm_conflict_policy = (
-            _normalize_conflict_policy(conflict_policy)
-            if conflict_policy is not None
-            else None
-        )
+        if conflict_policy is not None and not isinstance(conflict_policy, str):
+            raise SecurityBoundaryError(
+                "INVALID_CONFLICT_POLICY",
+                "字段 conflictPolicy 必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if nas_path is not None:
             self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_cloud_arg = normalize_cloud_remote_path(cloud_path) if cloud_path is not None else None
@@ -8027,6 +8673,15 @@ class CloudSyncBackend:
                 )
 
             target_direction = direction if direction is not None else str(task["direction"])
+            if conflict_policy is not None:
+                norm_conflict_policy = _normalize_conflict_policy(conflict_policy, direction=target_direction)
+            elif target_direction != str(task["direction"]):
+                norm_conflict_policy = _default_conflict_policy_for_direction(target_direction)
+            else:
+                norm_conflict_policy = _resolve_conflict_policy_for_direction(
+                    task.get("conflictPolicy"),
+                    target_direction,
+                )
             target_nas_raw = nas_path if nas_path is not None else str(task["nasPath"])
             target_cloud = norm_cloud_arg if norm_cloud_arg is not None else str(task["cloudPath"])
             target_schedule = schedule if schedule is not None else str(task["schedule"])
@@ -8114,8 +8769,7 @@ class CloudSyncBackend:
                 task["uploadLimitKbps"] = norm_upload_kbps
             if norm_download_kbps is not None:
                 task["downloadLimitKbps"] = norm_download_kbps
-            if norm_conflict_policy is not None:
-                task["conflictPolicy"] = norm_conflict_policy
+            task["conflictPolicy"] = norm_conflict_policy
 
             now = int(self.wall_clock())
             task["nextRunAt"] = (
@@ -8844,11 +9498,15 @@ class CloudSyncBackend:
             direction = str(task["direction"])
             nas_path = str(task["nasPath"])
             cloud_path = str(task["cloudPath"])
+            task_conflict_policy = _resolve_conflict_policy_for_direction(
+                task.get("conflictPolicy"),
+                direction,
+            )
+            conflict_policy = _resolve_download_conflict_policy(task_conflict_policy)
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
             task_filters = copy.deepcopy(task.get("filters") or _default_task_filters())
             task_upload_limit_kbps = max(0, int(task.get("uploadLimitKbps") or 0))
             task_download_limit_kbps = max(0, int(task.get("downloadLimitKbps") or 0))
-            task_conflict_policy = str(task.get("conflictPolicy") or "conflict_copy")
             self._confirmed_checkpoint_progress[(account_id, task_id)] = (
                 run_seq,
                 resume_offset,
@@ -9029,6 +9687,21 @@ class CloudSyncBackend:
                         finally:
                             backend_ref._release_io_handle(account_id, task_id)
 
+                def discard_partial_file(self, part_path: Path) -> bool:
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            return False
+                        backend_ref._acquire_io_handle_locked(account_id, task_id)
+                    try:
+                        _safe_unlink_regular_file(part_path)
+                        with backend_ref._lock:
+                            if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                                return False
+                            _unrecord_partial_locked(part_path)
+                            return True
+                    finally:
+                        backend_ref._release_io_handle(account_id, task_id)
+
                 def verify_and_commit_part(
                     self,
                     part_path: Path,
@@ -9036,6 +9709,7 @@ class CloudSyncBackend:
                     *,
                     expected_size: int,
                     expected_sha1_lower: str,
+                    conflict_policy: str = "overwrite",
                 ) -> bool:
                     with backend_ref._lock:
                         if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
@@ -9044,14 +9718,26 @@ class CloudSyncBackend:
 
                     try:
                         with _open_regular_file_rb(part_path) as part:
-                            verified = _verify_part(part, expected_size, expected_sha1_lower, self.is_live)
-                            if verified is None:
+                            verified_pair = _verify_part_with_sha1(
+                                part, expected_size, expected_sha1_lower, self.is_live
+                            )
+                            if verified_pair is None:
                                 return False
+                            verified, actual_sha1 = verified_pair
                             with backend_ref._lock:
                                 if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                                     return False
-                                _publish_download(part, part_path, dest_file, verified, download_owner,
-                                                  provider_id=backend_ref.provider_id)
+                                self.last_commit_result = _publish_download(
+                                    part,
+                                    part_path,
+                                    dest_file,
+                                    verified,
+                                    download_owner,
+                                    provider_id=backend_ref.provider_id,
+                                    conflict_policy=conflict_policy,
+                                    verified_sha1_lower=actual_sha1,
+                                    is_live=self.is_live,
+                                )
                                 _unrecord_partial_locked(part_path)
                                 return True
                     finally:
@@ -9356,6 +10042,7 @@ class CloudSyncBackend:
                 upload_limit_kbps=task_upload_limit_kbps,
                 download_limit_kbps=task_download_limit_kbps,
                 conflict_policy=task_conflict_policy,
+                direction=direction,
                 wall_clock=self.wall_clock,
             )
             with self._lock:
@@ -9519,6 +10206,7 @@ class CloudSyncBackend:
                         progress_callback=_on_progress,
                         upload_state_factory=_make_upload_state_file,
                         io_guard=job_io_guard,
+                        conflict_policy=conflict_policy,
                     )
                 except CloudProviderError as sync_exc:
                     if sync_exc.reason != "auth_expired":
@@ -9550,7 +10238,43 @@ class CloudSyncBackend:
                         progress_callback=_on_progress,
                         upload_state_factory=_make_upload_state_file,
                         io_guard=job_io_guard,
+                        conflict_policy=conflict_policy,
                     )
+                if direction == "download" and isinstance(sync_res, dict):
+                    res_conflicts = int(sync_res.get("conflictCount") or 0)
+                    res_skipped = int(sync_res.get("skippedCount") or 0)
+                    if res_conflicts > 0 or res_skipped > 0:
+                        with self._lock:
+                            if (
+                                int(self._state.get("sessionEpoch") or 0) == worker_epoch
+                                and self._state.get("activeAccountId") == account_id
+                            ):
+                                cur_acct_done = self._state["accounts"].get(account_id)
+                                cur_task_done = (
+                                    next(
+                                        (t for t in cur_acct_done.get("tasks", []) if t["id"] == task_id),
+                                        None,
+                                    )
+                                    if isinstance(cur_acct_done, dict)
+                                    else None
+                                )
+                                if (
+                                    cur_task_done is not None
+                                    and int(cur_task_done.get("runSeq", 0)) == run_seq
+                                    and cur_task_done.get("status") == "completed"
+                                ):
+                                    notes: list[str] = []
+                                    if res_conflicts > 0:
+                                        notes.append(f"已保留冲突副本 {res_conflicts} 个")
+                                    if res_skipped > 0:
+                                        notes.append(f"已跳过本地冲突文件 {res_skipped} 个")
+                                    cur_task_done["lastRunText"] = (
+                                        f"刚刚完成 · {' · '.join(notes)}"
+                                    )
+                                    try:
+                                        self._persist_locked()
+                                    except (OSError, SecurityBoundaryError):
+                                        pass
                 if isinstance(sync_res, dict) and sync_res.get("verificationRequired"):
                     unverified_list = sync_res.get("unverifiedPaths") or []
                     with self._lock:
@@ -10744,6 +11468,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 }
             )
             expected_acct, expected_epoch = self._req_expected_identity(body)
+            raw_conflict_policy = body.get("conflictPolicy") if "conflictPolicy" in body else None
             task = self.cs_server.backend.create_task(
                 name=self._opt_str(body, "name"),
                 direction=self._opt_str(body, "direction", default="upload"),
@@ -10753,7 +11478,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 filters=body.get("filters"),
                 upload_limit_kbps=body.get("uploadLimitKbps", 0),
                 download_limit_kbps=body.get("downloadLimitKbps", 0),
-                conflict_policy=body.get("conflictPolicy", "conflict_copy"),
+                conflict_policy=raw_conflict_policy,
                 expected_account_id=expected_acct,
                 expected_session_epoch=expected_epoch,
                 require_expected_identity=True,
