@@ -77,7 +77,7 @@ def _scan_companion_zip(zip_path: Path, gui_exe: str, cli_exe: str) -> int:
             base_lower = rel.name.lower()
             if base_lower in FORBIDDEN_ZIP_NAMES or base_lower.endswith((".pem", ".key", ".dpapi")):
                 raise CompanionVerificationError(f"ZIP contains forbidden secret/server file: {norm_rel}")
-            if "/hub/" in f"/{norm_rel}" or "/pcbackup_service" in f"/{norm_rel}":
+            if "/hub/" in f"/{norm_rel}" or "/pcbackup_service" in f"/{norm_rel}" or "/xmhub_pcbackup" in f"/{norm_rel}":
                 raise CompanionVerificationError(f"ZIP unexpectedly bundles Hub NAS server code: {norm_rel}")
             if not info.is_dir():
                 sample = zf.read(info)

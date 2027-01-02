@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import './FailedItemsModal.css';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
 import { mcbGet, mcbPost } from './client';

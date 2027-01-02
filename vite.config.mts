@@ -4,8 +4,11 @@ import { buildSync, transformSync } from "esbuild";
 import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 process.env.NODE_ENV = "production";
+
+const REPO_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 function stripTrailingWhitespace(filePath: string): void {
   if (!fs.existsSync(filePath)) {
@@ -20,7 +23,7 @@ function stripTrailingWhitespace(filePath: string): void {
   fs.writeFileSync(filePath, cleaned, "utf8");
 }
 
-const PLUGIN_BRAND_ICONS: Record<string, string> = {
+export const PLUGIN_BRAND_ICONS: Record<string, string> = {
   devicemanager: "assets/icons/devicemanager.svg",
   dockerctl: "assets/icons/dockerctl.svg",
   pcbackup: "assets/icons/pcbackup.svg",
@@ -34,8 +37,98 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   motrix: "adapters/motrix/assets/motrix.png",
 };
 
+// Each workbench gets the shared HyperGlass styles and its own component CSS.
+export const plugins = [
+  "devicemanager",
+  "nvr",
+  "songloft",
+  "dockerctl",
+  "pcbackup",
+  "webdav",
+  "qbittorrent",
+  "motrix",
+  "115sync",
+  "aliyundrivesync",
+  "micloudbackup",
+];
+
+// Add market-only styles after copying shared styles to each workbench.
+export const HUB_ONLY_CSS_FILES = [
+  "HubStore.css",
+  "HubAboutDialog.css",
+  "UpdateCenterDialog.css",
+  "PluginInstall.css",
+  "MarketSources.css",
+  "DiagnosticsModal.css",
+  "WebAppCards.css",
+  "OfficialAppsMonitor.css",
+];
+
+export const HUB_VERSIONED_ASSETS = [
+  "theme-init.js",
+  "navigation.js",
+  "app.js",
+  "assets/hub-store.js",
+  "styles.css",
+  "icon.png",
+];
+
+export const WEBAPP_SHELL_VERSIONED_ASSETS = [
+  "theme-init.js",
+  "styles.css",
+  "webapp-shell.css",
+  "webapp-shell.js",
+];
+
+export function getPluginLegacyEntryRelPath(pluginId: string): string {
+  return pluginId === "devicemanager"
+    ? "frontend/src/devicemanager-main.tsx"
+    : `frontend/src/entries/${pluginId}-main.tsx`;
+}
+
+export function getPluginAdapterEntryRelPath(pluginId: string): string {
+  return `adapters/${pluginId}/frontend/main.tsx`;
+}
+
+export function resolvePluginEntry(pluginId: string, rootDir = REPO_ROOT): string {
+  const adapterRel = getPluginAdapterEntryRelPath(pluginId);
+  const legacyRel = getPluginLegacyEntryRelPath(pluginId);
+  const adapterEntry = path.resolve(rootDir, adapterRel);
+  const legacyEntry = path.resolve(rootDir, legacyRel);
+  const hasAdapterEntry = fs.existsSync(adapterEntry);
+  const hasLegacyEntry = fs.existsSync(legacyEntry);
+  if (hasAdapterEntry && hasLegacyEntry) {
+    throw new Error(
+      `Duplicate frontend entry for plugin ${pluginId}: both ${adapterRel} and ${legacyRel} exist`,
+    );
+  }
+  if (hasAdapterEntry) {
+    return adapterEntry;
+  }
+  if (hasLegacyEntry) {
+    return legacyEntry;
+  }
+  throw new Error(
+    `Missing frontend entry for plugin ${pluginId}: expected ${adapterRel} or ${legacyRel}`,
+  );
+}
+
+export function getPluginVersionedAssets(pluginId: string): string[] {
+  const iconRel = PLUGIN_BRAND_ICONS[pluginId];
+  if (!iconRel) {
+    throw new Error(`Missing brand icon mapping for plugin: ${pluginId}`);
+  }
+  const iconExt = path.extname(iconRel).toLowerCase();
+  return [
+    `assets/${pluginId}.js`,
+    "styles.css",
+    "theme-init.js",
+    `icon${iconExt}`,
+  ];
+}
+
 // The Xiaomi desktop client caches direct-entry assets by URL across window closes.
-function versionDirectAssets(uiOutDir: string, assets: string[], htmlFilename = "index.html"): void {
+export function versionDirectAssets(uiOutDir: string, assets: string[], htmlFilename = "index.html"): void {
   const indexPath = path.join(uiOutDir, htmlFilename);
   const html = fs.readFileSync(indexPath, "utf8").replace(
     /((?:href|src)="\.\/)([^"?]+)(?:\?v=[a-f0-9]+)?"/g,
@@ -49,10 +142,10 @@ function versionDirectAssets(uiOutDir: string, assets: string[], htmlFilename = 
   fs.writeFileSync(indexPath, html);
 }
 
-function writeReactNotices(uiOutDir: string): void {
+function writeReactNotices(uiOutDir: string, rootDir = REPO_ROOT): void {
   const licenses = new Map<string, string[]>();
   for (const name of ["react", "react-dom", "scheduler"]) {
-    const dir = path.resolve(__dirname, "node_modules", name);
+    const dir = path.resolve(rootDir, "node_modules", name);
     const { version } = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
     const license = fs.readFileSync(path.join(dir, "LICENSE"), "utf8").replace(/\r\n/g, "\n").trimEnd();
     licenses.set(license, [...(licenses.get(license) ?? []), `${name} ${version}`]);
@@ -62,12 +155,18 @@ function writeReactNotices(uiOutDir: string): void {
   fs.writeFileSync(path.join(uiOutDir, "assets", "react.LICENSE.txt"), notices.join("\n\n") + "\n");
 }
 
-function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string, workbenchCss = ""): void {
-  writeReactNotices(uiOutDir);
-  const hubCss = path.join(hubOutDir, "styles.css");
+function syncPluginStaticAssets(
+  hubOutDir: string,
+  uiOutDir: string,
+  pluginId: string,
+  sharedBaseCss: string,
+  workbenchCss = "",
+  rootDir = REPO_ROOT,
+): void {
+  writeReactNotices(uiOutDir, rootDir);
   const pluginCss = path.join(uiOutDir, "styles.css");
-  if (fs.existsSync(hubCss)) {
-    fs.copyFileSync(hubCss, pluginCss);
+  if (sharedBaseCss) {
+    fs.writeFileSync(pluginCss, sharedBaseCss, "utf8");
     if (workbenchCss) fs.appendFileSync(pluginCss, "\n" + workbenchCss);
     stripTrailingWhitespace(pluginCss);
   }
@@ -83,7 +182,7 @@ function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: s
   if (!iconRel) {
     throw new Error(`Missing brand icon mapping for plugin: ${pluginId}`);
   }
-  const iconSrc = path.resolve(__dirname, iconRel);
+  const iconSrc = path.resolve(rootDir, iconRel);
   if (!fs.existsSync(iconSrc)) {
     throw new Error(`Missing brand icon source for ${pluginId}: ${iconSrc}`);
   }
@@ -95,113 +194,116 @@ function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: s
   }
 }
 
+export function buildPluginBundle({
+  pluginId,
+  sharedBaseCss,
+  rootDir = REPO_ROOT,
+  hubOutDir = path.resolve(rootDir, "hub/web"),
+}: {
+  pluginId: string;
+  sharedBaseCss: string;
+  rootDir?: string;
+  hubOutDir?: string;
+}): void {
+  const uiOutDir = path.resolve(rootDir, "adapters", pluginId, "ui");
+  const assetsDir = path.join(uiOutDir, "assets");
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  const chunksDir = path.join(assetsDir, "chunks");
+  fs.rmSync(chunksDir, { recursive: true, force: true });
+
+  const result = buildSync({
+    entryPoints: [resolvePluginEntry(pluginId, rootDir)],
+    outdir: assetsDir,
+    splitting: true,
+    entryNames: pluginId,
+    chunkNames: "chunks/[name]-[hash]",
+    write: false,
+    bundle: true,
+    format: "esm",
+    target: ["es2020"],
+    minify: true,
+    jsx: "automatic",
+    define: {
+      "process.env.NODE_ENV": '"production"',
+    },
+    loader: {
+      ".css": "css",
+    },
+  });
+  let workbenchCss = "";
+  for (const file of result.outputFiles) {
+    if (file.path.endsWith(".css")) {
+      workbenchCss += (workbenchCss ? "\n" : "") + file.text;
+    } else {
+      fs.mkdirSync(path.dirname(file.path), { recursive: true });
+      fs.writeFileSync(file.path, file.contents);
+      if (file.path.endsWith(".js")) {
+        stripTrailingWhitespace(file.path);
+      }
+    }
+  }
+
+  syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, sharedBaseCss, workbenchCss, rootDir);
+  versionDirectAssets(uiOutDir, getPluginVersionedAssets(pluginId));
+}
+
 export default defineConfig({
   mode: "production",
-  root: path.resolve(__dirname, "frontend"),
+  root: path.resolve(REPO_ROOT, "frontend"),
   base: "./",
   plugins: [
     react(),
     {
       name: "build-independent-plugin-closures",
       closeBundle() {
-        const hubOutDir = path.resolve(__dirname, "hub/web");
-        writeReactNotices(hubOutDir);
+        const hubOutDir = path.resolve(REPO_ROOT, "hub/web");
+        writeReactNotices(hubOutDir, REPO_ROOT);
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js", "webapp-shell.css", "webapp-shell.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }
 
-        // Each workbench gets the shared HyperGlass styles and its own component CSS.
-        const plugins = [
-          "devicemanager",
-          "nvr",
-          "songloft",
-          "dockerctl",
-          "pcbackup",
-          "webdav",
-          "qbittorrent",
-          "motrix",
-          "115sync",
-          "aliyundrivesync",
-          "micloudbackup",
-        ];
+        // Compile shared base HyperGlass styles (index.css + its @import layers)
+        // independently of Hub-only component CSS so each plugin bundles only the
+        // colocated primitive stylesheets its own component tree imports.
+        const sharedBaseResult = buildSync({
+          entryPoints: [path.resolve(REPO_ROOT, "frontend/src/index.css")],
+          bundle: true,
+          minify: true,
+          write: false,
+          loader: { ".css": "css" },
+        });
+        const sharedBaseCss = sharedBaseResult.outputFiles
+          .map((file) => file.text.replace(/\r\n/g, "\n"))
+          .join("\n")
+          .trimEnd();
+
         for (const pluginId of plugins) {
-          const uiOutDir = path.resolve(__dirname, "adapters", pluginId, "ui");
-          const assetsDir = path.join(uiOutDir, "assets");
-          fs.mkdirSync(assetsDir, { recursive: true });
-
-          const chunksDir = path.join(assetsDir, "chunks");
-          fs.rmSync(chunksDir, { recursive: true, force: true });
-
-          const result = buildSync({
-            entryPoints: [path.resolve(__dirname, "frontend/src",
-              pluginId === "devicemanager" ? "devicemanager-main.tsx" : `entries/${pluginId}-main.tsx`)],
-            outdir: assetsDir,
-            splitting: true,
-            entryNames: pluginId,
-            chunkNames: "chunks/[name]-[hash]",
-            write: false,
-            bundle: true,
-            format: "esm",
-            target: ["es2020"],
-            minify: true,
-            jsx: "automatic",
-            define: {
-              "process.env.NODE_ENV": '"production"',
-            },
-            loader: {
-              ".css": "css",
-            },
-          });
-          let workbenchCss = "";
-          for (const file of result.outputFiles) {
-            if (file.path.endsWith(".css")) {
-              workbenchCss += (workbenchCss ? "\n" : "") + file.text;
-            } else {
-              fs.mkdirSync(path.dirname(file.path), { recursive: true });
-              fs.writeFileSync(file.path, file.contents);
-              if (file.path.endsWith(".js")) {
-                stripTrailingWhitespace(file.path);
-              }
-            }
-          }
-
-          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          const versionedAssets = [
-            `assets/${pluginId}.js`,
-            "styles.css",
-            "theme-init.js",
-            pluginId === "motrix" ? "icon.png" : "icon.svg",
-          ];
-          versionDirectAssets(uiOutDir, versionedAssets);
+          buildPluginBundle({ pluginId, sharedBaseCss, rootDir: REPO_ROOT, hubOutDir });
         }
 
-        // Add market-only styles after copying shared styles to each workbench.
-        for (const file of ["HubStore.css", "HubAboutDialog.css", "UpdateCenterDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
-          const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
+        for (const file of HUB_ONLY_CSS_FILES) {
+          const css = fs.readFileSync(path.resolve(REPO_ROOT, "frontend/src/components", file), "utf8");
           const minified = transformSync(css, { loader: "css", minify: true }).code;
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + minified.replace(/\r\n/g, "\n"));
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
-        versionDirectAssets(hubOutDir, ["theme-init.js", "navigation.js", "app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
+        versionDirectAssets(hubOutDir, HUB_VERSIONED_ASSETS);
         if (fs.existsSync(path.join(hubOutDir, "webapp-shell.html"))) {
-          versionDirectAssets(
-            hubOutDir,
-            ["theme-init.js", "styles.css", "webapp-shell.css", "webapp-shell.js"],
-            "webapp-shell.html",
-          );
+          versionDirectAssets(hubOutDir, WEBAPP_SHELL_VERSIONED_ASSETS, "webapp-shell.html");
         }
       },
     },
   ],
   build: {
     target: "es2020",
-    outDir: path.resolve(__dirname, "hub/web"),
+    outDir: path.resolve(REPO_ROOT, "hub/web"),
     emptyOutDir: false,
     cssCodeSplit: false,
     cssMinify: true,
     minify: "esbuild",
     rollupOptions: {
-      input: path.resolve(__dirname, "frontend/src/main.tsx"),
+      input: path.resolve(REPO_ROOT, "frontend/src/main.tsx"),
       output: {
         entryFileNames: "assets/hub-store.js",
         chunkFileNames: "assets/[name].js",

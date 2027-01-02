@@ -470,3 +470,16 @@ export function encodeQrMatrix(text: string): boolean[][] | null {
   }
   return bestModules;
 }
+
+export function buildQrSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = [];
+  for (let row = 0; row < matrix.length; row += 1) {
+    const line = matrix[row];
+    for (let col = 0; col < line.length; col += 1) {
+      if (line[col]) {
+        parts.push(`M${col} ${row}h1v1h-1z`);
+      }
+    }
+  }
+  return parts.join('');
+}

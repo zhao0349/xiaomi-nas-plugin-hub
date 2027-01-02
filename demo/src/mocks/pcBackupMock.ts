@@ -1,12 +1,12 @@
-import {
-  formatPcBackupRetentionLabel,
-  type PcBackupBrowseEntry,
-  type PcBackupCompanionReleaseInfo,
-  type PcBackupDeviceItem,
-  type PcBackupFileVersionItem,
-  type PcBackupJobItem,
-  type PcBackupRetentionPolicy,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+import type {
+  PcBackupBrowseEntry,
+  PcBackupCompanionReleaseInfo,
+  PcBackupDeviceItem,
+  PcBackupFileVersionItem,
+  PcBackupJobItem,
+  PcBackupRetentionPolicy,
+} from '../../../adapters/pcbackup/frontend/model';
+import { formatPcBackupRetentionLabel } from '../../../adapters/pcbackup/frontend/presentationModel';
 import {
   errorResponse,
   jsonResponse,
