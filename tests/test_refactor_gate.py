@@ -312,6 +312,136 @@ class RefactorGateTest(unittest.TestCase):
         c5 = self._commit("cleanup")
         self.assertEqual(gate.evaluate_refs(self.repo, base, c5), [])
 
+    def test_component_edges_survive_splits_and_changes_of_import_form(self) -> None:
+        self._write("hub/one.py", "X = 1\n")
+        self._write("hub/two.py", "X = 2\n")
+        self._write("hub/services/legacy.py", "X = 3\n")
+        self._write("hub/main.py", "from .services import legacy\n")
+        self._write("plugin_sdk/first.py", "import hub.services.legacy\n")
+        self._write("adapters/foo/runtime/server.py", "from hub import one\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/services/legacy.py"]}))
+        base = self._commit("existing edges")
+
+        self._write("hub/main.py", "")
+        self._write("hub/other.py", "from hub.services.legacy import X\n")
+        self._write("plugin_sdk/first.py", "")
+        self._write("plugin_sdk/second.py", "from hub.services import legacy\n")
+        self._write("adapters/foo/runtime/server.py", "")
+        self._write("adapters/foo/runtime/helper.py", "from hub import one\nimport hub.services.legacy\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/one.py"]}))
+        split = self._commit("split components and exchange AST and vendor sources")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, split), [])
+
+        self._write("adapters/foo/runtime/helper.py", "import hub.two\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/two.py"]}))
+        self._write("adapters/bar/runtime/server.py", "import hub.one\n")
+        swapped = self._commit("replace targets and move a dependency to another plugin")
+        errors = gate.evaluate_refs(self.repo, split, swapped)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("adapters/foo/" in e and " -> hub/two.py" in e for e in errors))
+        self.assertTrue(any("adapters/bar/" in e and " -> hub/one.py" in e for e in errors))
+
+    def test_registered_family_consumers_and_shared_layer_directions(self) -> None:
+        families = {
+            "cloudsync": ("115sync", "aliyundrivesync"),
+            "downloader": ("qbittorrent", "motrix"),
+            "xiaomi_account": ("micloudbackup", "songloft"),
+        }
+        self._write("hub/services/legacy.py", "")
+        self._write("hub/private.py", "")
+        self._write("hub/log_utils.py", "")
+        self._write("plugin_sdk/client.py", "")
+        base = self._commit("before shared layers")
+
+        self._write("shared/__init__.py", "")
+        self._write("shared/plugin_families/__init__.py", "")
+        self._write(
+            "shared/plugin_runtime/util.py",
+            "from __future__ import annotations\nimport json\nfrom http import client\nfrom . import common\n",
+        )
+        self._write("shared/plugin_runtime/common.py", "")
+        self._write("hub/main.py", "from shared.plugin_runtime import util\n")
+        for family, members in families.items():
+            root = f"shared/plugin_families/{family}"
+            self._write(f"{root}/common.py", "")
+            self._write(
+                f"{root}/engine.py",
+                "from . import common\nfrom shared.plugin_runtime import util\nfrom hub import log_utils\n",
+            )
+            for member in members:
+                self._write(
+                    f"adapters/{member}/runtime/server.py",
+                    f"from shared.plugin_families.{family} import engine\nfrom plugin_sdk import client\n",
+                )
+                self._write(f"adapters/{member}/spec.json", json.dumps({"vendorModules": [f"{root}/engine.py"]}))
+        self._write("adapters/motrix/runtime/extra.py", "from shared.plugin_families import downloader\n")
+        allowed = self._commit("each member uses its own engine through both forms")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, allowed), [])
+
+        cloud = "shared/plugin_families/cloudsync/engine.py"
+        non_members = (
+            "hub/main.py", "hub/services/legacy.py", "plugin_sdk/client.py",
+            "adapters/motrix/runtime/server.py", "shared/plugin_families/__init__.py",
+        )
+        for source in non_members:
+            self._write(source, "from shared.plugin_families.cloudsync import engine\n")
+        self._write("adapters/dockerctl/spec.json", json.dumps({"vendorModules": [cloud]}))
+        self._write("shared/plugin_families/unknown/engine.py", "")
+        self._write("adapters/115sync/runtime/extra.py", "import shared.plugin_families.unknown.engine\n")
+        runtime = "shared/plugin_runtime/util.py"
+        self._write(
+            runtime,
+            "import hub.private, hub.log_utils, adapters.motrix.runtime.server, plugin_sdk.client\n"
+            "import sample_dependency as dep\nfrom another_package.client import Client\n"
+            "from shared.plugin_families.cloudsync import engine\n",
+        )
+        self._write(
+            cloud,
+            "from hub import private\nfrom adapters.aliyundrivesync.runtime import server\n"
+            "from ..downloader import engine\n",
+        )
+        bad = self._commit("foreign consumers, unknown family and reverse dependencies")
+        errors = gate.evaluate_refs(self.repo, allowed, bad)
+        for source in non_members:
+            self.assertTrue(any(f"{source} -> {cloud}" in e for e in errors), source)
+        for source, target in (
+            ("adapters/dockerctl/spec.json", cloud),
+            ("adapters/115sync/runtime/extra.py", "shared/plugin_families/unknown/engine.py"),
+            (runtime, "hub/private.py"),
+            (runtime, "hub/log_utils.py"),
+            (runtime, "adapters/motrix/runtime/server.py"),
+            (runtime, "plugin_sdk/client.py"),
+            (runtime, "sample_dependency"),
+            (runtime, "another_package.client"),
+            (runtime, cloud),
+            (cloud, "hub/private.py"),
+            (cloud, "adapters/aliyundrivesync/runtime/server.py"),
+            (cloud, "shared/plugin_families/downloader/engine.py"),
+        ):
+            self.assertTrue(any(f"{source} -> {target}" in e for e in errors), (source, target))
+
+    def test_installed_backend_imports_resolve_to_the_owning_plugin(self) -> None:
+        self._write("README.md", "# Base\n")
+        base = self._commit("base")
+        package = "adapters/115sync/runtime/xmhub_115sync"
+        self._write(f"{package}/__init__.py", "")
+        self._write(f"{package}/worker.py", "X = 1\n")
+        self._write("adapters/115sync/runtime/server.py", "from xmhub_115sync.worker import X\n")
+        self._write("adapters/abc-def/runtime/xmhub_abc_def/worker.py", "Y = 2\n")
+        own = self._commit("numeric prefix and hyphenated IDs")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, own), [])
+
+        self._write("adapters/abc-def/runtime/server.py", "from xmhub_115sync import worker\n")
+        self._write("hub/main.py", "import xmhub_abc_def.worker as other\n")
+        self._write("plugin_sdk/client.py", "import xmhub_115sync, xmhub_abc_def\n")
+        bad = self._commit("other components use installed package names")
+        errors = gate.evaluate_refs(self.repo, own, bad)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any("plugin_sdk/client.py -> adapters/abc-def/runtime/xmhub_abc_def/" in e for e in errors))
+        self.assertTrue(any(f"adapters/abc-def/runtime/server.py -> {package}/worker.py" in e for e in errors))
+        self.assertTrue(any("hub/main.py -> adapters/abc-def/runtime/xmhub_abc_def/worker.py" in e for e in errors))
+        self.assertTrue(any(f"plugin_sdk/client.py -> {package}/__init__.py" in e for e in errors))
+
     def test_gate_only_pr_isolation_and_head_first_parent_baseline(self) -> None:
         gate_src = (gate.REPO_ROOT / "scripts/check_refactor_gate.py").read_text(encoding="utf-8")
         self._write("scripts/check_refactor_gate.py", gate_src)
