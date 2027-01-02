@@ -1,4 +1,4 @@
-import { mergeOperationDetails, mergeOverviewOperations } from './dockerOperationState.ts';
+import { mergeOperationDetails, mergeOverviewOperations } from '../../../adapters/dockerctl/frontend/dockerOperationState.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
