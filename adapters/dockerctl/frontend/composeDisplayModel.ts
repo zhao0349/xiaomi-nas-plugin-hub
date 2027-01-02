@@ -3,7 +3,7 @@ import type {
   DockerComposeStackItem,
   DockerContainerItem,
   DockerUnconfirmedComposeDeploymentItem,
-} from '../../lib/pluginWorkbenches';
+} from './model';
 
 export function isDockerComposeEngineHealthy(
   composeEngine: DockerComposeEngineStatus | null,
